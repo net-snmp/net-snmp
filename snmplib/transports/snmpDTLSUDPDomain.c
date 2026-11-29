@@ -193,15 +193,21 @@ static bio_cache *find_bio_cache(netsnmp_transport *t, const netsnmp_sockaddr_st
             }
         }
 #ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
-        else if ((from_addr->sa.sa_family == AF_INET6) &&
-                 ((cachep->sas.sin6.sin6_port != from_addr->sin6.sin6_port) ||
-                  (cachep->sas.sin6.sin6_scope_id !=
-                   from_addr->sin6.sin6_scope_id) ||
-                  (memcmp(cachep->sas.sin6.sin6_addr.s6_addr,
-                          from_addr->sin6.sin6_addr.s6_addr,
-                          sizeof(from_addr->sin6.sin6_addr.s6_addr)) != 0)))
-            continue;
+        else if (from_addr->sa.sa_family == AF_INET6) {
+            if ((cachep->sas.sin6.sin6_port != from_addr->sin6.sin6_port) ||
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+                (cachep->sas.sin6.sin6_scope_id !=
+                 from_addr->sin6.sin6_scope_id) ||
 #endif
+                (memcmp(cachep->sas.sin6.sin6_addr.s6_addr,
+                        from_addr->sin6.sin6_addr.s6_addr,
+                        sizeof(from_addr->sin6.sin6_addr.s6_addr)) != 0))
+                continue;
+        }
+#endif
+        else {
+            continue;
+        }
         /* found an existing connection */
         DEBUGMSGTL(("dtlsudp:cache", "    FOUND MATCH!\n"));
         break;
