@@ -242,6 +242,7 @@ struct snmp_internal_session {
     size_t        packet_len;  /* length of data received so far */
     size_t        packet_size; /* size of buffer for packet data */
     struct timeval packet_deadline; /* incomplete stream frame deadline */
+    struct timeval stream_accepted; /* immutable accept timestamp for eviction */
     int            accepted_stream;
     int            stream_established; /* peer authenticated or authorized */
     int            stream_closing;     /* _sess_close_stream() in progress/done */
@@ -6538,28 +6539,97 @@ _sess_is_v4mapped(const struct in6_addr *addr)
 #endif
 
 static int
-_sess_same_stream_peer(const netsnmp_sockaddr_storage *a,
-                       const netsnmp_sockaddr_storage *b)
+_sess_same_stream_peer_match(const netsnmp_sockaddr_storage *a,
+                             const netsnmp_sockaddr_storage *b,
+                             size_t ipv6_prefix_bytes)
 {
     if (a->sa.sa_family == AF_INET && b->sa.sa_family == AF_INET)
         return memcmp(&a->sin.sin_addr, &b->sin.sin_addr,
                       sizeof(a->sin.sin_addr)) == 0;
 #ifdef NETSNMP_ENABLE_IPV6
-    if (a->sa.sa_family == AF_INET6 && b->sa.sa_family == AF_INET6)
+    if (a->sa.sa_family == AF_INET6 && b->sa.sa_family == AF_INET6) {
+        if (_sess_is_v4mapped(&a->sin6.sin6_addr) ||
+            _sess_is_v4mapped(&b->sin6.sin6_addr))
+            return memcmp(&a->sin6.sin6_addr, &b->sin6.sin6_addr,
+                          sizeof(a->sin6.sin6_addr)) == 0;
         return
 #ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
             a->sin6.sin6_scope_id == b->sin6.sin6_scope_id &&
 #endif
             memcmp(&a->sin6.sin6_addr, &b->sin6.sin6_addr,
-                   sizeof(a->sin6.sin6_addr)) == 0;
+                   ipv6_prefix_bytes) == 0;
+    }
     if (a->sa.sa_family == AF_INET && b->sa.sa_family == AF_INET6 &&
         _sess_is_v4mapped(&b->sin6.sin6_addr))
         return memcmp(&a->sin.sin_addr, &b->sin6.sin6_addr.s6_addr[12], 4) == 0;
     if (a->sa.sa_family == AF_INET6 && b->sa.sa_family == AF_INET &&
         _sess_is_v4mapped(&a->sin6.sin6_addr))
         return memcmp(&a->sin6.sin6_addr.s6_addr[12], &b->sin.sin_addr, 4) == 0;
+#else
+    (void)ipv6_prefix_bytes;
 #endif
     return 0;
+}
+
+static int
+_sess_same_stream_peer(const netsnmp_sockaddr_storage *a,
+                       const netsnmp_sockaddr_storage *b)
+{
+#ifdef NETSNMP_ENABLE_IPV6
+    return _sess_same_stream_peer_match(a, b, sizeof(a->sin6.sin6_addr));
+#else
+    return _sess_same_stream_peer_match(a, b, 0);
+#endif
+}
+
+static int
+_sess_same_stream_peer_prefix(const netsnmp_sockaddr_storage *a,
+                              const netsnmp_sockaddr_storage *b)
+{
+    /*
+     * Group native IPv6 peers by /64 prefix when accounting for unestablished
+     * sessions so a single /64 cannot bypass the per-peer unestablished limit
+     * without capping distinct established hosts on the same /64 LAN.
+     */
+    return _sess_same_stream_peer_match(a, b, 8);
+}
+
+static void
+_sess_close_stream(struct session_list *slp)
+{
+    netsnmp_session *sp = slp->session;
+    struct snmp_internal_session *isp = slp->internal;
+    netsnmp_transport *transport = slp->transport;
+
+    if (isp == NULL || transport == NULL || isp->stream_closing)
+        return;
+
+    /*
+     * Mark the stream as closing before invoking the DISCONNECT callback so
+     * a nested event-loop iteration cannot select, read, or re-close this
+     * session while the callback is running.
+     */
+    isp->stream_closing = 1;
+    isp->accepted_stream = 0;
+    isp->stream_established = 0;
+    if (sp != NULL)
+        sp->flags &= ~(SNMP_FLAGS_STREAM_ESTABLISHED |
+                       SNMP_FLAGS_STREAM_REFRESH_DEADLINE);
+    timerclear(&isp->packet_deadline);
+
+    if (sp != NULL && sp->callback != NULL) {
+        DEBUGMSGTL(("sess_read", "perform callback with op=DISCONNECT\n"));
+        isp->read_depth++;
+        (void)sp->callback(NETSNMP_CALLBACK_OP_DISCONNECT, sp, 0, NULL,
+                           sp->callback_magic);
+        isp->read_depth--;
+    }
+    DEBUGMSGTL(("sess_read", "fd %" NETSNMP_FMT_SKT " closed\n",
+                transport->sock));
+    transport->f_close(transport);
+    SNMP_FREE(isp->packet);
+    isp->packet_size = 0;
+    isp->packet_len = 0;
 }
 
 #if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
@@ -6602,71 +6672,175 @@ _sess_same_stream_domain(const netsnmp_transport *a,
 }
 
 static int
+_sess_stream_is_evictable(const struct session_list *slp)
+{
+    const struct snmp_internal_session *isp = slp->internal;
+
+    if (isp == NULL || !isp->accepted_stream || isp->stream_established ||
+        isp->stream_closing || isp->close_deferred ||
+        isp->read_depth > 0 || isp->poll_depth > 0 ||
+        slp->transport == NULL ||
+        !NETSNMP_IS_VALID_SOCKET(slp->transport->sock) ||
+        (slp->transport->flags & NETSNMP_TRANSPORT_FLAG_AUTHENTICATED))
+        return 0;
+    if (slp->session != NULL &&
+        (slp->session->flags & SNMP_FLAGS_STREAM_ESTABLISHED))
+        return 0;
+    return 1;
+}
+
+static int
 _sess_stream_accept_allowed(const netsnmp_transport *listen_transport,
                             int listen_custom_parse,
                             NETSNMP_SOCKET sock,
                             netsnmp_sockaddr_storage *peer,
                             int *peer_valid)
 {
-    struct session_list *slp;
     socklen_t peer_len = sizeof(*peer);
-    int accepted = 0, same_peer = 0;
+    int attempt;
+    int allowed = 0;
+    int should_reap = 0;
 
     memset(peer, 0, sizeof(*peer));
     *peer_valid = getpeername(sock, &peer->sa, &peer_len) == 0;
-    for (slp = Sessions; slp; slp = slp->next) {
-        struct snmp_internal_session *isp = slp->internal;
 
-        if (isp == NULL || !isp->accepted_stream || slp->transport == NULL ||
-            !NETSNMP_IS_VALID_SOCKET(slp->transport->sock) ||
-            (isp->hook_parse != NULL) != listen_custom_parse ||
-            !_sess_same_stream_domain(slp->transport, listen_transport))
-            continue;
-        accepted++;
-        if (*peer_valid && isp->stream_peer_valid &&
-            _sess_same_stream_peer(peer, &isp->stream_peer))
-            same_peer++;
-    }
-    return accepted < NETSNMP_STREAM_MAX_SESSIONS &&
-        same_peer < NETSNMP_STREAM_MAX_SESSIONS_PER_PEER;
-}
-
-static void
-_sess_close_stream(struct session_list *slp)
-{
-    netsnmp_session *sp = slp->session;
-    struct snmp_internal_session *isp = slp->internal;
-    netsnmp_transport *transport = slp->transport;
-
-    if (isp == NULL || transport == NULL || isp->stream_closing)
-        return;
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    sessions_walk_depth++;
 
     /*
-     * Mark the stream as closing before invoking the DISCONNECT callback so
-     * a nested event-loop iteration cannot select, read, or re-close this
-     * session while the callback is running.
+     * Re-scan Sessions after each eviction (at most 2 evictions: per-peer or
+     * per-prefix, then global) so counts remain accurate even if an
+     * OP_DISCONNECT callback opens or closes stream sessions re-entrantly.
      */
-    isp->stream_closing = 1;
-    isp->accepted_stream = 0;
-    isp->stream_established = 0;
-    if (sp != NULL)
-        sp->flags &= ~(SNMP_FLAGS_STREAM_ESTABLISHED |
-                       SNMP_FLAGS_STREAM_REFRESH_DEADLINE);
-    timerclear(&isp->packet_deadline);
+    for (attempt = 0; attempt < 3; attempt++) {
+        struct session_list *slp;
+        struct session_list *oldest_peer_unest = NULL;
+        struct session_list *oldest_prefix_unest = NULL;
+        struct session_list *victim = NULL;
+        const char *reason = NULL;
+        int limit = 0;
+        int accepted = 0, same_peer = 0, same_prefix_unest = 0;
 
-    if (sp != NULL && sp->callback != NULL) {
-        DEBUGMSGTL(("sess_read", "perform callback with op=DISCONNECT\n"));
-        isp->read_depth++;
-        (void)sp->callback(NETSNMP_CALLBACK_OP_DISCONNECT, sp, 0, NULL,
-                           sp->callback_magic);
-        isp->read_depth--;
+        for (slp = Sessions; slp; slp = slp->next) {
+            struct snmp_internal_session *isp = slp->internal;
+
+            if (isp == NULL || !isp->accepted_stream ||
+                slp->transport == NULL ||
+                !NETSNMP_IS_VALID_SOCKET(slp->transport->sock) ||
+                (isp->hook_parse != NULL) != listen_custom_parse ||
+                !_sess_same_stream_domain(slp->transport, listen_transport))
+                continue;
+            accepted++;
+            if (*peer_valid && isp->stream_peer_valid) {
+                int evictable = _sess_stream_is_evictable(slp);
+
+                if (_sess_same_stream_peer(peer, &isp->stream_peer)) {
+                    same_peer++;
+                    if (evictable &&
+                        (oldest_peer_unest == NULL ||
+                         !timercmp(&oldest_peer_unest->internal->stream_accepted,
+                                   &isp->stream_accepted, <)))
+                        oldest_peer_unest = slp;
+                }
+                if (evictable &&
+                    _sess_same_stream_peer_prefix(peer, &isp->stream_peer)) {
+                    same_prefix_unest++;
+                    if (oldest_prefix_unest == NULL ||
+                        !timercmp(&oldest_prefix_unest->internal->stream_accepted,
+                                  &isp->stream_accepted, <))
+                        oldest_prefix_unest = slp;
+                }
+            }
+        }
+
+        if (accepted < NETSNMP_STREAM_MAX_SESSIONS &&
+            same_peer < NETSNMP_STREAM_MAX_SESSIONS_PER_PEER &&
+            same_prefix_unest < NETSNMP_STREAM_MAX_SESSIONS_PER_PEER) {
+            allowed = 1;
+            break;
+        }
+        if (attempt == 2)
+            break;
+
+        if (same_peer >= NETSNMP_STREAM_MAX_SESSIONS_PER_PEER) {
+            victim = oldest_peer_unest;
+            reason = "per-peer";
+            limit = NETSNMP_STREAM_MAX_SESSIONS_PER_PEER;
+        } else if (same_prefix_unest >= NETSNMP_STREAM_MAX_SESSIONS_PER_PEER) {
+            victim = oldest_prefix_unest;
+            reason = "per-prefix";
+            limit = NETSNMP_STREAM_MAX_SESSIONS_PER_PEER;
+        } else if (accepted >= NETSNMP_STREAM_MAX_SESSIONS) {
+            struct session_list *oldest_any_unest = NULL;
+            struct session_list *oldest_multi_unest = NULL;
+            int max_multi_unest = 0;
+
+            /*
+             * Prefer evicting an unestablished session from whichever peer
+             * prefix holds the most unestablished sessions, breaking ties by
+             * earliest accept timestamp (and oldest entry in the newest-first
+             * Sessions list).
+             */
+            for (slp = Sessions; slp; slp = slp->next) {
+                struct snmp_internal_session *isp = slp->internal;
+                struct session_list *other;
+                int peer_unest = 0;
+
+                if (!_sess_stream_is_evictable(slp) ||
+                    (isp->hook_parse != NULL) != listen_custom_parse ||
+                    !_sess_same_stream_domain(slp->transport, listen_transport))
+                    continue;
+                if (oldest_any_unest == NULL ||
+                    !timercmp(&oldest_any_unest->internal->stream_accepted,
+                              &isp->stream_accepted, <))
+                    oldest_any_unest = slp;
+                if (!isp->stream_peer_valid)
+                    continue;
+                for (other = Sessions; other; other = other->next) {
+                    struct snmp_internal_session *oisp = other->internal;
+
+                    if (!_sess_stream_is_evictable(other) ||
+                        !oisp->stream_peer_valid ||
+                        (oisp->hook_parse != NULL) != listen_custom_parse ||
+                        !_sess_same_stream_domain(other->transport,
+                                                  listen_transport))
+                        continue;
+                    if (_sess_same_stream_peer_prefix(&isp->stream_peer,
+                                                      &oisp->stream_peer))
+                        peer_unest++;
+                }
+                if (peer_unest > 1 &&
+                    (peer_unest > max_multi_unest ||
+                     (peer_unest == max_multi_unest &&
+                      (oldest_multi_unest == NULL ||
+                       !timercmp(&oldest_multi_unest->internal->stream_accepted,
+                                 &isp->stream_accepted, <))))) {
+                    max_multi_unest = peer_unest;
+                    oldest_multi_unest = slp;
+                }
+            }
+
+            victim = oldest_multi_unest ? oldest_multi_unest : oldest_any_unest;
+            reason = "global";
+            limit = NETSNMP_STREAM_MAX_SESSIONS;
+        }
+
+        if (victim == NULL)
+            break;
+        DEBUGMSGTL(("sess_read",
+                    "evicting unestablished stream session fd %"
+                    NETSNMP_FMT_SKT " (%s limit %d reached)\n",
+                    victim->transport->sock, reason, limit));
+        _sess_close_stream(victim);
     }
-    DEBUGMSGTL(("sess_read", "fd %" NETSNMP_FMT_SKT " closed\n",
-                transport->sock));
-    transport->f_close(transport);
-    SNMP_FREE(isp->packet);
-    isp->packet_size = 0;
-    isp->packet_len = 0;
+
+    sessions_walk_depth--;
+    should_reap = (sessions_walk_depth == 0 && sessions_deferred_closes > 0);
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (should_reap)
+        _snmp_reap_deferred_closes();
+
+    return allowed;
 }
 
 /*
@@ -6731,7 +6905,7 @@ _sess_read_accept(struct session_list *slp)
     netsnmp_transport *new_transport;
     struct session_list *nslp;
     netsnmp_sockaddr_storage peer;
-    int             peer_valid;
+    int             peer_valid, allow_accept;
     NETSNMP_SOCKET    data_sock;
 
     if (NULL == slp || NULL == sp || NULL == transport || NULL == isp ||
@@ -6756,8 +6930,13 @@ _sess_read_accept(struct session_list *slp)
 #endif
         return 0;
     }
-    if (!_sess_stream_accept_allowed(transport, isp->hook_parse != NULL,
-                                     data_sock, &peer, &peer_valid)) {
+    isp->read_depth++;
+    allow_accept = _sess_stream_accept_allowed(transport,
+                                               isp->hook_parse != NULL,
+                                               data_sock, &peer, &peer_valid);
+    isp->read_depth--;
+    if (!allow_accept || isp->stream_closing || isp->close_deferred ||
+        !NETSNMP_IS_VALID_SOCKET(transport->sock)) {
 #ifndef HAVE_CLOSESOCKET
         close(data_sock);
 #else
@@ -6821,6 +7000,7 @@ _sess_read_accept(struct session_list *slp)
         nslp->internal->stream_peer_valid = peer_valid;
         if (peer_valid)
             nslp->internal->stream_peer = peer;
+        netsnmp_get_monotonic_clock(&nslp->internal->stream_accepted);
         _sess_set_packet_deadline(nslp->internal);
         snmp_session_insert(nslp);
         /** Tell the new session about its existence if possible. */
