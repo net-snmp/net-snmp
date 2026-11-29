@@ -114,8 +114,26 @@ export PATH
 SNMP_TEST_TIMEOUT=${SNMP_TEST_TIMEOUT:=60}
 test_pid=$$
 
+# A test can set SNMP_TEST_EXIT_HOOK to the name of a shell function that
+# must be called when the test exits or times out, e.g. to stop helper
+# processes.
+run_exit_hook() {
+    if [ -n "$SNMP_TEST_EXIT_HOOK" ]; then
+        exit_hook=$SNMP_TEST_EXIT_HOOK
+        SNMP_TEST_EXIT_HOOK=
+        "$exit_hook"
+    fi
+}
+
+exit_handler() {
+    run_exit_hook
+    kill "$timer_pid" >/dev/null 2>&1
+    wait "$timer_pid" >/dev/null 2>&1
+}
+
 timeout_handler() {
     trap - TERM INT HUP EXIT
+    run_exit_hook
     kill "$timer_pid" >/dev/null 2>&1
     wait "$timer_pid" >/dev/null 2>&1
     testnum=`expr ${testnum:-0} + 1`
@@ -141,11 +159,12 @@ timeout_handler() {
 ) >/dev/null 2>&1 &
 timer_pid=$!
 trap 'timeout_handler' TERM INT HUP
-trap 'kill "$timer_pid" >/dev/null 2>&1; wait "$timer_pid" >/dev/null 2>&1' EXIT
+trap 'exit_handler' EXIT
 
 . `basename "$testscript"`
 
 # Stop the timer.
+run_exit_hook
 kill "$timer_pid" >/dev/null 2>&1
 wait "$timer_pid" >/dev/null 2>&1
 trap - EXIT TERM INT HUP
