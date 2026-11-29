@@ -973,8 +973,10 @@ http://www.net\-snmp.org/tutorial/tutorial\-5/commands/snmptrap\-v3.html
 for more information about SNMPv3 notification behaviour.
 .IP "notificationFilter NAME OID MASK TYPE"
 specifies a SNMP-NOTIFICATION-MIB notification filter profile, which may
-be used to filter traps. TYPE must be included or excluded. Rows created
-by this directive have StorageType \fIreadOnly\fR and cannot be modified
+be used to filter traps. NAME may be up to 32 octets and MASK up to 16
+octets; oversized values and malformed hex masks are rejected. TYPE must
+be included or excluded. Rows created by this directive have StorageType
+\fIreadOnly\fR and cannot be modified
 or deleted via SNMP SET requests. Some examples:
 .RS
 .IP

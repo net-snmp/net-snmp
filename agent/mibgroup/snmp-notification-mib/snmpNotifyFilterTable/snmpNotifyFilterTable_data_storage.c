@@ -410,9 +410,13 @@ snmpNotifyFilter_vacm_view_subtree(const char *profile)
 static void
 _snmpNotifyFilter_parse(const char *token, char *buf)
 {
-    snmpNotifyFilter_data_storage  data, *row;
-    size_t                 len, tmp_len;
-    char                   type_buf[9]; /* include/excluded */
+    snmpNotifyFilter_data_storage *row;
+    u_char                *name_buf = NULL;
+    oid                    subtree[OID_LENGTH(row->tbl_idx.snmpNotifyFilterSubtree)];
+    u_char                *mask_buf = NULL;
+    size_t                 name_len = 0, subtree_len, mask_len = 0, len, tmp_len;
+    u_long                 filter_type;
+    char                   type_buf[16]; /* included/excluded */
 
     if (strcmp(token, "notificationFilter") != 0) {
         snmp_log(LOG_ERR,
@@ -420,41 +424,39 @@ _snmpNotifyFilter_parse(const char *token, char *buf)
         return;
     }
 
-    DEBUGMSGTL(("internal:snmpNotifyFilter:parse", "line '%s'\n", buf));
-
     if (NULL == buf)
         goto bail;
 
+    DEBUGMSGTL(("internal:snmpNotifyFilter:parse", "line '%s'\n", buf));
+
     /*
-     * profile name
+     * profile name (dynamically allocated so oversized hex or plain strings
+     * are detected and rejected rather than silently zeroed or truncated)
      */
-    data.tbl_idx.snmpNotifyFilterProfileName_len =
-        sizeof(data.tbl_idx.snmpNotifyFilterProfileName);
-    buf = read_config_read_memory(ASN_OCTET_STR, buf,
-                                  (char *) &data.tbl_idx.snmpNotifyFilterProfileName,
-                                  (size_t *) &data.tbl_idx.snmpNotifyFilterProfileName_len);
-    if (NULL == buf)
+    buf = read_config_read_octet_string(buf, &name_buf, &name_len);
+    if (NULL == buf || NULL == name_buf || 0 == name_len ||
+        name_len > sizeof(row->tbl_idx.snmpNotifyFilterProfileName))
         goto bail;
 
     /*
      * subtree
      */
-    tmp_len = sizeof(data.tbl_idx.snmpNotifyFilterSubtree);
-    buf = read_config_read_memory(ASN_OBJECT_ID, buf,
-                                  (char *) &data.tbl_idx.snmpNotifyFilterSubtree,
-                                  (size_t *) &tmp_len);
+    tmp_len = sizeof(subtree);
+    buf = read_config_read_memory(ASN_OBJECT_ID, buf, (char *) subtree,
+                                  &tmp_len);
     if (NULL == buf)
         goto bail;
-    data.tbl_idx.snmpNotifyFilterSubtree_len = tmp_len / sizeof(oid);
+    subtree_len = tmp_len / sizeof(oid);
+    if (0 == subtree_len)
+        goto bail;
 
     /*
-     * mask
+     * mask (dynamically allocated so oversized hex or plain masks are
+     * rejected rather than silently zeroed to a wildcard mask or truncated)
      */
-    data.data.snmpNotifyFilterMask_len = sizeof(data.data.snmpNotifyFilterMask);
-    buf = read_config_read_memory(ASN_OCTET_STR, buf,
-                                  (char *) &data.data.snmpNotifyFilterMask,
-                                  (size_t *) &data.data.snmpNotifyFilterMask_len);
-    if (buf == NULL)
+    buf = read_config_read_octet_string(buf, &mask_buf, &mask_len);
+    if (buf == NULL || (mask_len > 0 && mask_buf == NULL) ||
+        mask_len > sizeof(row->data.snmpNotifyFilterMask))
         goto bail;
 
     /*
@@ -462,12 +464,12 @@ _snmpNotifyFilter_parse(const char *token, char *buf)
      */
     type_buf[0] = 0; /* empty string, in case read_config_read_memory fails */
     len = sizeof(type_buf);
-    buf = read_config_read_memory(ASN_OCTET_STR, buf, type_buf,
-                                  (size_t *) &len);
-    if (strcasecmp(type_buf, "included") == 0)
-        data.data.snmpNotifyFilterType = 1;
-    else if (strcasecmp(type_buf, "excluded") == 0)
-        data.data.snmpNotifyFilterType = 2;
+    buf = read_config_read_memory(ASN_OCTET_STR, buf, type_buf, &len);
+    if (len == sizeof("included") - 1 && strcasecmp(type_buf, "included") == 0)
+        filter_type = SNMPNOTIFYFILTERTYPE_INCLUDED;
+    else if (len == sizeof("excluded") - 1 &&
+             strcasecmp(type_buf, "excluded") == 0)
+        filter_type = SNMPNOTIFYFILTERTYPE_EXCLUDED;
     else {
         config_perror("type must be 'excluded' or 'included'");
         goto bail;
@@ -477,20 +479,19 @@ _snmpNotifyFilter_parse(const char *token, char *buf)
     if (NULL != buf)
         snmp_log(LOG_WARNING, "ignoring data after notificationFilter\n");
 
-    row = snmpNotifyFilter_storage_add((u_char *) data.tbl_idx.snmpNotifyFilterProfileName,
-                                       data.tbl_idx.snmpNotifyFilterProfileName_len,
-                                       data.tbl_idx.snmpNotifyFilterSubtree,
-                                       data.tbl_idx.snmpNotifyFilterSubtree_len,
-                                       (u_char *) data.data.snmpNotifyFilterMask,
-                                       data.data.snmpNotifyFilterMask_len,
-                                       data.data.snmpNotifyFilterType);
+    row = snmpNotifyFilter_storage_add(name_buf, name_len, subtree, subtree_len,
+                                       mask_buf, mask_len, filter_type);
     if (NULL == row)
-        snmp_log(LOG_ERR,"couldn't add notification filter\n");
+        config_perror("couldn't add notification filter");
 
+    SNMP_FREE(name_buf);
+    SNMP_FREE(mask_buf);
     return;
 
   bail:
-    config_perror("error parsing notificationFilter\n");
+    SNMP_FREE(name_buf);
+    SNMP_FREE(mask_buf);
+    config_perror("error parsing notificationFilter");
 
-   return;
+    return;
 }
