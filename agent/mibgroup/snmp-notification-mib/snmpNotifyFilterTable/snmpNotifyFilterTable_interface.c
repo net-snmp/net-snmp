@@ -2284,17 +2284,21 @@ _snmpNotifyFilterTable_container_row_restore(const char *token, char *buf)
      */
     buf = skip_white(buf);
     while ((NULL != buf) && isdigit((unsigned char)(*buf))) {
+        char           *endptr;
+        unsigned long   parsed_col;
+
         /*
          * extract column, skip ':'
          */
-        col = (u_int) strtol(buf, &buf, 10);
-        if (NULL == buf)
-            break;
-        if (*buf != ':') {
+        errno = 0;
+        parsed_col = strtoul(buf, &endptr, 10);
+        if (errno != 0 || endptr == buf || parsed_col > UINT_MAX ||
+            *endptr != ':') {
             buf = NULL;
             break;
         }
-        ++buf;                  /* skip : */
+        col = (u_int) parsed_col;
+        buf = endptr + 1;       /* skip : */
 
         /*
          * parse value
