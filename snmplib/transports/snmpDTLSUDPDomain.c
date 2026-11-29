@@ -73,6 +73,12 @@ netsnmp_feature_require(sockaddr_size);
 #include <net-snmp/library/callback.h>
 
 #include "openssl/bio.h"
+#ifdef HAVE_OPENSSL_EVP_H
+#include "openssl/evp.h"
+#endif
+#ifdef HAVE_OPENSSL_HMAC_H
+#include "openssl/hmac.h"
+#endif
 #include "openssl/ssl.h"
 #include "openssl/err.h"
 #include "openssl/rand.h"
