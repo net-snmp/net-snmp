@@ -300,15 +300,35 @@ _tlstcp_step_handshake(netsnmp_transport *t)
     char out_buf[4096];
     int out_bytes;
     int rc;
+    int err = SSL_ERROR_NONE;
 
     if (!ssl)
         return -1;
 
     write_bio = SSL_get_wbio(ssl);
 
+    /* SSL_get_error() requires an empty OpenSSL error queue. */
+    ERR_clear_error();
     rc = SSL_do_handshake(ssl);
+    if (rc <= 0) {
+        err = SSL_get_error(ssl, rc);
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+            if (!(tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT)) {
+                if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_TLSTCP)) {
+                    snmp_log(LOG_ERR, "TLSTCP: Failed SSL_accept\n");
+                    _openssl_log_error(rc, ssl, "SSL_do_handshake");
+                } else {
+                    DEBUGMSGTL(("tlstcp", "TLSTCP: Failed SSL_accept\n"));
+                    ERR_clear_error();
+                }
+            } else {
+                snmp_log(LOG_ERR, "tlstcp: failed to ssl_connect\n");
+                _openssl_log_error(rc, ssl, "SSL_do_handshake");
+            }
+        }
+    }
 
-    /* Flush any handshake messages produced */
+    /* Flush any handshake messages or alerts produced */
     if (write_bio) {
         while ((out_bytes = BIO_read(write_bio, out_buf, sizeof(out_buf))) > 0) {
             if (_tlstcp_send_all(t->base_transport, out_buf, out_bytes) < 0) {
@@ -347,26 +367,10 @@ _tlstcp_step_handshake(netsnmp_transport *t)
         return 1;
     }
 
-    {
-        int err = SSL_get_error(ssl, rc);
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-            return 0;
-        }
-    }
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+        return 0;
 
     tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
-    if (!(tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT)) {
-        if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_TLSTCP)) {
-            snmp_log(LOG_ERR, "TLSTCP: Failed SSL_accept\n");
-            _openssl_log_error(rc, ssl, "SSL_do_handshake");
-        } else {
-            DEBUGMSGTL(("tlstcp", "TLSTCP: Failed SSL_accept\n"));
-            ERR_clear_error();
-        }
-    } else {
-        snmp_log(LOG_ERR, "tlstcp: failed to ssl_connect\n");
-        _openssl_log_error(rc, ssl, "SSL_do_handshake");
-    }
     return -1;
 }
 
@@ -409,6 +413,7 @@ _tlstcp_flush_buffered_data(netsnmp_transport *t)
 
     write_bio = SSL_get_wbio(ssl);
 
+    ERR_clear_error();
     rc = SSL_write(ssl, tlsdata->write_cache, tlsdata->write_cache_len);
     if (rc > 0) {
         if ((size_t)rc >= tlsdata->write_cache_len) {
@@ -577,9 +582,11 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
         tmStateRef->have_addresses = 0;
     }
 
+    err = SSL_ERROR_NONE;
     do {
         pending_before = read_bio ? BIO_pending(read_bio) : 0;
 
+        ERR_clear_error();
         rc = SSL_read(ssl, buf, size);
         MAKE_MEM_DEFINED(&rc, sizeof(rc));
         if (rc > 0) {
@@ -588,33 +595,56 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
             break;
         }
 
-        /* Check if SSL wants to write something */
-        while ((out_bytes = BIO_read(write_bio, out_buf, sizeof(out_buf))) > 0) {
-            DEBUGMSGTL(("tlstcp",
-                        "recv: writing %d bytes of ciphertext to base transport\n",
-                        out_bytes));
-            if (_tlstcp_send_all(t->base_transport, out_buf, out_bytes) < 0) {
-                DEBUGMSGTL(
-                    ("tlstcp", "recv: failed to send ciphertext reply\n"));
+        err = SSL_get_error(ssl, rc);
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+            /*
+             * Either log and clear or clear the OpenSSL error queue such
+             * that a stale error does not affect SSL_get_error() calls for
+             * other connections.
+             */
+            if (err != SSL_ERROR_ZERO_RETURN && !got_eof) {
+                _openssl_log_error(rc, ssl, "SSL_read");
+            } else {
+                if (err == SSL_ERROR_SSL)
+                    DEBUGMSGTL(("tlstcp",
+                                "SSL_read error %d with peer EOF (err=0x%lx)\n",
+                                err, ERR_peek_error()));
+                ERR_clear_error();
             }
         }
 
-        err = SSL_get_error(ssl, rc);
+        /* Check if SSL wants to write something */
+        if (write_bio) {
+            while ((out_bytes = BIO_read(write_bio, out_buf, sizeof(out_buf))) >
+                   0) {
+                DEBUGMSGTL(("tlstcp",
+                            "recv: writing %d bytes of ciphertext to base transport\n",
+                            out_bytes));
+                if (_tlstcp_send_all(t->base_transport, out_buf, out_bytes) <
+                    0) {
+                    DEBUGMSGTL(("tlstcp",
+                                "recv: failed to send ciphertext reply\n"));
+                    break;
+                }
+            }
+        }
+
         if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
             break;
         if (!read_bio || BIO_pending(read_bio) >= pending_before)
             break;
     } while (read_bio && BIO_pending(read_bio) > 0);
 
-    err = SSL_get_error(ssl, rc);
-
-    /* Check if SSL wants to write something */
-    while ((out_bytes = BIO_read(write_bio, out_buf, sizeof(out_buf))) > 0) {
-        DEBUGMSGTL(("tlstcp",
-                    "recv: writing %d bytes of ciphertext to base transport\n",
-                    out_bytes));
-        if (_tlstcp_send_all(t->base_transport, out_buf, out_bytes) < 0) {
-            DEBUGMSGTL(("tlstcp", "recv: failed to send ciphertext reply\n"));
+    if (rc > 0 && write_bio) {
+        /* Check if SSL wants to write something */
+        while ((out_bytes = BIO_read(write_bio, out_buf, sizeof(out_buf))) > 0) {
+            DEBUGMSGTL(("tlstcp",
+                        "recv: writing %d bytes of ciphertext to base transport\n",
+                        out_bytes));
+            if (_tlstcp_send_all(t->base_transport, out_buf, out_bytes) < 0) {
+                DEBUGMSGTL(("tlstcp", "recv: failed to send ciphertext reply\n"));
+                break;
+            }
         }
     }
 
@@ -633,7 +663,6 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
             SNMP_FREE(tmStateRef);
             return -1;
         }
-        _openssl_log_error(rc, ssl, "SSL_read");
         SNMP_FREE(tmStateRef);
         return rc;
     }
@@ -741,6 +770,7 @@ netsnmp_tlstcp_send(netsnmp_transport *t, const void *buf, int size,
 
     write_bio = SSL_get_wbio(ssl);
 
+    ERR_clear_error();
     rc = SSL_write(ssl, buf, size);
     DEBUGMSGTL(("tlstcp", "wrote %d bytes to ssl\n", size));
     if (rc <= 0) {
