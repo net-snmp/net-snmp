@@ -234,24 +234,29 @@ snmpNotifyFilter_vacm_view_subtree(const char *profile)
 {
     oid             tmp_oid[MAX_OID_LEN];
     netsnmp_index   tmp_idx;
-    size_t          i, j;
+    size_t          i, j, profile_len;
     netsnmp_void_array *s;
     struct vacm_viewEntry *tmp;
     snmpNotifyFilter_data_storage *data;
 
-   if ((NULL == profile) || (NULL == _container))
+    if ((NULL == profile) || (NULL == _container))
         return NULL;
 
-    tmp_idx.len = 0;
+    profile_len = strlen(profile);
+    if (0 == profile_len ||
+        profile_len > sizeof(data->snmpNotifyFilterProfileName) ||
+        profile_len + 1 > MAX_OID_LEN)
+        return NULL;
+
     tmp_idx.oids = tmp_oid;
 
     /*
      * get the profile subset
      */
-    tmp_idx.oids[0] = strlen(profile);
-    tmp_idx.len = tmp_idx.oids[0] + 1;
-    for (i = 0; i < tmp_idx.len; ++i)
-        tmp_idx.oids[i + 1] = profile[i];
+    tmp_idx.oids[0] = profile_len;
+    tmp_idx.len = profile_len + 1;
+    for (i = 0; i < profile_len; ++i)
+        tmp_idx.oids[i + 1] = (u_char) profile[i];
     s = _container->get_subset(_container, &tmp_idx);
     if (NULL == s)
         return NULL;
@@ -261,6 +266,9 @@ snmpNotifyFilter_vacm_view_subtree(const char *profile)
      */
     tmp = calloc(s->size + 1, sizeof(struct vacm_viewEntry));
     if (NULL == tmp) {
+        snmp_log(LOG_ERR,
+                 "memory allocation failed in "
+                 "snmpNotifyFilter_vacm_view_subtree\n");
         free(s->array);
         free(s);
         return NULL;
@@ -279,13 +287,21 @@ snmpNotifyFilter_vacm_view_subtree(const char *profile)
         if (tmp_idx.oids[0] != data->snmpNotifyFilterProfileName_len)
             continue;
 
+        if (data->snmpNotifyFilterProfileName_len >
+                sizeof(tmp[j].viewName) - 2 ||
+            0 == data->snmpNotifyFilterSubtree_len ||
+            data->snmpNotifyFilterSubtree_len >= MAX_OID_LEN ||
+            data->snmpNotifyFilterSubtree_len >
+                OID_LENGTH(data->snmpNotifyFilterSubtree))
+            continue;
+
         /*
          * exact match, copy data
          * vacm_viewEntry viewName and viewSubtree are prefixed with length
          */
         tmp[j].viewName[0] = data->snmpNotifyFilterProfileName_len;
         memcpy(&tmp[j].viewName[1], data->snmpNotifyFilterProfileName,
-               tmp[j].viewName[0]);
+               (u_char) tmp[j].viewName[0]);
 
         tmp[j].viewSubtree[0] = data->snmpNotifyFilterSubtree_len;
         memcpy(&tmp[j].viewSubtree[1], data->snmpNotifyFilterSubtree,
@@ -293,8 +309,12 @@ snmpNotifyFilter_vacm_view_subtree(const char *profile)
         tmp[j].viewSubtreeLen = tmp[j].viewSubtree[0] + 1;
 
         tmp[j].viewMaskLen = data->snmpNotifyFilterMask_len;
+        if (tmp[j].viewMaskLen > sizeof(data->snmpNotifyFilterMask))
+            tmp[j].viewMaskLen = sizeof(data->snmpNotifyFilterMask);
+        if (tmp[j].viewMaskLen > sizeof(tmp[j].viewMask))
+            tmp[j].viewMaskLen = sizeof(tmp[j].viewMask);
         memcpy(tmp[j].viewMask, data->snmpNotifyFilterMask,
-               tmp[j].viewMaskLen * sizeof(oid));
+               tmp[j].viewMaskLen);
 
         tmp[j].viewType = data->snmpNotifyFilterType;
 

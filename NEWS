@@ -27,6 +27,8 @@ listing of all changes made to the code.
       - HOST-RESOURCES-MIB: Fix crashes in macOS disk/partition/software
         tables
       - DISMAN-PING-MIB: Fix IPv6 ping support and timeout loops
+      - SNMP-NOTIFICATION-MIB: Fix snmpNotifyFilterMask out-of-bounds
+        copy
 
     snmptrapd:
       - Treat setgid() and setuid() failures as fatal errors when dropping
