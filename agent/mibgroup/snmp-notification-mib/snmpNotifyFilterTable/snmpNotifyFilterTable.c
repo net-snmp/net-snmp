@@ -913,10 +913,10 @@ snmpNotifyFilterTable_undo(snmpNotifyFilterTable_rowreq_ctx * rowreq_ctx)
     netsnmp_assert(NULL != rowreq_ctx);
 
     /*
-     * TODO:451:M: |-> snmpNotifyFilterTable undo.
-     * snmpNotifyFilterTable undo information, in response to a failed set.
-     * Undo storage is in (* snmpNotifyFilterRowStatus_val_ptr )*
+     * Clear MFD_ROW_DELETED on rollback so _post_request() does not release
+     * an existing row that was never removed from the container.
      */
+    rowreq_ctx->rowreq_flags &= ~MFD_ROW_DELETED;
 
     return rc;
 }                               /* snmpNotifyFilterTable_undo_setup */
