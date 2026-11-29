@@ -148,6 +148,22 @@ static int netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
                                    unsigned int *cookie_len);
 #endif
 
+static char *
+_dtlsudp_fmt_sockaddr(const netsnmp_sockaddr_storage *sas)
+{
+    if (!sas)
+        return strdup("DTLSUDP: unknown");
+    if (sas->sa.sa_family == AF_INET)
+        return netsnmp_ipv4_fmtaddr("DTLSUDP", NULL, &sas->sin,
+                                    sizeof(sas->sin));
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+    if (sas->sa.sa_family == AF_INET6)
+        return netsnmp_ipv6_fmtaddr("DTLSUDP6", NULL, &sas->sin6,
+                                    sizeof(sas->sin6));
+#endif
+    return strdup("DTLSUDP: unknown");
+}
+
 /* this stores remote connections in a list to search through */
 /* XXX: optimize for searching */
 /* XXX: handle state issues for new connections to reduce DOS issues */
@@ -156,20 +172,30 @@ static int netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
 static bio_cache *find_bio_cache(netsnmp_transport *t, const netsnmp_sockaddr_storage *from_addr)
 {
     bio_cache *cachep = NULL;
-    char *addr_str = NULL;
-    
+
     if (from_addr == NULL)
         return NULL;
 
-    addr_str = netsnmp_dtlsudp_fmtaddr(NULL, from_addr, sizeof(*from_addr), NULL, NULL);
-    DEBUGMSGTL(("dtlsudp:cache", "find_bio_cache: searching for %s, t=%p\n", addr_str ? addr_str : "unknown", t));
-    free(addr_str);
-    
+    DEBUGIF("dtlsudp:cache") {
+        char *addr_str = _dtlsudp_fmt_sockaddr(from_addr);
+        DEBUGMSGTL(("dtlsudp:cache", "find_bio_cache: searching for %s, t=%p\n",
+                    addr_str ? addr_str : "unknown", t));
+        free(addr_str);
+    }
+
     for (cachep = biocache; cachep; cachep = cachep->next) {
-        if (cachep->sas.sa.sa_family == AF_INET || cachep->sas.sa.sa_family == AF_INET6) {
-            addr_str = netsnmp_dtlsudp_fmtaddr(NULL, &cachep->sas, sizeof(cachep->sas), NULL, NULL);
-            DEBUGMSGTL(("dtlsudp:cache", "  checking cachep=%p, t=%p, addr=%s\n", cachep, cachep->t, addr_str ? addr_str : "unknown"));
-            free(addr_str);
+        DEBUGIF("dtlsudp:cache") {
+            if (cachep->sas.sa.sa_family == AF_INET
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+                || cachep->sas.sa.sa_family == AF_INET6
+#endif
+                ) {
+                char *addr_str = _dtlsudp_fmt_sockaddr(&cachep->sas);
+                DEBUGMSGTL(("dtlsudp:cache",
+                            "  checking cachep=%p, t=%p, addr=%s\n", cachep,
+                            cachep->t, addr_str ? addr_str : "unknown"));
+                free(addr_str);
+            }
         }
 
         if (t != NULL && cachep->t != NULL && cachep->t != t) {
@@ -1487,9 +1513,14 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
         tlsbase = t->data;
 
         if (tlsbase->addr) {
-            char *addr_str = netsnmp_dtlsudp_fmtaddr(NULL, &tlsbase->addr->remote_addr, sizeof(tlsbase->addr->remote_addr), NULL, NULL);
-            DEBUGMSGTL(("dtlsudp:close", "netsnmp_dtlsudp_close: searching cache for %s\n", addr_str ? addr_str : "unknown"));
-            free(addr_str);
+            DEBUGIF("dtlsudp:close") {
+                char *addr_str =
+                    _dtlsudp_fmt_sockaddr(&tlsbase->addr->remote_addr);
+                DEBUGMSGTL(("dtlsudp:close",
+                            "netsnmp_dtlsudp_close: searching cache for %s\n",
+                            addr_str ? addr_str : "unknown"));
+                free(addr_str);
+            }
             cachep = find_bio_cache(t, &tlsbase->addr->remote_addr);
         }
     }
