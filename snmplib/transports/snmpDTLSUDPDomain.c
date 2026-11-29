@@ -738,6 +738,7 @@ _netsnmp_bio_try_and_write_buffered(netsnmp_transport *t, bio_cache *cachep)
                 cachep->write_cache_len));
 
     /* try and write out the cached data */
+    ERR_clear_error();
     rc = SSL_write(tlsdata->ssl, cachep->write_cache, cachep->write_cache_len);
 
     while (rc == -1) {
@@ -765,6 +766,7 @@ _netsnmp_bio_try_and_write_buffered(netsnmp_transport *t, bio_cache *cachep)
 
         /* retry writing */
         DEBUGMSGTL(("9:dtlsudp", "recalling ssl_write\n")); 
+        ERR_clear_error();
         rc = SSL_write(tlsdata->ssl, cachep->write_cache,
                        cachep->write_cache_len);
     }
@@ -995,6 +997,7 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
        that buffered stuff in openssl won't be caught by the
        net-snmp select loop because it's already been pulled
        out; need to deal with this) */
+    ERR_clear_error();
     rc = SSL_read(tlsdata->ssl, buf, size);
     MAKE_MEM_DEFINED(&rc, sizeof(rc));
     if (rc > 0)
@@ -1030,6 +1033,7 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
 
         /* retry reading */
         DEBUGMSGTL(("9:dtlsudp", "recalling ssl_read\n")); 
+        ERR_clear_error();
         rc = SSL_read(tlsdata->ssl, buf, size);
         MAKE_MEM_DEFINED(&rc, sizeof(rc));
         if (rc > 0)
@@ -1429,6 +1433,7 @@ netsnmp_dtlsudp_send(netsnmp_transport *t, const void *buf, int size,
            pass the outgoingMessage to (D)TLS for encapsulation and
            transmission.
     */
+    ERR_clear_error();
     rc = SSL_write(tlsdata->ssl, buf, size);
 
     while (rc == -1) {
@@ -1473,6 +1478,7 @@ netsnmp_dtlsudp_send(netsnmp_transport *t, const void *buf, int size,
             break;
         }
         DEBUGMSGTL(("9:dtlsudp", "recalling ssl_write\n")); 
+        ERR_clear_error();
         rc = SSL_write(tlsdata->ssl, buf, size);
     }
 
