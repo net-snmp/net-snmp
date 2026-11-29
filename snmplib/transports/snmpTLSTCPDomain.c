@@ -410,15 +410,18 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
     int err;
     int pending_before;
 
-    if (!t || !NETSNMP_IS_VALID_SOCKET(t->sock) || !t->data) {
+    if (opaque)
+        *opaque = NULL;
+    if (olength)
+        *olength = 0;
+
+    if (!t || !NETSNMP_IS_VALID_SOCKET(t->sock) || !t->data ||
+        !t->base_transport || !buf || size <= 0 || !opaque || !olength) {
         snmp_log(LOG_ERR,
                  "tlstcp received an invalid invocation with missing data\n");
-        DEBUGMSGTL(("tlstcp", "recvfrom fd %" NETSNMP_FMT_SKT " err %d (\"%s\")\n",
-                    (t ? t->sock : NETSNMP_INVALID_SOCKET), errno,
-                    strerror(errno)));
-        if (t)
-            DEBUGMSGTL(("tlstcp", "  tdata = %p", t->data));
-        DEBUGMSGTL(("tlstcp", "\n"));
+        DEBUGMSGTL(("tlstcp", "recv fd %" NETSNMP_FMT_SKT " tdata = %p\n",
+                    (t ? t->sock : NETSNMP_INVALID_SOCKET),
+                    (t ? t->data : NULL)));
         return -1;
     }
 
@@ -479,8 +482,6 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
             return -1;
         if (tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_COMPLETE) {
             t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
-            *opaque = NULL;
-            *olength = 0;
             return 0;
         }
     }
@@ -489,8 +490,6 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
         if (got_eof)
             return -1;
         t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
-        *opaque = NULL;
-        *olength = 0;
         return 0;
     }
 
@@ -502,8 +501,6 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
     tmStateRef = SNMP_MALLOC_TYPEDEF(netsnmp_tmStateReference);
 
     if (tmStateRef == NULL) {
-        *opaque = NULL;
-        *olength = 0;
         return -1;
     }
 
