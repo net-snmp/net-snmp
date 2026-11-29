@@ -234,8 +234,13 @@ KNORG
 
 	fi
 	echo "RUNNING: $*" > $junkoutputfile
-	( $DYNAMIC_ANALYZER $* 2>&1 ) >> $junkoutputfile 2>&1
+	{
+		( exec $DYNAMIC_ANALYZER $* ) <&3 3<&- >> $junkoutputfile 2>&1 &
+		capture_pid=$!
+	} 3<&0
+	wait "$capture_pid"
 	RC=$?
+	capture_pid=
 
 	if [ $SNMP_VERBOSE -gt 1 ]; then
 		echo "Command Output: "

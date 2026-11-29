@@ -125,7 +125,17 @@ run_exit_hook() {
     fi
 }
 
+stop_capture() {
+    if [ -n "$capture_pid" ]; then
+        kill -TERM "$capture_pid" >/dev/null 2>&1
+        kill -KILL "$capture_pid" >/dev/null 2>&1
+        wait "$capture_pid" >/dev/null 2>&1
+        capture_pid=
+    fi
+}
+
 exit_handler() {
+    stop_capture
     run_exit_hook
     kill "$timer_pid" >/dev/null 2>&1
     wait "$timer_pid" >/dev/null 2>&1
@@ -133,6 +143,7 @@ exit_handler() {
 
 timeout_handler() {
     trap - TERM INT HUP EXIT
+    stop_capture
     run_exit_hook
     kill "$timer_pid" >/dev/null 2>&1
     wait "$timer_pid" >/dev/null 2>&1
@@ -164,6 +175,7 @@ trap 'exit_handler' EXIT
 . `basename "$testscript"`
 
 # Stop the timer.
+stop_capture
 run_exit_hook
 kill "$timer_pid" >/dev/null 2>&1
 wait "$timer_pid" >/dev/null 2>&1
