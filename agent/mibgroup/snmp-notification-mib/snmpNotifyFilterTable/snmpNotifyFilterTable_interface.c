@@ -1123,6 +1123,10 @@ _snmpNotifyFilterTable_check_column(snmpNotifyFilterTable_rowreq_ctx *
 
     netsnmp_assert(NULL != rowreq_ctx);
 
+    if (!(rowreq_ctx->rowreq_flags & MFD_ROW_CREATED) &&
+        rowreq_ctx->data.snmpNotifyFilterStorageType == ST_READONLY)
+        return SNMP_ERR_NOTWRITABLE;
+
     switch (column) {
         /*
          * (INDEX) snmpNotifyFilterSubtree(1)/OBJECTID/ASN_OBJECT_ID/oid(oid)//L/a/w/e/r/d/h 

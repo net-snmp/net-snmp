@@ -28,6 +28,7 @@
 #include "snmpNotifyFilterTable_interface.h"
 
 netsnmp_feature_require(check_storage_transition);
+netsnmp_feature_require(check_rowstatus_with_storagetype_transition);
 
 const oid       snmpNotifyFilterTable_oid[] =
     { SNMPNOTIFYFILTERTABLE_OID };
@@ -869,10 +870,13 @@ snmpNotifyFilterTable_undo_setup(snmpNotifyFilterTable_rowreq_ctx *
     netsnmp_assert(NULL != rowreq_ctx);
 
     /*
-     * TODO:451:M: |-> Setup snmpNotifyFilterTable undo.
-     * set up snmpNotifyFilterTable undo information, in preparation for a set.
-     * Undo storage is in (* snmpNotifyFilterRowStatus_val_ptr )*
+     * Preserve existing StorageType in undo even when StorageType itself is
+     * not modified in the SET PDU, so check_dependencies() enforces readOnly
+     * and permanent row rules accurately.
      */
+    rowreq_ctx->undo->snmpNotifyFilterStorageType =
+        (rowreq_ctx->rowreq_flags & MFD_ROW_CREATED) ?
+        SNMP_STORAGE_NONE : rowreq_ctx->data.snmpNotifyFilterStorageType;
 
     return rc;
 }                               /* snmpNotifyFilterTable_undo_setup */
@@ -1531,11 +1535,10 @@ snmpNotifyFilterStorageType_check_value(snmpNotifyFilterTable_rowreq_ctx *
     /** should never get a NULL pointer */
     netsnmp_assert(NULL != rowreq_ctx);
 
-    /*
-     * TODO:441:o: |-> Check for valid snmpNotifyFilterStorageType value.
-     */
-
-    return MFD_SUCCESS;         /* snmpNotifyFilterStorageType value not illegal */
+    return check_storage_transition(
+        (rowreq_ctx->rowreq_flags & MFD_ROW_CREATED) ?
+        SNMP_STORAGE_NONE : rowreq_ctx->data.snmpNotifyFilterStorageType,
+        snmpNotifyFilterStorageType_val);
 }                               /* snmpNotifyFilterStorageType_check_value */
 
 /**
@@ -1571,10 +1574,11 @@ snmpNotifyFilterStorageType_undo_setup(snmpNotifyFilterTable_rowreq_ctx *
      */
     /*
      * copy snmpNotifyFilterStorageType data
-     * set rowreq_ctx->undo->snmpNotifyFilterStorageType from rowreq_ctx->data.snmpNotifyFilterStorageType
+     * preserve SNMP_STORAGE_NONE sentinel for newly created rows
      */
     rowreq_ctx->undo->snmpNotifyFilterStorageType =
-        rowreq_ctx->data.snmpNotifyFilterStorageType;
+        (rowreq_ctx->rowreq_flags & MFD_ROW_CREATED) ?
+        SNMP_STORAGE_NONE : rowreq_ctx->data.snmpNotifyFilterStorageType;
 
 
     return MFD_SUCCESS;
@@ -1709,11 +1713,12 @@ snmpNotifyFilterRowStatus_check_value(snmpNotifyFilterTable_rowreq_ctx *
     /** should never get a NULL pointer */
     netsnmp_assert(NULL != rowreq_ctx);
 
-    /*
-     * TODO:441:o: |-> Check for valid snmpNotifyFilterRowStatus value.
-     */
-
-    return MFD_SUCCESS;         /* snmpNotifyFilterRowStatus value not illegal */
+    return check_rowstatus_with_storagetype_transition(
+        (rowreq_ctx->rowreq_flags & MFD_ROW_CREATED) ?
+        RS_NONEXISTENT : rowreq_ctx->data.snmpNotifyFilterRowStatus,
+        snmpNotifyFilterRowStatus_val,
+        (rowreq_ctx->rowreq_flags & MFD_ROW_CREATED) ?
+        SNMP_STORAGE_NONE : rowreq_ctx->data.snmpNotifyFilterStorageType);
 }                               /* snmpNotifyFilterRowStatus_check_value */
 
 /**
@@ -1845,19 +1850,22 @@ snmpNotifyFilterTable_check_dependencies(snmpNotifyFilterTable_rowreq_ctx *
 
     netsnmp_assert(NULL != rowreq_ctx);
 
-    /*
-     * TODO:470:o: Check snmpNotifyFilterTable row dependencies.
-     * check that all new value are legal and consistent with each other
-     */
+    if (!(rowreq_ctx->rowreq_flags & MFD_ROW_CREATED) &&
+        rowreq_ctx->undo->snmpNotifyFilterStorageType == ST_READONLY)
+        return SNMP_ERR_NOTWRITABLE;
+
     /*
      * check for valid StorageType transition (old, new)
      */
-    rc = check_storage_transition(rowreq_ctx->undo->
-                                  snmpNotifyFilterStorageType,
-                                  rowreq_ctx->data.
-                                  snmpNotifyFilterStorageType);
-    if (MFD_SUCCESS != rc)
-        return rc;
+    if (rowreq_ctx->column_set_flags &
+        COLUMN_SNMPNOTIFYFILTERSTORAGETYPE_FLAG) {
+        rc = check_storage_transition(rowreq_ctx->undo->
+                                      snmpNotifyFilterStorageType,
+                                      rowreq_ctx->data.
+                                      snmpNotifyFilterStorageType);
+        if (MFD_SUCCESS != rc)
+            return rc;
+    }
 
     /*
      * check RowStatus dependencies
@@ -1866,13 +1874,11 @@ snmpNotifyFilterTable_check_dependencies(snmpNotifyFilterTable_rowreq_ctx *
         column_set_flags & COLUMN_SNMPNOTIFYFILTERROWSTATUS_FLAG) {
         /*
          * check for valid RowStatus transition (old, new)
-         * (Note: move transition check to 
-         *  to catch errors earlier)
          */
-        rc = check_rowstatus_transition(rowreq_ctx->undo->
-                                        snmpNotifyFilterRowStatus,
-                                        rowreq_ctx->data.
-                                        snmpNotifyFilterRowStatus);
+        rc = check_rowstatus_with_storagetype_transition(
+            rowreq_ctx->undo->snmpNotifyFilterRowStatus,
+            rowreq_ctx->data.snmpNotifyFilterRowStatus,
+            rowreq_ctx->undo->snmpNotifyFilterStorageType);
         if (MFD_SUCCESS != rc)
             return rc;
 
@@ -1882,6 +1888,13 @@ snmpNotifyFilterTable_check_dependencies(snmpNotifyFilterTable_rowreq_ctx *
         if (rowreq_ctx->rowreq_flags & MFD_ROW_CREATED) {
             if (ROWSTATUS_DESTROY ==
                 rowreq_ctx->data.snmpNotifyFilterRowStatus) {
+                if (rowreq_ctx->
+                    column_set_flags &
+                    ~COLUMN_SNMPNOTIFYFILTERROWSTATUS_FLAG) {
+                    DEBUGMSGTL(("snmpNotifyFilterTable",
+                                "destroy must be only varbind for row\n"));
+                    return MFD_NOT_VALID_NOW;
+                }
                 rowreq_ctx->rowreq_flags |= MFD_ROW_DELETED;
             } else if (ROWSTATUS_CREATEANDGO ==
                        rowreq_ctx->data.snmpNotifyFilterRowStatus) {
