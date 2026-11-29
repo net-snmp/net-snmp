@@ -15,6 +15,8 @@ extern          "C" {
 
 
 #include <net-snmp/library/asn1.h>
+#include <net-snmp/library/container.h>
+#include <net-snmp/library/data_list.h>
 
 #ifndef SNMPNOTIFYFILTERTYPE_ENUMS
 #define SNMPNOTIFYFILTERTYPE_ENUMS
@@ -29,43 +31,88 @@ extern          "C" {
      */
 #define MAX_snmpNotifyFilterTable_IDX_LEN     117
 
-    typedef struct snmpNotifyFilterTable_data_storage_s {
-
-        /** this must be first for container compare to work */
-        netsnmp_index   oid_idx;
-        oid             oid_tmp[MAX_snmpNotifyFilterTable_IDX_LEN];
+    /*
+     * This structure contains storage for all the columns defined in the
+     * snmpNotifyFilterTable.
+     */
+    typedef struct snmpNotifyFilterTable_data_s {
 
         /*
-         * snmpNotifyFilterProfileName(1)
-         * SnmpAdminString/ASN_OCTET_STR/u_char(u_char)//L/A/W/e/R/d/H
+         * snmpNotifyFilterMask(2)/OCTETSTR/ASN_OCTET_STR/char(char)//L/A/W/e/R/D/h
          */
-        u_char          snmpNotifyFilterProfileName[32];
+        char            snmpNotifyFilterMask[16];
+        size_t          snmpNotifyFilterMask_len;       /* # of char elements, not bytes */
+
+        /*
+         * snmpNotifyFilterType(3)/INTEGER/ASN_INTEGER/long(u_long)//l/A/W/E/r/D/h
+         */
+        u_long          snmpNotifyFilterType;
+
+        /*
+         * snmpNotifyFilterStorageType(4)/StorageType/ASN_INTEGER/long(u_long)//l/A/W/E/r/D/h
+         */
+        u_long          snmpNotifyFilterStorageType;
+
+        /*
+         * snmpNotifyFilterRowStatus(5)/RowStatus/ASN_INTEGER/long(u_long)//l/A/W/E/r/d/h
+         */
+        u_long          snmpNotifyFilterRowStatus;
+
+    } snmpNotifyFilterTable_data;
+
+    typedef snmpNotifyFilterTable_data snmpNotifyFilterTable_undo_data;
+
+    /*
+     * This structure is used to represent the index for snmpNotifyFilterTable.
+     */
+    typedef struct snmpNotifyFilterTable_mib_index_s {
+
+        /*
+         * snmpNotifyFilterProfileName(1)/SnmpAdminString/ASN_OCTET_STR/char(char)//L/A/W/e/R/d/H
+         */
+        char            snmpNotifyFilterProfileName[32];
         size_t          snmpNotifyFilterProfileName_len;
 
         /*
-         * snmpNotifyFilterSubtree(1)
-         * OBJECTID/ASN_OBJECT_ID/oid(oid)//L/a/w/e/r/d/h
+         * snmpNotifyFilterSubtree(1)/OBJECTID/ASN_OBJECT_ID/oid(oid)//L/a/w/e/r/d/h
          */
         /** 128 - 1(other indexes) - oid length(11) = 115 */
         oid             snmpNotifyFilterSubtree[115];
         size_t          snmpNotifyFilterSubtree_len;
 
-        /** END OF INDEXES */
+    } snmpNotifyFilterTable_mib_index;
+
+    /*
+     * Row request (rowreq) context stored in the shared snmpNotifyFilterTable
+     * container by both the MFD table implementation and the configuration
+     * file / data storage layer.
+     */
+    typedef struct snmpNotifyFilterTable_rowreq_ctx_s {
+
+        /** this must be first for container compare to work */
+        netsnmp_index   oid_idx;
+        oid             oid_tmp[MAX_snmpNotifyFilterTable_IDX_LEN];
+
+        snmpNotifyFilterTable_mib_index tbl_idx;
+
+        snmpNotifyFilterTable_data data;
+        snmpNotifyFilterTable_undo_data *undo;
+        unsigned int    column_set_flags;       /* flags for set columns */
 
         /*
-         * snmpNotifyFilterMask(2)
-         * OCTETSTR/ASN_OCTET_STR/char(u_char)//L/A/W/e/R/D/h
+         * flags per row. Currently, the first (lower) 8 bits are reserved
+         * for the user. See mfd.h for other flags.
          */
-        u_char          snmpNotifyFilterMask[16];
-        size_t          snmpNotifyFilterMask_len;
+        u_int           rowreq_flags;
 
         /*
-         * snmpNotifyFilterType(3)
-         * INTEGER/ASN_INTEGER/long(u_long)//l/A/W/E/r/D/h
+         * storage for future expansion
          */
-        u_long          snmpNotifyFilterType;
+        netsnmp_data_list *snmpNotifyFilterTable_data_list;
 
-    } snmpNotifyFilter_data_storage;
+    } snmpNotifyFilterTable_rowreq_ctx;
+
+    typedef snmpNotifyFilterTable_rowreq_ctx snmpNotifyFilter_data_storage;
 
     /*
      *********************************************************************
@@ -75,6 +122,9 @@ extern          "C" {
     netsnmp_container *snmpNotifyFilter_storage_container_get(void);
     void            init_snmpNotifyFilterTable_data_storage(void);
     void            shutdown_snmpNotifyFilterTable_data_storage(void);
+
+    snmpNotifyFilter_data_storage *
+    snmpNotifyFilter_storage_alloc(void);
 
     snmpNotifyFilter_data_storage*
     snmpNotifyFilter_storage_create(const u_char *snmpNotifyFilterProfileName,

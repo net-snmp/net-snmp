@@ -50,6 +50,7 @@
   if (should_init("usmStats")) init_usmStats();
   if (should_init("usmUser")) init_usmUser();
   if (should_init("snmpNotifyTable")) init_snmpNotifyTable();
+  if (should_init("snmpNotifyFilterTable_data_storage")) init_snmpNotifyFilterTable_data_storage();
   if (should_init("snmpNotifyFilterTable")) init_snmpNotifyFilterTable();
   if (should_init("snmpNotifyFilterProfileTable")) init_snmpNotifyFilterProfileTable();
   if (should_init("snmpTargetAddrEntry")) init_snmpTargetAddrEntry();

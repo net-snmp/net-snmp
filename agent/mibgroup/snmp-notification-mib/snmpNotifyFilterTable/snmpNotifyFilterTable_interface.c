@@ -628,7 +628,7 @@ snmpNotifyFilterTable_rowreq_ctx *
 snmpNotifyFilterTable_allocate_rowreq_ctx(void *user_init_ctx)
 {
     snmpNotifyFilterTable_rowreq_ctx *rowreq_ctx =
-        SNMP_MALLOC_TYPEDEF(snmpNotifyFilterTable_rowreq_ctx);
+        snmpNotifyFilter_storage_alloc();
 
     DEBUGMSGTL(("internal:snmpNotifyFilterTable:snmpNotifyFilterTable_allocate_rowreq_ctx", "called\n"));
 
@@ -637,8 +637,6 @@ snmpNotifyFilterTable_allocate_rowreq_ctx(void *user_init_ctx)
                  "snmpNotifyFilterTable_rowreq_ctx.\n");
         return NULL;
     }
-
-    rowreq_ctx->oid_idx.oids = rowreq_ctx->oid_tmp;
 
     rowreq_ctx->snmpNotifyFilterTable_data_list = NULL;
 
@@ -671,16 +669,7 @@ snmpNotifyFilterTable_release_rowreq_ctx(snmpNotifyFilterTable_rowreq_ctx *
 
     snmpNotifyFilterTable_rowreq_ctx_cleanup(rowreq_ctx);
 
-    if (rowreq_ctx->undo)
-        snmpNotifyFilterTable_release_data(rowreq_ctx->undo);
-
-    /*
-     * free index oid pointer
-     */
-    if (rowreq_ctx->oid_idx.oids != rowreq_ctx->oid_tmp)
-        free(rowreq_ctx->oid_idx.oids);
-
-    SNMP_FREE(rowreq_ctx);
+    snmpNotifyFilter_storage_dispose(rowreq_ctx);
 }                               /* snmpNotifyFilterTable_release_rowreq_ctx */
 
 /**

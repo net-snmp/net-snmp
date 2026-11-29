@@ -57,8 +57,13 @@ init_snmpNotifyFilterTable(void)
     /*
      * here we initialize all the tables we're planning on supporting
      */
-    if (should_init("snmpNotifyFilterTable"))
+    if (should_init("snmpNotifyFilterTable") &&
+        snmpNotifyFilterTable_user_context_p == NULL) {
+        init_snmpNotifyFilterTable_data_storage();
         initialize_table_snmpNotifyFilterTable();
+        if (snmpNotifyFilterTable_user_context_p == NULL)
+            shutdown_snmpNotifyFilterTable_data_storage();
+    }
 
 }                               /* init_snmpNotifyFilterTable */
 
@@ -68,8 +73,11 @@ init_snmpNotifyFilterTable(void)
 void
 shutdown_snmpNotifyFilterTable(void)
 {
-    if (should_init("snmpNotifyFilterTable"))
+    if (should_init("snmpNotifyFilterTable") &&
+        snmpNotifyFilterTable_user_context_p != NULL) {
         shutdown_table_snmpNotifyFilterTable();
+        shutdown_snmpNotifyFilterTable_data_storage();
+    }
 
 }
 
@@ -99,6 +107,11 @@ initialize_table_snmpNotifyFilterTable(void)
      */
     snmpNotifyFilterTable_user_context_p =
         netsnmp_create_data_list("snmpNotifyFilterTable", NULL, NULL);
+    if (NULL == snmpNotifyFilterTable_user_context_p) {
+        snmp_log(LOG_ERR,
+                 "memory allocation failed in initialize_table_snmpNotifyFilterTable\n");
+        return;
+    }
 
     /*
      * No support for any flags yet, but in the future you would

@@ -93,6 +93,7 @@
 #include "mibgroup/notification/snmpNotifyTable.h"
 #include "mibgroup/notification/snmpNotifyFilterProfileTable.h"
 #include "mibgroup/snmp-notification-mib/snmpNotifyFilterTable.h"
+#include "mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.h"
 #include "mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.h"
 #include "mibgroup/target/snmpTargetAddrEntry.h"
 #include "mibgroup/target/snmpTargetParamsEntry.h"

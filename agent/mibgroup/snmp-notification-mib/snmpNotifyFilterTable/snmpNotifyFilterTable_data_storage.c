@@ -40,6 +40,7 @@ netsnmp_feature_require(CONTAINER_FREE_ALL);
  **********************************************************************/
 static netsnmp_container *_container = NULL;
 static int _active = 0;
+static int _storage_init_count = 0;
 
 static void
 _snmpNotifyFilter_parse(const char *token, char *buf);
@@ -77,6 +78,9 @@ snmpNotifyFilter_storage_container_get(void)
 void
 init_snmpNotifyFilterTable_data_storage(void)
 {
+    if (++_storage_init_count != 1)
+        return;
+
     if (NULL == _container)
         (void) snmpNotifyFilter_storage_container_create();
 
@@ -88,6 +92,9 @@ init_snmpNotifyFilterTable_data_storage(void)
 void
 shutdown_snmpNotifyFilterTable_data_storage(void)
 {
+    if (_storage_init_count > 0 && --_storage_init_count > 0)
+        return;
+
     if (NULL == _container)
         return;
 
@@ -108,6 +115,21 @@ shutdown_snmpNotifyFilterTable_data_storage(void)
 }
 
 snmpNotifyFilter_data_storage *
+snmpNotifyFilter_storage_alloc(void)
+{
+    snmpNotifyFilter_data_storage *data;
+
+    data = SNMP_MALLOC_TYPEDEF(snmpNotifyFilter_data_storage);
+    if (NULL == data) {
+        snmp_log(LOG_ERR, "memory allocation failed\n");
+        return NULL;
+    }
+    data->oid_idx.oids = data->oid_tmp;
+    ++_active;
+    return data;
+}
+
+snmpNotifyFilter_data_storage *
 snmpNotifyFilter_storage_create(const u_char *name, size_t name_len,
                                 const oid *subtree, size_t subtree_len)
 {
@@ -121,8 +143,8 @@ snmpNotifyFilter_storage_create(const u_char *name, size_t name_len,
      * and that their combined length doesn't exceed the table max index len.
      * (+ 1 is for name length)
      */
-    if ((name_len > sizeof(data->snmpNotifyFilterProfileName)) ||
-        ((subtree_bytes > sizeof(data->snmpNotifyFilterSubtree)) ||
+    if ((name_len > sizeof(data->tbl_idx.snmpNotifyFilterProfileName)) ||
+        ((subtree_bytes > sizeof(data->tbl_idx.snmpNotifyFilterSubtree)) ||
          ((name_len + subtree_len + 1) > MAX_snmpNotifyFilterTable_IDX_LEN))) {
         DEBUGMSGTL(("snmpNotifyFilter:storage:create",
                     "index(es) too long\n"));
@@ -130,19 +152,20 @@ snmpNotifyFilter_storage_create(const u_char *name, size_t name_len,
     }
 
     /** allocate memory */
-    data = SNMP_MALLOC_TYPEDEF(snmpNotifyFilter_data_storage);
-    if (NULL == data) {
-        snmp_log(LOG_ERR, "memory allocation failed\n");
+    data = snmpNotifyFilter_storage_alloc();
+    if (NULL == data)
         return NULL;
-    }
-    ++_active;
 
     /** copy data */
-    data->snmpNotifyFilterProfileName_len = name_len;
-    memcpy(data->snmpNotifyFilterProfileName, name, name_len);
+    data->tbl_idx.snmpNotifyFilterProfileName_len = name_len;
+    memcpy(data->tbl_idx.snmpNotifyFilterProfileName, name, name_len);
 
-    data->snmpNotifyFilterSubtree_len = subtree_len;
-    memcpy(data->snmpNotifyFilterSubtree, subtree, subtree_bytes);
+    data->tbl_idx.snmpNotifyFilterSubtree_len = subtree_len;
+    memcpy(data->tbl_idx.snmpNotifyFilterSubtree, subtree, subtree_bytes);
+
+    data->data.snmpNotifyFilterType = SNMPNOTIFYFILTERTYPE_INCLUDED;
+    data->data.snmpNotifyFilterStorageType = ST_READONLY;
+    data->data.snmpNotifyFilterRowStatus = RS_ACTIVE;
 
     return data;
 }
@@ -150,6 +173,13 @@ snmpNotifyFilter_storage_create(const u_char *name, size_t name_len,
 void
 snmpNotifyFilter_storage_dispose(snmpNotifyFilter_data_storage *data)
 {
+    if (NULL == data)
+        return;
+    free(data->undo);
+    if (data->oid_idx.oids != NULL && data->oid_idx.oids != data->oid_tmp)
+        free(data->oid_idx.oids);
+    if (data->snmpNotifyFilterTable_data_list != NULL)
+        netsnmp_free_all_list_data(data->snmpNotifyFilterTable_data_list);
     free(data);
     --_active;
 }
@@ -157,28 +187,31 @@ snmpNotifyFilter_storage_dispose(snmpNotifyFilter_data_storage *data)
 int
 snmpNotifyFilter_storage_insert(snmpNotifyFilter_data_storage *data)
 {
-    int     rc, i;
+    int     rc;
+    size_t  i;
     oid     *pos;
 
     if (NULL == data)
         return SNMPERR_GENERR;
 
-   /*
+    /*
      * copy oid index and insert row
      */
+    if (data->oid_idx.oids != NULL && data->oid_idx.oids != data->oid_tmp)
+        free(data->oid_idx.oids);
     pos = data->oid_idx.oids = data->oid_tmp;
-    *pos++ = data->snmpNotifyFilterProfileName_len;
+    *pos++ = data->tbl_idx.snmpNotifyFilterProfileName_len;
     data->oid_idx.len = 1;
 
     /** index: name */
-    for( i=0; i < data->snmpNotifyFilterProfileName_len;
+    for (i = 0; i < data->tbl_idx.snmpNotifyFilterProfileName_len;
          ++i, ++data->oid_idx.len)
-        *pos++ = data->snmpNotifyFilterProfileName[i];
+        *pos++ = (u_char) data->tbl_idx.snmpNotifyFilterProfileName[i];
 
     /** index: subtree */
-    memcpy(pos, data->snmpNotifyFilterSubtree,
-           data->snmpNotifyFilterSubtree_len * sizeof(oid));
-    data->oid_idx.len += data->snmpNotifyFilterSubtree_len;
+    memcpy(pos, data->tbl_idx.snmpNotifyFilterSubtree,
+           data->tbl_idx.snmpNotifyFilterSubtree_len * sizeof(oid));
+    data->oid_idx.len += data->tbl_idx.snmpNotifyFilterSubtree_len;
 
     DEBUGMSGTL(("internal:snmpNotifyFilter", "inserting row\n"));
     rc = CONTAINER_INSERT(_container, data);
@@ -217,10 +250,10 @@ snmpNotifyFilter_storage_add(const u_char *profileName, size_t profileName_len,
     if (NULL == data)
         return NULL;
 
-    data->snmpNotifyFilterMask_len = filterMask_len;
-    memcpy(data->snmpNotifyFilterMask, filterMask, filterMask_len);
+    data->data.snmpNotifyFilterMask_len = filterMask_len;
+    memcpy(data->data.snmpNotifyFilterMask, filterMask, filterMask_len);
 
-    data->snmpNotifyFilterType = filterType;
+    data->data.snmpNotifyFilterType = filterType;
 
     if (snmpNotifyFilter_storage_insert(data) != SNMPERR_SUCCESS) {
         snmpNotifyFilter_storage_dispose(data);
@@ -250,7 +283,7 @@ snmpNotifyFilter_vacm_view_subtree(const char *profile)
 
     profile_len = strlen(profile);
     if (0 == profile_len ||
-        profile_len > sizeof(data->snmpNotifyFilterProfileName) ||
+        profile_len > sizeof(data->tbl_idx.snmpNotifyFilterProfileName) ||
         profile_len + 1 > MAX_OID_LEN)
         return NULL;
 
@@ -290,39 +323,39 @@ snmpNotifyFilter_vacm_view_subtree(const char *profile)
          * must match profile name exactly, and subset will return
          * longer matches, if they exist.
          */
-        if (tmp_idx.oids[0] != data->snmpNotifyFilterProfileName_len)
+        if (tmp_idx.oids[0] != data->tbl_idx.snmpNotifyFilterProfileName_len)
             continue;
 
-        if (data->snmpNotifyFilterProfileName_len >
+        if (data->tbl_idx.snmpNotifyFilterProfileName_len >
                 sizeof(tmp[j].viewName) - 2 ||
-            0 == data->snmpNotifyFilterSubtree_len ||
-            data->snmpNotifyFilterSubtree_len >= MAX_OID_LEN ||
-            data->snmpNotifyFilterSubtree_len >
-                OID_LENGTH(data->snmpNotifyFilterSubtree))
+            0 == data->tbl_idx.snmpNotifyFilterSubtree_len ||
+            data->tbl_idx.snmpNotifyFilterSubtree_len >= MAX_OID_LEN ||
+            data->tbl_idx.snmpNotifyFilterSubtree_len >
+                OID_LENGTH(data->tbl_idx.snmpNotifyFilterSubtree))
             continue;
 
         /*
          * exact match, copy data
          * vacm_viewEntry viewName and viewSubtree are prefixed with length
          */
-        tmp[j].viewName[0] = data->snmpNotifyFilterProfileName_len;
-        memcpy(&tmp[j].viewName[1], data->snmpNotifyFilterProfileName,
+        tmp[j].viewName[0] = data->tbl_idx.snmpNotifyFilterProfileName_len;
+        memcpy(&tmp[j].viewName[1], data->tbl_idx.snmpNotifyFilterProfileName,
                (u_char) tmp[j].viewName[0]);
 
-        tmp[j].viewSubtree[0] = data->snmpNotifyFilterSubtree_len;
-        memcpy(&tmp[j].viewSubtree[1], data->snmpNotifyFilterSubtree,
+        tmp[j].viewSubtree[0] = data->tbl_idx.snmpNotifyFilterSubtree_len;
+        memcpy(&tmp[j].viewSubtree[1], data->tbl_idx.snmpNotifyFilterSubtree,
                tmp[j].viewSubtree[0] * sizeof(oid));
         tmp[j].viewSubtreeLen = tmp[j].viewSubtree[0] + 1;
 
-        tmp[j].viewMaskLen = data->snmpNotifyFilterMask_len;
-        if (tmp[j].viewMaskLen > sizeof(data->snmpNotifyFilterMask))
-            tmp[j].viewMaskLen = sizeof(data->snmpNotifyFilterMask);
+        tmp[j].viewMaskLen = data->data.snmpNotifyFilterMask_len;
+        if (tmp[j].viewMaskLen > sizeof(data->data.snmpNotifyFilterMask))
+            tmp[j].viewMaskLen = sizeof(data->data.snmpNotifyFilterMask);
         if (tmp[j].viewMaskLen > sizeof(tmp[j].viewMask))
             tmp[j].viewMaskLen = sizeof(tmp[j].viewMask);
-        memcpy(tmp[j].viewMask, data->snmpNotifyFilterMask,
+        memcpy(tmp[j].viewMask, data->data.snmpNotifyFilterMask,
                tmp[j].viewMaskLen);
 
-        tmp[j].viewType = data->snmpNotifyFilterType;
+        tmp[j].viewType = data->data.snmpNotifyFilterType;
 
         tmp[j].next = &tmp[j + 1];
         ++j;
@@ -364,32 +397,32 @@ _snmpNotifyFilter_parse(const char *token, char *buf)
     /*
      * profile name
      */
-    data.snmpNotifyFilterProfileName_len =
-        sizeof(data.snmpNotifyFilterProfileName);
+    data.tbl_idx.snmpNotifyFilterProfileName_len =
+        sizeof(data.tbl_idx.snmpNotifyFilterProfileName);
     buf = read_config_read_memory(ASN_OCTET_STR, buf,
-                                  (char *) &data.snmpNotifyFilterProfileName,
-                                  (size_t *) &data.snmpNotifyFilterProfileName_len);
+                                  (char *) &data.tbl_idx.snmpNotifyFilterProfileName,
+                                  (size_t *) &data.tbl_idx.snmpNotifyFilterProfileName_len);
     if (NULL == buf)
         goto bail;
 
     /*
      * subtree
      */
-    tmp_len = sizeof(data.snmpNotifyFilterSubtree);
+    tmp_len = sizeof(data.tbl_idx.snmpNotifyFilterSubtree);
     buf = read_config_read_memory(ASN_OBJECT_ID, buf,
-                                  (char *) &data.snmpNotifyFilterSubtree,
+                                  (char *) &data.tbl_idx.snmpNotifyFilterSubtree,
                                   (size_t *) &tmp_len);
     if (NULL == buf)
         goto bail;
-    data.snmpNotifyFilterSubtree_len = tmp_len / sizeof(oid);
+    data.tbl_idx.snmpNotifyFilterSubtree_len = tmp_len / sizeof(oid);
 
     /*
      * mask
      */
-    data.snmpNotifyFilterMask_len = sizeof(data.snmpNotifyFilterMask);
+    data.data.snmpNotifyFilterMask_len = sizeof(data.data.snmpNotifyFilterMask);
     buf = read_config_read_memory(ASN_OCTET_STR, buf,
-                                  (char *) &data.snmpNotifyFilterMask,
-                                  (size_t *) &data.snmpNotifyFilterMask_len);
+                                  (char *) &data.data.snmpNotifyFilterMask,
+                                  (size_t *) &data.data.snmpNotifyFilterMask_len);
     if (buf == NULL)
         goto bail;
 
@@ -401,9 +434,9 @@ _snmpNotifyFilter_parse(const char *token, char *buf)
     buf = read_config_read_memory(ASN_OCTET_STR, buf, type_buf,
                                   (size_t *) &len);
     if (strcasecmp(type_buf, "included") == 0)
-        data.snmpNotifyFilterType = 1;
+        data.data.snmpNotifyFilterType = 1;
     else if (strcasecmp(type_buf, "excluded") == 0)
-        data.snmpNotifyFilterType = 2;
+        data.data.snmpNotifyFilterType = 2;
     else {
         config_perror("type must be 'excluded' or 'included'");
         goto bail;
@@ -413,13 +446,13 @@ _snmpNotifyFilter_parse(const char *token, char *buf)
     if (NULL != buf)
         snmp_log(LOG_WARNING, "ignoring data after notificationFilter\n");
 
-    row = snmpNotifyFilter_storage_add(data.snmpNotifyFilterProfileName,
-                                       data.snmpNotifyFilterProfileName_len,
-                                       data.snmpNotifyFilterSubtree,
-                                       data.snmpNotifyFilterSubtree_len,
-                                       data.snmpNotifyFilterMask,
-                                       data.snmpNotifyFilterMask_len,
-                                       data.snmpNotifyFilterType);
+    row = snmpNotifyFilter_storage_add((u_char *) data.tbl_idx.snmpNotifyFilterProfileName,
+                                       data.tbl_idx.snmpNotifyFilterProfileName_len,
+                                       data.tbl_idx.snmpNotifyFilterSubtree,
+                                       data.tbl_idx.snmpNotifyFilterSubtree_len,
+                                       (u_char *) data.data.snmpNotifyFilterMask,
+                                       data.data.snmpNotifyFilterMask_len,
+                                       data.data.snmpNotifyFilterType);
     if (NULL == row)
         snmp_log(LOG_ERR,"couldn't add notification filter\n");
 
