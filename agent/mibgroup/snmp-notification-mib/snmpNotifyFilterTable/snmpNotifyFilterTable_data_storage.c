@@ -45,6 +45,50 @@ static int _storage_init_count = 0;
 static void
 _snmpNotifyFilter_parse(const char *token, char *buf);
 
+struct _nf_readonly_list {
+    snmpNotifyFilter_data_storage **rows;
+    size_t                          count;
+    size_t                          max;
+};
+
+static void
+_snmpNotifyFilter_collect_readonly(void *data, void *context)
+{
+    snmpNotifyFilter_data_storage *row = data;
+    struct _nf_readonly_list      *list = context;
+
+    if (row->data.snmpNotifyFilterStorageType == ST_READONLY &&
+        list->count < list->max)
+        list->rows[list->count++] = row;
+}
+
+static void
+_snmpNotifyFilter_free_config(void)
+{
+    struct _nf_readonly_list list;
+    size_t                   count, i;
+
+    if (NULL == _container)
+        return;
+
+    count = CONTAINER_SIZE(_container);
+    if (0 == count)
+        return;
+
+    list.max = count;
+    list.count = 0;
+    list.rows = calloc(count, sizeof(*list.rows));
+    if (NULL == list.rows)
+        return;
+
+    CONTAINER_FOR_EACH(_container, _snmpNotifyFilter_collect_readonly, &list);
+    for (i = 0; i < list.count; ++i) {
+        if (CONTAINER_REMOVE(_container, list.rows[i]) == 0)
+            snmpNotifyFilter_storage_dispose(list.rows[i]);
+    }
+    free(list.rows);
+}
+
 static void 
 _nf_free_item(void *data, void *dontcare)
 {
@@ -85,7 +129,8 @@ init_snmpNotifyFilterTable_data_storage(void)
         (void) snmpNotifyFilter_storage_container_create();
 
     register_config_handler(NULL, "notificationFilter",
-                            _snmpNotifyFilter_parse, NULL, NULL);
+                            _snmpNotifyFilter_parse,
+                            _snmpNotifyFilter_free_config, NULL);
 
 }
 

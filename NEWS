@@ -29,9 +29,9 @@ listing of all changes made to the code.
       - DISMAN-PING-MIB: Fix IPv6 ping support and timeout loops
       - SNMP-NOTIFICATION-MIB: Fix snmpNotifyFilterMask out-of-bounds
         copy and container type confusion; notificationFilter config
-        rows are now readOnly and immutable via SNMP SET, accept full
-        32-octet profile names and 16-octet masks, and reject oversized
-        values
+        rows are now readOnly, immutable via SNMP SET, and purged and
+        reloaded on SIGHUP; accept full 32-octet profile names and
+        16-octet masks and reject oversized values
 
     snmptrapd:
       - Treat setgid() and setuid() failures as fatal errors when dropping

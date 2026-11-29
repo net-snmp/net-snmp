@@ -976,8 +976,9 @@ specifies a SNMP-NOTIFICATION-MIB notification filter profile, which may
 be used to filter traps. NAME may be up to 32 octets and MASK up to 16
 octets; oversized values and malformed hex masks are rejected. TYPE must
 be included or excluded. Rows created by this directive have StorageType
-\fIreadOnly\fR and cannot be modified
-or deleted via SNMP SET requests. Some examples:
+\fIreadOnly\fR and cannot be modified or deleted via SNMP SET requests;
+they are purged and reloaded on configuration reload (SIGHUP). Some
+examples:
 .RS
 .IP
 .nf
