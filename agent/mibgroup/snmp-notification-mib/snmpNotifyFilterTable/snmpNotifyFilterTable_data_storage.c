@@ -326,6 +326,13 @@ snmpNotifyFilter_vacm_view_subtree(const char *profile)
         if (tmp_idx.oids[0] != data->tbl_idx.snmpNotifyFilterProfileName_len)
             continue;
 
+        if (data->data.snmpNotifyFilterRowStatus != RS_ACTIVE)
+            continue;
+
+        if (data->data.snmpNotifyFilterType != SNMPNOTIFYFILTERTYPE_INCLUDED &&
+            data->data.snmpNotifyFilterType != SNMPNOTIFYFILTERTYPE_EXCLUDED)
+            continue;
+
         if (data->tbl_idx.snmpNotifyFilterProfileName_len >
                 sizeof(tmp[j].viewName) - 2 ||
             0 == data->tbl_idx.snmpNotifyFilterSubtree_len ||
