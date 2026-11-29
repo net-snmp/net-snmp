@@ -150,6 +150,20 @@ static int netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
 static void _dtlsudp_cleanup_cookie_secrets(void);
 #endif
 
+static int
+_dtlsudp_is_server_transport(const netsnmp_transport *t)
+{
+    if (!t)
+        return 0;
+    if (t->data && t->data_length == sizeof(_netsnmpTLSBaseData)) {
+        const _netsnmpTLSBaseData *tlsbase = t->data;
+
+        if (tlsbase->flags & NETSNMP_TLSBASE_IS_CLIENT)
+            return 0;
+    }
+    return 1;
+}
+
 static char *
 _dtlsudp_fmt_sockaddr(const netsnmp_sockaddr_storage *sas)
 {
@@ -1533,11 +1547,19 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
 
     DEBUGMSGTL(("dtlsudp:close", "closing dtlsudp transport %p\n", t));
 
+    if (!t)
+        return -1;
+
     /* RFC5953: section 5.4, step 1:
         1)  Increment either the snmpTlstmSessionClientCloses or the
             snmpTlstmSessionServerCloses counter as appropriate.
     */
-    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONCLIENTCLOSES);
+    if (NETSNMP_IS_VALID_SOCKET(t->sock) || t->data != NULL) {
+        if (_dtlsudp_is_server_transport(t))
+            snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONSERVERCLOSES);
+        else
+            snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONCLIENTCLOSES);
+    }
 
     /* RFC5953: section 5.4, step 2:
         2)  Look up the session using the tmSessionID.
