@@ -41,6 +41,7 @@ netsnmp_feature_require(CONTAINER_FREE_ALL);
 static netsnmp_container *_container = NULL;
 static int _active = 0;
 static int _storage_init_count = 0;
+static int _config_handler_registered = 0;
 
 static void
 _snmpNotifyFilter_parse(const char *token, char *buf);
@@ -122,15 +123,18 @@ snmpNotifyFilter_storage_container_get(void)
 void
 init_snmpNotifyFilterTable_data_storage(void)
 {
-    if (++_storage_init_count != 1)
-        return;
-
+    ++_storage_init_count;
     if (NULL == _container)
         (void) snmpNotifyFilter_storage_container_create();
 
-    register_config_handler(NULL, "notificationFilter",
-                            _snmpNotifyFilter_parse,
-                            _snmpNotifyFilter_free_config, NULL);
+    if (!_config_handler_registered &&
+        netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                              NETSNMP_DS_LIB_APPTYPE) != NULL) {
+        register_config_handler(NULL, "notificationFilter",
+                                _snmpNotifyFilter_parse,
+                                _snmpNotifyFilter_free_config, NULL);
+        _config_handler_registered = 1;
+    }
 
 }
 
@@ -139,6 +143,13 @@ shutdown_snmpNotifyFilterTable_data_storage(void)
 {
     if (_storage_init_count > 0 && --_storage_init_count > 0)
         return;
+
+    if (_config_handler_registered) {
+        if (netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                  NETSNMP_DS_LIB_APPTYPE) != NULL)
+            unregister_config_handler(NULL, "notificationFilter");
+        _config_handler_registered = 0;
+    }
 
     if (NULL == _container)
         return;

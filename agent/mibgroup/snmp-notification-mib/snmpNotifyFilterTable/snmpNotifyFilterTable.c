@@ -58,12 +58,15 @@ init_snmpNotifyFilterTable(void)
     /*
      * here we initialize all the tables we're planning on supporting
      */
-    if (should_init("snmpNotifyFilterTable") &&
-        snmpNotifyFilterTable_user_context_p == NULL) {
-        init_snmpNotifyFilterTable_data_storage();
-        initialize_table_snmpNotifyFilterTable();
-        if (snmpNotifyFilterTable_user_context_p == NULL)
-            shutdown_snmpNotifyFilterTable_data_storage();
+    if (should_init("snmpNotifyFilterTable")) {
+        if (snmpNotifyFilterTable_user_context_p == NULL) {
+            init_snmpNotifyFilterTable_data_storage();
+            initialize_table_snmpNotifyFilterTable();
+            if (snmpNotifyFilterTable_user_context_p == NULL)
+                shutdown_snmpNotifyFilterTable_data_storage();
+        } else {
+            snmpNotifyFilterTable_container_init_persistence(NULL);
+        }
     }
 
 }                               /* init_snmpNotifyFilterTable */

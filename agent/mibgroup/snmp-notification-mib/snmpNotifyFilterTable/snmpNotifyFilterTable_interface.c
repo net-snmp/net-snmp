@@ -87,6 +87,8 @@ typedef struct snmpNotifyFilterTable_interface_ctx_s {
 
     u_int           table_dirty;
 
+    int             registered;
+
 } snmpNotifyFilterTable_interface_ctx;
 
 static snmpNotifyFilterTable_interface_ctx snmpNotifyFilterTable_if_ctx;
@@ -216,6 +218,9 @@ _snmpNotifyFilterTable_initialize_interface
 
     DEBUGMSGTL(("internal:snmpNotifyFilterTable:_snmpNotifyFilterTable_initialize_interface", "called\n"));
 
+    if (snmpNotifyFilterTable_if_ctx.registered)
+        return;
+
 
     /*************************************************
      *
@@ -224,11 +229,12 @@ _snmpNotifyFilterTable_initialize_interface
     /*
      * Setting up the table's definition
      */
-    netsnmp_table_helper_add_indexes(tbl_info, ASN_OCTET_STR,
-                                                 /** index: snmpNotifyFilterProfileName */
-                                     ASN_PRIV_IMPLIED_OBJECT_ID,
-                                                 /** index: snmpNotifyFilterSubtree */
-                                     0);
+    if (NULL == tbl_info->indexes)
+        netsnmp_table_helper_add_indexes(tbl_info, ASN_OCTET_STR,
+                                                     /** index: snmpNotifyFilterProfileName */
+                                         ASN_PRIV_IMPLIED_OBJECT_ID,
+                                                     /** index: snmpNotifyFilterSubtree */
+                                         0);
 
     /*
      * Define the minimum and maximum accessible columns.  This
@@ -324,6 +330,7 @@ _snmpNotifyFilterTable_initialize_interface
     if (NULL == reginfo) {
         snmp_log(LOG_ERR,
                  "error registering table snmpNotifyFilterTable\n");
+        netsnmp_handler_free(handler);
         return;
     }
     reginfo->my_reg_void = &snmpNotifyFilterTable_if_ctx;
@@ -388,13 +395,15 @@ _snmpNotifyFilterTable_initialize_interface
     /*
      * register table
      */
-    netsnmp_register_table(reginfo, tbl_info);
+    if (netsnmp_register_table(reginfo, tbl_info) == MIB_REGISTERED_OK) {
+        snmpNotifyFilterTable_if_ctx.registered = 1;
 
-    /*
-     * register config/persistence callbacks
-     */
-    snmpNotifyFilterTable_container_init_persistence
-        (snmpNotifyFilterTable_if_ctx.container);
+        /*
+         * register config/persistence callbacks
+         */
+        snmpNotifyFilterTable_container_init_persistence
+            (snmpNotifyFilterTable_if_ctx.container);
+    }
 
 }                               /* _snmpNotifyFilterTable_initialize_interface */
 
@@ -406,11 +415,22 @@ void
 _snmpNotifyFilterTable_shutdown_interface
     (snmpNotifyFilterTable_registration *reg_ptr)
 {
+    if (snmpNotifyFilterTable_if_ctx.registered) {
+        unregister_mib(NETSNMP_REMOVE_CONST(oid *, snmpNotifyFilterTable_oid),
+                       snmpNotifyFilterTable_oid_size);
+        snmpNotifyFilterTable_if_ctx.registered = 0;
+    }
+    snmp_free_varbind(snmpNotifyFilterTable_if_ctx.tbl_info.indexes);
+    snmpNotifyFilterTable_if_ctx.tbl_info.indexes = NULL;
+    snmpNotifyFilterTable_if_ctx.tbl_info.number_indexes = 0;
+
     /*
      * shutdown the container
      */
     _snmpNotifyFilterTable_container_shutdown
         (&snmpNotifyFilterTable_if_ctx);
+    snmpNotifyFilterTable_if_ctx.user_ctx = NULL;
+    snmpNotifyFilterTable_if_ctx.table_dirty = 0;
 }
 
 void
@@ -1946,6 +1966,15 @@ _snmpNotifyFilterTable_container_init(snmpNotifyFilterTable_interface_ctx *
  * @internal
  * shutdown the container with functions or wrappers
  */
+static char     row_token[] = "snmpNotifyFilterTable";
+static int      _restore_handler_registered;
+static int      _store_cb_registered;
+static int      _snmpNotifyFilterTable_container_save_rows(int majorID,
+                                                           int minorID,
+                                                           void *serverarg,
+                                                           void
+                                                           *clientarg);
+
 void
 _snmpNotifyFilterTable_container_shutdown
     (snmpNotifyFilterTable_interface_ctx *if_ctx)
@@ -1953,6 +1982,20 @@ _snmpNotifyFilterTable_container_shutdown
     netsnmp_container *c = snmpNotifyFilter_storage_container_get();
 
     DEBUGMSGTL(("internal:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_shutdown", "called\n"));
+
+    if (_store_cb_registered) {
+        snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                                 SNMP_CALLBACK_STORE_DATA,
+                                 _snmpNotifyFilterTable_container_save_rows,
+                                 NULL, 1);
+        _store_cb_registered = 0;
+    }
+    if (_restore_handler_registered) {
+        if (netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                  NETSNMP_DS_LIB_APPTYPE) != NULL)
+            unregister_config_handler(NULL, row_token);
+        _restore_handler_registered = 0;
+    }
 
     if (NULL != c)
         snmpNotifyFilterTable_container_shutdown(c);
@@ -1972,11 +2015,6 @@ _snmpNotifyFilterTable_container_shutdown
  *
  ***********************************************************************/
 
-static int      _snmpNotifyFilterTable_container_save_rows(int majorID,
-                                                           int minorID,
-                                                           void *serverarg,
-                                                           void
-                                                           *clientarg);
 static void     _snmpNotifyFilterTable_container_row_restore(const char
                                                              *token,
                                                              char *buf);
@@ -2003,8 +2041,6 @@ static char *_snmpNotifyFilterTable_container_col_save
 (snmpNotifyFilterTable_rowreq_ctx * rowreq_ctx, u_int col, char *buf,
  u_int buf_len);
 
-static char     row_token[] = "snmpNotifyFilterTable";
-
 /************************************************************
  * *_init_persistence should be called from the main table
  * init routine.
@@ -2022,17 +2058,25 @@ snmpNotifyFilterTable_container_init_persistence(netsnmp_container
 
     (void)container;
 
-    register_config_handler(NULL, row_token,
-                            _snmpNotifyFilterTable_container_row_restore,
-                            NULL, NULL);
-    rc = snmp_register_callback(SNMP_CALLBACK_LIBRARY,
-                                SNMP_CALLBACK_STORE_DATA,
-                                _snmpNotifyFilterTable_container_save_rows,
-                                NULL);
-
-    if (rc != SNMP_ERR_NOERROR) {
-        snmp_log(LOG_ERR, "error registering for STORE_DATA callback "
-                 "in _snmpNotifyFilterTable_container_init_persistence\n");
+    if (!_restore_handler_registered &&
+        netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                              NETSNMP_DS_LIB_APPTYPE) != NULL) {
+        register_config_handler(NULL, row_token,
+                                _snmpNotifyFilterTable_container_row_restore,
+                                NULL, NULL);
+        _restore_handler_registered = 1;
+    }
+    if (!_store_cb_registered) {
+        rc = snmp_register_callback(SNMP_CALLBACK_LIBRARY,
+                                    SNMP_CALLBACK_STORE_DATA,
+                                    _snmpNotifyFilterTable_container_save_rows,
+                                    NULL);
+        if (rc != SNMP_ERR_NOERROR) {
+            snmp_log(LOG_ERR, "error registering for STORE_DATA callback "
+                     "in _snmpNotifyFilterTable_container_init_persistence\n");
+        } else {
+            _store_cb_registered = 1;
+        }
     }
 }
 
