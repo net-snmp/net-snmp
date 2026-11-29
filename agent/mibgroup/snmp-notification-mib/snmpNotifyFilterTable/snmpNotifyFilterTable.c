@@ -1910,6 +1910,10 @@ snmpNotifyFilterTable_check_dependencies(snmpNotifyFilterTable_rowreq_ctx *
                 }
                 rowreq_ctx->data.snmpNotifyFilterRowStatus =
                     ROWSTATUS_ACTIVE;
+            } else if (ROWSTATUS_CREATEANDWAIT ==
+                       rowreq_ctx->data.snmpNotifyFilterRowStatus) {
+                rowreq_ctx->data.snmpNotifyFilterRowStatus =
+                    ROWSTATUS_NOTINSERVICE;
             }
         } /* row creation */
         else {
