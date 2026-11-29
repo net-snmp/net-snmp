@@ -1641,6 +1641,8 @@ netsnmp_dtlsudp_fmtaddr(netsnmp_transport *t, const void *data, int len,
                                                netsnmp_transport *t,
                                                const void *data, int len))
 {
+    const char *label = pfx ? pfx : "DTLSUDP";
+
     if (t && !data) {
         data = t->data;
         len = t->data_length;
@@ -1649,14 +1651,14 @@ netsnmp_dtlsudp_fmtaddr(netsnmp_transport *t, const void *data, int len,
     switch (data ? len : 0) {
     case sizeof(netsnmp_indexed_addr_pair):
     case sizeof(netsnmp_scoped_addr_pair):
-        return fmt_base_addr(pfx, t, data, len);
+        return fmt_base_addr(label, t, data, len);
     case sizeof(netsnmp_tmStateReference): {
         const netsnmp_tmStateReference *r = data;
         const netsnmp_indexed_addr_pair *p = &r->addresses;
         netsnmp_transport *bt = t ? t->base_transport : NULL;
 
         if (r->have_addresses) {
-            return fmt_base_addr("DTLSUDP", t, p, sizeof(*p));
+            return fmt_base_addr(label, t, p, sizeof(*p));
         } else if (bt && t->data_length == sizeof(_netsnmpTLSBaseData)) {
             _netsnmpTLSBaseData *tlsdata = t->data;
 
@@ -1664,23 +1666,39 @@ netsnmp_dtlsudp_fmtaddr(netsnmp_transport *t, const void *data, int len,
         } else if (bt) {
             return bt->f_fmtaddr(bt, t->data, t->data_length);
         } else {
-            return strdup("DTLSUDP: unknown");
+            char *buf;
+
+            if (asprintf(&buf, "%s: unknown", label) < 0)
+                buf = NULL;
+            return buf;
         }
     }
     case sizeof(_netsnmpTLSBaseData): {
         const _netsnmpTLSBaseData *b = data;
         char *buf;
 
-        if (asprintf(&buf, "DTLSUDP: %s", b->addr_string) < 0)
+        if (b->addr_string) {
+            if (asprintf(&buf, "%s: %s", label, b->addr_string) < 0)
+                buf = NULL;
+            return buf;
+        }
+        if (b->addr && fmt_base_addr)
+            return fmt_base_addr(label, t, b->addr, b->addr_len);
+        if (asprintf(&buf, "%s: unknown", label) < 0)
             buf = NULL;
         return buf;
     }
-    case 0:
-        return strdup("DTLSUDP: unknown");
+    case 0: {
+        char *buf;
+
+        if (asprintf(&buf, "%s: unknown", label) < 0)
+            buf = NULL;
+        return buf;
+    }
     default: {
         char *buf;
 
-        if (asprintf(&buf, "DTLSUDP: len %d", len) < 0)
+        if (asprintf(&buf, "%s: len %d", label, len) < 0)
             buf = NULL;
         return buf;
     }
