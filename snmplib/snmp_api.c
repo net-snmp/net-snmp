@@ -134,6 +134,11 @@ SOFTWARE.
 #include <net-snmp/library/lcd_time.h>
 #include <net-snmp/library/snmp_alarm.h>
 #include <net-snmp/library/snmp_transport.h>
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
+    defined(NETSNMP_TRANSPORT_TCPIPV6_DOMAIN)
+#include <net-snmp/library/snmpTCPDomain.h>
+#include <net-snmp/library/snmpTCPIPv6Domain.h>
+#endif
 #include <net-snmp/library/snmp_service.h>
 #include <net-snmp/library/vacm.h>
 #if defined(NETSNMP_USE_OPENSSL) && defined(HAVE_LIBSSL)
@@ -6262,25 +6267,86 @@ _sess_packet_deadline_expired(struct snmp_internal_session *isp)
     return !timercmp(&now, &isp->packet_deadline, <);
 }
 
+#ifdef NETSNMP_ENABLE_IPV6
+static int
+_sess_is_v4mapped(const struct in6_addr *addr)
+{
+    static const unsigned char v4mapped_prefix[12] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+    };
+
+    return memcmp(addr->s6_addr, v4mapped_prefix, sizeof(v4mapped_prefix)) == 0;
+}
+#endif
+
 static int
 _sess_same_stream_peer(const netsnmp_sockaddr_storage *a,
                        const netsnmp_sockaddr_storage *b)
 {
-    if (a->sa.sa_family != b->sa.sa_family)
-        return 0;
-    if (a->sa.sa_family == AF_INET)
+    if (a->sa.sa_family == AF_INET && b->sa.sa_family == AF_INET)
         return memcmp(&a->sin.sin_addr, &b->sin.sin_addr,
                       sizeof(a->sin.sin_addr)) == 0;
 #ifdef NETSNMP_ENABLE_IPV6
-    if (a->sa.sa_family == AF_INET6)
-        return memcmp(&a->sin6.sin6_addr, &b->sin6.sin6_addr,
-                      sizeof(a->sin6.sin6_addr)) == 0;
+    if (a->sa.sa_family == AF_INET6 && b->sa.sa_family == AF_INET6)
+        return
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+            a->sin6.sin6_scope_id == b->sin6.sin6_scope_id &&
+#endif
+            memcmp(&a->sin6.sin6_addr, &b->sin6.sin6_addr,
+                   sizeof(a->sin6.sin6_addr)) == 0;
+    if (a->sa.sa_family == AF_INET && b->sa.sa_family == AF_INET6 &&
+        _sess_is_v4mapped(&b->sin6.sin6_addr))
+        return memcmp(&a->sin.sin_addr, &b->sin6.sin6_addr.s6_addr[12], 4) == 0;
+    if (a->sa.sa_family == AF_INET6 && b->sa.sa_family == AF_INET &&
+        _sess_is_v4mapped(&a->sin6.sin6_addr))
+        return memcmp(&a->sin6.sin6_addr.s6_addr[12], &b->sin.sin_addr, 4) == 0;
 #endif
     return 0;
 }
 
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
+    defined(NETSNMP_TRANSPORT_TCPIPV6_DOMAIN)
 static int
-_sess_stream_accept_allowed(NETSNMP_SOCKET sock,
+_sess_is_tcp_domain(const netsnmp_transport *t)
+{
+    static const oid tcp4_domain[] = { TRANSPORT_DOMAIN_TCP_IP };
+    static const oid tcp6_domain[] = { TRANSPORT_DOMAIN_TCP_IPV6 };
+
+    if (t == NULL || t->domain == NULL)
+        return 0;
+    return (t->domain_length == OID_LENGTH(tcp4_domain) &&
+            snmp_oid_compare(t->domain, t->domain_length,
+                             tcp4_domain, OID_LENGTH(tcp4_domain)) == 0) ||
+           (t->domain_length == OID_LENGTH(tcp6_domain) &&
+            snmp_oid_compare(t->domain, t->domain_length,
+                             tcp6_domain, OID_LENGTH(tcp6_domain)) == 0);
+}
+#endif
+
+static int
+_sess_same_stream_domain(const netsnmp_transport *a,
+                         const netsnmp_transport *b)
+{
+    if (a == NULL || b == NULL)
+        return 0;
+    if (a->domain != NULL && a->domain == b->domain &&
+        a->domain_length == b->domain_length)
+        return 1;
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
+    defined(NETSNMP_TRANSPORT_TCPIPV6_DOMAIN)
+    if (_sess_is_tcp_domain(a) && _sess_is_tcp_domain(b))
+        return 1;
+#endif
+    return a->domain != NULL && b->domain != NULL &&
+        a->domain_length == b->domain_length &&
+        snmp_oid_compare(a->domain, a->domain_length,
+                         b->domain, b->domain_length) == 0;
+}
+
+static int
+_sess_stream_accept_allowed(const netsnmp_transport *listen_transport,
+                            int listen_custom_parse,
+                            NETSNMP_SOCKET sock,
                             netsnmp_sockaddr_storage *peer,
                             int *peer_valid)
 {
@@ -6294,7 +6360,9 @@ _sess_stream_accept_allowed(NETSNMP_SOCKET sock,
         struct snmp_internal_session *isp = slp->internal;
 
         if (isp == NULL || !isp->accepted_stream || slp->transport == NULL ||
-            !NETSNMP_IS_VALID_SOCKET(slp->transport->sock))
+            !NETSNMP_IS_VALID_SOCKET(slp->transport->sock) ||
+            (isp->hook_parse != NULL) != listen_custom_parse ||
+            !_sess_same_stream_domain(slp->transport, listen_transport))
             continue;
         accepted++;
         if (*peer_valid && isp->stream_peer_valid &&
@@ -6389,7 +6457,8 @@ _sess_read_accept(struct session_list *slp)
         snmp_set_detail(strerror(errno));
         return -1;
     }
-    if (!_sess_stream_accept_allowed(data_sock, &peer, &peer_valid)) {
+    if (!_sess_stream_accept_allowed(transport, isp->hook_parse != NULL,
+                                     data_sock, &peer, &peer_valid)) {
 #ifndef HAVE_CLOSESOCKET
         close(data_sock);
 #else
