@@ -536,6 +536,23 @@ snmpNotifyFilterTable_index_from_oid(netsnmp_index *oid_idx,
     DEBUGMSGTL(("verbose:snmpNotifyFilterTable:snmpNotifyFilterTable_index_from_oid", "called\n"));
 
     /*
+     * parse_oid_indexes() truncates the length and the octets of an octet
+     * string index. Reject index values that cannot be represented such that
+     * the OID index and the parsed index cannot disagree.
+     */
+    if (oid_idx->len > 0) {
+        size_t          i, name_len;
+
+        if (oid_idx->oids[0] > sizeof(mib_idx->snmpNotifyFilterProfileName))
+            return SNMP_ERR_GENERR;
+        name_len = oid_idx->oids[0];
+        for (i = 1; i <= name_len && i < oid_idx->len; ++i) {
+            if (oid_idx->oids[i] > 255)
+                return SNMP_ERR_GENERR;
+        }
+    }
+
+    /*
      * parse the oid into the individual index components
      */
     err = parse_oid_indexes(oid_idx->oids, oid_idx->len,
@@ -551,9 +568,10 @@ snmpNotifyFilterTable_index_from_oid(netsnmp_index *oid_idx,
             sizeof(mib_idx->snmpNotifyFilterProfileName))
             err = SNMP_ERR_GENERR;
         else {
-            memcpy(mib_idx->snmpNotifyFilterProfileName,
-                   var_snmpNotifyFilterProfileName.val.string,
-                   var_snmpNotifyFilterProfileName.val_len);
+            if (var_snmpNotifyFilterProfileName.val_len > 0)
+                memcpy(mib_idx->snmpNotifyFilterProfileName,
+                       var_snmpNotifyFilterProfileName.val.string,
+                       var_snmpNotifyFilterProfileName.val_len);
             mib_idx->snmpNotifyFilterProfileName_len =
                 var_snmpNotifyFilterProfileName.val_len /
                 sizeof(mib_idx->snmpNotifyFilterProfileName[0]);
@@ -565,9 +583,10 @@ snmpNotifyFilterTable_index_from_oid(netsnmp_index *oid_idx,
             sizeof(mib_idx->snmpNotifyFilterSubtree))
             err = SNMP_ERR_GENERR;
         else {
-            memcpy(mib_idx->snmpNotifyFilterSubtree,
-                   var_snmpNotifyFilterSubtree.val.string,
-                   var_snmpNotifyFilterSubtree.val_len);
+            if (var_snmpNotifyFilterSubtree.val_len > 0)
+                memcpy(mib_idx->snmpNotifyFilterSubtree,
+                       var_snmpNotifyFilterSubtree.val.string,
+                       var_snmpNotifyFilterSubtree.val_len);
             mib_idx->snmpNotifyFilterSubtree_len =
                 var_snmpNotifyFilterSubtree.val_len /
                 sizeof(mib_idx->snmpNotifyFilterSubtree[0]);
@@ -788,6 +807,7 @@ _mfd_snmpNotifyFilterTable_rowreq_from_index(netsnmp_index * oid_idx,
     *rc_ptr = snmpNotifyFilterTable_index_from_oid(oid_idx, &mib_idx);
     if (MFD_SUCCESS != *rc_ptr) {
         DEBUGMSGT(("snmpNotifyFilterTable", "error parsing index\n"));
+        *rc_ptr = SNMP_ERR_NOCREATION;
         return NULL;
     }
 
