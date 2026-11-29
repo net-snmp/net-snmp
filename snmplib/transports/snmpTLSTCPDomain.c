@@ -1235,7 +1235,13 @@ netsnmp_tlstcp_open_client(netsnmp_transport *t)
         goto err_free_ssl;
     }
 
-    SSL_set_ex_data(ssl, tls_get_verify_info_index(), verify_info);
+    if (!SSL_set_ex_data(ssl, tls_get_verify_info_index(), verify_info)) {
+        snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
+        snmp_log(LOG_ERR, "tlstcp: failed to attach verify_info\n");
+        ERR_clear_error();
+        SNMP_FREE(verify_info);
+        goto err_free_ssl;
+    }
 
     t->sock = t->base_transport->sock;
     if (NETSNMP_IS_VALID_SOCKET(t->sock)) {
