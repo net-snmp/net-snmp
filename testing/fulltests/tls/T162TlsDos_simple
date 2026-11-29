@@ -1,0 +1,369 @@
+#!/bin/sh
+
+SNMP_TEST_TIMEOUT=180
+
+. ../support/simple_eval_tools.sh
+
+HEADER TLS-TCP idle connection and handshake DoS protection tests
+
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIF NETSNMP_NO_DEBUGGING
+SKIPIFNOT NETSNMP_TRANSPORT_TLSTCP_DOMAIN
+
+SNMP_TRANSPORT_SPEC=tlstcp
+
+. ./STlsVars
+
+TARGET_HOST="${SNMP_TEST_DEST%:}"
+TARGET_HOST=${TARGET_HOST#'['}
+TARGET_HOST=${TARGET_HOST%']'}
+[ -n "$TARGET_HOST" ] || TARGET_HOST="127.0.0.1"
+
+case "$TARGET_HOST" in
+    *:*)
+        SKIPIFNOT NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+        SKIPIFNOT NETSNMP_TRANSPORT_TCPIPV6_DOMAIN
+        UDP_SPEC=udp6
+        TCP_SPEC=tcp6
+        ;;
+    *)
+        SKIPIFNOT NETSNMP_TRANSPORT_UDP_DOMAIN
+        SKIPIFNOT NETSNMP_TRANSPORT_TCP_DOMAIN
+        UDP_SPEC=udp
+        TCP_SPEC=tcp
+        ;;
+esac
+
+#########################################
+# CERTIFICATE SETUP
+#
+
+HOSTNAME=`hostname`
+CAPTURE $NSCERT gencert -t snmpd --cn "$HOSTNAME" $NSCERTARGS
+SERVERFP=`$NSCERT showcerts --fingerprint --brief snmpd $NSCERTARGS`
+CHECKVALUEISNT "$SERVERFP" "" "generated fingerprint for snmpd certificate"
+
+CAPTURE $NSCERT gencert -t snmpapp --cn 'testuser' $NSCERTARGS
+TESTUSERFP=`$NSCERT showcerts --fingerprint --brief snmpapp $NSCERTARGS`
+CHECKVALUEISNT "$TESTUSERFP" "" "generated fingerprint for testuser certificate"
+
+#########################################
+# AGENT CONFIGURATION
+#
+
+CONFIGAGENT '[snmp]' debugTokens tlstcp,sess_read
+CONFIGAGENT '[snmp]' doDebugging 1
+CONFIGAGENT '[snmp]' localCert $SERVERFP
+case "$TARGET_HOST" in
+    *:*) CONFIGAGENT rocommunity6 public $TARGET_HOST ;;
+    *)   CONFIGAGENT rocommunity public $TARGET_HOST ;;
+esac
+CONFIGAGENT certSecName 9 $TESTUSERFP --cn
+CONFIGAGENT rwuser -s tsm testuser authpriv
+
+CONFIGAPP peerCert $SERVERFP
+CONFIGAPP localCert $TESTUSERFP
+CONFIGAPP defSecurityModel tsm
+
+stop_holder() {
+    : > "$2"
+    kill -TERM "$1" >/dev/null 2>&1 || true
+    wait "$1" 2>/dev/null || true
+    rm -f "$2" "$3"
+}
+
+agent_stopped=0
+cleanup_exit() {
+    for n in 1 2; do
+        if [ -f "$SNMP_TMPDIR/holder${n}.pid" ]; then
+            pid=`cat "$SNMP_TMPDIR/holder${n}.pid" 2>/dev/null || true`
+            if [ -n "$pid" ]; then
+                stop_holder "$pid" "$SNMP_TMPDIR/stop${n}" "$SNMP_TMPDIR/holder${n}.pid"
+            fi
+        fi
+    done
+    if [ "$agent_stopped" -eq 0 ] && [ -f "$SNMP_SNMPD_PID_FILE" ]; then
+        STOPAGENT
+    fi
+}
+SNMP_TEST_EXIT_HOOK=cleanup_exit
+
+SNMP_SNMPD_PORT="0,${UDP_SPEC}:${SNMP_TEST_DEST}0,${TCP_SPEC}:${SNMP_TEST_DEST}0"
+STARTAGENT
+
+TLS_PORT="$SNMP_SNMPD_PORT"
+UDP_PORT=`LC_ALL=C sed -n 's/^.*Listening on address.*:\([0-9]*\)$/\1/p' "$SNMP_SNMPD_LOG_FILE" | sed -n '2p'`
+TCP_PORT=`LC_ALL=C sed -n 's/^.*Listening on address.*:\([0-9]*\)$/\1/p' "$SNMP_SNMPD_LOG_FILE" | sed -n '3p'`
+
+CHECKVALUEISNT "$TLS_PORT" "" "discovered tlstcp listening port"
+CHECKVALUEISNT "$UDP_PORT" "" "discovered udp listening port"
+CHECKVALUEISNT "$TCP_PORT" "" "discovered tcp listening port"
+
+TLS_FLAGS="$FLAGS -t 3 -v3 -On $SNMP_FLAGS tlstcp:${SNMP_TEST_DEST}${TLS_PORT}"
+UDP_FLAGS="$FLAGS -t 3 -v2c -c public -On $SNMP_FLAGS ${UDP_SPEC}:${SNMP_TEST_DEST}${UDP_PORT}"
+TCP_FLAGS="$FLAGS -t 3 -v2c -c public -On $SNMP_FLAGS ${TCP_SPEC}:${SNMP_TEST_DEST}${TCP_PORT}"
+
+count_stream_closes() {
+    c=`grep -c "sess_read: fd .* closed" "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || true`
+    [ -n "$c" ] || c=0
+    echo "$c"
+}
+
+#
+# Phase 1: Hold 1 silent TCP connection to the TLS-TCP listener (completing
+# TCP handshake, sending no TLS ClientHello) and verify UDP, TCP, and TLS-TCP
+# queries all continue to succeed.
+#
+close_before_phase1=`count_stream_closes`
+rm -f "$SNMP_TMPDIR/ready1" "$SNMP_TMPDIR/stop1"
+perl -e '
+    my $sock_class = eval { require IO::Socket::IP; "IO::Socket::IP" }
+        || do { require IO::Socket::INET; "IO::Socket::INET" };
+    my ($host, $port, $ready, $stop) = @ARGV;
+    $SIG{TERM} = sub { exit 0 };
+    my $s = $sock_class->new(
+        Proto    => "tcp",
+        PeerAddr => $host,
+        PeerPort => $port,
+        Timeout  => 5,
+    ) or die "connect: $!";
+    open(my $fh, ">", $ready) or die "open: $!";
+    print $fh "1\n";
+    close($fh);
+    for (1..600) {
+        last if -e $stop;
+        select(undef, undef, undef, 0.1);
+    }
+' "$TARGET_HOST" "$TLS_PORT" "$SNMP_TMPDIR/ready1" "$SNMP_TMPDIR/stop1" &
+HOLDER1_PID=$!
+echo "$HOLDER1_PID" > "$SNMP_TMPDIR/holder1.pid"
+
+WAITFORCOND test -f "$SNMP_TMPDIR/ready1"
+if test -f "$SNMP_TMPDIR/ready1"; then
+    GOOD "silent tlstcp holder 1 connected"
+else
+    BAD "silent tlstcp holder 1 connected"
+fi
+WAITFORAGENT "tlstcp: accept succeeded"
+
+CAPTURE "snmpget $UDP_FLAGS .1.3.6.1.2.1.1.1.0"
+CHECKVALUEIS "$?" "0" "udp snmpget succeeds while 1 silent tlstcp connection is open"
+CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+
+CAPTURE "snmpget $TCP_FLAGS .1.3.6.1.2.1.1.1.0"
+CHECKVALUEIS "$?" "0" "tcp snmpget succeeds while 1 silent tlstcp connection is open"
+CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+
+CAPTURE "snmpget $TLS_FLAGS .1.3.6.1.2.1.1.1.0"
+CHECKVALUEIS "$?" "0" "tlstcp snmpget succeeds while 1 silent tlstcp connection is open"
+CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+
+stop_holder "$HOLDER1_PID" "$SNMP_TMPDIR/stop1" "$SNMP_TMPDIR/holder1.pid"
+has_holder1_closed() {
+    c=`count_stream_closes`
+    target=`expr "$close_before_phase1" + 3`
+    [ "$c" -ge "$target" ]
+}
+WAITFORCOND has_holder1_closed
+if has_holder1_closed; then
+    GOOD "phase 1 stream sessions closed cleanly"
+else
+    BAD "timed out waiting for phase 1 stream sessions to close"
+fi
+
+#
+# Phase 2: Hold 12 silent TCP connections from the same IP to the TLS-TCP
+# listener (exceeding NETSNMP_STREAM_MAX_SESSIONS_PER_PEER = 8) and verify
+# that unestablished silent connections are evicted so UDP, TCP, and TLS-TCP
+# queries all continue to succeed.
+#
+close_before_phase2=`count_stream_closes`
+rm -f "$SNMP_TMPDIR/ready2" "$SNMP_TMPDIR/stop2"
+perl -e '
+    my $sock_class = eval { require IO::Socket::IP; "IO::Socket::IP" }
+        || do { require IO::Socket::INET; "IO::Socket::INET" };
+    my ($host, $port, $ready, $stop) = @ARGV;
+    $SIG{TERM} = sub { exit 0 };
+    my @socks;
+    for my $i (1..12) {
+        my $s;
+        for (1..10) {
+            $s = $sock_class->new(
+                Proto    => "tcp",
+                PeerAddr => $host,
+                PeerPort => $port,
+                Timeout  => 5,
+            );
+            last if $s;
+            select(undef, undef, undef, 0.05);
+        }
+        die "connect $i: $!" unless $s;
+        push @socks, $s;
+        select(undef, undef, undef, 0.02);
+    }
+    open(my $fh, ">", $ready) or die "open: $!";
+    print $fh "12\n";
+    close($fh);
+    for (1..600) {
+        last if -e $stop;
+        select(undef, undef, undef, 0.1);
+    }
+' "$TARGET_HOST" "$TLS_PORT" "$SNMP_TMPDIR/ready2" "$SNMP_TMPDIR/stop2" &
+HOLDER2_PID=$!
+echo "$HOLDER2_PID" > "$SNMP_TMPDIR/holder2.pid"
+
+WAITFORCOND test -f "$SNMP_TMPDIR/ready2"
+if test -f "$SNMP_TMPDIR/ready2"; then
+    GOOD "12 silent tlstcp holders connected"
+else
+    BAD "12 silent tlstcp holders connected"
+fi
+WAITFORAGENT "evicting unestablished stream session"
+
+CAPTURE "snmpget $UDP_FLAGS .1.3.6.1.2.1.1.1.0"
+CHECKVALUEIS "$?" "0" "udp snmpget succeeds while 12 silent tlstcp connections are open"
+CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+
+CAPTURE "snmpget $TCP_FLAGS .1.3.6.1.2.1.1.1.0"
+CHECKVALUEIS "$?" "0" "tcp snmpget succeeds while 12 silent tlstcp connections are open"
+CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+
+CAPTURE "snmpget $TLS_FLAGS .1.3.6.1.2.1.1.1.0"
+CHECKVALUEIS "$?" "0" "tlstcp snmpget succeeds while 12 silent tlstcp connections are open"
+CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+
+CHECKAGENTCOUNT atleastone "evicting unestablished stream session"
+
+stop_holder "$HOLDER2_PID" "$SNMP_TMPDIR/stop2" "$SNMP_TMPDIR/holder2.pid"
+has_holder2_closed() {
+    c=`count_stream_closes`
+    target=`expr "$close_before_phase2" + 14`
+    [ "$c" -ge "$target" ]
+}
+WAITFORCOND has_holder2_closed
+if has_holder2_closed; then
+    GOOD "phase 2 stream sessions closed cleanly"
+else
+    BAD "timed out waiting for phase 2 stream sessions to close"
+fi
+
+#
+# Phase 3: Open and immediately close 10 silent TCP connections (EOF before
+# TLS ClientHello). Verify the agent closes them cleanly without entering an
+# EOF busy-spin loop.
+#
+eof_before=`grep -c "tlstcp: remote side closed connection" "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || true`
+[ -n "$eof_before" ] || eof_before=0
+
+perl -e '
+    my $sock_class = eval { require IO::Socket::IP; "IO::Socket::IP" }
+        || do { require IO::Socket::INET; "IO::Socket::INET" };
+    my ($host, $port) = @ARGV;
+    for my $i (1..10) {
+        my $s;
+        for (1..10) {
+            $s = $sock_class->new(
+                Proto    => "tcp",
+                PeerAddr => $host,
+                PeerPort => $port,
+                Timeout  => 5,
+            );
+            last if $s;
+            select(undef, undef, undef, 0.05);
+        }
+        die "connect $i: $!" unless $s;
+        close($s);
+        select(undef, undef, undef, 0.02);
+    }
+' "$TARGET_HOST" "$TLS_PORT"
+CHECKVALUEIS "$?" "0" "completed 10 immediate-EOF TCP connections"
+
+has_all_phase3_eof() {
+    c=`grep -c "tlstcp: remote side closed connection" "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || true`
+    [ -n "$c" ] || c=0
+    target=`expr "$eof_before" + 10`
+    [ "$c" -ge "$target" ]
+}
+WAITFORCOND has_all_phase3_eof
+DELAY
+
+eof_after=`grep -c "tlstcp: remote side closed connection" "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || true`
+[ -n "$eof_after" ] || eof_after=0
+eof_delta=`expr "$eof_after" - "$eof_before"`
+
+if [ "$eof_delta" -ge 10 ] && [ "$eof_delta" -le 30 ]; then
+    GOOD "immediate EOF before ClientHello closed cleanly without busy-spin ($eof_delta in 10..30)"
+else
+    BAD "unexpected immediate EOF log count ($eof_delta; expected 10..30)"
+fi
+
+CAPTURE "snmpget $TLS_FLAGS .1.3.6.1.2.1.1.1.0"
+CHECKVALUEIS "$?" "0" "tlstcp snmpget succeeds after immediate EOF burst"
+CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+
+#
+# Phase 4: Verify that unsolicited/unhandled SNMPv2c Response PDUs on older
+# unestablished TCP connections cannot refresh packet_deadline or invert
+# eviction order against a more recently accepted TCP connection.
+#
+phase4_result=`perl -MIO::Select -e '
+    my $sock_class = eval { require IO::Socket::IP; "IO::Socket::IP" }
+        || do { require IO::Socket::INET; "IO::Socket::INET" };
+    my ($host, $port) = @ARGV;
+    sub connect_tcp {
+        my ($h, $p) = @_;
+        for (1..20) {
+            my $s = $sock_class->new(
+                Proto    => "tcp",
+                PeerAddr => $h,
+                PeerPort => $p,
+                Timeout  => 5,
+            );
+            return $s if $s;
+            select(undef, undef, undef, 0.05);
+        }
+        die "connect failed: $!";
+    }
+    my $unsolicited_resp = "\x30\x18\x02\x01\x01\x04\x06public"
+                         . "\xa2\x0b\x02\x01\x01\x02\x01\x00\x02\x01\x00\x30\x00";
+    my @older;
+    for (1..7) {
+        push @older, connect_tcp($host, $port);
+        select(undef, undef, undef, 0.02);
+    }
+    select(undef, undef, undef, 0.15);
+    my $fresh = connect_tcp($host, $port);
+    select(undef, undef, undef, 0.15);
+    for my $s (@older) {
+        $s->send($unsolicited_resp) or die "send: $!";
+    }
+    select(undef, undef, undef, 0.2);
+    my $ninth = connect_tcp($host, $port);
+    my $sel = IO::Select->new($older[0], $fresh);
+    my ($oldest_closed, $fresh_closed) = (0, 0);
+    my $deadline = time() + 5;
+    while (time() < $deadline && !$oldest_closed) {
+        for my $fh ($sel->can_read(0.2)) {
+            my $buf = "";
+            my $n = sysread($fh, $buf, 64);
+            if (!defined($n) || $n == 0) {
+                $oldest_closed = 1 if $fh == $older[0];
+                $fresh_closed = 1 if $fh == $fresh;
+                $sel->remove($fh);
+            }
+        }
+    }
+    if (IO::Select->new($fresh)->can_read(0.1)) {
+        my $buf = "";
+        my $n = sysread($fresh, $buf, 64);
+        $fresh_closed = 1 if !defined($n) || $n == 0;
+    }
+    print "$oldest_closed:$fresh_closed";
+' "$TARGET_HOST" "$TCP_PORT"`
+CHECKVALUEIS "$?" "0" "ran unsolicited-PDU TCP eviction order check"
+CHECKVALUEIS "$phase4_result" "1:0" "unsolicited SNMPv2c Response PDUs did not invert TCP eviction order"
+
+agent_stopped=1
+STOPAGENT
+
+FINISHED
