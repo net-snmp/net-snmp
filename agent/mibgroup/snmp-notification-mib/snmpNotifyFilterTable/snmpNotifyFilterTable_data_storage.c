@@ -68,6 +68,12 @@ snmpNotifyFilter_storage_container_create(void)
     return _container;
 }
 
+netsnmp_container *
+snmpNotifyFilter_storage_container_get(void)
+{
+    return _container;
+}
+
 void
 init_snmpNotifyFilterTable_data_storage(void)
 {

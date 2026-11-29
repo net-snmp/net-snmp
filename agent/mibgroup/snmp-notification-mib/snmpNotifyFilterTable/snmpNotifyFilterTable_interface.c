@@ -117,7 +117,7 @@ static void
 netsnmp_container *
 snmpNotifyFilterTable_container_get(void)
 {
-    return snmpNotifyFilterTable_if_ctx.container;
+    return snmpNotifyFilter_storage_container_get();
 }
 #endif /* NETSNMP_FEATURE_REMOVE_SNMPNOTIFYFILTERTABLE_CONTAINER_GET */
 
@@ -145,7 +145,9 @@ snmpNotifyFilterTable_registration_set(snmpNotifyFilterTable_registration *
 int
 snmpNotifyFilterTable_container_size(void)
 {
-    return CONTAINER_SIZE(snmpNotifyFilterTable_if_ctx.container);
+    netsnmp_container *c = snmpNotifyFilter_storage_container_get();
+
+    return c ? CONTAINER_SIZE(c) : 0;
 }
 #endif /* NETSNMP_FEATURE_REMOVE_SNMPNOTIFYFILTERTABLE_CONTAINER_SIZE */
 
@@ -1807,6 +1809,7 @@ _mfd_snmpNotifyFilterTable_irreversible_commit(netsnmp_mib_handler
 {
     snmpNotifyFilterTable_rowreq_ctx *rowreq_ctx = (snmpNotifyFilterTable_rowreq_ctx*)
         netsnmp_container_table_row_extract(requests);
+    netsnmp_container *c = snmpNotifyFilter_storage_container_get();
 
     DEBUGMSGTL(("internal:snmpNotifyFilterTable:_mfd_snmpNotifyFilterTable_irreversible:commit", "called\n"));
 
@@ -1817,17 +1820,16 @@ _mfd_snmpNotifyFilterTable_irreversible_commit(netsnmp_mib_handler
      * and update column exist flags...
      */
     if (rowreq_ctx->rowreq_flags & MFD_ROW_DELETED) {
-        if (!(rowreq_ctx->rowreq_flags & MFD_ROW_CREATED))
-            CONTAINER_REMOVE(snmpNotifyFilterTable_if_ctx.container,
-                             rowreq_ctx);
+        if (NULL != c && !(rowreq_ctx->rowreq_flags & MFD_ROW_CREATED))
+            CONTAINER_REMOVE(c, rowreq_ctx);
     } else {
         if (rowreq_ctx->column_set_flags) {
             rowreq_ctx->column_set_flags = 0;
         }
         if (rowreq_ctx->rowreq_flags & MFD_ROW_CREATED) {
             rowreq_ctx->rowreq_flags &= ~MFD_ROW_CREATED;
-            CONTAINER_INSERT(snmpNotifyFilterTable_if_ctx.container,
-                             rowreq_ctx);
+            if (NULL != c)
+                CONTAINER_INSERT(c, rowreq_ctx);
         }
     }
 
@@ -1898,10 +1900,6 @@ _snmpNotifyFilterTable_container_init(snmpNotifyFilterTable_interface_ctx *
      * container init
      */
     snmpNotifyFilterTable_container_init(&if_ctx->container);
-    if (NULL == if_ctx->container)
-        if_ctx->container =
-            netsnmp_container_find
-            ("snmpNotifyFilterTable:table_container");
     if (NULL == if_ctx->container) {
         snmp_log(LOG_ERR, "error creating container in "
                  "snmpNotifyFilterTable_container_init\n");
@@ -1918,9 +1916,12 @@ void
 _snmpNotifyFilterTable_container_shutdown
     (snmpNotifyFilterTable_interface_ctx *if_ctx)
 {
+    netsnmp_container *c = snmpNotifyFilter_storage_container_get();
+
     DEBUGMSGTL(("internal:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_shutdown", "called\n"));
 
-    snmpNotifyFilterTable_container_shutdown(if_ctx->container);
+    if (NULL != c)
+        snmpNotifyFilterTable_container_shutdown(c);
 
     /*
      * Do not free the container here since
@@ -1983,22 +1984,22 @@ void
 snmpNotifyFilterTable_container_init_persistence(netsnmp_container
                                                  *container)
 {
-    netsnmp_container **container_p;
     int             rc;
+
+    (void)container;
 
     register_config_handler(NULL, row_token,
                             _snmpNotifyFilterTable_container_row_restore,
                             NULL, NULL);
-    container_p = netsnmp_memdup(&container, sizeof(container));
-    netsnmp_assert(container_p);
     rc = snmp_register_callback(SNMP_CALLBACK_LIBRARY,
                                 SNMP_CALLBACK_STORE_DATA,
                                 _snmpNotifyFilterTable_container_save_rows,
-                                container_p);
+                                NULL);
 
-    if (rc != SNMP_ERR_NOERROR)
+    if (rc != SNMP_ERR_NOERROR) {
         snmp_log(LOG_ERR, "error registering for STORE_DATA callback "
                  "in _snmpNotifyFilterTable_container_init_persistence\n");
+    }
 }
 
 static int
@@ -2012,7 +2013,10 @@ _snmpNotifyFilterTable_container_save_rows(int majorID, int minorID,
         "#\n" "# snmpNotifyFilterTable persistent data\n" "#";
     char           *type = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
                                                  NETSNMP_DS_LIB_APPTYPE);
-    netsnmp_container *c = *(netsnmp_container **)clientarg;
+    netsnmp_container *c = snmpNotifyFilter_storage_container_get();
+
+    if (NULL == c || NULL == type)
+        return SNMPERR_SUCCESS;
 
     DEBUGMSGTL(("internal:snmpNotifyFilterTable:"
                 "_snmpNotifyFilterTable_container_save_rows",
@@ -2157,6 +2161,7 @@ static void
 _snmpNotifyFilterTable_container_row_restore(const char *token, char *buf)
 {
     snmpNotifyFilterTable_rowreq_ctx *rowreq_ctx;
+    netsnmp_container *container;
     netsnmp_index   index;
     oid             tmp_oid[MAX_snmpNotifyFilterTable_IDX_LEN];
     u_int           col = 0, found = 0;
@@ -2167,6 +2172,10 @@ _snmpNotifyFilterTable_container_row_restore(const char *token, char *buf)
                  "unknown token in _snmpNotifyFilterTable_container_row_restore\n");
         return;
     }
+
+    container = snmpNotifyFilter_storage_container_get();
+    if (NULL == container)
+        return;
 
     DEBUGMSGTL(("internal:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_row_restore", "parsing line '%s'\n", buf));
 
@@ -2249,7 +2258,7 @@ _snmpNotifyFilterTable_container_row_restore(const char *token, char *buf)
     rowreq_ctx->oid_idx.len = index.len;
     memcpy(rowreq_ctx->oid_idx.oids, index.oids, index.len * sizeof(oid));
 
-    CONTAINER_INSERT(snmpNotifyFilterTable_if_ctx.container, rowreq_ctx);
+    CONTAINER_INSERT(container, rowreq_ctx);
 }
 
 /************************************************************
@@ -2383,9 +2392,13 @@ snmpNotifyFilterTable_row_find_by_mib_index(snmpNotifyFilterTable_mib_index
                                             * mib_idx)
 {
     snmpNotifyFilterTable_rowreq_ctx *rowreq_ctx;
+    netsnmp_container *c = snmpNotifyFilter_storage_container_get();
     oid             oid_tmp[MAX_OID_LEN];
     netsnmp_index   oid_idx;
     int             rc;
+
+    if (NULL == c)
+        return NULL;
 
     /*
      * set up storage for OID
@@ -2401,7 +2414,7 @@ snmpNotifyFilterTable_row_find_by_mib_index(snmpNotifyFilterTable_mib_index
         return NULL;
 
     rowreq_ctx = (snmpNotifyFilterTable_rowreq_ctx*)
-        CONTAINER_FIND(snmpNotifyFilterTable_if_ctx.container, &oid_idx);
+        CONTAINER_FIND(c, &oid_idx);
 
     return rowreq_ctx;
 }

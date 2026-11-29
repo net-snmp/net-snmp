@@ -122,10 +122,6 @@ extern          "C" {
     int             snmpNotifyFilterTable_snmpNotifyFilterProfileName_check_index(snmpNotifyFilterTable_rowreq_ctx * rowreq_ctx);       /* external */
     int             snmpNotifyFilterSubtree_check_index(snmpNotifyFilterTable_rowreq_ctx * rowreq_ctx); /* internal */
 
-    struct vacm_viewEntry *snmpNotifyFilterTable_vacm_view_subtree(const
-                                                                   char
-                                                                   *profile);
-
 
 #ifdef __cplusplus
 }
