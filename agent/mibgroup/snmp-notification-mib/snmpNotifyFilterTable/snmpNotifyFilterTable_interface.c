@@ -2427,14 +2427,38 @@ static char    *_snmpNotifyFilterTable_container_col_restore
     switch (col) {
 
     case COLUMN_SNMPNOTIFYFILTERMASK:   /** OCTETSTR = ASN_OCTET_STR */
-        rowreq_ctx->data.snmpNotifyFilterMask_len =
-            sizeof(rowreq_ctx->data.snmpNotifyFilterMask);
-        buf =
-            read_config_read_memory(ASN_OCTET_STR, buf,
-                                    (char *) &rowreq_ctx->data.
-                                    snmpNotifyFilterMask,
-                                    (size_t *) & rowreq_ctx->data.
-                                    snmpNotifyFilterMask_len);
+        {
+            u_char *mask_buf = NULL;
+
+            /* An empty mask is stored as 0x or "", never as nothing. */
+            if (*buf == '\0' || isspace((unsigned char) *buf))
+                return NULL;
+            if (*buf == '"' || *buf == '\'') {
+                char quote = *buf;
+                const char *p = buf + 1;
+
+                while (*p != '\0' && *p != quote) {
+                    if (*p == '\\' && p[1] != '\0')
+                        p += 2;
+                    else
+                        p++;
+                }
+                if (*p != quote ||
+                    (p[1] != '\0' && !isspace((unsigned char) p[1])))
+                    return NULL;
+            }
+            len = 0;
+            buf = read_config_read_octet_string(buf, &mask_buf, &len);
+            if (buf == NULL || (len > 0 && mask_buf == NULL) ||
+                len > sizeof(rowreq_ctx->data.snmpNotifyFilterMask)) {
+                SNMP_FREE(mask_buf);
+                return NULL;
+            }
+            if (len > 0)
+                memcpy(rowreq_ctx->data.snmpNotifyFilterMask, mask_buf, len);
+            rowreq_ctx->data.snmpNotifyFilterMask_len = len;
+            SNMP_FREE(mask_buf);
+        }
         break;
 
     case COLUMN_SNMPNOTIFYFILTERTYPE:   /** INTEGER = ASN_INTEGER */
