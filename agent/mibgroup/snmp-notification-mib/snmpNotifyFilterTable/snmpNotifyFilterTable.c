@@ -227,11 +227,13 @@ int
     
     snmpNotifyFilterTable_container_should_save
     (snmpNotifyFilterTable_rowreq_ctx * rowreq_ctx) {
-    if (SNMP_STORAGE_VOLATILE ==
+    if (SNMP_STORAGE_NONVOLATILE ==
+        rowreq_ctx->data.snmpNotifyFilterStorageType ||
+        SNMP_STORAGE_PERMANENT ==
         rowreq_ctx->data.snmpNotifyFilterStorageType)
-        return 0;
+        return 1;                   /* save the row */
 
-    return 1;                   /* save the row */
+    return 0;
 }
 
 /**

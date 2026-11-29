@@ -34,7 +34,8 @@ listing of all changes made to the code.
         copy and container type confusion; notificationFilter config
         rows are now readOnly, immutable via SNMP SET, and purged and
         reloaded on SIGHUP; accept full 32-octet profile names and
-        16-octet masks and reject oversized values
+        16-octet masks, reject oversized values, and persist only
+        nonVolatile and permanent rows
 
     snmptrapd:
       - Treat setgid() and setuid() failures as fatal errors when dropping
