@@ -4647,14 +4647,20 @@ _snmp_parse(struct session_list *slp,
             pdu->contextEngineID[2] == 0x00 &&
             pdu->contextEngineID[3] == 0x00 &&
             pdu->contextEngineID[4] == 0x06) {
+            int             parse_result = result;
 
-            /* define a result so it doesn't get past us at this point
-               and gets dropped by future parts of the stack */
-            result = SNMPERR_JUST_A_CONTEXT_PROBE;
+            /* define a result so a valid probe doesn't get past us at this
+               point and gets dropped by future parts of the stack; preserve
+               any security parse error instead of masking it */
+            if (parse_result == SNMPERR_SUCCESS)
+                result = SNMPERR_JUST_A_CONTEXT_PROBE;
 
             DEBUGMSGTL(("snmpv3_contextid", "starting context ID discovery\n"));
-            /* ensure exactly one variable */
-            if (NULL != pdu->variables &&
+            if (parse_result != SNMPERR_SUCCESS || slp == NULL) {
+                DEBUGMSGTL(("snmpv3_contextid",
+                            "ignoring unauthenticated contextEngineID probe (rc=%d)\n",
+                            parse_result));
+            } else if (NULL != pdu->variables &&
                 NULL == pdu->variables->next_variable &&
 
                 /* if it's a GET, match it exactly */
