@@ -306,6 +306,40 @@ static void remove_and_free_bio_cache(bio_cache *cachep)
     free_bio_cache(cachep);
 }
 
+/*
+ * Check whether @buf looks like a DTLS ClientHello plaintext record
+ * (RFC 6347 / RFC 9147): handshake content type (22), DTLS 1.0/1.2 record
+ * version (0xfeff or 0xfefd), epoch 0, valid record length, and an initial
+ * ClientHello handshake fragment (type 1, fragment_offset 0) large enough to
+ * carry client_version, random, session_id length, and cookie length.
+ */
+static int
+_dtls_is_client_hello(const void *buf, int len)
+{
+    const unsigned char *p = buf;
+    unsigned int         record_len, msg_len, frag_offset, frag_len;
+
+    if (!p || len < 61)
+        return 0;
+    if (p[0] != 22 || p[1] != 0xfe || (p[2] != 0xff && p[2] != 0xfd) ||
+        p[3] != 0 || p[4] != 0)
+        return 0;
+    record_len = ((unsigned int)p[11] << 8) | p[12];
+    if (record_len < 48 || record_len > 16384 || (int)(13 + record_len) > len)
+        return 0;
+    if (p[13] != 1)
+        return 0;
+    msg_len = ((unsigned int)p[14] << 16) | ((unsigned int)p[15] << 8) | p[16];
+    frag_offset = ((unsigned int)p[19] << 16) | ((unsigned int)p[20] << 8) |
+        p[21];
+    frag_len = ((unsigned int)p[22] << 16) | ((unsigned int)p[23] << 8) |
+        p[24];
+    if (frag_offset != 0 || frag_len < 36 || frag_len > record_len - 12 ||
+        frag_len > msg_len)
+        return 0;
+    return 1;
+}
+
 
 /* XXX: lots of malloc/state cleanup needed */
 #define DIEHERE(msg) do { snmp_log(LOG_ERR, "%s\n", msg); return NULL; } while(0)
@@ -995,6 +1029,14 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
         return -1;
     }
 
+    if (rc == 0 || addr_pair.remote_addr.sa.sa_family == 0) {
+        DEBUGMSGTL(("dtlsudp",
+                    "dropping %d-byte datagram with address family %d\n",
+                    rc, addr_pair.remote_addr.sa.sa_family));
+        t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+        return 0;
+    }
+
     /* now that we have the from address filled in, we can look up
        the openssl context and have openssl read and process
        appropriately */
@@ -1046,11 +1088,29 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
     /* if we don't have a cachep for this connection then
        we're receiving something new and are the server
        side */
-    cachep =
-        find_or_create_bio_cache(t, &addr_pair.remote_addr, WE_ARE_SERVER);
+    cachep = find_bio_cache(t, &addr_pair.remote_addr);
     if (NULL == cachep) {
-        snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONACCEPTS);
-        return -1;
+        if (!_dtlsudp_is_server_transport(t)) {
+            DEBUGMSGTL(("dtlsudp",
+                        "dropping unsolicited datagram on client transport\n"));
+            t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+            return 0;
+        }
+        if (!_dtls_is_client_hello(buf, rc)) {
+            DEBUGMSGTL(("dtlsudp",
+                        "dropping non-ClientHello datagram (%d bytes) from unknown peer\n",
+                        rc));
+            t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+            return 0;
+        }
+        cachep = start_new_cached_connection(t, &addr_pair.remote_addr,
+                                             WE_ARE_SERVER);
+        if (NULL == cachep) {
+            snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONACCEPTS);
+            return -1;
+        }
+    } else {
+        DEBUGMSGT(("9:dtlsudp:bio_cache:found", "%p\n", cachep));
     }
     _netsnmp_bio_cache_set_local(cachep, &addr_pair);
     tlsdata = cachep->tlsdata;
