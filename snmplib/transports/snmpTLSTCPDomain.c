@@ -1113,10 +1113,16 @@ netsnmp_tlstcp_accept(netsnmp_transport *t)
         }
     }
 
-    if (netsnmp_set_non_blocking_mode(newsock, TRUE) < 0)
-        DEBUGMSGTL(("tlstcp",
-                    "couldn't set non-blocking mode on fd %" NETSNMP_FMT_SKT "\n",
-                    newsock));
+    /*
+     * netsnmp_tlstcp_recv() reads until no more data is available and hence
+     * would block the event loop if the socket is in blocking mode.
+     */
+    if (netsnmp_set_non_blocking_mode(newsock, TRUE) < 0) {
+        snmp_log(LOG_ERR,
+                 "TLSTCP: couldn't set non-blocking mode on fd %"
+                 NETSNMP_FMT_SKT "\n", newsock);
+        goto close_newsock;
+    }
 
     ssl = SSL_new(tlsdata->ssl_context);
     if (!ssl) {
@@ -1246,9 +1252,11 @@ netsnmp_tlstcp_open_client(netsnmp_transport *t)
     t->sock = t->base_transport->sock;
     if (NETSNMP_IS_VALID_SOCKET(t->sock)) {
         if (netsnmp_set_non_blocking_mode(t->sock, TRUE) < 0) {
-            DEBUGMSGTL(("tlstcp",
-                        "couldn't set non-blocking mode on client fd %"
-                        NETSNMP_FMT_SKT "\n", t->sock));
+            snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
+            snmp_log(LOG_ERR,
+                     "tlstcp: couldn't set non-blocking mode on client fd %"
+                     NETSNMP_FMT_SKT "\n", t->sock);
+            goto err_free_ssl;
         }
     }
 
@@ -1273,7 +1281,9 @@ err_free_tlsdata:
 static netsnmp_transport *
 netsnmp_tlstcp_open_server(netsnmp_transport *t)
 {
+#ifndef NETSNMP_NO_LISTEN_SUPPORT
     _netsnmpTLSBaseData *tlsdata = t->data;
+#endif
 
     if (!t->base_transport) {
         snmp_log(LOG_ERR, "TLSTCP: missing base transport\n");
@@ -1297,9 +1307,11 @@ netsnmp_tlstcp_open_server(netsnmp_transport *t)
     t->sock = t->base_transport->sock;
     if (NETSNMP_IS_VALID_SOCKET(t->sock)) {
         if (netsnmp_set_non_blocking_mode(t->sock, TRUE) < 0) {
-            DEBUGMSGTL(("tlstcp",
-                        "couldn't set non-blocking mode on server fd %" NETSNMP_FMT_SKT "\n",
-                        t->sock));
+            snmp_log(LOG_ERR,
+                     "TLSTCP: couldn't set non-blocking mode on server fd %"
+                     NETSNMP_FMT_SKT "\n", t->sock);
+            netsnmp_tlstcp_close(t);
+            return NULL;
         }
     }
     t->flags |= NETSNMP_TRANSPORT_FLAG_LISTEN;
