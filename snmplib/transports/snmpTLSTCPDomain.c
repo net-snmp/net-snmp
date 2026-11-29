@@ -823,34 +823,70 @@ _tlstcp_drain(netsnmp_transport *t)
     void *opaque = NULL;
     int olen = 0;
     fd_set readfs;
-    struct timeval tv;
+    struct timeval deadline, now, budget, tv;
 
+    /*
+     * Only drain client connections that have buffered outgoing data (for
+     * example, unconfirmed traps queued before the TLS handshake completes).
+     * Never block in select() while closing accepted or listening
+     * connections.
+     */
     if (!tlsdata || !tlsdata->ssl ||
-        (tlsdata->write_cache_len == 0 &&
-         tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_IN_PROGRESS))
+        !(tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT) ||
+        tlsdata->write_cache_len == 0 ||
+        tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_FAILED)
         return;
 
-    for (i = 0; i < 10 && (tlsdata->write_cache_len > 0 ||
-                           tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_IN_PROGRESS); ++i) {
-        if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_IN_PROGRESS)
-            _tlstcp_step_handshake(t);
+    netsnmp_get_monotonic_clock(&now);
+    budget.tv_sec = 0;
+    budget.tv_usec = 500000;
+    NETSNMP_TIMERADD(&now, &budget, &deadline);
+
+    for (i = 0; i < 64 && tlsdata->write_cache_len > 0 &&
+                tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_FAILED; ++i) {
+        int sel_rc, rc;
+
+        if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_IN_PROGRESS) {
+            if (_tlstcp_step_handshake(t) < 0)
+                break;
+        }
         if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_COMPLETE &&
-            tlsdata->write_cache_len > 0)
-            _tlstcp_flush_buffered_data(t);
-        if (tlsdata->write_cache_len == 0 &&
-            tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_COMPLETE)
+            tlsdata->write_cache_len > 0) {
+            if (_tlstcp_flush_buffered_data(t) < 0)
+                break;
+        }
+        if (tlsdata->write_cache_len == 0)
             break;
 
         if (t->sock < 0 || t->sock >= FD_SETSIZE)
             break;
+        netsnmp_get_monotonic_clock(&now);
+        NETSNMP_TIMERSUB(&deadline, &now, &tv);
+        if (tv.tv_sec < 0 || (tv.tv_sec == 0 && tv.tv_usec <= 0))
+            break;
+        if (tv.tv_sec > 0 || tv.tv_usec > 50000) {
+            tv.tv_sec = 0;
+            tv.tv_usec = 50000;
+        }
         FD_ZERO(&readfs);
         FD_SET(t->sock, &readfs);
-        tv.tv_sec = 0;
-        tv.tv_usec = 50000;
-        if (select(t->sock + 1, &readfs, NULL, NULL, &tv) > 0) {
-            netsnmp_tlstcp_recv(t, drain_buf, sizeof(drain_buf), &opaque, &olen);
+        sel_rc = select(t->sock + 1, &readfs, NULL, NULL, &tv);
+        if (sel_rc > 0) {
+            rc = netsnmp_tlstcp_recv(t, drain_buf, sizeof(drain_buf),
+                                     &opaque, &olen);
             SNMP_FREE(opaque);
+            if (rc < 0)
+                break;
+        } else if (sel_rc < 0 &&
+                   !_tlstcp_is_wouldblock_or_intr(_tlstcp_last_sock_err())) {
+            break;
         }
+    }
+    if (tlsdata->write_cache_len > 0) {
+        snmp_log(LOG_WARNING,
+                 "TLSTCP: closing connection with %" NETSNMP_PRIz
+                 "u unsent buffered bytes\n",
+                 tlsdata->write_cache_len);
     }
 }
 
