@@ -68,12 +68,14 @@ netsnmp_feature_require(sockaddr_size);
 #include <net-snmp/config_api.h>
 
 #include <net-snmp/library/snmp_transport.h>
+#include <net-snmp/library/mt_support.h>
 #include <net-snmp/library/system.h>
 #include <net-snmp/library/tools.h>
 #include <net-snmp/library/callback.h>
 #include <net-snmp/library/large_fd_set.h>
 
 #include "openssl/bio.h"
+#include "openssl/crypto.h"
 #ifdef HAVE_OPENSSL_EVP_H
 #include "openssl/evp.h"
 #endif
@@ -97,6 +99,8 @@ netsnmp_feature_require(sockaddr_size);
 
 #define WE_ARE_SERVER 0
 #define WE_ARE_CLIENT 1
+
+#define NETSNMP_DTLS_COOKIE_ROTATE_SEC        60
 
 const oid       netsnmpDTLSUDPDomain[] = { TRANSPORT_DOMAIN_DTLS_UDP_IP };
 size_t          netsnmpDTLSUDPDomain_len = OID_LENGTH(netsnmpDTLSUDPDomain);
@@ -143,6 +147,7 @@ static int netsnmp_dtls_verify_cookie(SSL *ssl,
                                       unsigned int cookie_len);
 static int netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
                                    unsigned int *cookie_len);
+static void _dtlsudp_cleanup_cookie_secrets(void);
 #endif
 
 static char *
@@ -1930,6 +1935,19 @@ netsnmp_dtlsudp_create_ostring(const void *o, size_t o_len, int local)
         return NULL;
 }
 
+static int
+_dtlsudp_shutdown_cb(int majorid, int minorid, void *serverarg, void *clientarg)
+{
+    (void)majorid;
+    (void)minorid;
+    (void)serverarg;
+    (void)clientarg;
+#ifdef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
+    _dtlsudp_cleanup_cookie_secrets();
+#endif
+    return 0;
+}
+
 void
 netsnmp_dtlsudp_ctor(void)
 {
@@ -1963,6 +1981,9 @@ netsnmp_dtlsudp_ctor(void)
             SSL_get_ex_new_index(0, NETSNMP_REMOVE_CONST(void *, indexname),
                                  NULL, NULL, NULL);
 
+    snmp_register_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_SHUTDOWN,
+                           _dtlsudp_shutdown_cb, NULL);
+
     netsnmp_tdomain_register(&dtlsudpDomain);
 }
 
@@ -1970,27 +1991,178 @@ netsnmp_dtlsudp_ctor(void)
  * Much of the code below was taken from the OpenSSL example code
  * and is subject to the OpenSSL copyright.
  */
-#define	NETSNMP_COOKIE_SECRET_LENGTH	16
-int cookie_initialized=0;
-unsigned char cookie_secret[NETSNMP_COOKIE_SECRET_LENGTH];
-
 #ifdef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
-int netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
-                            unsigned int *cookie_len)
-{
-    unsigned char *buffer, result[EVP_MAX_MD_SIZE];
-    unsigned int length, resultlength;
-    const netsnmp_sockaddr_storage *peer;
+#define NETSNMP_COOKIE_SECRET_LENGTH 32
+static int cookie_initialized = 0;
+static int cookie_prev_valid = 0;
+static struct timeval cookie_secret_time;
+static struct timeval cookie_prev_time;
+static unsigned char cookie_secret[NETSNMP_COOKIE_SECRET_LENGTH];
+static unsigned char cookie_secret_prev[NETSNMP_COOKIE_SECRET_LENGTH];
 
-    /* Initialize a random secret */
+static void
+_dtlsudp_cleanup_cookie_secrets(void)
+{
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+    OPENSSL_cleanse(cookie_secret, sizeof(cookie_secret));
+    OPENSSL_cleanse(cookie_secret_prev, sizeof(cookie_secret_prev));
+    cookie_initialized = 0;
+    cookie_prev_valid = 0;
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+}
+
+static int
+_dtlsudp_ct_memcmp(const unsigned char *a, const unsigned char *b, size_t len)
+{
+#if defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10002000L
+    return CRYPTO_memcmp(a, b, len);
+#else
+    volatile unsigned char diff = 0;
+    size_t          i;
+
+    for (i = 0; i < len; i++)
+        diff |= a[i] ^ b[i];
+    return diff;
+#endif
+}
+
+static int
+_dtlsudp_compute_cookie(const netsnmp_sockaddr_storage *peer,
+                        const unsigned char *secret,
+                        unsigned char *result, unsigned int *resultlength)
+{
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+    unsigned char   buffer[1 + sizeof(struct in6_addr) +
+                           sizeof(peer->sin6.sin6_port)
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+                           + sizeof(peer->sin6.sin6_scope_id)
+#endif
+                          ];
+#else
+    unsigned char   buffer[1 + sizeof(struct in_addr) +
+                           sizeof(peer->sin.sin_port)];
+#endif
+    unsigned int    length = 0;
+
+    switch (peer->sa.sa_family) {
+    case AF_INET:
+        buffer[length++] = 4;
+        memcpy(buffer + length, &peer->sin.sin_port,
+               sizeof(peer->sin.sin_port));
+        length += sizeof(peer->sin.sin_port);
+        memcpy(buffer + length, &peer->sin.sin_addr, sizeof(struct in_addr));
+        length += sizeof(struct in_addr);
+        break;
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+    case AF_INET6:
+        buffer[length++] = 6;
+        memcpy(buffer + length, &peer->sin6.sin6_port,
+               sizeof(peer->sin6.sin6_port));
+        length += sizeof(peer->sin6.sin6_port);
+        memcpy(buffer + length, &peer->sin6.sin6_addr, sizeof(struct in6_addr));
+        length += sizeof(struct in6_addr);
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+        memcpy(buffer + length, &peer->sin6.sin6_scope_id,
+               sizeof(peer->sin6.sin6_scope_id));
+        length += sizeof(peer->sin6.sin6_scope_id);
+#endif
+        break;
+#endif
+    default:
+        snmp_log(LOG_ERR, "dtls cookie: unknown address family %d\n",
+                 peer->sa.sa_family);
+        return 0;
+    }
+
+#ifdef HAVE_EVP_SHA224
+    if (!HMAC(EVP_sha256(), secret, NETSNMP_COOKIE_SECRET_LENGTH,
+              buffer, length, result, resultlength) ||
+#else
+    if (!HMAC(EVP_sha1(), secret, NETSNMP_COOKIE_SECRET_LENGTH,
+              buffer, length, result, resultlength) ||
+#endif
+        *resultlength == 0) {
+        snmp_log(LOG_ERR, "dtls: HMAC calculation failed\n");
+        return 0;
+    }
+
+    return 1;
+}
+
+static int64_t
+_dtlsudp_elapsed_sec(const struct timeval *then, const struct timeval *now)
+{
+    int64_t sec = (int64_t)now->tv_sec - (int64_t)then->tv_sec;
+
+    if (now->tv_usec < then->tv_usec)
+        sec--;
+    return sec;
+}
+
+static int
+_dtlsudp_get_cookie_secret(unsigned char *secret_out)
+{
+    struct timeval  now;
+    unsigned char   new_secret[NETSNMP_COOKIE_SECRET_LENGTH];
+    int64_t         elapsed;
+    int             ok = 0;
+
+    netsnmp_get_monotonic_clock(&now);
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_TRANSID);
     if (!cookie_initialized) {
-        if (!RAND_bytes(cookie_secret, NETSNMP_COOKIE_SECRET_LENGTH)) {
+        if (RAND_bytes(cookie_secret, NETSNMP_COOKIE_SECRET_LENGTH) != 1) {
+            snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_TRANSID);
             snmp_log(LOG_ERR, "dtls: error setting random cookie secret\n");
             return 0;
         }
         MAKE_MEM_DEFINED(cookie_secret, NETSNMP_COOKIE_SECRET_LENGTH);
+        cookie_secret_time = now;
+        cookie_prev_valid = 0;
         cookie_initialized = 1;
+        memcpy(secret_out, cookie_secret, NETSNMP_COOKIE_SECRET_LENGTH);
+        ok = 1;
+    } else {
+        elapsed = _dtlsudp_elapsed_sec(&cookie_secret_time, &now);
+        if (elapsed >= NETSNMP_DTLS_COOKIE_ROTATE_SEC) {
+            if (RAND_bytes(new_secret, NETSNMP_COOKIE_SECRET_LENGTH) != 1) {
+                snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+                snmp_log(LOG_ERR,
+                         "dtls: error rotating random cookie secret\n");
+                return 0;
+            }
+            MAKE_MEM_DEFINED(new_secret, NETSNMP_COOKIE_SECRET_LENGTH);
+            if (elapsed < 2 * NETSNMP_DTLS_COOKIE_ROTATE_SEC) {
+                memcpy(cookie_secret_prev, cookie_secret,
+                       NETSNMP_COOKIE_SECRET_LENGTH);
+                cookie_prev_time = cookie_secret_time;
+                cookie_prev_valid = 1;
+            } else {
+                OPENSSL_cleanse(cookie_secret_prev, sizeof(cookie_secret_prev));
+                cookie_prev_valid = 0;
+            }
+            memcpy(cookie_secret, new_secret, NETSNMP_COOKIE_SECRET_LENGTH);
+            OPENSSL_cleanse(new_secret, sizeof(new_secret));
+            cookie_secret_time = now;
+        }
+        memcpy(secret_out, cookie_secret, NETSNMP_COOKIE_SECRET_LENGTH);
+        ok = 1;
     }
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+    return ok;
+}
+
+static int
+netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
+                        unsigned int *cookie_len)
+{
+    unsigned char   secret[NETSNMP_COOKIE_SECRET_LENGTH];
+    unsigned char   result[EVP_MAX_MD_SIZE];
+    unsigned int    resultlength = 0;
+    const netsnmp_sockaddr_storage *peer;
+    int             ok;
+
+    if (!_dtlsudp_get_cookie_secret(secret))
+        return 0;
 
     DEBUGMSGT(("dtlsudp:cookie", "generating cookie...\n"));
 
@@ -1998,86 +2170,47 @@ int netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
     peer = openssl_addr_index >= 0 ?
         SSL_get_ex_data(ssl, openssl_addr_index) : NULL;
     if (!peer) {
+        OPENSSL_cleanse(secret, sizeof(secret));
         snmp_log(LOG_ERR, "dtls: failed to get the peer address\n");
         return 0;
     }
 
-    /* Create buffer with peer's address and port */
-    length = 0;
-    switch (peer->sa.sa_family) {
-    case AF_INET:
-        length += sizeof(struct in_addr);
-        length += sizeof(peer->sin.sin_port);
-        break;
-#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
-    case AF_INET6:
-        length += sizeof(struct in6_addr);
-        length += sizeof(peer->sin6.sin6_port);
-        break;
+    ok = _dtlsudp_compute_cookie(peer, secret, result, &resultlength);
+    OPENSSL_cleanse(secret, sizeof(secret));
+    if (!ok)
+        return 0;
+#ifdef DTLS1_COOKIE_LENGTH
+    if (resultlength > DTLS1_COOKIE_LENGTH) {
+        snmp_log(LOG_ERR, "dtls: computed cookie length %u exceeds limit\n",
+                 resultlength);
+        return 0;
+    }
 #endif
-    default:
-        snmp_log(LOG_ERR, "dtls generating cookie: unknown family: %d\n",
-                 peer->sa.sa_family);
-        return 0;
-    }
-    buffer = malloc(length);
-    if (buffer == NULL) {
-        snmp_log(LOG_ERR,"dtls: out of memory\n");
-        return 0;
-    }
-
-    switch (peer->sa.sa_family) {
-    case AF_INET:
-        memcpy(buffer,
-               &peer->sin.sin_port,
-               sizeof(peer->sin.sin_port));
-        memcpy(buffer + sizeof(peer->sin.sin_port),
-               &peer->sin.sin_addr,
-               sizeof(struct in_addr));
-        break;
-#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
-    case AF_INET6:
-        memcpy(buffer,
-               &peer->sin6.sin6_port,
-               sizeof(peer->sin6.sin6_port));
-        memcpy(buffer + sizeof(peer->sin6.sin6_port),
-               &peer->sin6.sin6_addr,
-               sizeof(struct in6_addr));
-        break;
-#endif
-    default:
-        snmp_log(LOG_ERR, "dtls: unknown address family generating a cookie\n");
-        free(buffer);
-        return 0;
-    }
-
-    /* Calculate HMAC of buffer using the secret */
-    HMAC(EVP_sha1(), cookie_secret, NETSNMP_COOKIE_SECRET_LENGTH,
-         buffer, length, result, &resultlength);
-    free(buffer);
 
     memcpy(cookie, result, resultlength);
     *cookie_len = resultlength;
 
-    DEBUGMSGT(("9:dtlsudp:cookie", "generated %d byte cookie\n", *cookie_len));
+    DEBUGMSGT(("9:dtlsudp:cookie", "generated %u byte cookie\n", *cookie_len));
 
     return 1;
 }
 
-int netsnmp_dtls_verify_cookie(SSL *ssl,
-                               SECOND_APPVERIFY_COOKIE_CB_ARG_QUALIFIER
-                               unsigned char *cookie,
-                               unsigned int cookie_len)
+static int
+netsnmp_dtls_verify_cookie(SSL *ssl,
+                           SECOND_APPVERIFY_COOKIE_CB_ARG_QUALIFIER
+                           unsigned char *cookie,
+                           unsigned int cookie_len)
 {
-    unsigned char *buffer, result[EVP_MAX_MD_SIZE];
-    unsigned int length, resultlength, rc;
+    unsigned char   cur_secret[NETSNMP_COOKIE_SECRET_LENGTH];
+    unsigned char   prev_secret[NETSNMP_COOKIE_SECRET_LENGTH];
+    unsigned char   result[EVP_MAX_MD_SIZE];
+    unsigned int    resultlength = 0;
+    struct timeval  now;
+    int             have_cur = 0, have_prev = 0;
+    int             rc = 0;
     const netsnmp_sockaddr_storage *peer;
 
-    /* If secret isn't initialized yet, the cookie can't be valid */
-    if (!cookie_initialized)
-        return 0;
-
-    DEBUGMSGT(("9:dtlsudp:cookie", "verifying %d byte cookie\n", cookie_len));
+    DEBUGMSGT(("9:dtlsudp:cookie", "verifying %u byte cookie\n", cookie_len));
 
     peer = openssl_addr_index >= 0 ?
         SSL_get_ex_data(ssl, openssl_addr_index) : NULL;
@@ -2086,67 +2219,38 @@ int netsnmp_dtls_verify_cookie(SSL *ssl,
         return 0;
     }
 
-    /* Create buffer with peer's address and port */
-    length = 0;
-    switch (peer->sa.sa_family) {
-    case AF_INET:
-        length += sizeof(struct in_addr);
-        length += sizeof(peer->sin.sin_port);
-        break;
-#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
-    case AF_INET6:
-        length += sizeof(struct in6_addr);
-        length += sizeof(peer->sin6.sin6_port);
-        break;
-#endif
-    default:
-        snmp_log(LOG_ERR,
-                 "dtls: unknown address family %d generating a cookie\n",
-                 peer->sa.sa_family);
-        return 0;
+    netsnmp_get_monotonic_clock(&now);
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+    if (cookie_initialized) {
+        if (_dtlsudp_elapsed_sec(&cookie_secret_time, &now) <
+            2 * NETSNMP_DTLS_COOKIE_ROTATE_SEC) {
+            memcpy(cur_secret, cookie_secret, NETSNMP_COOKIE_SECRET_LENGTH);
+            have_cur = 1;
+        }
+        if (cookie_prev_valid &&
+            _dtlsudp_elapsed_sec(&cookie_prev_time, &now) <
+            2 * NETSNMP_DTLS_COOKIE_ROTATE_SEC) {
+            memcpy(prev_secret, cookie_secret_prev,
+                   NETSNMP_COOKIE_SECRET_LENGTH);
+            have_prev = 1;
+        }
     }
-    buffer = malloc(length);
-    if (buffer == NULL) {
-        snmp_log(LOG_ERR, "dtls: unknown address family generating a cookie\n");
-        return 0;
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+
+    if (have_cur &&
+        _dtlsudp_compute_cookie(peer, cur_secret, result, &resultlength)) {
+        rc = (cookie_len == resultlength &&
+              _dtlsudp_ct_memcmp(result, cookie, resultlength) == 0);
     }
-
-    switch (peer->sa.sa_family) {
-    case AF_INET:
-        memcpy(buffer,
-               &peer->sin.sin_port,
-               sizeof(peer->sin.sin_port));
-        memcpy(buffer + sizeof(peer->sin.sin_port),
-               &peer->sin.sin_addr,
-               sizeof(struct in_addr));
-        break;
-#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
-    case AF_INET6:
-        memcpy(buffer,
-               &peer->sin6.sin6_port,
-               sizeof(peer->sin6.sin6_port));
-        memcpy(buffer + sizeof(peer->sin6.sin6_port),
-               &peer->sin6.sin6_addr,
-               sizeof(struct in6_addr));
-        break;
-#endif
-    default:
-        snmp_log(LOG_ERR,
-                 "dtls: unknown address family %d generating a cookie\n",
-                 peer->sa.sa_family);
-        free(buffer);
-        return 0;
+    if (!rc && have_prev &&
+        _dtlsudp_compute_cookie(peer, prev_secret, result, &resultlength)) {
+        rc = (cookie_len == resultlength &&
+              _dtlsudp_ct_memcmp(result, cookie, resultlength) == 0);
     }
-
-    /* Calculate HMAC of buffer using the secret */
-    HMAC(EVP_sha1(), cookie_secret, NETSNMP_COOKIE_SECRET_LENGTH,
-         buffer, length, result, &resultlength);
-    free(buffer);
-
-    if (cookie_len != resultlength || memcmp(result, cookie, resultlength) != 0)
-        rc = 0;
-    else
-        rc = 1;
+    if (have_cur)
+        OPENSSL_cleanse(cur_secret, sizeof(cur_secret));
+    if (have_prev)
+        OPENSSL_cleanse(prev_secret, sizeof(prev_secret));
 
     DEBUGMSGT(("dtlsudp:cookie", "verify cookie: %d\n", rc));
 
