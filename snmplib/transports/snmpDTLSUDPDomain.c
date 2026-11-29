@@ -71,6 +71,7 @@ netsnmp_feature_require(sockaddr_size);
 #include <net-snmp/library/system.h>
 #include <net-snmp/library/tools.h>
 #include <net-snmp/library/callback.h>
+#include <net-snmp/library/large_fd_set.h>
 
 #include "openssl/bio.h"
 #ifdef HAVE_OPENSSL_EVP_H
@@ -1485,6 +1486,34 @@ netsnmp_dtlsudp_send(netsnmp_transport *t, const void *buf, int size,
 
 
 
+/*
+ * Wait at most @usec microseconds until @sock becomes readable. Uses a large
+ * file descriptor set such that sockets >= FD_SETSIZE are supported.
+ */
+static int
+_dtlsudp_wait_readable(NETSNMP_SOCKET sock, long usec)
+{
+    netsnmp_large_fd_set readfs;
+    struct timeval  tv;
+    int             rc;
+
+    if (!NETSNMP_IS_VALID_SOCKET(sock))
+        return -1;
+
+    netsnmp_large_fd_set_init(&readfs, FD_SETSIZE);
+    NETSNMP_LARGE_FD_ZERO(&readfs);
+    NETSNMP_LARGE_FD_SET(sock, &readfs);
+    tv.tv_sec = 0;
+    tv.tv_usec = usec;
+#if defined(WIN32) && !defined(cygwin)
+    rc = netsnmp_large_fd_set_select(0, &readfs, NULL, NULL, &tv);
+#else
+    rc = netsnmp_large_fd_set_select(sock + 1, &readfs, NULL, NULL, &tv);
+#endif
+    netsnmp_large_fd_set_cleanup(&readfs);
+    return rc;
+}
+
 static int
 netsnmp_dtlsudp_close(netsnmp_transport *t)
 {
@@ -1544,8 +1573,6 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
         int rc;
         void *opaque = NULL;
         int opaque_len = 0;
-        fd_set readfs;
-        NETSNMP_SELECT_TIMEVAL tv;
  
         DEBUGMSGTL(("dtlsudp:close",
 		    "%" NETSNMP_PRIz "d bytes remain in write_cache\n",
@@ -1569,11 +1596,7 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
                     break;
  
                 /* if we've failed that, we probably need to wait for packets */
-                FD_ZERO(&readfs);
-                FD_SET(t->sock, &readfs);
-                tv.tv_sec = 0;
-                tv.tv_usec = 50000;
-                rc = select(t->sock + 1, &readfs, NULL, NULL, &tv);
+                rc = _dtlsudp_wait_readable(t->sock, 50000);
                 /*
                  * A DTLS handshake flight may consist of multiple datagrams.
                  * Process all datagrams that have already been received.
@@ -1588,11 +1611,7 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
                     SNMP_FREE(opaque);
                     if (rc < 0)
                         break;
-                    FD_ZERO(&readfs);
-                    FD_SET(t->sock, &readfs);
-                    tv.tv_sec = 0;
-                    tv.tv_usec = 0;
-                    rc = select(t->sock + 1, &readfs, NULL, NULL, &tv);
+                    rc = _dtlsudp_wait_readable(t->sock, 0);
                 }
             } /* for loop */
 
