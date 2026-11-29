@@ -371,6 +371,9 @@ int
      * for the external index snmpNotifyFilterProfileName is legal.
      */
 
+    if (0 == rowreq_ctx->tbl_idx.snmpNotifyFilterProfileName_len)
+        return MFD_ERROR;
+
     return MFD_SUCCESS;         /*  external index snmpNotifyFilterProfileName ok */
 }                               /* snmpNotifyFilterTable_snmpNotifyFilterProfileName_check_index */
 
@@ -436,6 +439,9 @@ snmpNotifyFilterSubtree_check_index(snmpNotifyFilterTable_rowreq_ctx *
      * check that index value in the table context is legal.
      * (rowreq_ctx->tbl_index.snmpNotifyFilterSubtree)
      */
+
+    if (0 == rowreq_ctx->tbl_idx.snmpNotifyFilterSubtree_len)
+        return MFD_ERROR;
 
     return MFD_SUCCESS;         /* snmpNotifyFilterSubtree index ok */
 }                               /* snmpNotifyFilterSubtree_check_index */

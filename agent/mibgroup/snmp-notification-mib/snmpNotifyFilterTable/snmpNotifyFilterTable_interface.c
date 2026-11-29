@@ -816,6 +816,11 @@ _mfd_snmpNotifyFilterTable_rowreq_from_index(netsnmp_index * oid_idx,
     /*
      * copy indexes
      */
+    if (oid_idx->len > OID_LENGTH(rowreq_ctx->oid_tmp)) {
+        *rc_ptr = SNMP_ERR_NOCREATION;
+        snmpNotifyFilterTable_release_rowreq_ctx(rowreq_ctx);
+        return NULL;
+    }
     rowreq_ctx->oid_idx.len = oid_idx->len;
     memcpy(rowreq_ctx->oid_idx.oids, oid_idx->oids,
            oid_idx->len * sizeof(oid));
@@ -2163,7 +2168,7 @@ _snmpNotifyFilterTable_container_row_restore(const char *token, char *buf)
     }
 
     container = snmpNotifyFilter_storage_container_get();
-    if (NULL == container)
+    if (NULL == container || NULL == buf)
         return;
 
     DEBUGMSGTL(("internal:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_row_restore", "parsing line '%s'\n", buf));
