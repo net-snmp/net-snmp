@@ -173,39 +173,103 @@ static void netsnmp_tlstcp_get_taddr(struct netsnmp_transport_s *t,
 static int
 netsnmp_tlstcp_copy(const netsnmp_transport *oldt, netsnmp_transport *newt)
 {
-    _netsnmpTLSBaseData *oldtlsdata = (_netsnmpTLSBaseData *) oldt->data;
+    const _netsnmpTLSBaseData *oldtlsdata =
+        (const _netsnmpTLSBaseData *) oldt->data;
     _netsnmpTLSBaseData *newtlsdata = (_netsnmpTLSBaseData *) newt->data;
 
-    newtlsdata->ssl = oldtlsdata->ssl;
-    oldtlsdata->ssl = NULL;
-    newtlsdata->ssl_context = NULL;
-    newtlsdata->accept_bio = NULL;
-    newtlsdata->handshake_state = oldtlsdata->handshake_state;
-    oldtlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_IDLE;
+    if (!oldtlsdata || !newtlsdata)
+        return -1;
+
+    memset(newtlsdata, 0, sizeof(*newtlsdata));
     newtlsdata->flags = oldtlsdata->flags;
 
-    if (oldtlsdata->addr_string)
-        newtlsdata->addr_string = strdup(oldtlsdata->addr_string);
-    if (oldtlsdata->securityName)
-        newtlsdata->securityName = strdup(oldtlsdata->securityName);
-    if (oldtlsdata->our_identity)
-        newtlsdata->our_identity = strdup(oldtlsdata->our_identity);
-    if (oldtlsdata->their_identity)
-        newtlsdata->their_identity = strdup(oldtlsdata->their_identity);
-    if (oldtlsdata->their_fingerprint)
-        newtlsdata->their_fingerprint = strdup(oldtlsdata->their_fingerprint);
-    if (oldtlsdata->their_hostname)
-        newtlsdata->their_hostname = strdup(oldtlsdata->their_hostname);
-    if (oldtlsdata->trust_cert)
-        newtlsdata->trust_cert = strdup(oldtlsdata->trust_cert);
+    if (oldtlsdata->addr_string &&
+        !(newtlsdata->addr_string = strdup(oldtlsdata->addr_string)))
+        goto err;
+    if (oldtlsdata->securityName &&
+        !(newtlsdata->securityName = strdup(oldtlsdata->securityName)))
+        goto err;
+    if (oldtlsdata->our_identity &&
+        !(newtlsdata->our_identity = strdup(oldtlsdata->our_identity)))
+        goto err;
+    if (oldtlsdata->their_identity &&
+        !(newtlsdata->their_identity = strdup(oldtlsdata->their_identity)))
+        goto err;
+    if (oldtlsdata->their_fingerprint &&
+        !(newtlsdata->their_fingerprint = strdup(oldtlsdata->their_fingerprint)))
+        goto err;
+    if (oldtlsdata->their_hostname &&
+        !(newtlsdata->their_hostname = strdup(oldtlsdata->their_hostname)))
+        goto err;
+    if (oldtlsdata->trust_cert &&
+        !(newtlsdata->trust_cert = strdup(oldtlsdata->trust_cert)))
+        goto err;
     if (oldtlsdata->addr) {
         newtlsdata->addr = netsnmp_memdup(oldtlsdata->addr,
                                           sizeof(*oldtlsdata->addr));
-        if (newtlsdata->addr)
-            newtlsdata->addr_len = sizeof(*newtlsdata->addr);
+        if (!newtlsdata->addr)
+            goto err;
+        newtlsdata->addr_len = sizeof(*newtlsdata->addr);
+    }
+
+    if (oldt->flags & NETSNMP_TRANSPORT_FLAG_LISTEN) {
+        _netsnmp_verify_info *verify_info;
+        BIO *read_bio, *write_bio;
+        SSL *ssl;
+
+        if (!oldtlsdata->ssl_context) {
+            snmp_log(LOG_ERR, "TLSTCP: missing SSL_CTX on listener\n");
+            goto err;
+        }
+
+        ssl = SSL_new(oldtlsdata->ssl_context);
+        if (!ssl) {
+            snmp_log(LOG_ERR,
+                     "TLSTCP: Failed to create SSL object for accepted connection\n");
+            goto err;
+        }
+
+        read_bio = BIO_new(BIO_s_mem());
+        write_bio = BIO_new(BIO_s_mem());
+        if (!read_bio || !write_bio) {
+            snmp_log(LOG_ERR, "TLSTCP: Failed to create memory BIOs\n");
+            BIO_free(read_bio);
+            BIO_free(write_bio);
+            SSL_free(ssl);
+            goto err;
+        }
+        SSL_set_bio(ssl, read_bio, write_bio);
+        SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
+        SSL_set_read_ahead(ssl, 0);
+
+        verify_info = SNMP_MALLOC_TYPEDEF(_netsnmp_verify_info);
+        if (NULL == verify_info) {
+            snmp_log(LOG_ERR, "TLSTCP: failed to allocate verify_info\n");
+            SSL_free(ssl);
+            goto err;
+        }
+        if (!SSL_set_ex_data(ssl, tls_get_verify_info_index(), verify_info)) {
+            snmp_log(LOG_ERR, "TLSTCP: failed to attach verify_info\n");
+            SNMP_FREE(verify_info);
+            SSL_free(ssl);
+            goto err;
+        }
+
+        SSL_set_accept_state(ssl);
+        newtlsdata->ssl = ssl;
+        newtlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_IN_PROGRESS;
+
+        snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONACCEPTS);
     }
 
     return 0;
+
+err:
+    ERR_clear_error();
+    netsnmp_tlsbase_free_tlsdata(newtlsdata);
+    newt->data = NULL;
+    newt->data_length = 0;
+    return -1;
 }
 
 static int
@@ -1085,10 +1149,7 @@ static NETSNMP_SOCKET
 netsnmp_tlstcp_accept(netsnmp_transport *t)
 {
     _netsnmpTLSBaseData *tlsdata = t->data;
-    _netsnmp_verify_info *verify_info;
-    BIO *read_bio, *write_bio;
     NETSNMP_SOCKET newsock;
-    SSL *ssl;
 
     DEBUGMSGTL(("tlstcp", "netsnmp_tlstcp_accept called\n"));
 
@@ -1121,59 +1182,18 @@ netsnmp_tlstcp_accept(netsnmp_transport *t)
         snmp_log(LOG_ERR,
                  "TLSTCP: couldn't set non-blocking mode on fd %"
                  NETSNMP_FMT_SKT "\n", newsock);
-        goto close_newsock;
+#ifdef HAVE_CLOSESOCKET
+        closesocket(newsock);
+#else
+        close(newsock);
+#endif
+        return NETSNMP_INVALID_SOCKET;
     }
-
-    ssl = SSL_new(tlsdata->ssl_context);
-    if (!ssl) {
-        snmp_log(LOG_ERR,
-                 "TLSTCP: Failed to create SSL object for accepted connection\n");
-        goto close_newsock;
-    }
-
-    read_bio = BIO_new(BIO_s_mem());
-    write_bio = BIO_new(BIO_s_mem());
-    if (!read_bio || !write_bio) {
-        snmp_log(LOG_ERR, "TLSTCP: Failed to create memory BIOs\n");
-        BIO_free(read_bio);
-        BIO_free(write_bio);
-        goto free_ssl;
-    }
-    SSL_set_bio(ssl, read_bio, write_bio);
-    SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
-    SSL_set_read_ahead(ssl, 0);
-
-    verify_info = SNMP_MALLOC_TYPEDEF(_netsnmp_verify_info);
-    if (NULL == verify_info) {
-        snmp_log(LOG_ERR, "TLSTCP: failed to allocate verify_info\n");
-        goto free_ssl;
-    }
-    SSL_set_ex_data(ssl, tls_get_verify_info_index(), verify_info);
-
-    SSL_set_accept_state(ssl);
-    tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_IN_PROGRESS;
 
     DEBUGMSGTL(("tlstcp", "accept succeeded on sock %" NETSNMP_FMT_SKT "\n",
                 newsock));
 
-    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONACCEPTS);
-
-    if (tlsdata->ssl)
-        SSL_free(tlsdata->ssl);
-    tlsdata->ssl = ssl;
-
     return newsock;
-
-free_ssl:
-    SSL_free(ssl);
-
-close_newsock:
-#ifdef HAVE_CLOSESOCKET
-    closesocket(newsock);
-#else
-    close(newsock);
-#endif
-    return NETSNMP_INVALID_SOCKET;
 }
 
 static netsnmp_transport *
