@@ -5,7 +5,7 @@
 #include <net-snmp/agent/all_helpers.h>
 #include <mibII/vacm_vars.h>
 
-#if !defined(NETSNMP_NO_WRITE_SUPPORT) && defined(HAVE_LIBNL3)
+#if !defined(NETSNMP_NO_WRITE_SUPPORT) && defined(USING_MIBII_VACM_VARS_MODULE)
 
 /* =========================================================================
  * Test access_parse_oid() (Finding F-1 and edge cases)
@@ -190,7 +190,7 @@
     free(name);
 }
 
-#endif /* !NETSNMP_NO_WRITE_SUPPORT */
+#endif /* !NETSNMP_NO_WRITE_SUPPORT && USING_MIBII_VACM_VARS_MODULE */
 
 {
     oid view_oid[] = { 1, 3, 6, 1 };
