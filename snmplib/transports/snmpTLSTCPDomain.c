@@ -56,6 +56,7 @@ netsnmp_feature_require(cert_util);
 #include <net-snmp/config_api.h>
 #include <net-snmp/library/snmp_assert.h>
 #include <net-snmp/library/snmp_impl.h>
+#include <net-snmp/library/large_fd_set.h>
 #include <net-snmp/library/snmpIPv4BaseDomain.h>
 #include <net-snmp/library/snmpSocketBaseDomain.h>
 #include <net-snmp/library/snmpTLSBaseDomain.h>
@@ -822,7 +823,7 @@ _tlstcp_drain(netsnmp_transport *t)
     char drain_buf[4096];
     void *opaque = NULL;
     int olen = 0;
-    fd_set readfs;
+    netsnmp_large_fd_set readfs;
     struct timeval deadline, now, budget, tv;
 
     /*
@@ -842,6 +843,7 @@ _tlstcp_drain(netsnmp_transport *t)
     budget.tv_usec = 500000;
     NETSNMP_TIMERADD(&now, &budget, &deadline);
 
+    netsnmp_large_fd_set_init(&readfs, FD_SETSIZE);
     for (i = 0; i < 64 && tlsdata->write_cache_len > 0 &&
                 tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_FAILED; ++i) {
         int sel_rc, rc;
@@ -858,7 +860,7 @@ _tlstcp_drain(netsnmp_transport *t)
         if (tlsdata->write_cache_len == 0)
             break;
 
-        if (t->sock < 0 || t->sock >= FD_SETSIZE)
+        if (!NETSNMP_IS_VALID_SOCKET(t->sock))
             break;
         netsnmp_get_monotonic_clock(&now);
         NETSNMP_TIMERSUB(&deadline, &now, &tv);
@@ -868,9 +870,14 @@ _tlstcp_drain(netsnmp_transport *t)
             tv.tv_sec = 0;
             tv.tv_usec = 50000;
         }
-        FD_ZERO(&readfs);
-        FD_SET(t->sock, &readfs);
-        sel_rc = select(t->sock + 1, &readfs, NULL, NULL, &tv);
+        NETSNMP_LARGE_FD_ZERO(&readfs);
+        NETSNMP_LARGE_FD_SET(t->sock, &readfs);
+#if defined(WIN32) && !defined(cygwin)
+        sel_rc = netsnmp_large_fd_set_select(0, &readfs, NULL, NULL, &tv);
+#else
+        sel_rc = netsnmp_large_fd_set_select(t->sock + 1, &readfs, NULL, NULL,
+                                             &tv);
+#endif
         if (sel_rc > 0) {
             rc = netsnmp_tlstcp_recv(t, drain_buf, sizeof(drain_buf),
                                      &opaque, &olen);
@@ -882,6 +889,7 @@ _tlstcp_drain(netsnmp_transport *t)
             break;
         }
     }
+    netsnmp_large_fd_set_cleanup(&readfs);
     if (tlsdata->write_cache_len > 0) {
         snmp_log(LOG_WARNING,
                  "TLSTCP: closing connection with %" NETSNMP_PRIz
