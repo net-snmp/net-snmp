@@ -478,6 +478,9 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
     read_bio = SSL_get_rbio(ssl);
     write_bio = SSL_get_wbio(ssl);
 
+    if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_FAILED)
+        return -1;
+
     /* 1. Read raw ciphertext from base transport */
     do {
         int sock_err;
@@ -503,6 +506,9 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
                     got_eof = 1;
                     break;
                 }
+                if (tlsdata->handshake_state !=
+                    NETSNMP_TLS_HANDSHAKE_COMPLETE)
+                    tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
                 return -1;
             }
         }
@@ -516,22 +522,20 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
         int h_rc = _tlstcp_step_handshake(t);
         if (h_rc < 0)
             return -1;
-        if (tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_COMPLETE) {
-            t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
-            return 0;
-        }
     }
 
     if (tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_COMPLETE) {
-        if (got_eof)
+        if (got_eof) {
+            tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
             return -1;
+        }
         t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
         return 0;
     }
 
     /* 3. Flush any buffered outgoing writes */
-    if (tlsdata->write_cache_len > 0)
-        _tlstcp_flush_buffered_data(t);
+    if (tlsdata->write_cache_len > 0 && _tlstcp_flush_buffered_data(t) < 0)
+        return -1;
 
     /* 4. Read decrypted plaintext from SSL */
     tmStateRef = SNMP_MALLOC_TYPEDEF(netsnmp_tmStateReference);
@@ -696,6 +700,9 @@ netsnmp_tlstcp_send(netsnmp_transport *t, const void *buf, int size,
         !tlsdata->securityName && tmStateRef && tmStateRef->securityNameLen > 0)
         tlsdata->securityName = strdup(tmStateRef->securityName);
 
+    if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_FAILED)
+        return -1;
+
     /* If handshake is still in progress or we have buffered data, queue this packet */
     if (tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_COMPLETE ||
         tlsdata->write_cache_len > 0) {
@@ -703,10 +710,12 @@ netsnmp_tlstcp_send(netsnmp_transport *t, const void *buf, int size,
             snmp_log(LOG_ERR, "tlstcp_send: failed to buffer data\n");
             return -1;
         }
-        if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_IN_PROGRESS)
-            _tlstcp_step_handshake(t);
-        if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_COMPLETE)
-            _tlstcp_flush_buffered_data(t);
+        if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_IN_PROGRESS &&
+            _tlstcp_step_handshake(t) < 0)
+            return -1;
+        if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_COMPLETE &&
+            _tlstcp_flush_buffered_data(t) < 0)
+            return -1;
         return size;
     }
 
