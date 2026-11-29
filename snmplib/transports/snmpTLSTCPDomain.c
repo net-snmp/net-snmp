@@ -404,6 +404,7 @@ _tlstcp_flush_buffered_data(netsnmp_transport *t)
     char out_buf[4096];
     int out_bytes;
     int rc;
+    int err = SSL_ERROR_NONE;
 
     if (!tlsdata->write_cache || tlsdata->write_cache_len == 0)
         return 0;
@@ -424,14 +425,23 @@ _tlstcp_flush_buffered_data(netsnmp_transport *t)
                     tlsdata->write_cache_len - rc);
             tlsdata->write_cache_len -= rc;
         }
+    } else {
+        err = SSL_get_error(ssl, rc);
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
+            _openssl_log_error(rc, ssl, "SSL_write");
     }
 
     if (write_bio) {
         while ((out_bytes = BIO_read(write_bio, out_buf, sizeof(out_buf))) > 0) {
-            if (_tlstcp_send_all(t->base_transport, out_buf, out_bytes) < 0)
+            if (_tlstcp_send_all(t->base_transport, out_buf, out_bytes) < 0) {
+                snmp_log(LOG_ERR, "TLSTCP: send failed\n");
                 return -1;
+            }
         }
     }
+
+    if (rc <= 0 && err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
+        return -1;
 
     return 0;
 }
@@ -772,7 +782,6 @@ netsnmp_tlstcp_send(netsnmp_transport *t, const void *buf, int size,
 
     ERR_clear_error();
     rc = SSL_write(ssl, buf, size);
-    DEBUGMSGTL(("tlstcp", "wrote %d bytes to ssl\n", size));
     if (rc <= 0) {
         int err = SSL_get_error(ssl, rc);
         if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
@@ -784,8 +793,10 @@ netsnmp_tlstcp_send(netsnmp_transport *t, const void *buf, int size,
             rc = size;
         } else {
             _openssl_log_error(rc, ssl, "SSL_write");
-            return rc;
+            rc = -1;
         }
+    } else {
+        DEBUGMSGTL(("tlstcp", "wrote %d bytes to ssl\n", rc));
     }
 
     if (write_bio) {
