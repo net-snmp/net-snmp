@@ -481,38 +481,58 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
     if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_FAILED)
         return -1;
 
-    /* 1. Read raw ciphertext from base transport */
-    do {
-        int sock_err;
+    /*
+     * 1. Read raw ciphertext from base transport unless complete-handshake
+     *    buffered data is already waiting to be drained. Draining buffered
+     *    records first bounds read_bio memory and guarantees snmp_sess_poll()
+     *    terminates instead of starving the event loop on a streaming peer.
+     */
+    if (tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_COMPLETE ||
+        (SSL_pending(ssl) == 0 &&
+         (tlsdata->want_read || !read_bio || BIO_pending(read_bio) == 0))) {
+        do {
+            int to_read = SNMP_MIN((int)sizeof(raw_buf),
+                                   65536 - bytes_read_total);
+            int sock_err;
 
-        bytes_read = t->base_transport->f_recv(t->base_transport, raw_buf,
-                                               sizeof(raw_buf), NULL, NULL);
-        sock_err = (bytes_read < 0) ? _tlstcp_last_sock_err() : 0;
+            bytes_read = t->base_transport->f_recv(t->base_transport, raw_buf,
+                                                   to_read, NULL, NULL);
+            sock_err = (bytes_read < 0) ? _tlstcp_last_sock_err() : 0;
 
-        DEBUGMSGTL(("tlstcp", "base recv returned %d\n", bytes_read));
-        if (bytes_read > 0) {
-            bytes_read_total += bytes_read;
-            BIO_write(read_bio, raw_buf, bytes_read);
-            DEBUGMSGTL(("tlstcp", "wrote %d bytes of ciphertext to read_bio\n",
-                        bytes_read));
-        } else if (bytes_read == 0) {
-            DEBUGMSGTL(("tlstcp", "remote side closed connection\n"));
-            got_eof = 1;
-            break;
-        } else {
-            if (!_tlstcp_is_wouldblock_or_intr(sock_err)) {
-                DEBUGMSGTL(("tlstcp", "base recv error: %d\n", sock_err));
-                if (bytes_read_total > 0) {
-                    got_eof = 1;
-                    break;
+            DEBUGMSGTL(("tlstcp", "base recv returned %d\n", bytes_read));
+            if (bytes_read > 0) {
+                bytes_read_total += bytes_read;
+                if (!read_bio ||
+                    BIO_write(read_bio, raw_buf, bytes_read) != bytes_read) {
+                    DEBUGMSGTL(("tlstcp", "BIO_write failed\n"));
+                    ERR_clear_error();
+                    if (tlsdata->handshake_state !=
+                        NETSNMP_TLS_HANDSHAKE_COMPLETE)
+                        tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
+                    return -1;
                 }
-                if (tlsdata->handshake_state !=
-                    NETSNMP_TLS_HANDSHAKE_COMPLETE)
-                    tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
-                return -1;
+                DEBUGMSGTL(("tlstcp",
+                            "wrote %d bytes of ciphertext to read_bio\n",
+                            bytes_read));
+            } else if (bytes_read == 0) {
+                DEBUGMSGTL(("tlstcp", "remote side closed connection\n"));
+                got_eof = 1;
+                break;
+            } else {
+                if (!_tlstcp_is_wouldblock_or_intr(sock_err)) {
+                    DEBUGMSGTL(("tlstcp", "base recv error: %d\n", sock_err));
+                    if (bytes_read_total > 0) {
+                        got_eof = 1;
+                        break;
+                    }
+                    if (tlsdata->handshake_state !=
+                        NETSNMP_TLS_HANDSHAKE_COMPLETE)
+                        tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
+                    return -1;
+                }
             }
-        }
-    } while (bytes_read > 0);
+        } while (bytes_read > 0 && bytes_read_total < 65536);
+    }
 
     if (bytes_read_total > 0)
         tlsdata->want_read = 0;
