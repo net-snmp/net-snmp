@@ -206,6 +206,46 @@ netsnmp_tlstcp_copy(const netsnmp_transport *oldt, netsnmp_transport *newt)
 }
 
 static int
+_tlstcp_last_sock_err(void)
+{
+#if defined(WIN32) && !defined(cygwin)
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+static int
+_tlstcp_is_intr(int err)
+{
+#if defined(WIN32) && !defined(cygwin)
+    return err == WSAEINTR;
+#else
+    return err == EINTR;
+#endif
+}
+
+static int
+_tlstcp_is_wouldblock_or_intr(int err)
+{
+#if defined(WIN32) && !defined(cygwin)
+    return err == WSAEWOULDBLOCK || err == WSAEINTR;
+#else
+    return err == EAGAIN ||
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+        err == EWOULDBLOCK ||
+#endif
+        err == EINTR;
+#endif
+}
+
+/*
+ * Send all @len bytes over @base_transport, retrying only on EINTR/WSAEINTR.
+ * EAGAIN/WSAEWOULDBLOCK is intentionally treated as fatal because transports
+ * do not register writefds in the event loop; retrying would busy-spin or
+ * stall the single-threaded event loop on a slow peer.
+ */
+static int
 _tlstcp_send_all(netsnmp_transport *base_transport, const void *buf, int len)
 {
     const char *p = (const char *)buf;
@@ -218,7 +258,7 @@ _tlstcp_send_all(netsnmp_transport *base_transport, const void *buf, int len)
         int sent =
             base_transport->f_send(base_transport, p, remaining, NULL, NULL);
         if (sent < 0) {
-            if (errno == EINTR)
+            if (_tlstcp_is_intr(_tlstcp_last_sock_err()))
                 continue;
             return -1;
         }
@@ -239,7 +279,7 @@ _tlstcp_socket_send_all(NETSNMP_SOCKET sock, const void *buf, int len)
     while (remaining > 0) {
         int sent = send(sock, p, remaining, 0);
         if (sent < 0) {
-            if (errno == EINTR)
+            if (_tlstcp_is_intr(_tlstcp_last_sock_err()))
                 continue;
             return -1;
         }
@@ -440,13 +480,11 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
 
     /* 1. Read raw ciphertext from base transport */
     do {
-        void *recv_opaque = NULL;
-        int recv_olen = 0;
+        int sock_err;
 
         bytes_read = t->base_transport->f_recv(t->base_transport, raw_buf,
-                                               sizeof(raw_buf), &recv_opaque,
-                                               &recv_olen);
-        free(recv_opaque);
+                                               sizeof(raw_buf), NULL, NULL);
+        sock_err = (bytes_read < 0) ? _tlstcp_last_sock_err() : 0;
 
         DEBUGMSGTL(("tlstcp", "base recv returned %d\n", bytes_read));
         if (bytes_read > 0) {
@@ -459,10 +497,8 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
             got_eof = 1;
             break;
         } else {
-            if (errno != EAGAIN &&
-                (EAGAIN == EWOULDBLOCK || errno != EWOULDBLOCK) &&
-                errno != EINTR) {
-                DEBUGMSGTL(("tlstcp", "base recv error: %d\n", errno));
+            if (!_tlstcp_is_wouldblock_or_intr(sock_err)) {
+                DEBUGMSGTL(("tlstcp", "base recv error: %d\n", sock_err));
                 if (bytes_read_total > 0) {
                     got_eof = 1;
                     break;
