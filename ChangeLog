@@ -11819,6 +11819,9 @@ ABI CHANGES
    using TLS-TCP must call snmp_poll() or snmp_sess_poll() alongside
    snmp_select_info() / snmp_sess_select_info() to avoid spinning with a
    zero timeout after a fatal send failure.
+ * netsnmp_transport_copy() now checks the return value of the transport
+   f_copy() callback and frees the partial copy and returns NULL if
+   f_copy() returns a non-zero value.
  * The session member of netsnmp_agent_session (reqinfo->asp->session in a
    MIB handler) is NULL once the session that the request arrived on has been
    closed, e.g. because the peer of a TCP or Unix domain connection closed it

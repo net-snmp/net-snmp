@@ -217,11 +217,19 @@ netsnmp_transport_copy(const netsnmp_transport *t)
     n->f_fmtaddr = t->f_fmtaddr;
     n->sock = t->sock;
     n->flags = t->flags;
-    n->base_transport = netsnmp_transport_copy(t->base_transport);
+    if (t->base_transport != NULL) {
+        n->base_transport = netsnmp_transport_copy(t->base_transport);
+        if (n->base_transport == NULL) {
+            netsnmp_transport_free(n);
+            return NULL;
+        }
+    }
 
     /* give the transport a chance to do "special things" */
-    if (t->f_copy)
-        t->f_copy(t, n);
+    if (t->f_copy && t->f_copy(t, n) != 0) {
+        netsnmp_transport_free(n);
+        return NULL;
+    }
                 
     return n;
 }
