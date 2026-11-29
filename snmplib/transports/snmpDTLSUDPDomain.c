@@ -131,6 +131,17 @@ netsnmp_feature_require(sockaddr_size);
 #define NETSNMP_DTLS_COOKIE_ROTATE_SEC        60
 #define NETSNMP_DTLS_CTX_RETRY_SEC            30
 
+/*
+ * SSL_set_mtu() is a macro in OpenSSL <= 3.x / LibreSSL, and may be a real
+ * function in BoringSSL / AWS-LC / newer OpenSSL releases.
+ */
+#if defined(SSL_OP_NO_QUERY_MTU) && \
+    (defined(SSL_set_mtu) || \
+     (defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10000000L && \
+      !defined(LIBRESSL_VERSION_NUMBER) && !defined(LIBWOLFSSL_VERSION_HEX)))
+#define NETSNMP_DTLS_HAVE_SET_MTU 1
+#endif
+
 const oid       netsnmpDTLSUDPDomain[] = { TRANSPORT_DOMAIN_DTLS_UDP_IP };
 size_t          netsnmpDTLSUDPDomain_len = OID_LENGTH(netsnmpDTLSUDPDomain);
 
@@ -971,12 +982,12 @@ start_new_cached_connection(netsnmp_transport *t,
     /* (and we'll do the opposite) */
     SSL_set_bio(tlsdata->ssl, cachep->read_bio, cachep->write_bio);
 
-#ifdef HAVE_BIO_S_DGRAM_MEM
+#ifdef NETSNMP_DTLS_HAVE_SET_MTU
     /*
-     * OpenSSL cannot query the path MTU through a datagram memory BIO and
-     * hence would fall back to its minimum MTU, which results in DTLS
-     * handshake messages being split into many small datagrams. Use the
-     * largest UDP payload that fits in a 1500 byte Ethernet frame instead.
+     * OpenSSL cannot query the path MTU through a memory BIO and hence
+     * would fall back to its minimum MTU, which can split DTLS handshake
+     * messages into small datagrams. Use the largest UDP payload that fits
+     * in a 1500 byte Ethernet frame instead.
      */
     SSL_set_options(tlsdata->ssl, SSL_OP_NO_QUERY_MTU);
     SSL_set_mtu(tlsdata->ssl, cachep->sas.sa.sa_family == AF_INET ?
