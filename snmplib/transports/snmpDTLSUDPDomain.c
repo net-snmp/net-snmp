@@ -102,9 +102,6 @@ const oid       netsnmpDTLSUDPDomain[] = { TRANSPORT_DOMAIN_DTLS_UDP_IP };
 size_t          netsnmpDTLSUDPDomain_len = OID_LENGTH(netsnmpDTLSUDPDomain);
 
 static netsnmp_tdomain dtlsudpDomain;
-#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
-static int openssl_addr_index6 = 0;
-#endif
 
 /* this stores openssl credentials for each connection since openssl
    can't do it for us at the moment; hopefully future versions will
@@ -126,13 +123,12 @@ typedef struct bio_cache_s {
 } bio_cache;
 
 /** bio_cache flags */
-#define NETSNMP_BIO_HAVE_COOKIE        0x0001 /* verified cookie */
-#define NETSNMP_BIO_CONNECTED          0x0002 /* received decoded data */
-#define NETSNMP_BIO_DISCONNECTED       0x0004 /* peer shutdown */
+#define NETSNMP_BIO_CONNECTED          0x0001 /* received decoded data */
+#define NETSNMP_BIO_DISCONNECTED       0x0002 /* peer shutdown */
 
 static bio_cache *biocache = NULL;
 
-static int openssl_addr_index = 0;
+static int openssl_addr_index = -1;
 
 static char *netsnmp_dtlsudp_fmtaddr(netsnmp_transport *t, const void *data, int len,
                         const char *pfx,
@@ -523,7 +519,11 @@ start_new_cached_connection(netsnmp_transport *t,
 
         SSL_set_options(tlsdata->ssl, SSL_OP_COOKIE_EXCHANGE);
 
-        SSL_set_ex_data(tlsdata->ssl, openssl_addr_index, cachep);
+        if (openssl_addr_index < 0 ||
+            !SSL_set_ex_data(tlsdata->ssl, openssl_addr_index, &cachep->sas)) {
+            free_bio_cache(cachep);
+            DIEHERE("failed to attach peer address to SSL object");
+        }
 
         SSL_set_accept_state(tlsdata->ssl);
     }
@@ -1061,10 +1061,6 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
         else
             _openssl_log_error(rc, tlsdata->ssl, "SSL_read");
 
-#if 0 /* to dump cache if we don't have a cookie, this is where to do it */
-        if (!(cachep->flags & NETSNMP_BIO_HAVE_COOKIE))
-            remove_and_free_bio_cache(cachep);
-#endif
         return rc;
     }
 
@@ -1944,20 +1940,10 @@ netsnmp_dtlsudp_ctor(void)
 #endif
     };
     int i, num_prefixes = sizeof(prefixes) / sizeof(char *);
-#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
-    static const char indexname6[] = "_netsnmp_addr_info6";
-#endif
 
     DEBUGMSGTL(("dtlsudp", "registering DTLS constructor\n"));
 
     /* config settings */
-
-#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
-    if (!openssl_addr_index6)
-        openssl_addr_index6 =
-            SSL_get_ex_new_index(0, NETSNMP_REMOVE_CONST(void *, indexname6),
-                                 NULL, NULL, NULL);
-#endif
 
     dtlsudpDomain.name = netsnmpDTLSUDPDomain;
     dtlsudpDomain.name_length = netsnmpDTLSUDPDomain_len;
@@ -1972,7 +1958,7 @@ netsnmp_dtlsudp_ctor(void)
     dtlsudpDomain.f_create_from_tstring_new = netsnmp_dtlsudp_create_tstring;
     dtlsudpDomain.f_create_from_ostring     = netsnmp_dtlsudp_create_ostring;
 
-    if (!openssl_addr_index)
+    if (openssl_addr_index < 0)
         openssl_addr_index =
             SSL_get_ex_new_index(0, NETSNMP_REMOVE_CONST(void *, indexname),
                                  NULL, NULL, NULL);
@@ -1994,7 +1980,6 @@ int netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
 {
     unsigned char *buffer, result[EVP_MAX_MD_SIZE];
     unsigned int length, resultlength;
-    bio_cache *cachep = NULL;
     const netsnmp_sockaddr_storage *peer;
 
     /* Initialize a random secret */
@@ -2010,12 +1995,12 @@ int netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
     DEBUGMSGT(("dtlsudp:cookie", "generating cookie...\n"));
 
     /* Read peer information */
-    cachep = SSL_get_ex_data(ssl, openssl_addr_index);
-    if (!cachep) {
+    peer = openssl_addr_index >= 0 ?
+        SSL_get_ex_data(ssl, openssl_addr_index) : NULL;
+    if (!peer) {
         snmp_log(LOG_ERR, "dtls: failed to get the peer address\n");
         return 0;
     }
-    peer = &cachep->sas;
 
     /* Create buffer with peer's address and port */
     length = 0;
@@ -2086,7 +2071,6 @@ int netsnmp_dtls_verify_cookie(SSL *ssl,
 {
     unsigned char *buffer, result[EVP_MAX_MD_SIZE];
     unsigned int length, resultlength, rc;
-    bio_cache *cachep = NULL;
     const netsnmp_sockaddr_storage *peer;
 
     /* If secret isn't initialized yet, the cookie can't be valid */
@@ -2095,12 +2079,12 @@ int netsnmp_dtls_verify_cookie(SSL *ssl,
 
     DEBUGMSGT(("9:dtlsudp:cookie", "verifying %d byte cookie\n", cookie_len));
 
-    cachep = SSL_get_ex_data(ssl, openssl_addr_index);
-    if (!cachep) {
+    peer = openssl_addr_index >= 0 ?
+        SSL_get_ex_data(ssl, openssl_addr_index) : NULL;
+    if (!peer) {
         snmp_log(LOG_ERR, "dtls: failed to get the peer address\n");
         return 0;
     }
-    peer = &cachep->sas;
 
     /* Create buffer with peer's address and port */
     length = 0;
@@ -2161,10 +2145,8 @@ int netsnmp_dtls_verify_cookie(SSL *ssl,
 
     if (cookie_len != resultlength || memcmp(result, cookie, resultlength) != 0)
         rc = 0;
-    else {
+    else
         rc = 1;
-        cachep->flags |= NETSNMP_BIO_HAVE_COOKIE;
-    }
 
     DEBUGMSGT(("dtlsudp:cookie", "verify cookie: %d\n", rc));
 
