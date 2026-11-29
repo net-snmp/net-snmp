@@ -790,6 +790,7 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
                      void **opaque, int *olength)
 {
     int             rc = -1;
+    int             recv_err = 0;
     netsnmp_indexed_addr_pair *addr_pair = NULL;
     netsnmp_tmStateReference *tmStateRef = NULL;
     _netsnmpTLSBaseData *tlsdata;
@@ -822,6 +823,11 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
         void *opaque = NULL;
         int olen;
         rc = t->base_transport->f_recv(t, buf, size, &opaque, &olen);
+#if defined(WIN32) && !defined(cygwin)
+        recv_err = WSAGetLastError();
+#else
+        recv_err = errno;
+#endif
         if (rc > 0) {
             if (olen > sizeof(*addr_pair))
                 snmp_log(LOG_ERR, "%s: from address length %d > %d\n",
@@ -829,17 +835,32 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
             memcpy(addr_pair, opaque, SNMP_MIN(sizeof(*addr_pair), olen));
         }
         SNMP_FREE(opaque);
-        if (rc < 0 && errno != EINTR) {
+#if defined(WIN32) && !defined(cygwin)
+        if (rc < 0 && recv_err != WSAEINTR) {
             break;
         }
+#else
+        if (rc < 0 && recv_err != EINTR) {
+            break;
+        }
+#endif
     }
 
     DEBUGMSGTL(("dtlsudp", "received %d raw bytes on way to dtls\n", rc));
     if (rc < 0) {
+#if defined(WIN32) && !defined(cygwin)
+        DEBUGMSGTL(("dtlsudp",
+                    "recvfrom fd %" NETSNMP_FMT_SKT " err %d\n",
+                    t->sock, recv_err));
+        SNMP_FREE(tmStateRef);
+        WSASetLastError(recv_err);
+#else
         DEBUGMSGTL(("dtlsudp",
                     "recvfrom fd %" NETSNMP_FMT_SKT " err %d (\"%s\")\n",
-                    t->sock, errno, strerror(errno)));
+                    t->sock, recv_err, strerror(recv_err)));
         SNMP_FREE(tmStateRef);
+        errno = recv_err;
+#endif
         return -1;
     }
 
