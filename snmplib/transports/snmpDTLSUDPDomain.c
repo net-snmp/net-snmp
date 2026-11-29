@@ -821,6 +821,52 @@ _dtlsudp_get_server_ctx(netsnmp_transport *t, int *ctx_shared)
     return ctx;
 }
 
+static SSL *
+_dtlsudp_create_server_ssl(SSL_CTX *ctx, int sa_family,
+                           BIO **rbio_out, BIO **wbio_out)
+{
+    BIO            *rbio, *wbio;
+    SSL            *ssl;
+
+    rbio = _netsnmp_dtls_mem_bio_new();
+    if (!rbio)
+        return NULL;
+    wbio = _netsnmp_dtls_mem_bio_new();
+    if (!wbio) {
+        BIO_free(rbio);
+        return NULL;
+    }
+    ssl = SSL_new(ctx);
+    if (!ssl) {
+        BIO_free(rbio);
+        BIO_free(wbio);
+        return NULL;
+    }
+    SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
+    SSL_set_bio(ssl, rbio, wbio);
+#ifdef NETSNMP_DTLS_HAVE_SET_MTU
+    /*
+     * OpenSSL cannot query the path MTU through a memory BIO and hence would
+     * fall back to its minimum MTU, which can split DTLS handshake messages
+     * into small datagrams (and break DTLSv1_listen() on fragmented
+     * ClientHellos). Use the largest UDP payload that fits in a 1500 byte
+     * Ethernet frame instead.
+     */
+    SSL_set_options(ssl, SSL_OP_NO_QUERY_MTU);
+    SSL_set_mtu(ssl, sa_family == AF_INET ?
+                1500 - 20 - 8 : 1500 - 40 - 8);
+#else
+    (void)sa_family;
+#endif
+    SSL_set_options(ssl, SSL_OP_COOKIE_EXCHANGE);
+    SSL_set_accept_state(ssl);
+    if (rbio_out)
+        *rbio_out = rbio;
+    if (wbio_out)
+        *wbio_out = wbio;
+    return ssl;
+}
+
 static bio_cache *
 start_new_cached_connection(netsnmp_transport *t,
                             const netsnmp_sockaddr_storage *remote_addr,
@@ -890,18 +936,22 @@ start_new_cached_connection(netsnmp_transport *t,
     /* see if we have base configuration to copy in to this new one */
     if (NULL != t->data && t->data_length == sizeof(_netsnmpTLSBaseData)) {
         _netsnmpTLSBaseData *parentdata = t->data;
-        if (parentdata->our_identity)
-            tlsdata->our_identity = strdup(parentdata->our_identity);
-        if (parentdata->their_identity)
-            tlsdata->their_identity = strdup(parentdata->their_identity);
-        if (parentdata->their_fingerprint)
-            tlsdata->their_fingerprint = strdup(parentdata->their_fingerprint);
-        if (parentdata->trust_cert)
-            tlsdata->trust_cert = strdup(parentdata->trust_cert);
-        if (parentdata->their_hostname)
-            tlsdata->their_hostname = strdup(parentdata->their_hostname);
+        if ((parentdata->our_identity &&
+             !(tlsdata->our_identity = strdup(parentdata->our_identity))) ||
+            (parentdata->their_identity &&
+             !(tlsdata->their_identity = strdup(parentdata->their_identity))) ||
+            (parentdata->their_fingerprint &&
+             !(tlsdata->their_fingerprint = strdup(parentdata->their_fingerprint))) ||
+            (parentdata->trust_cert &&
+             !(tlsdata->trust_cert = strdup(parentdata->trust_cert))) ||
+            (parentdata->their_hostname &&
+             !(tlsdata->their_hostname = strdup(parentdata->their_hostname)))) {
+            netsnmp_tlsbase_free_tlsdata(tlsdata);
+            SNMP_FREE(cachep);
+            return NULL;
+        }
     }
-    
+
     DEBUGMSGTL(("dtlsudp", "starting a new connection\n"));
 
     if (remote_addr->sa.sa_family == AF_INET)
@@ -916,24 +966,23 @@ start_new_cached_connection(netsnmp_transport *t,
         DIEHERE("unknown address family");
     }
 
-    /* create caching memory bios for OpenSSL to read and write to */
-
-    cachep->read_bio = _netsnmp_dtls_mem_bio_new(); /* openssl reads from */
-    if (!cachep->read_bio) {
-        netsnmp_tlsbase_free_tlsdata(tlsdata);
-        SNMP_FREE(cachep);
-        DIEHERE("failed to create the openssl read_bio");
-    }
-
-    cachep->write_bio = _netsnmp_dtls_mem_bio_new(); /* openssl writes to */
-    if (!cachep->write_bio) {
-        BIO_free(cachep->read_bio);
-        netsnmp_tlsbase_free_tlsdata(tlsdata);
-        SNMP_FREE(cachep);
-        DIEHERE("failed to create the openssl write_bio");
-    }
-
     if (we_are_client) {
+        /* create caching memory bios for OpenSSL to read and write to */
+        cachep->read_bio = _netsnmp_dtls_mem_bio_new(); /* openssl reads from */
+        if (!cachep->read_bio) {
+            netsnmp_tlsbase_free_tlsdata(tlsdata);
+            SNMP_FREE(cachep);
+            DIEHERE("failed to create the openssl read_bio");
+        }
+
+        cachep->write_bio = _netsnmp_dtls_mem_bio_new(); /* openssl writes to */
+        if (!cachep->write_bio) {
+            BIO_free(cachep->read_bio);
+            netsnmp_tlsbase_free_tlsdata(tlsdata);
+            SNMP_FREE(cachep);
+            DIEHERE("failed to create the openssl write_bio");
+        }
+
         /* we're the client */
         DEBUGMSGTL(("dtlsudp",
                     "starting a new connection as a client to sock: %" NETSNMP_FMT_SKT "\n",
@@ -948,16 +997,38 @@ start_new_cached_connection(netsnmp_transport *t,
         }
         tlsdata->ssl_context = ctx;
         tlsdata->ssl = SSL_new(ctx);
+        if (!tlsdata->ssl) {
+            BIO_free(cachep->read_bio);
+            BIO_free(cachep->write_bio);
+            netsnmp_tlsbase_free_tlsdata(tlsdata);
+            SNMP_FREE(cachep);
+            DIEHERE("failed to create the SSL session structure");
+        }
 
-        /* XXX: session setting 735 */
+        SSL_set_mode(tlsdata->ssl, SSL_MODE_AUTO_RETRY);
+
+        /* set the bios that openssl should read from and write to */
+        /* (and we'll do the opposite) */
+        SSL_set_bio(tlsdata->ssl, cachep->read_bio, cachep->write_bio);
+
+#ifdef NETSNMP_DTLS_HAVE_SET_MTU
+        /*
+         * OpenSSL cannot query the path MTU through a memory BIO and hence
+         * would fall back to its minimum MTU, which can split DTLS handshake
+         * messages into small datagrams. Use the largest UDP payload that fits
+         * in a 1500 byte Ethernet frame instead.
+         */
+        SSL_set_options(tlsdata->ssl, SSL_OP_NO_QUERY_MTU);
+        SSL_set_mtu(tlsdata->ssl, cachep->sas.sa.sa_family == AF_INET ?
+                    1500 - 20 - 8 : 1500 - 40 - 8);
+#endif
+        SSL_set_connect_state(tlsdata->ssl);
     } else {
         int ctx_shared = 0;
 
         /* we're the server */
         ctx = _dtlsudp_get_server_ctx(t, &ctx_shared);
         if (!ctx) {
-            BIO_free(cachep->read_bio);
-            BIO_free(cachep->write_bio);
             netsnmp_tlsbase_free_tlsdata(tlsdata);
             SNMP_FREE(cachep);
             DEBUGMSGTL(("dtlsudp", "failed to create the SSL Context\n"));
@@ -965,67 +1036,14 @@ start_new_cached_connection(netsnmp_transport *t,
         }
         if (!ctx_shared)
             tlsdata->ssl_context = ctx;
-        tlsdata->ssl = SSL_new(ctx);
-    }
-
-    if (!tlsdata->ssl) {
-        BIO_free(cachep->read_bio);
-        BIO_free(cachep->write_bio);
-        netsnmp_tlsbase_free_tlsdata(tlsdata);
-        SNMP_FREE(cachep);
-        DIEHERE("failed to create the SSL session structure");
-    }
-        
-    SSL_set_mode(tlsdata->ssl, SSL_MODE_AUTO_RETRY);
-
-    /* set the bios that openssl should read from and write to */
-    /* (and we'll do the opposite) */
-    SSL_set_bio(tlsdata->ssl, cachep->read_bio, cachep->write_bio);
-
-#ifdef NETSNMP_DTLS_HAVE_SET_MTU
-    /*
-     * OpenSSL cannot query the path MTU through a memory BIO and hence
-     * would fall back to its minimum MTU, which can split DTLS handshake
-     * messages into small datagrams. Use the largest UDP payload that fits
-     * in a 1500 byte Ethernet frame instead.
-     */
-    SSL_set_options(tlsdata->ssl, SSL_OP_NO_QUERY_MTU);
-    SSL_set_mtu(tlsdata->ssl, cachep->sas.sa.sa_family == AF_INET ?
-                1500 - 20 - 8 : 1500 - 40 - 8);
-#endif
-
-    /* RFC5953: section 5.3.1, step 1:
-       3)  Using the destTransportDomain and destTransportAddress values,
-           the client will initiate the (D)TLS handshake protocol to
-           establish session keys for message integrity and encryption.
-
-           If the attempt to establish a session is unsuccessful, then
-           snmpTlstmSessionOpenErrors is incremented, an error indication is
-           returned, and processing stops.  If the session failed to open
-           because the presented server certificate was unknown or invalid
-           then the snmpTlstmSessionUnknownServerCertificate or
-           snmpTlstmSessionInvalidServerCertificates MUST be incremented and
-           a snmpTlstmServerCertificateUnknown or
-           snmpTlstmServerInvalidCertificate notification SHOULD be sent as
-           appropriate.  Reasons for server certificate invalidation
-           includes, but is not limited to, cryptographic validation
-           failures and an unexpected presented certificate identity.
-    */
-    /* Implementation notes:
-       + Because we're working asynchronously the real "end" point of
-         opening a connection doesn't occur here as certificate
-         verification and other things needs to happen first in the
-         verify callback, etc.  See the netsnmp_dtlsudp_recv()
-         function for the final processing.
-    */
-    /* set the SSL notion of we_are_client/server */
-    if (we_are_client)
-        SSL_set_connect_state(tlsdata->ssl);
-    else {
-        /* XXX: we need to only create cache entries when cookies succeed */
-
-        SSL_set_options(tlsdata->ssl, SSL_OP_COOKIE_EXCHANGE);
-
+        tlsdata->ssl = _dtlsudp_create_server_ssl(ctx, cachep->sas.sa.sa_family,
+                                                  &cachep->read_bio,
+                                                  &cachep->write_bio);
+        if (!tlsdata->ssl) {
+            netsnmp_tlsbase_free_tlsdata(tlsdata);
+            SNMP_FREE(cachep);
+            DIEHERE("failed to create the SSL session structure");
+        }
         if (openssl_addr_index < 0 ||
             !SSL_set_ex_data(tlsdata->ssl, openssl_addr_index, &cachep->sas)) {
             free_bio_cache(cachep);
@@ -1038,8 +1056,6 @@ start_new_cached_connection(netsnmp_transport *t,
             DIEHERE("failed to attach bio_cache to SSL object");
         }
 #endif
-
-        SSL_set_accept_state(tlsdata->ssl);
     }
 
     netsnmp_get_monotonic_clock(&cachep->created);
