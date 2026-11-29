@@ -934,50 +934,40 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
     int             rc = -1;
     int             recv_err = 0;
     int             errnum = SSL_ERROR_NONE;
-    netsnmp_indexed_addr_pair *addr_pair = NULL;
+    netsnmp_indexed_addr_pair addr_pair;
     netsnmp_tmStateReference *tmStateRef = NULL;
     _netsnmpTLSBaseData *tlsdata;
     bio_cache *cachep;
 
     DEBUGTRACETOK("9:dtlsudp");
 
+    if (opaque)
+        *opaque = NULL;
+    if (olength)
+        *olength = 0;
+
     if (!t || !NETSNMP_IS_VALID_SOCKET(t->sock))
         return -1;
 
-    /* create a tmStateRef cache for slow fill-in */
-    tmStateRef = SNMP_MALLOC_TYPEDEF(netsnmp_tmStateReference);
-
-    if (tmStateRef == NULL) {
-        *opaque = NULL;
-        *olength = 0;
-        return -1;
-    }
-
-    /* Set the transportDomain */
-    memcpy(tmStateRef->transportDomain,
-           netsnmpDTLSUDPDomain, sizeof(netsnmpDTLSUDPDomain[0]) *
-           netsnmpDTLSUDPDomain_len);
-    tmStateRef->transportDomainLen = netsnmpDTLSUDPDomain_len;
-
-    addr_pair = &tmStateRef->addresses;
-    tmStateRef->have_addresses = 1;
+    memset(&addr_pair, 0, sizeof(addr_pair));
 
     while (rc < 0) {
-        void *opaque = NULL;
-        int olen;
-        rc = t->base_transport->f_recv(t, buf, size, &opaque, &olen);
+        void *recv_opaque = NULL;
+        int olen = 0;
+        rc = t->base_transport->f_recv(t, buf, size, &recv_opaque, &olen);
 #if defined(WIN32) && !defined(cygwin)
         recv_err = WSAGetLastError();
 #else
         recv_err = errno;
 #endif
-        if (rc > 0) {
-            if (olen > sizeof(*addr_pair))
+        if (rc > 0 && recv_opaque != NULL && olen > 0) {
+            if ((size_t)olen > sizeof(addr_pair))
                 snmp_log(LOG_ERR, "%s: from address length %d > %d\n",
-                         NETSNMP_FUNCTION, olen, (int)sizeof(*addr_pair));
-            memcpy(addr_pair, opaque, SNMP_MIN(sizeof(*addr_pair), olen));
+                         NETSNMP_FUNCTION, olen, (int)sizeof(addr_pair));
+            memcpy(&addr_pair, recv_opaque,
+                   SNMP_MIN(sizeof(addr_pair), (size_t)olen));
         }
-        SNMP_FREE(opaque);
+        SNMP_FREE(recv_opaque);
 #if defined(WIN32) && !defined(cygwin)
         if (rc < 0 && recv_err != WSAEINTR) {
             break;
@@ -995,13 +985,11 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
         DEBUGMSGTL(("dtlsudp",
                     "recvfrom fd %" NETSNMP_FMT_SKT " err %d\n",
                     t->sock, recv_err));
-        SNMP_FREE(tmStateRef);
         WSASetLastError(recv_err);
 #else
         DEBUGMSGTL(("dtlsudp",
                     "recvfrom fd %" NETSNMP_FMT_SKT " err %d (\"%s\")\n",
                     t->sock, recv_err, strerror(recv_err)));
-        SNMP_FREE(tmStateRef);
         errno = recv_err;
 #endif
         return -1;
@@ -1059,13 +1047,12 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
        we're receiving something new and are the server
        side */
     cachep =
-        find_or_create_bio_cache(t, &addr_pair->remote_addr, WE_ARE_SERVER);
+        find_or_create_bio_cache(t, &addr_pair.remote_addr, WE_ARE_SERVER);
     if (NULL == cachep) {
         snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONACCEPTS);
-        SNMP_FREE(tmStateRef);
         return -1;
     }
-    _netsnmp_bio_cache_set_local(cachep, addr_pair);
+    _netsnmp_bio_cache_set_local(cachep, &addr_pair);
     tlsdata = cachep->tlsdata;
     if (NULL == tlsdata->ssl) {
         /*
@@ -1075,7 +1062,6 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
         snmp_log(LOG_ERR,
                  "DTLSUDP: missing tlsdata!\n");
         /*snmp_increment_statistic( XXX-rks ??? );*/
-        SNMP_FREE(tmStateRef);
         remove_and_free_bio_cache(cachep);
         return -1;
     }
@@ -1094,7 +1080,6 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
          * applications retry requests.
          */
         DEBUGMSGTL(("dtlsudp", "failed to pass %d bytes to OpenSSL\n", rc));
-        SNMP_FREE(tmStateRef);
         return -1;
     }
 
@@ -1156,8 +1141,6 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
     }
 
     if (rc == -1) {
-        SNMP_FREE(tmStateRef);
-
         DEBUGMSGTL(("9:dtlsudp", "no decoded data from dtls\n"));
 
         if (errnum == SSL_ERROR_WANT_READ || errnum == SSL_ERROR_WANT_WRITE) {
@@ -1203,11 +1186,9 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
             if (BIO_ctrl_pending(cachep->write_bio) > 0)
                 _netsnmp_send_queued_dtls_pkts(t, cachep);
             remove_and_free_bio_cache(cachep);
-            SNMP_FREE(tmStateRef);
             return -1;
         }
         t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
-        SNMP_FREE(tmStateRef);
         return rc;
     }
     if (!(cachep->flags & NETSNMP_BIO_CONNECTED))
@@ -1307,7 +1288,6 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
                     /* XXX: probably need to check for whether we should
                        send stuff from our end to continue the transaction
                     */
-                    SNMP_FREE(tmStateRef);
                     return -1;
                 } else {
                     snmp_log(LOG_ERR,
@@ -1316,7 +1296,6 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
 		    /* Step 5 says these are always incremented */
 		    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDSERVERCERTIFICATES);
 		    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
-                    SNMP_FREE(tmStateRef);
                     _dtlsudp_shutdown_and_free_cache(t, cachep);
                     return -1;
                 }
@@ -1335,13 +1314,11 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
                     /* XXX: probably need to check for whether we should
                        send stuff from our end to continue the transaction
                     */
-                    SNMP_FREE(tmStateRef);
                     return -1;
                 } else {
                     snmp_log(LOG_ERR,
                              "DTLSUDP: failed to verify ssl certificate (of the client)\n");
                     snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDCLIENTCERTIFICATES);
-                    SNMP_FREE(tmStateRef);
                     _dtlsudp_shutdown_and_free_cache(t, cachep);
                     return -1;
                 }
@@ -1349,7 +1326,6 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
             tlsdata->flags |= NETSNMP_TLSBASE_CERT_FP_VERIFIED;
             DEBUGMSGTL(("dtlsudp", "Verified the client's certificate\n"));
 #else /* NETSNMP_NO_LISTEN_SUPPORT */
-            SNMP_FREE(tmStateRef);
             _dtlsudp_shutdown_and_free_cache(t, cachep);
             return -1;
 #endif /* NETSNMP_NO_LISTEN_SUPPORT */
@@ -1365,8 +1341,8 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
 
     DEBUGIF ("9:dtlsudp") {
         char *str =
-            t->base_transport->f_fmtaddr(t, addr_pair,
-                                        sizeof(netsnmp_indexed_addr_pair));
+            t->base_transport->f_fmtaddr(t, &addr_pair,
+                                         sizeof(netsnmp_indexed_addr_pair));
         DEBUGMSGTL(("9:dtlsudp",
                     "recvfrom fd %" NETSNMP_FMT_SKT " got %d bytes (from %s)\n",
                     t->sock, rc, str));
@@ -1376,11 +1352,26 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
     /* see if we have buffered write date to send out first */
     if (cachep->write_cache) {
         if (SNMPERR_ABORT ==
-            _netsnmp_bio_try_and_write_buffered(t, cachep)) {
-            SNMP_FREE(tmStateRef);
+            _netsnmp_bio_try_and_write_buffered(t, cachep))
             return -1;
-        }
     }
+
+    /* Allocate tmStateRef only once decoded application data is ready */
+    tmStateRef = SNMP_MALLOC_TYPEDEF(netsnmp_tmStateReference);
+    if (tmStateRef == NULL) {
+        if (_dtlsudp_is_server_transport(t)) {
+            t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+            return 0;
+        }
+        return -1;
+    }
+
+    memcpy(tmStateRef->transportDomain,
+           netsnmpDTLSUDPDomain, sizeof(netsnmpDTLSUDPDomain[0]) *
+           netsnmpDTLSUDPDomain_len);
+    tmStateRef->transportDomainLen = netsnmpDTLSUDPDomain_len;
+    tmStateRef->addresses = addr_pair;
+    tmStateRef->have_addresses = 1;
 
     if (netsnmp_tlsbase_wrapup_recv(tmStateRef, tlsdata, opaque, olength) !=
         SNMPERR_SUCCESS) {
