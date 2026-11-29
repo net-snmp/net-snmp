@@ -1,0 +1,472 @@
+#!/bin/sh
+
+SNMP_TEST_TIMEOUT=180
+
+. ../support/simple_eval_tools.sh
+
+HEADER DTLS-UDP stateless cookie and bio_cache DoS protection tests
+
+SKIPIF NETSNMP_NO_DEBUGGING
+SKIPIFNOT NETSNMP_TRANSPORT_DTLSUDP_DOMAIN
+SKIPIFNOT HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
+
+SNMP_TRANSPORT_SPEC=dtlsudp
+
+. ./STlsVars
+
+TARGET_HOST="${SNMP_TEST_DEST%:}"
+TARGET_HOST=${TARGET_HOST#'['}
+TARGET_HOST=${TARGET_HOST%']'}
+[ -n "$TARGET_HOST" ] || TARGET_HOST="127.0.0.1"
+
+#########################################
+# CERTIFICATE SETUP
+#
+
+HOSTNAME=`hostname`
+CAPTURE $NSCERT gencert -t snmpd --cn "$HOSTNAME" $NSCERTARGS
+SERVERFP=`$NSCERT showcerts --fingerprint --brief snmpd $NSCERTARGS`
+CHECKVALUEISNT "$SERVERFP" "" "generated fingerprint for snmpd certificate"
+
+CAPTURE $NSCERT gencert -t snmpapp --cn 'testuser' $NSCERTARGS
+TESTUSERFP=`$NSCERT showcerts --fingerprint --brief snmpapp $NSCERTARGS`
+CHECKVALUEISNT "$TESTUSERFP" "" "generated fingerprint for testuser certificate"
+
+#########################################
+# AGENT CONFIGURATION
+#
+
+CONFIGAGENT '[snmp]' debugTokens 9:dtlsudp:bio_cache:created,dtlsudp:bio_cache,dtlsudp:cache,dtlsudp
+CONFIGAGENT '[snmp]' doDebugging 1
+CONFIGAGENT '[snmp]' localCert $SERVERFP
+CONFIGAGENT certSecName 9 $TESTUSERFP --cn
+CONFIGAGENT rwuser -s tsm testuser authpriv
+
+CONFIGAPP peerCert $SERVERFP
+CONFIGAPP localCert $TESTUSERFP
+CONFIGAPP defSecurityModel tsm
+
+STARTAGENT
+
+FLAGS="$FLAGS -v3 -On $SNMP_FLAGS $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+
+#
+# Phase 1: Send 50 non-DTLS garbage UDP datagrams from 50 distinct source ports.
+# None should allocate a bio_cache entry.
+#
+perl -e '
+    my $sock_class = eval { require IO::Socket::IP; "IO::Socket::IP" }
+        || do { require IO::Socket::INET; "IO::Socket::INET" };
+    my ($host, $port) = @ARGV;
+    my @socks;
+    for my $i (1..50) {
+        my $s = $sock_class->new(
+            Proto    => "udp",
+            PeerAddr => $host,
+            PeerPort => $port,
+        ) or die "socket: $!";
+        $s->send("X" x (($i % 16) + 1)) or die "send: $!";
+        select(undef, undef, undef, 0.002);
+        push @socks, $s;
+    }
+' "$TARGET_HOST" "$SNMP_SNMPD_PORT"
+CHECKVALUEIS "$?" "0" "sent 50 non-DTLS garbage UDP datagrams"
+
+has_all_garbage_drops() {
+    c=`grep -c "dropping non-ClientHello datagram" "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || true`
+    [ -n "$c" ] || c=0
+    [ "$c" -ge 50 ]
+}
+WAITFORCOND has_all_garbage_drops
+if has_all_garbage_drops; then
+    GOOD "dropped all 50 non-ClientHello garbage UDP datagrams"
+else
+    BAD "expected >= 50 non-ClientHello garbage datagram drops"
+fi
+
+CHECKAGENTCOUNT 0 "9:dtlsudp:bio_cache:created:"
+
+# Baseline legitimate DTLS query works after garbage flood
+CAPTURE "snmpget $FLAGS .1.3.6.1.2.1.1.1.0"
+CHECKVALUEIS "$?" "0" "baseline snmpget over dtlsudp succeeds"
+CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+
+created_before=`grep -c "9:dtlsudp:bio_cache:created:" "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || true`
+[ -n "$created_before" ] || created_before=0
+
+expect_stateless=0
+if grep "server stateless DTLSv1_listen enabled" "$SNMP_SNMPD_LOG_FILE" >/dev/null 2>&1; then
+    expect_stateless=1
+elif grep "server stateless DTLSv1_listen disabled (unsupported TLS library)" "$SNMP_SNMPD_LOG_FILE" >/dev/null 2>&1; then
+    expect_stateless=0
+elif grep "server stateless DTLSv1_listen disabled" "$SNMP_SNMPD_LOG_FILE" >/dev/null 2>&1; then
+    if ISDEFINED HAVE_DTLSV1_LISTEN && ISDEFINED HAVE_BIO_ADDR_NEW && \
+       { ISDEFINED HAVE_OPENSSL_PROVIDER_H || ISDEFINED HAVE_SSL_CTX_SET_NUM_TICKETS; }; then
+        BAD "DTLSv1_listen() should be enabled on OpenSSL >= 1.1.1"
+    fi
+else
+    BAD "missing DTLSv1_listen mode debug message in agent log"
+fi
+
+#
+# Phase 2: Send 50 unverified DTLS 1.2 ClientHellos (empty cookie) plus 10
+# ClientHellos with an invalid 32-byte cookie from distinct source ports.
+# With DTLSv1_listen() enabled, all 60 receive a HelloVerifyRequest without
+# allocating any bio_cache entry. Without DTLSv1_listen() (e.g. LibreSSL or
+# OpenSSL < 1.1.1), empty-cookie probes receive HelloVerifyRequest while
+# invalid-cookie probes receive a fatal alert (or HelloVerifyRequest), and
+# eviction bounds pending handshakes per IP so legitimate clients keep working.
+#
+phase2_counts=`perl -MIO::Select -e '
+    my $sock_class = eval { require IO::Socket::IP; "IO::Socket::IP" }
+        || do { require IO::Socket::INET; "IO::Socket::INET" };
+    my ($host, $port) = @ARGV;
+    sub make_ch {
+        my ($cookie, $seq) = @_;
+        my $sigalgs = "\x00\x0d\x00\x14\x00\x12"
+                    . "\x08\x04\x08\x05\x08\x06\x04\x01\x04\x03"
+                    . "\x05\x01\x05\x03\x06\x01\x06\x03";
+        my $groups  = "\x00\x0a\x00\x0a\x00\x08\x00\x1d\x00\x17\x00\x18\x00\x19";
+        my $ecpf    = "\x00\x0b\x00\x02\x01\x00";
+        my $ems     = "\x00\x17\x00\x00";
+        my $all     = $sigalgs . $groups . $ecpf . $ems;
+        my $exts    = pack("n", length($all)) . $all;
+        my $ciphers = "\xc0\x2f\xc0\x30\xc0\x2b\xc0\x2c\x00\x9c\x00\x9d";
+        my $body = "\xfe\xfd"
+                 . ("\x42" x 32)
+                 . "\x00"
+                 . pack("C", length($cookie)) . $cookie
+                 . pack("n", length($ciphers)) . $ciphers
+                 . "\x01\x00"
+                 . $exts;
+        my $blen = length($body);
+        my $len24 = pack("Cn", ($blen >> 16) & 0xff, $blen & 0xffff);
+        my $hs = "\x01" . $len24 . pack("n", $seq) . "\x00\x00\x00" . $len24 . $body;
+        my $rec = "\x16\xfe\xff\x00\x00"
+                . pack("nN", 0, $seq)
+                . pack("n", length($hs))
+                . $hs;
+        return $rec;
+    }
+    my $ch1 = make_ch("", 0);
+    my $bad_cookie_ch = make_ch("\xde" x 32, 0);
+    my ($empty_hvr, $bad_hvr, $bad_alert) = (0, 0, 0);
+    my $bad_start = 0;
+    my $deadline = time() + 60;
+    my @socks;
+    for my $i (1..60) {
+        last if time() >= $deadline;
+        $bad_start = time() if $i == 51;
+        my $s = $sock_class->new(
+            Proto    => "udp",
+            PeerAddr => $host,
+            PeerPort => $port,
+        ) or die "socket: $!";
+        my $pkt = ($i <= 50) ? $ch1 : $bad_cookie_ch;
+        $s->send($pkt) or die "send: $!";
+        my $sel = IO::Select->new($s);
+        if ($sel->can_read(3.0)) {
+            my $resp = "";
+            $s->recv($resp, 2048);
+            if (length($resp) >= 28 &&
+                ord(substr($resp, 0, 1)) == 22 &&
+                ord(substr($resp, 13, 1)) == 3) {
+                if ($i <= 50) {
+                    $empty_hvr++;
+                } else {
+                    $bad_hvr++;
+                }
+            } elsif ($i > 50 && length($resp) >= 15 &&
+                     ord(substr($resp, 0, 1)) == 21) {
+                $bad_alert++;
+            }
+        }
+        push @socks, $s;
+    }
+    my $bad_elapsed = $bad_start ? (time() - $bad_start) : 0;
+    $bad_elapsed = 0 if $bad_elapsed < 0;
+    print "$empty_hvr $bad_hvr $bad_alert $bad_elapsed";
+' "$TARGET_HOST" "$SNMP_SNMPD_PORT"`
+perl_rc=$?
+CHECKVALUEIS "$perl_rc" "0" "completed 60 unverified/bad-cookie ClientHello probes"
+read -r empty_hvr bad_hvr bad_alert bad_elapsed <<EOF
+$phase2_counts
+EOF
+empty_hvr="${empty_hvr:-0}"
+bad_hvr="${bad_hvr:-0}"
+bad_alert="${bad_alert:-0}"
+bad_elapsed="${bad_elapsed:-0}"
+
+if [ "$empty_hvr" -eq 50 ]; then
+    GOOD "all 50 unverified ClientHellos received HelloVerifyRequest"
+else
+    BAD "expected 50 HelloVerifyRequest replies for empty-cookie ClientHellos, got $empty_hvr"
+fi
+
+if [ "$expect_stateless" -eq 1 ]; then
+    if [ "$bad_hvr" -eq 10 ]; then
+        GOOD "all 10 invalid-cookie ClientHellos received HelloVerifyRequest statelessly"
+    else
+        BAD "expected 10 HelloVerifyRequest replies for invalid-cookie ClientHellos, got $bad_hvr"
+    fi
+else
+    bad_total=`expr "$bad_hvr" + "$bad_alert"`
+    if [ "$bad_total" -eq 10 ]; then
+        GOOD "all 10 invalid-cookie ClientHellos rejected cleanly (hvr=$bad_hvr alert=$bad_alert)"
+    else
+        BAD "expected 10 replies for invalid-cookie ClientHellos, got hvr=$bad_hvr alert=$bad_alert"
+    fi
+fi
+
+created_after_ch1=`grep -c "9:dtlsudp:bio_cache:created:" "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || true`
+[ -n "$created_after_ch1" ] || created_after_ch1=0
+delta_ch1=`expr "$created_after_ch1" - "$created_before"`
+
+if [ "$expect_stateless" -eq 1 ]; then
+    if [ "$delta_ch1" -eq 0 ]; then
+        GOOD "stateless DTLSv1_listen() handled 60 unverified/bad-cookie ClientHellos with 0 bio_cache creations"
+    else
+        BAD "expected 0 bio_cache creations with DTLSv1_listen(), got $delta_ch1"
+    fi
+elif [ "$delta_ch1" -eq 0 ]; then
+    GOOD "fallback mode handled 60 unverified/bad-cookie ClientHellos with 0 bio_cache creations"
+else
+    CHECKAGENTCOUNT atleastone "evicting pending DTLS handshake"
+fi
+if [ "$expect_stateless" -eq 1 ]; then
+    CHECKAGENTCOUNT 0 "OpenSSL Related Errors"
+else
+    ssl_errs=`grep -c "OpenSSL Related Errors" "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || true`
+    [ -n "$ssl_errs" ] || ssl_errs=0
+    max_ssl_errs=`expr "$bad_elapsed" + 2`
+    [ "$max_ssl_errs" -ge 5 ] || max_ssl_errs=5
+    if [ "$ssl_errs" -le "$max_ssl_errs" ]; then
+        GOOD "fallback mode rate-limited OpenSSL error logs ($ssl_errs <= $max_ssl_errs)"
+    else
+        BAD "fallback mode logged $ssl_errs OpenSSL error blocks (expected <= $max_ssl_errs)"
+    fi
+fi
+
+CAPTURE "snmpget $FLAGS .1.3.6.1.2.1.1.1.0"
+CHECKVALUEIS "$?" "0" "snmpget succeeds after 60 unverified/bad-cookie ClientHellos"
+CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+
+evicted_before_ch2=`grep -c "evicting pending DTLS handshake" "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || true`
+[ -n "$evicted_before_ch2" ] || evicted_before_ch2=0
+expired_before_ch2=`perl -ne '$n += $1 if /expired (\d+) stale bio_cache entries/; END { print $n + 0 }' "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || echo 0`
+
+#
+# Phase 3: Complete the DTLS cookie exchange (CH1 -> HVR -> valid CH2 with
+# echoed cookie and DTLS 1.2 extensions) from 24 distinct source ports and
+# abandon each handshake while the server waits for the client certificate.
+# The per-IP pending handshake limit (8) must evict stale pending handshakes
+# while keeping legitimate DTLS queries from the same IP working.
+#
+phase3_server_hellos=`perl -MIO::Select -e '
+    my $sock_class = eval { require IO::Socket::IP; "IO::Socket::IP" }
+        || do { require IO::Socket::INET; "IO::Socket::INET" };
+    my ($host, $port) = @ARGV;
+    sub make_ch {
+        my ($cookie, $seq) = @_;
+        my $sigalgs = "\x00\x0d\x00\x14\x00\x12"
+                    . "\x08\x04\x08\x05\x08\x06\x04\x01\x04\x03"
+                    . "\x05\x01\x05\x03\x06\x01\x06\x03";
+        my $groups  = "\x00\x0a\x00\x0a\x00\x08\x00\x1d\x00\x17\x00\x18\x00\x19";
+        my $ecpf    = "\x00\x0b\x00\x02\x01\x00";
+        my $ems     = "\x00\x17\x00\x00";
+        my $all     = $sigalgs . $groups . $ecpf . $ems;
+        my $exts    = pack("n", length($all)) . $all;
+        my $ciphers = "\xc0\x2f\xc0\x30\xc0\x2b\xc0\x2c\x00\x9c\x00\x9d";
+        my $body = "\xfe\xfd"
+                 . ("\x42" x 32)
+                 . "\x00"
+                 . pack("C", length($cookie)) . $cookie
+                 . pack("n", length($ciphers)) . $ciphers
+                 . "\x01\x00"
+                 . $exts;
+        my $blen = length($body);
+        my $len24 = pack("Cn", ($blen >> 16) & 0xff, $blen & 0xffff);
+        my $hs = "\x01" . $len24 . pack("n", $seq) . "\x00\x00\x00" . $len24 . $body;
+        my $rec = "\x16\xfe\xff\x00\x00"
+                . pack("nN", 0, $seq)
+                . pack("n", length($hs))
+                . $hs;
+        return $rec;
+    }
+    my $ch1 = make_ch("", 0);
+    my $server_hellos = 0;
+    my $deadline = time() + 60;
+    my @socks;
+    for my $i (1..24) {
+        last if time() >= $deadline;
+        my $s = $sock_class->new(
+            Proto    => "udp",
+            PeerAddr => $host,
+            PeerPort => $port,
+        ) or die "socket: $!";
+        $s->send($ch1) or die "send CH1: $!";
+        my $sel = IO::Select->new($s);
+        if ($sel->can_read(3.0)) {
+            my $resp = "";
+            $s->recv($resp, 2048);
+            if (length($resp) >= 28 &&
+                ord(substr($resp, 0, 1)) == 22 &&
+                ord(substr($resp, 13, 1)) == 3) {
+                my $clen = ord(substr($resp, 27, 1));
+                if (length($resp) >= 28 + $clen) {
+                    my $cookie = substr($resp, 28, $clen);
+                    $s->send(make_ch($cookie, 1)) or die "send CH2: $!";
+                    if ($sel->can_read(3.0)) {
+                        my $sh = "";
+                        $s->recv($sh, 4096);
+                        $server_hellos++
+                            if (length($sh) >= 14 &&
+                                ord(substr($sh, 0, 1)) == 22 &&
+                                ord(substr($sh, 13, 1)) == 2);
+                    }
+                }
+            }
+        }
+        push @socks, $s;
+    }
+    print $server_hellos;
+' "$TARGET_HOST" "$SNMP_SNMPD_PORT"`
+CHECKVALUEIS "$?" "0" "sent 24 post-cookie abandoned DTLS handshakes"
+CHECKVALUEIS "${phase3_server_hellos:-0}" "24" "all 24 verified ClientHellos received a ServerHello"
+
+has_pending_reclaim() {
+    c=`grep -c "evicting pending DTLS handshake" "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || true`
+    [ -n "$c" ] || c=0
+    e=`perl -ne '$n += $1 if /expired (\d+) stale bio_cache entries/; END { print $n + 0 }' "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || echo 0`
+    reclaimed=`expr "$c" - "$evicted_before_ch2" + "$e" - "$expired_before_ch2"`
+    [ "$reclaimed" -ge 12 ]
+}
+WAITFORCOND has_pending_reclaim
+
+evicted_after_ch2=`grep -c "evicting pending DTLS handshake" "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || true`
+[ -n "$evicted_after_ch2" ] || evicted_after_ch2=0
+expired_after_ch2=`perl -ne '$n += $1 if /expired (\d+) stale bio_cache entries/; END { print $n + 0 }' "$SNMP_SNMPD_LOG_FILE" 2>/dev/null || echo 0`
+delta_evicted=`expr "$evicted_after_ch2" - "$evicted_before_ch2"`
+delta_expired=`expr "$expired_after_ch2" - "$expired_before_ch2"`
+delta_reclaimed=`expr "$delta_evicted" + "$delta_expired"`
+
+if [ "$delta_reclaimed" -ge 12 ]; then
+    GOOD "post-cookie abandoned handshake flood reclaimed stale pending entries (evicted=$delta_evicted expired=$delta_expired)"
+else
+    BAD "expected >= 12 pending handshake evictions/expirations in Phase 3, got evicted=$delta_evicted expired=$delta_expired"
+fi
+CHECKAGENTCOUNT 0 "evicting LRU established bio_cache"
+
+# Legitimate DTLS query from the same IP still succeeds via pending eviction
+CAPTURE "snmpget $FLAGS .1.3.6.1.2.1.1.1.0"
+CHECKVALUEIS "$?" "0" "snmpget succeeds after 24 abandoned post-cookie handshakes"
+CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+
+#
+# Phase 4 (stateless DTLSv1_listen mode): Verify RFC 6347 section 4.2.8.
+# 1) Replaying a captured post-cookie ClientHello (CH2) from the peer's source
+#    port before application data must not disrupt the established session.
+# 2) If close_notify is dropped and a new client reconnects from the same
+#    source port, the completed authenticated handshake replaces the prior
+#    established session cleanly.
+#
+if [ "$expect_stateless" -eq 1 ]; then
+    proxy_port_file="$SNMP_TMPDIR/dtls_proxy.port"
+    proxy_status_file="$SNMP_TMPDIR/dtls_proxy.status"
+    rm -f "$proxy_port_file" "$proxy_status_file"
+    perl -MIO::Select -e '
+        my $sock_class = eval { require IO::Socket::IP; "IO::Socket::IP" }
+            || do { require IO::Socket::INET; "IO::Socket::INET" };
+        my ($host, $port, $port_file, $status_file) = @ARGV;
+        my $in = $sock_class->new(
+            Proto     => "udp",
+            LocalAddr => $host,
+            LocalPort => 0,
+        ) or die "bind: $!";
+        my $out = $sock_class->new(
+            Proto    => "udp",
+            PeerAddr => $host,
+            PeerPort => $port,
+        ) or die "connect: $!";
+        open my $pfh, ">", $port_file or die "open $port_file: $!";
+        print $pfh $in->sockport(), "\n";
+        close $pfh;
+
+        my $sel = IO::Select->new($in, $out);
+        my ($client_addr, $saved_ch2, $replayed, $dropped_alert) = (undef, undef, 0, 0);
+        my $deadline = time() + 30;
+        while (time() < $deadline) {
+            my @ready = $sel->can_read(0.2);
+            for my $fh (@ready) {
+                my $pkt = "";
+                if ($fh == $in) {
+                    my $from = $in->recv($pkt, 65535);
+                    next unless defined $from && length($pkt) > 0;
+                    $client_addr = $from;
+                    my $ctype = ord(substr($pkt, 0, 1));
+                    if (!$replayed && !$saved_ch2 && length($pkt) > 60 &&
+                        $ctype == 22 &&
+                        ord(substr($pkt, 3, 1)) == 0 &&
+                        ord(substr($pkt, 4, 1)) == 0 &&
+                        ord(substr($pkt, 13, 1)) == 1) {
+                        my $sid_len = ord(substr($pkt, 59, 1));
+                        if (length($pkt) > 60 + $sid_len &&
+                            ord(substr($pkt, 60 + $sid_len, 1)) > 0) {
+                            $saved_ch2 = $pkt;
+                        }
+                    }
+                    if (!$replayed && defined($saved_ch2) && $ctype == 23) {
+                        $replayed = 1;
+                        $out->send($saved_ch2);
+                        my $osel = IO::Select->new($out);
+                        while ($osel->can_read(0.15)) {
+                            my $drain = "";
+                            $out->recv($drain, 65535);
+                        }
+                        open my $sfh, ">", $status_file;
+                        if ($sfh) {
+                            print $sfh "replayed\n";
+                            close $sfh;
+                        }
+                    }
+                    if ($replayed && !$dropped_alert && $ctype == 21) {
+                        $dropped_alert = 1;
+                        next;
+                    }
+                    $out->send($pkt);
+                } else {
+                    $out->recv($pkt, 65535);
+                    next unless defined($client_addr) && length($pkt) > 0;
+                    $in->send($pkt, 0, $client_addr);
+                }
+            }
+        }
+    ' "$TARGET_HOST" "$SNMP_SNMPD_PORT" "$proxy_port_file" "$proxy_status_file" &
+    proxy_pid=$!
+
+    has_proxy_port() {
+        [ -s "$proxy_port_file" ]
+    }
+    WAITFORCOND has_proxy_port
+    PROXY_PORT=`cat "$proxy_port_file" 2>/dev/null`
+    CHECKVALUEISNT "$PROXY_PORT" "" "DTLS replay proxy bound to ephemeral UDP port"
+
+    PROXY_FLAGS="-v3 -On -r 0 -t 5 $SNMP_FLAGS $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$PROXY_PORT"
+    CAPTURE "snmpget $PROXY_FLAGS .1.3.6.1.2.1.1.1.0"
+    CHECKVALUEIS "$?" "0" "established DTLS session survives replayed CH2 (RFC 6347 4.2.8)"
+    CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+    proxy_status=`cat "$proxy_status_file" 2>/dev/null`
+    CHECKVALUEIS "$proxy_status" "replayed" "proxy replayed captured CH2 before application data"
+
+    CAPTURE "snmpget $PROXY_FLAGS .1.3.6.1.2.1.1.1.0"
+    CHECKVALUEIS "$?" "0" "same-port re-handshake replaces established session after lost close_notify"
+    CHECK "\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+    CHECKAGENT "replacing established bio_cache"
+
+    kill "$proxy_pid" >/dev/null 2>&1
+    wait "$proxy_pid" >/dev/null 2>&1
+fi
+
+STOPAGENT
+
+FINISHED
