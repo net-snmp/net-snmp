@@ -309,6 +309,8 @@ if test "x$tryopenssl" != "xno" -a "x$tryopenssl" != "xinternal"; then
 	    [Define to 1 if you have the `AES_cfb128_encrypt' function.])
 	AH_TEMPLATE([HAVE_ASN1_STRING_GET0_DATA],
 	    [Define to 1 if you have the `ASN1_STRING_get0_data' function.])
+	AH_TEMPLATE([HAVE_BIO_ADDR_NEW],
+	    [Define to 1 if you have the `BIO_ADDR_new' function.])
 	AH_TEMPLATE([HAVE_BIO_S_DGRAM_MEM],
 	    [Define to 1 if you have the `BIO_s_dgram_mem' function.])
 	AH_TEMPLATE([HAVE_DH_GET0_KEY],
@@ -347,6 +349,10 @@ if test "x$tryopenssl" != "xno" -a "x$tryopenssl" != "xinternal"; then
 	    [Define to 1 if you have the `OpenSSL_add_all_algorithms' function.])
 	AH_TEMPLATE([HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB],
 	    [Define to 1 if you have the `SSL_CTX_set_cookie_generate_cb' function.])
+	AH_TEMPLATE([HAVE_SSL_CTX_SET_MAX_PROTO_VERSION],
+	    [Define to 1 if you have the `SSL_CTX_set_max_proto_version' function.])
+	AH_TEMPLATE([HAVE_SSL_CTX_SET_NUM_TICKETS],
+	    [Define to 1 if you have the `SSL_CTX_set_num_tickets' function.])
 	AH_TEMPLATE([HAVE_SSL_GET0_VERIFIED_CHAIN],
 	    [Define to 1 if you have the `SSL_get0_verified_chain' function.])
 	AH_TEMPLATE([HAVE_SSL_GET1_PEER_CERTIFICATE],
@@ -367,9 +373,12 @@ if test "x$tryopenssl" != "xno" -a "x$tryopenssl" != "xinternal"; then
 	    [Define to 1 if you have the `X509_STORE_get1_objects' function.])
 	AH_TEMPLATE([HAVE_X509_GET_SIGNATURE_NID],
 	    [Define to 1 if you have the `X509_get_signature_nid' function.])
+	netsnmp_save_CPPFLAGS="$CPPFLAGS"
+	CPPFLAGS="$CPPFLAGS $OPENSSL_CFLAGS"
 	for symbol in				\
 	    AES_cfb128_encrypt			\
 	    ASN1_STRING_get0_data		\
+	    BIO_ADDR_new			\
 	    BIO_s_dgram_mem			\
 	    DH_get0_key				\
 	    DH_get0_pqg				\
@@ -389,6 +398,8 @@ if test "x$tryopenssl" != "xno" -a "x$tryopenssl" != "xinternal"; then
 	    OPENSSL_sk_value			\
 	    OpenSSL_add_all_algorithms		\
 	    SSL_CTX_set_cookie_generate_cb	\
+	    SSL_CTX_set_max_proto_version	\
+	    SSL_CTX_set_num_tickets		\
 	    SSL_get0_verified_chain		\
 	    SSL_get1_peer_certificate		\
 	    SSL_library_init			\
@@ -405,6 +416,9 @@ if test "x$tryopenssl" != "xno" -a "x$tryopenssl" != "xinternal"; then
 		AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
 		#ifdef HAVE_OPENSSL_AES_H
 		#include <openssl/aes.h>
+		#endif
+		#ifdef HAVE_OPENSSL_BIO_H
+		#include <openssl/bio.h>
 		#endif
 		#ifdef HAVE_OPENSSL_ERR_H
 		#include <openssl/err.h>
@@ -473,6 +487,7 @@ if test "x$tryopenssl" != "xno" -a "x$tryopenssl" != "xinternal"; then
             [Define if the first argument of X509_NAME_get_text_by_NID() is a const pointer])],
         [AC_MSG_RESULT([no])])
         CFLAGS="$netsnmp_save_CFLAGS"
+        CPPFLAGS="$netsnmp_save_CPPFLAGS"
 
         if echo " $transport_result_list " | $GREP "DTLS" > /dev/null; then
 	    if test x$ac_cv_func_DTLSv1_method = xyes -o \
@@ -482,6 +497,38 @@ if test "x$tryopenssl" != "xno" -a "x$tryopenssl" != "xinternal"; then
                 if test "x$with_wolfssl" = x; then
                     LIBCRYPTO=" -lssl $LIBCRYPTO"
 		fi
+                netsnmp_save_CPPFLAGS="$CPPFLAGS"
+                netsnmp_save_CFLAGS="$CFLAGS"
+                netsnmp_save_LIBS="$LIBS"
+                CPPFLAGS="$CPPFLAGS $OPENSSL_CFLAGS"
+                CFLAGS="$CFLAGS -Werror=incompatible-pointer-types"
+                AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [])], [],
+                    [CFLAGS="$netsnmp_save_CFLAGS"])
+                LIBS="$OPENSSL_LIBS $LIBCRYPTO $LIBS"
+                AC_MSG_CHECKING([for DTLSv1_listen(SSL *, BIO_ADDR *)])
+                AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+                  #ifndef OPENSSL_API_COMPAT
+                  #define OPENSSL_API_COMPAT 0x10000000L
+                  #endif
+                  #ifdef HAVE_OPENSSL_BIO_H
+                  #include <openssl/bio.h>
+                  #endif
+                  #ifdef HAVE_OPENSSL_SSL_H
+                  #include <openssl/ssl.h>
+                  #endif
+                ]],[[
+                  int (*volatile fn)(SSL *, BIO_ADDR *) = DTLSv1_listen;
+                  BIO_ADDR *addr = BIO_ADDR_new();
+                  BIO_ADDR_free(addr);
+                  (void)fn;
+                ]])],
+                [AC_MSG_RESULT([yes])
+                 AC_DEFINE([HAVE_DTLSV1_LISTEN], [1],
+                    [Define to 1 if you have the `DTLSv1_listen' function.])],
+                [AC_MSG_RESULT([no])])
+                CPPFLAGS="$netsnmp_save_CPPFLAGS"
+                CFLAGS="$netsnmp_save_CFLAGS"
+                LIBS="$netsnmp_save_LIBS"
 	    else
 		AC_MSG_ERROR([The DTLS based transports require the libssl library from OpenSSL to be available and support DTLS])
             fi

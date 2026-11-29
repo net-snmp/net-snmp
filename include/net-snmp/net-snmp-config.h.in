@@ -111,6 +111,9 @@
 /* Define to 1 if you have the 'asprintf' function. */
 #undef HAVE_ASPRINTF
 
+/* Define to 1 if you have the `BIO_ADDR_new' function. */
+#undef HAVE_BIO_ADDR_NEW
+
 /* Define to 1 if you have the `BIO_s_dgram_mem' function. */
 #undef HAVE_BIO_S_DGRAM_MEM
 
@@ -186,6 +189,9 @@
 
 /* Set if the dpkg-query command is available */
 #undef HAVE_DPKG_QUERY
+
+/* Define to 1 if you have the `DTLSv1_listen' function. */
+#undef HAVE_DTLSV1_LISTEN
 
 /* Define to 1 if you have the `DTLSv1_method' function. */
 #undef HAVE_DTLSV1_METHOD
@@ -1003,6 +1009,12 @@
 
 /* Define to 1 if you have the `SSL_CTX_set_cookie_generate_cb' function. */
 #undef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
+
+/* Define to 1 if you have the `SSL_CTX_set_max_proto_version' function. */
+#undef HAVE_SSL_CTX_SET_MAX_PROTO_VERSION
+
+/* Define to 1 if you have the `SSL_CTX_set_num_tickets' function. */
+#undef HAVE_SSL_CTX_SET_NUM_TICKETS
 
 /* Define to 1 if you have the `SSL_get0_verified_chain' function. */
 #undef HAVE_SSL_GET0_VERIFIED_CHAIN

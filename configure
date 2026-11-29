@@ -31049,9 +31049,15 @@ printf '%s\n' "#define HAVE_LIBCRYPTO 1" >>confdefs.h
 
 
 
+
+
+
+	netsnmp_save_CPPFLAGS="$CPPFLAGS"
+	CPPFLAGS="$CPPFLAGS $OPENSSL_CFLAGS"
 	for symbol in				\
 	    AES_cfb128_encrypt			\
 	    ASN1_STRING_get0_data		\
+	    BIO_ADDR_new			\
 	    BIO_s_dgram_mem			\
 	    DH_get0_key				\
 	    DH_get0_pqg				\
@@ -31071,6 +31077,8 @@ printf '%s\n' "#define HAVE_LIBCRYPTO 1" >>confdefs.h
 	    OPENSSL_sk_value			\
 	    OpenSSL_add_all_algorithms		\
 	    SSL_CTX_set_cookie_generate_cb	\
+	    SSL_CTX_set_max_proto_version	\
+	    SSL_CTX_set_num_tickets		\
 	    SSL_get0_verified_chain		\
 	    SSL_get1_peer_certificate		\
 	    SSL_library_init			\
@@ -31090,6 +31098,9 @@ printf %s "checking for ${symbol}... " >&6; }
 
 		#ifdef HAVE_OPENSSL_AES_H
 		#include <openssl/aes.h>
+		#endif
+		#ifdef HAVE_OPENSSL_BIO_H
+		#include <openssl/bio.h>
 		#endif
 		#ifdef HAVE_OPENSSL_ERR_H
 		#include <openssl/err.h>
@@ -31216,6 +31227,7 @@ esac
 fi
 rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
         CFLAGS="$netsnmp_save_CFLAGS"
+        CPPFLAGS="$netsnmp_save_CPPFLAGS"
 
         if echo " $transport_result_list " | $GREP "DTLS" > /dev/null; then
 	    if test x$ac_cv_func_DTLSv1_method = xyes -o \
@@ -31226,6 +31238,76 @@ printf '%s\n' "#define HAVE_LIBSSL_DTLS 1" >>confdefs.h
                 if test "x$with_wolfssl" = x; then
                     LIBCRYPTO=" -lssl $LIBCRYPTO"
 		fi
+                netsnmp_save_CPPFLAGS="$CPPFLAGS"
+                netsnmp_save_CFLAGS="$CFLAGS"
+                netsnmp_save_LIBS="$LIBS"
+                CPPFLAGS="$CPPFLAGS $OPENSSL_CFLAGS"
+                CFLAGS="$CFLAGS -Werror=incompatible-pointer-types"
+                cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+
+else case e in #(
+  e) CFLAGS="$netsnmp_save_CFLAGS" ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+                LIBS="$OPENSSL_LIBS $LIBCRYPTO $LIBS"
+                { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for DTLSv1_listen(SSL *, BIO_ADDR *)" >&5
+printf %s "checking for DTLSv1_listen(SSL *, BIO_ADDR *)... " >&6; }
+                cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+                  #ifndef OPENSSL_API_COMPAT
+                  #define OPENSSL_API_COMPAT 0x10000000L
+                  #endif
+                  #ifdef HAVE_OPENSSL_BIO_H
+                  #include <openssl/bio.h>
+                  #endif
+                  #ifdef HAVE_OPENSSL_SSL_H
+                  #include <openssl/ssl.h>
+                  #endif
+
+int
+main (void)
+{
+
+                  int (*volatile fn)(SSL *, BIO_ADDR *) = DTLSv1_listen;
+                  BIO_ADDR *addr = BIO_ADDR_new();
+                  BIO_ADDR_free(addr);
+                  (void)fn;
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+printf '%s\n' "yes" >&6; }
+
+printf '%s\n' "#define HAVE_DTLSV1_LISTEN 1" >>confdefs.h
+
+else case e in #(
+  e) { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf '%s\n' "no" >&6; } ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+                CPPFLAGS="$netsnmp_save_CPPFLAGS"
+                CFLAGS="$netsnmp_save_CFLAGS"
+                LIBS="$netsnmp_save_LIBS"
 	    else
 		as_fn_error $? "The DTLS based transports require the libssl library from OpenSSL to be available and support DTLS" "$LINENO" 5
             fi

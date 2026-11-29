@@ -1391,6 +1391,9 @@
 /* Define to 1 if you have the `ASN1_STRING_get0_data' function. */
 #define HAVE_ASN1_STRING_GET0_DATA 1
 
+/* Define to 1 if you have the `BIO_ADDR_new' function. */
+#define HAVE_BIO_ADDR_NEW 1
+
 /* Define to 1 if you have the `DH_get0_key' function. */
 #define HAVE_DH_GET0_KEY 1
 
@@ -1400,11 +1403,23 @@
 /* Define to 1 if you have the `DH_set0_pqg' function. */
 #define HAVE_DH_SET0_PQG 1
 
+/* Define to 1 if you have the `DTLSv1_listen' function. */
+#define HAVE_DTLSV1_LISTEN 1
+
 /* Define to 1 if you have the `DTLSv1_method' function. */
 #define HAVE_DTLSV1_METHOD 1
 
 /* Define to 1 if you have the `DTLS_method' function. */
 #define HAVE_DTLS_METHOD 1
+
+/* Define to 1 if you have the `SSL_CTX_set_cookie_generate_cb' function. */
+#define HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB 1
+
+/* Define to 1 if you have the `SSL_CTX_set_max_proto_version' function. */
+#define HAVE_SSL_CTX_SET_MAX_PROTO_VERSION 1
+
+/* Define to 1 if you have the `SSL_CTX_set_num_tickets' function. */
+#define HAVE_SSL_CTX_SET_NUM_TICKETS 1
 
 /* Define to 1 if you have the `EVP_MD_CTX_free' function. */
 #define HAVE_EVP_MD_CTX_FREE 1
