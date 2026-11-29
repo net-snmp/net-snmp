@@ -5,6 +5,10 @@
 extern "C" {
 #endif
 
+#ifdef HAVE_SYS_TIME_H
+#include <sys/time.h>
+#endif
+
 #include <net-snmp/library/snmp_transport.h>
 #include <net-snmp/library/asn1.h>
 #include <net-snmp/library/container.h>
@@ -58,6 +62,9 @@ typedef struct _netsnmpTLSBaseData_s {
     netsnmp_tls_handshake_state handshake_state;
     char                      *write_cache;
     size_t                     write_cache_len;
+    unsigned int               config_gen;
+    unsigned int               ctx_fail_gen;
+    struct timeval             ctx_retry_after;
 } _netsnmpTLSBaseData;
 
 #define VRFY_PARENT_WAS_OK 1

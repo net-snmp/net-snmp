@@ -101,6 +101,7 @@ netsnmp_feature_require(sockaddr_size);
 #define WE_ARE_CLIENT 1
 
 #define NETSNMP_DTLS_COOKIE_ROTATE_SEC        60
+#define NETSNMP_DTLS_CTX_RETRY_SEC            30
 
 const oid       netsnmpDTLSUDPDomain[] = { TRANSPORT_DOMAIN_DTLS_UDP_IP };
 size_t          netsnmpDTLSUDPDomain_len = OID_LENGTH(netsnmpDTLSUDPDomain);
@@ -131,6 +132,7 @@ typedef struct bio_cache_s {
 #define NETSNMP_BIO_DISCONNECTED       0x0002 /* peer shutdown */
 
 static bio_cache *biocache = NULL;
+static unsigned int dtls_config_gen = 1;
 
 static int openssl_addr_index = -1;
 
@@ -332,6 +334,79 @@ _netsnmp_dtls_mem_bio_new(void)
     return bio;
 }
 
+static void
+_dtlsudp_record_ctx_failure(_netsnmpTLSBaseData *tlsbase)
+{
+    if (!tlsbase)
+        return;
+    /*
+     * Fail closed: do not accept new connections with a context that has
+     * been built from a previous configuration. The SSL objects of existing
+     * connections keep their SSL_CTX alive.
+     */
+    if (tlsbase->ssl) {
+        SSL_free(tlsbase->ssl);
+        tlsbase->ssl = NULL;
+    }
+    if (tlsbase->ssl_context) {
+        SSL_CTX_free(tlsbase->ssl_context);
+        tlsbase->ssl_context = NULL;
+    }
+    tlsbase->ctx_fail_gen = dtls_config_gen;
+    netsnmp_get_monotonic_clock(&tlsbase->ctx_retry_after);
+    tlsbase->ctx_retry_after.tv_sec += NETSNMP_DTLS_CTX_RETRY_SEC;
+}
+
+static SSL_CTX *
+_dtlsudp_get_server_ctx(netsnmp_transport *t, int *ctx_shared)
+{
+    _netsnmpTLSBaseData *tlsbase = NULL;
+    SSL_CTX             *ctx;
+
+    *ctx_shared = 0;
+    if (t && t->data && t->data_length == sizeof(_netsnmpTLSBaseData)) {
+        tlsbase = t->data;
+        if (tlsbase->config_gen == dtls_config_gen) {
+            if (tlsbase->ssl_context)
+                *ctx_shared = 1;
+            return tlsbase->ssl_context;
+        }
+        if (tlsbase->ctx_fail_gen == dtls_config_gen) {
+            struct timeval now;
+
+            netsnmp_get_monotonic_clock(&now);
+            if (now.tv_sec < tlsbase->ctx_retry_after.tv_sec ||
+                (now.tv_sec == tlsbase->ctx_retry_after.tv_sec &&
+                 now.tv_usec < tlsbase->ctx_retry_after.tv_usec))
+                return NULL;
+        }
+    }
+
+    ctx = sslctx_server_setup(DTLS_method());
+    if (!ctx) {
+        _dtlsudp_record_ctx_failure(tlsbase);
+        return NULL;
+    }
+
+#ifdef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
+    /* Set DTLS cookie generation and verification callbacks */
+    SSL_CTX_set_cookie_generate_cb(ctx, netsnmp_dtls_gen_cookie);
+    SSL_CTX_set_cookie_verify_cb(ctx, netsnmp_dtls_verify_cookie);
+#endif
+
+    if (tlsbase) {
+        if (tlsbase->ssl_context)
+            SSL_CTX_free(tlsbase->ssl_context);
+        tlsbase->ssl_context = ctx;
+        tlsbase->config_gen = dtls_config_gen;
+        tlsbase->ctx_fail_gen = 0;
+        memset(&tlsbase->ctx_retry_after, 0, sizeof(tlsbase->ctx_retry_after));
+        *ctx_shared = 1;
+    }
+
+    return ctx;
+}
+
 static bio_cache *
 start_new_cached_connection(netsnmp_transport *t,
                             const netsnmp_sockaddr_storage *remote_addr,
@@ -459,24 +534,20 @@ start_new_cached_connection(netsnmp_transport *t,
 
         /* XXX: session setting 735 */
     } else {
+        int ctx_shared = 0;
+
         /* we're the server */
-        ctx = sslctx_server_setup(DTLS_method());
+        ctx = _dtlsudp_get_server_ctx(t, &ctx_shared);
         if (!ctx) {
             BIO_free(cachep->read_bio);
             BIO_free(cachep->write_bio);
             netsnmp_tlsbase_free_tlsdata(tlsdata);
             SNMP_FREE(cachep);
-            DIEHERE("failed to create the SSL Context");
+            DEBUGMSGTL(("dtlsudp", "failed to create the SSL Context\n"));
+            return NULL;
         }
-
-#ifdef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
-        /* turn on cookie exchange */
-        /* Set DTLS cookie generation and verification callbacks */
-        SSL_CTX_set_cookie_generate_cb(ctx, netsnmp_dtls_gen_cookie);
-        SSL_CTX_set_cookie_verify_cb(ctx, netsnmp_dtls_verify_cookie);
-#endif
-
-        tlsdata->ssl_context = ctx;
+        if (!ctx_shared)
+            tlsdata->ssl_context = ctx;
         tlsdata->ssl = SSL_new(ctx);
     }
 
@@ -1878,6 +1949,13 @@ _transport_common(netsnmp_transport *t, int local)
         tlsdata->addr_len = t->data_length;
         t->data = tlsdata;
         t->data_length = sizeof(_netsnmpTLSBaseData);
+    } else if (NULL == t->data && local) {
+        _netsnmpTLSBaseData *tlsdata =
+            netsnmp_tlsbase_allocate_tlsdata(t, local);
+        if (NULL == tlsdata)
+            return NULL;
+        t->data = tlsdata;
+        t->data_length = sizeof(_netsnmpTLSBaseData);
     }
 
     /*
@@ -2034,12 +2112,28 @@ netsnmp_dtlsudp_create_ostring(const void *o, size_t o_len, int local)
 }
 
 static int
+_dtlsudp_post_read_config_cb(int majorid, int minorid, void *serverarg,
+                             void *clientarg)
+{
+    (void)majorid;
+    (void)minorid;
+    (void)serverarg;
+    (void)clientarg;
+    if (++dtls_config_gen == 0)
+        dtls_config_gen = 1;
+    return 0;
+}
+
+static int
 _dtlsudp_shutdown_cb(int majorid, int minorid, void *serverarg, void *clientarg)
 {
     (void)majorid;
     (void)minorid;
     (void)serverarg;
     (void)clientarg;
+    snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                             SNMP_CALLBACK_POST_READ_CONFIG,
+                             _dtlsudp_post_read_config_cb, NULL, 1);
 #ifdef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
     _dtlsudp_cleanup_cookie_secrets();
 #endif
@@ -2079,6 +2173,9 @@ netsnmp_dtlsudp_ctor(void)
             SSL_get_ex_new_index(0, NETSNMP_REMOVE_CONST(void *, indexname),
                                  NULL, NULL, NULL);
 
+    snmp_register_callback(SNMP_CALLBACK_LIBRARY,
+                           SNMP_CALLBACK_POST_READ_CONFIG,
+                           _dtlsudp_post_read_config_cb, NULL);
     snmp_register_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_SHUTDOWN,
                            _dtlsudp_shutdown_cb, NULL);
 

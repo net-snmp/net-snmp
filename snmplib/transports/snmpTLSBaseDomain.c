@@ -800,6 +800,13 @@ _sslctx_common_setup(SSL_CTX *the_ctx, _netsnmpTLSBaseData *tlsbase) {
             snmp_log(LOG_INFO,"set SSL cipher list to '%s'\n", cipherList);
     }
     SSL_CTX_set_session_cache_mode(the_ctx, SSL_SESS_CACHE_OFF);
+#ifdef SSL_OP_NO_TICKET
+    SSL_CTX_set_options(the_ctx, SSL_OP_NO_TICKET);
+#endif
+#if defined(HAVE_SSL_CTX_SET_NUM_TICKETS) && \
+    (!defined(OPENSSL_VERSION_NUMBER) || OPENSSL_VERSION_NUMBER >= 0x10101000L)
+    SSL_CTX_set_num_tickets(the_ctx, 0);
+#endif
     return the_ctx;
 }
 
