@@ -732,13 +732,33 @@ _netsnmp_send_queued_dtls_pkts(netsnmp_transport *t, bio_cache *cachep)
     return _netsnmp_send_dtls_bio_data(t, cachep, NULL);
 }
 
+static void
+_dtlsudp_shutdown_and_free_cache(netsnmp_transport *t, bio_cache *cachep)
+{
+    if (cachep->tlsdata && cachep->tlsdata->ssl) {
+        if ((cachep->flags & NETSNMP_BIO_CONNECTED) ||
+            SSL_is_init_finished(cachep->tlsdata->ssl)) {
+            ERR_clear_error();
+            SSL_shutdown(cachep->tlsdata->ssl);
+            ERR_clear_error();
+        }
+        if (t && NETSNMP_IS_VALID_SOCKET(t->sock) &&
+            BIO_ctrl_pending(cachep->write_bio) > 0)
+            _netsnmp_send_queued_dtls_pkts(t, cachep);
+    }
+    remove_and_free_bio_cache(cachep);
+}
+
 /*
  * If we have any outgoing SNMP data queued that OpenSSL/DTLS couldn't send
  * (likely due to DTLS control packets needing to go out first)
  * then this function attempts to send them.
  */
-/* returns SNMPERR_SUCCESS if we succeeded in getting the data out */
-/* returns SNMPERR_GENERR if we still need more time */
+/*
+ * returns SNMPERR_SUCCESS if we succeeded in getting the data out
+ * returns SNMPERR_GENERR if we still need more time
+ * returns SNMPERR_ABORT if a fatal SSL error occurred and cachep was freed
+ */
 static int
 _netsnmp_bio_try_and_write_buffered(netsnmp_transport *t, bio_cache *cachep)
 {
@@ -760,16 +780,19 @@ _netsnmp_bio_try_and_write_buffered(netsnmp_transport *t, bio_cache *cachep)
     ERR_clear_error();
     rc = SSL_write(tlsdata->ssl, cachep->write_cache, cachep->write_cache_len);
 
-    while (rc == -1) {
+    while (rc <= 0) {
         int errnum = SSL_get_error(tlsdata->ssl, rc);
         int bytesout;
 
         /* don't treat want_read/write errors as real errors */
         if (errnum != SSL_ERROR_WANT_READ &&
             errnum != SSL_ERROR_WANT_WRITE) {
-            DEBUGMSGTL(("dtlsudp", "ssl_write error (of buffered data)\n")); 
+            DEBUGMSGTL(("dtlsudp", "ssl_write error (of buffered data)\n"));
             _openssl_log_error(rc, tlsdata->ssl, "SSL_write");
-            return SNMPERR_GENERR;
+            if (BIO_ctrl_pending(cachep->write_bio) > 0)
+                _netsnmp_send_queued_dtls_pkts(t, cachep);
+            remove_and_free_bio_cache(cachep);
+            return SNMPERR_ABORT;
         }
 
         /* check to see if we have outgoing DTLS packets to send */
@@ -839,6 +862,7 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
 {
     int             rc = -1;
     int             recv_err = 0;
+    int             errnum = SSL_ERROR_NONE;
     netsnmp_indexed_addr_pair *addr_pair = NULL;
     netsnmp_tmStateReference *tmStateRef = NULL;
     _netsnmpTLSBaseData *tlsdata;
@@ -981,6 +1005,7 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
                  "DTLSUDP: missing tlsdata!\n");
         /*snmp_increment_statistic( XXX-rks ??? );*/
         SNMP_FREE(tmStateRef);
+        remove_and_free_bio_cache(cachep);
         return -1;
     }
 
@@ -1030,13 +1055,13 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
      */
 
     while (rc == -1) {
-        int errnum = SSL_get_error(tlsdata->ssl, rc);
         int bytesout;
+
+        errnum = SSL_get_error(tlsdata->ssl, rc);
 
         /* don't treat want_read/write errors as real errors */
         if (errnum != SSL_ERROR_WANT_READ &&
             errnum != SSL_ERROR_WANT_WRITE) {
-            _openssl_log_error(rc, tlsdata->ssl, "SSL_read");
             break;
         }
 
@@ -1064,32 +1089,51 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
 
         DEBUGMSGTL(("9:dtlsudp", "no decoded data from dtls\n"));
 
-        if (SSL_get_error(tlsdata->ssl, rc) == SSL_ERROR_WANT_READ) {
-            DEBUGMSGTL(("9:dtlsudp", "ssl error want read\n"));
+        if (errnum == SSL_ERROR_WANT_READ || errnum == SSL_ERROR_WANT_WRITE) {
+            DEBUGMSGTL(("9:dtlsudp", "ssl error want read/write\n"));
 
             /* see if we have buffered write date to send out first */
-            if (cachep->write_cache) {
-                _netsnmp_bio_try_and_write_buffered(t, cachep);
-                /* XXX: check error or not here? */
-                /* (what would we do differently?) */
+            if (cachep->write_cache &&
+                _netsnmp_bio_try_and_write_buffered(t, cachep) ==
+                SNMPERR_ABORT) {
+                if (_dtlsudp_is_server_transport(t)) {
+                    t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+                    return 0;
+                }
+                return -1;
             }
 
             t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
             rc = 0;
-        }
-        else
+        } else {
             _openssl_log_error(rc, tlsdata->ssl, "SSL_read");
-
+            if (BIO_ctrl_pending(cachep->write_bio) > 0)
+                _netsnmp_send_queued_dtls_pkts(t, cachep);
+            remove_and_free_bio_cache(cachep);
+        }
         return rc;
     }
 
     DEBUGMSGTL(("dtlsudp", "received %d decoded bytes from dtls\n", rc));
 
     if (0 == rc) {
-        if (SSL_get_shutdown(tlsdata->ssl) & SSL_RECEIVED_SHUTDOWN) {
+        errnum = SSL_get_error(tlsdata->ssl, rc);
+        if ((SSL_get_shutdown(tlsdata->ssl) & SSL_RECEIVED_SHUTDOWN) ||
+            errnum == SSL_ERROR_ZERO_RETURN) {
             DEBUGMSGTL(("dtlsudp", "peer disconnected\n"));
             cachep->flags |= NETSNMP_BIO_DISCONNECTED;
+            if (BIO_ctrl_pending(cachep->write_bio) > 0)
+                _netsnmp_send_queued_dtls_pkts(t, cachep);
             remove_and_free_bio_cache(cachep);
+        } else if (errnum != SSL_ERROR_NONE &&
+                   errnum != SSL_ERROR_WANT_READ &&
+                   errnum != SSL_ERROR_WANT_WRITE) {
+            _openssl_log_error(rc, tlsdata->ssl, "SSL_read");
+            if (BIO_ctrl_pending(cachep->write_bio) > 0)
+                _netsnmp_send_queued_dtls_pkts(t, cachep);
+            remove_and_free_bio_cache(cachep);
+            SNMP_FREE(tmStateRef);
+            return -1;
         }
         t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
         SNMP_FREE(tmStateRef);
@@ -1195,7 +1239,6 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
                     SNMP_FREE(tmStateRef);
                     return -1;
                 } else {
-                    /* XXX: free needed memory */
                     snmp_log(LOG_ERR,
                              "DTLSUDP: failed to verify ssl certificate (of the server)\n");
 		    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONUNKNOWNSERVERCERTIFICATE);
@@ -1203,6 +1246,7 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
 		    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDSERVERCERTIFICATES);
 		    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
                     SNMP_FREE(tmStateRef);
+                    _dtlsudp_shutdown_and_free_cache(t, cachep);
                     return -1;
                 }
             }
@@ -1223,18 +1267,20 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
                     SNMP_FREE(tmStateRef);
                     return -1;
                 } else {
-                    /* XXX: free needed memory */
                     snmp_log(LOG_ERR,
                              "DTLSUDP: failed to verify ssl certificate (of the client)\n");
                     snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDCLIENTCERTIFICATES);
                     SNMP_FREE(tmStateRef);
+                    _dtlsudp_shutdown_and_free_cache(t, cachep);
                     return -1;
                 }
             }
             tlsdata->flags |= NETSNMP_TLSBASE_CERT_FP_VERIFIED;
             DEBUGMSGTL(("dtlsudp", "Verified the client's certificate\n"));
 #else /* NETSNMP_NO_LISTEN_SUPPORT */
-            return NULL;
+            SNMP_FREE(tmStateRef);
+            _dtlsudp_shutdown_and_free_cache(t, cachep);
+            return -1;
 #endif /* NETSNMP_NO_LISTEN_SUPPORT */
         }
     }
@@ -1258,16 +1304,18 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
 
     /* see if we have buffered write date to send out first */
     if (cachep->write_cache) {
-        if (SNMPERR_GENERR ==
+        if (SNMPERR_ABORT ==
             _netsnmp_bio_try_and_write_buffered(t, cachep)) {
-            /* we still have data that can't get out in the buffer */
-            /* XXX: nothing to do here? */
+            SNMP_FREE(tmStateRef);
+            return -1;
         }
     }
 
     if (netsnmp_tlsbase_wrapup_recv(tmStateRef, tlsdata, opaque, olength) !=
-        SNMPERR_SUCCESS)
+        SNMPERR_SUCCESS) {
+        _dtlsudp_shutdown_and_free_cache(t, cachep);
         return SNMPERR_GENERR;
+    }
 
     /* RFC5953: section 5.1, step 4:
        4)  The TLS Transport Model passes the transportDomain,
@@ -1399,9 +1447,9 @@ netsnmp_dtlsudp_send(netsnmp_transport *t, const void *buf, int size,
 
     tlsdata = cachep->tlsdata;
     if (NULL == tlsdata || NULL == tlsdata->ssl) {
-        /** xxx mem leak? free created bio cache? */
         snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONNOSESSIONS);
         snmp_log(LOG_ERR, "bad tls data or ssl ptr in netsnmp_dtlsudp_send\n");
+        remove_and_free_bio_cache(cachep);
         return -1;
     }
         
@@ -1412,7 +1460,11 @@ netsnmp_dtlsudp_send(netsnmp_transport *t, const void *buf, int size,
 
     /* see if we have previous outgoing data to send */
     if (cachep->write_cache) {
-        if (SNMPERR_GENERR == _netsnmp_bio_try_and_write_buffered(t, cachep)) {
+        int wrc = _netsnmp_bio_try_and_write_buffered(t, cachep);
+
+        if (wrc == SNMPERR_ABORT)
+            return -1;
+        if (wrc == SNMPERR_GENERR) {
             /* we still have data that can't get out in the buffer */
 
             DEBUGIF ("9:dtlsudp") {
@@ -1451,16 +1503,19 @@ netsnmp_dtlsudp_send(netsnmp_transport *t, const void *buf, int size,
     ERR_clear_error();
     rc = SSL_write(tlsdata->ssl, buf, size);
 
-    while (rc == -1) {
+    while (rc <= 0 && (rc < 0 || size > 0)) {
         int bytesout;
         int errnum = SSL_get_error(tlsdata->ssl, rc);
 
         /* don't treat want_read/write errors as real errors */
         if (errnum != SSL_ERROR_WANT_READ &&
             errnum != SSL_ERROR_WANT_WRITE) {
-            DEBUGMSGTL(("dtlsudp", "ssl_write error\n")); 
+            DEBUGMSGTL(("dtlsudp", "ssl_write error\n"));
             _openssl_log_error(rc, tlsdata->ssl, "SSL_write");
-            break;
+            if (BIO_ctrl_pending(cachep->write_bio) > 0)
+                _netsnmp_send_queued_dtls_pkts(t, cachep);
+            remove_and_free_bio_cache(cachep);
+            return -1;
         }
 
         /* check to see if we have outgoing DTLS packets to send */
@@ -1588,9 +1643,18 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
             closeSession processing is completed.
     */
     if (NULL == cachep) {
+        bio_cache *entry, *next;
+
+        /* Release all server-side bio_cache entries belonging to this transport */
+        for (entry = biocache; entry; entry = next) {
+            next = entry->next;
+            if (entry->t == t)
+                _dtlsudp_shutdown_and_free_cache(t, entry);
+        }
         if (tlsbase) {
             netsnmp_tlsbase_free_tlsdata(tlsbase);
             t->data = NULL;
+            t->data_length = 0;
         }
         return netsnmp_socketbase_close(t);
     }
@@ -1617,10 +1681,14 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
                - retries
                - timeout
             */
-            for (i = 0; i < 6 && cachep->write_cache_len != 0; ++i) {
+            for (i = 0; i < 6 && cachep && cachep->write_cache_len != 0; ++i) {
 
                 /* first see if we can send out what we have */
-                _netsnmp_bio_try_and_write_buffered(t, cachep);
+                if (_netsnmp_bio_try_and_write_buffered(t, cachep) ==
+                    SNMPERR_ABORT) {
+                    cachep = NULL;
+                    break;
+                }
                 if (cachep->write_cache_len == 0)
                     break;
  
@@ -1638,19 +1706,23 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
                     DEBUGMSGTL(("dtlsudp:close",
                                 "netsnmp_dtlsudp_recv() returned %d\n", rc));
                     SNMP_FREE(opaque);
-                    if (rc < 0)
+                    /* netsnmp_dtlsudp_recv() may have freed cachep on shutdown/error */
+                    cachep = find_bio_cache(t, &tlsbase->addr->remote_addr);
+                    if (!cachep || rc < 0)
                         break;
                     rc = _dtlsudp_wait_readable(t->sock, 0);
                 }
             } /* for loop */
 
             /* the handshake may have completed during the last iteration */
-            if (cachep->write_cache_len != 0)
-                _netsnmp_bio_try_and_write_buffered(t, cachep);
+            if (cachep && cachep->write_cache_len != 0 &&
+                _netsnmp_bio_try_and_write_buffered(t, cachep) ==
+                SNMPERR_ABORT)
+                cachep = NULL;
         }
 
         /** dump anything that wasn't sent */
-        if (cachep->write_cache_len > 0) {
+        if (cachep && cachep->write_cache_len > 0) {
             DEBUGMSGTL(("dtlsudp:close",
 			"dumping %" NETSNMP_PRIz "d bytes from write_cache\n",
                         cachep->write_cache_len));
@@ -1664,20 +1736,24 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
             sending a close_notify TLS Alert to inform the other side that
             session cleanup may be performed.
     */
-    if (NULL != cachep->tlsdata && NULL != cachep->tlsdata->ssl) {
-
+    if (cachep) {
         DEBUGMSGTL(("dtlsudp:close", "closing SSL socket\n"));
-        SSL_shutdown(cachep->tlsdata->ssl);
-
-        /* send the close_notify we maybe generated in step 4 */
-        if (BIO_ctrl_pending(cachep->write_bio) > 0)
-            _netsnmp_send_queued_dtls_pkts(t, cachep);
+        _dtlsudp_shutdown_and_free_cache(t, cachep);
     }
+    {
+        bio_cache *entry, *next;
 
-    remove_and_free_bio_cache(cachep);
+        /* Release any remaining bio_cache entries belonging to this transport */
+        for (entry = biocache; entry; entry = next) {
+            next = entry->next;
+            if (entry->t == t)
+                _dtlsudp_shutdown_and_free_cache(t, entry);
+        }
+    }
     if (tlsbase) {
         netsnmp_tlsbase_free_tlsdata(tlsbase);
         t->data = NULL;
+        t->data_length = 0;
     }
     return netsnmp_socketbase_close(t);
 }
