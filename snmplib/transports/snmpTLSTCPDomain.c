@@ -906,6 +906,7 @@ netsnmp_tlstcp_accept(netsnmp_transport *t)
     }
     SSL_set_bio(ssl, read_bio, write_bio);
     SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
+    SSL_set_read_ahead(ssl, 0);
 
     verify_info = SNMP_MALLOC_TYPEDEF(_netsnmp_verify_info);
     if (NULL == verify_info) {
@@ -990,6 +991,13 @@ netsnmp_tlstcp_open_client(netsnmp_transport *t)
     /* Bind the SSL layer to the BIOs */
     SSL_set_bio(ssl, read_bio, write_bio);
     SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
+    /*
+     * Disable read-ahead so OpenSSL consumes one TLS record at a time from
+     * read_bio; otherwise SSL_CTX_set_read_ahead(1) pulls additional records
+     * out of read_bio into OpenSSL's internal rbuf where BIO_pending() and
+     * SSL_pending() cannot see them.
+     */
+    SSL_set_read_ahead(ssl, 0);
 
     verify_info = SNMP_MALLOC_TYPEDEF(_netsnmp_verify_info);
     if (NULL == verify_info) {
