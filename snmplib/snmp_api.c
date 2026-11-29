@@ -6862,7 +6862,8 @@ _sess_read(struct session_list *slp, netsnmp_large_fd_set * fdset)
 
     transport = slp->transport;
 
-    if (!transport || !NETSNMP_LARGE_FD_ISSET(transport->sock, fdset)) {
+    if (!transport || !NETSNMP_IS_VALID_SOCKET(transport->sock) ||
+        !NETSNMP_LARGE_FD_ISSET(transport->sock, fdset)) {
         DEBUGMSGTL(("sess_read", "not reading transport socket\n"));
         return 0;
     }
@@ -6918,7 +6919,8 @@ snmp_sess_poll(struct session_list *sessp)
 {
     netsnmp_assert(sessp);
 
-    while (sessp->transport && sessp->transport->f_pending &&
+    while (sessp->transport && NETSNMP_IS_VALID_SOCKET(sessp->transport->sock) &&
+           sessp->transport->f_pending &&
            sessp->transport->f_pending(sessp->transport))
         __sess_read(sessp);
 }
