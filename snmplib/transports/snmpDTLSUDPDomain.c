@@ -1165,28 +1165,27 @@ _find_remote_sockaddr(netsnmp_transport *t, const void *opaque, int olen)
 
 
 /*
- * Reads data from our internal openssl outgoing BIO and sends it out the UDP
- * port. Each chunk that is read from the BIO is sent as a separate UDP
- * datagram. A datagram memory BIO returns one datagram per BIO_read() call
- * while a regular memory BIO returns all pending data at once. Sends the
- * data to @dest if @dest != NULL and otherwise to the address associated
- * with @t, or to the address in @cachep if @t has no associated address.
- * Sends the data from the local address and interface stored in @cachep.
- * Returns the number of bytes that have been sent or -1 if sending failed.
+ * Reads data from @write_bio and sends it out the UDP port. Each chunk that
+ * is read from the BIO is sent as a separate UDP datagram. A datagram memory
+ * BIO returns one datagram per BIO_read() call while a regular memory BIO
+ * returns all pending data at once. Sends the data from @local_addr and
+ * @if_index (if non-zero) to @dest. Returns the number of bytes that have
+ * been sent or -1 if sending failed.
  */
 static int
-_netsnmp_send_dtls_bio_data(netsnmp_transport *t, bio_cache *cachep,
-                            const struct sockaddr *dest)
+_netsnmp_send_dtls_wbio(netsnmp_transport *t, BIO *write_bio,
+                        const struct sockaddr *dest,
+                        const netsnmp_sockaddr_storage *local_addr,
+                        int if_index)
 {
     int total = 0;
 
     for (;;) {
         netsnmp_indexed_addr_pair addr_pair;
-        const struct sockaddr *sa;
         void *outbuf, *opaque = &addr_pair;
         int outsize, rc2, socksize, olen = sizeof(addr_pair);
 
-        outsize = BIO_ctrl_pending(cachep->write_bio);
+        outsize = BIO_ctrl_pending(write_bio);
         if (outsize <= 0)
             break;
         outbuf = malloc(outsize);
@@ -1197,21 +1196,16 @@ _netsnmp_send_dtls_bio_data(netsnmp_transport *t, bio_cache *cachep,
 
         DEBUGMSGTL(("dtlsudp", "have %d bytes to send\n", outsize));
 
-        outsize = BIO_read(cachep->write_bio, outbuf, outsize);
+        outsize = BIO_read(write_bio, outbuf, outsize);
         if (outsize <= 0) {
             free(outbuf);
             break;
         }
         MAKE_MEM_DEFINED(outbuf, outsize);
-        sa = dest;
-        if (NULL == sa)
-            sa = _find_remote_sockaddr(t, NULL, 0);
-        if (NULL == sa)
-            sa = &cachep->sas.sa;
-        socksize = netsnmp_sockaddr_size(sa);
+        socksize = netsnmp_sockaddr_size(dest);
         if (socksize == 0) {
             snmp_log(LOG_ERR, "%s: unsupported address family %d\n",
-                     NETSNMP_FUNCTION, sa->sa_family);
+                     NETSNMP_FUNCTION, dest->sa_family);
             free(outbuf);
             return -1;
         }
@@ -1221,9 +1215,10 @@ _netsnmp_send_dtls_bio_data(netsnmp_transport *t, bio_cache *cachep,
          * peer has sent its datagrams to.
          */
         memset(&addr_pair, 0, sizeof(addr_pair));
-        memcpy(&addr_pair.remote_addr, sa, socksize);
-        addr_pair.local_addr = cachep->local_addr;
-        addr_pair.if_index = cachep->if_index;
+        memcpy(&addr_pair.remote_addr, dest, socksize);
+        if (local_addr)
+            addr_pair.local_addr = *local_addr;
+        addr_pair.if_index = if_index;
         rc2 = t->base_transport->f_send(t, outbuf, outsize, &opaque, &olen);
         free(outbuf);
         if (rc2 == -1) {
@@ -1237,6 +1232,28 @@ _netsnmp_send_dtls_bio_data(netsnmp_transport *t, bio_cache *cachep,
         DEBUGMSGTL(("9:dtlsudp", "have 0 bytes to send\n"));
 
     return total;
+}
+
+/*
+ * Reads data from our internal openssl outgoing BIO and sends it out the UDP
+ * port. Sends the data to @dest if @dest != NULL and otherwise to the address
+ * associated with @t, or to the address in @cachep if @t has no associated
+ * address. Sends the data from the local address and interface stored in
+ * @cachep. Returns the number of bytes that have been sent or -1 if sending
+ * failed.
+ */
+static int
+_netsnmp_send_dtls_bio_data(netsnmp_transport *t, bio_cache *cachep,
+                            const struct sockaddr *dest)
+{
+    const struct sockaddr *sa = dest;
+
+    if (NULL == sa)
+        sa = _find_remote_sockaddr(t, NULL, 0);
+    if (NULL == sa)
+        sa = &cachep->sas.sa;
+    return _netsnmp_send_dtls_wbio(t, cachep->write_bio, sa,
+                                   &cachep->local_addr, cachep->if_index);
 }
 
 /*
