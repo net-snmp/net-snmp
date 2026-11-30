@@ -457,6 +457,8 @@ _tlstcp_step_handshake(netsnmp_transport *t)
                 return -1;
             }
         } else {
+            int no_auth = 0, no_priv = 0;
+
             vrfy = netsnmp_tlsbase_verify_client_cert(ssl, tlsdata);
             if (vrfy != SNMPERR_SUCCESS) {
                 if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_TLSTCP)) {
@@ -470,6 +472,37 @@ _tlstcp_step_handshake(netsnmp_transport *t)
                 _tlstcp_send_close_notify(t);
                 tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
                 return -1;
+            }
+            netsnmp_openssl_null_checks(ssl, &no_auth, &no_priv);
+            if (no_auth == 1) {
+                if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_TLSTCP)) {
+                    snmp_log(LOG_ERR,
+                             "TLSTCP: tls connection with NULL authentication\n");
+                } else {
+                    DEBUGMSGTL(("tlstcp",
+                                "TLSTCP: tls connection with NULL authentication\n"));
+                }
+                snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
+                _tlstcp_send_close_notify(t);
+                tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
+                return -1;
+            }
+            if (!tlsdata->securityName) {
+                netsnmp_tlsbase_extract_security_name(ssl, tlsdata);
+                if (NULL != tlsdata->securityName) {
+                    DEBUGMSGTL(("tls", "set SecName to: %s\n",
+                                tlsdata->securityName));
+                } else {
+                    DEBUGMSGTL(("tlstcp",
+                                "TLSTCP: failed to extract securityName from client certificate\n"));
+                    snmp_increment_statistic(
+                        STAT_TLSTM_SNMPTLSTMSESSIONINVALIDCLIENTCERTIFICATES);
+                    snmp_increment_statistic(
+                        STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
+                    _tlstcp_send_close_notify(t);
+                    tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
+                    return -1;
+                }
             }
         }
         tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_COMPLETE;
