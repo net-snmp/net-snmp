@@ -147,6 +147,27 @@ SOFTWARE.
 
 #define SNMP_DETAIL_SIZE        512
 
+/*
+ * SNMP_FLAGS_STREAM_ESTABLISHED: set by an application on a session that has
+ * been accepted from a listening stream transport (e.g. TCP or a Unix domain
+ * socket) once the peer has been authenticated or authorized. The library
+ * closes accepted stream sessions that have not been established within 30
+ * seconds of accept (unless refreshed via SNMP_FLAGS_STREAM_REFRESH_DEADLINE)
+ * and may close these earlier to make room for new connections. The library
+ * sets this state itself for tunneled transports (e.g. TLS) and for
+ * authenticated SNMPv3 requests. Applications that accept SNMPv1, SNMPv2c or
+ * noAuthNoPriv requests or that use a custom parser should set this flag from
+ * their session callback to protect a session from the idle timeout and from
+ * eviction.
+ *
+ * SNMP_FLAGS_STREAM_REFRESH_DEADLINE: one-shot flag that a session callback
+ * may set on an unestablished accepted stream session after accepting a PDU
+ * (for example, snmptrapd with disableAuthorization yes) to refresh the
+ * 30-second idle deadline without marking the session established. Cleared by
+ * the library after processing the PDU.
+ */
+#define SNMP_FLAGS_STREAM_REFRESH_DEADLINE 0x8000
+#define SNMP_FLAGS_STREAM_ESTABLISHED 0x4000
 #define SNMP_FLAGS_TIME_CREATED    0x2000
 #define SNMP_FLAGS_SESSION_USER    0x1000
 #define SNMP_FLAGS_UDP_BROADCAST   0x800

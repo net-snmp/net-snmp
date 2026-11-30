@@ -41,6 +41,7 @@
 #include "utilities/execute.h"
 #include "snmptrapd_handlers.h"
 #include "snmptrapd_auth.h"
+#include "snmptrapd_ds.h"
 #include "snmptrapd_log.h"
 #include "notification-log-mib/notification_log.h"
 
@@ -1273,6 +1274,9 @@ t        *     d) any other global handlers
 	 */
 
         for( idx = 0; handlers[idx].descr; ++idx ) {
+            int trapd_authorized = 0;
+            int trapd_unauth_ok = 0;
+
             DEBUGMSGTL(("snmptrapd", "Running %s handlers\n",
                         handlers[idx].descr));
             if (NULL == handlers[idx].handler) /* specific */
@@ -1287,9 +1291,23 @@ t        *     d) any other global handlers
                 ret = (*(traph->handler))(pdu, transport, traph);
                 if(NETSNMPTRAPD_HANDLER_FINISH == ret)
                     return 1;
+                if (idx == 0 && traph->handler == netsnmp_trapd_auth &&
+                    ret == NETSNMPTRAPD_HANDLER_OK) {
+                    if (netsnmp_ds_get_boolean(NETSNMP_DS_APPLICATION_ID,
+                                               NETSNMP_DS_APP_NO_AUTHORIZATION))
+                        trapd_unauth_ok = 1;
+                    else
+                        trapd_authorized = 1;
+                }
                 if (ret == NETSNMPTRAPD_HANDLER_BREAK)
                     break; /* move on to next type */
             } /* traph */
+            if (idx == 0) {
+                if (trapd_authorized)
+                    session->flags |= SNMP_FLAGS_STREAM_ESTABLISHED;
+                else if (trapd_unauth_ok)
+                    session->flags |= SNMP_FLAGS_STREAM_REFRESH_DEADLINE;
+            }
         } /* handlers */
 
 

@@ -243,6 +243,7 @@ struct snmp_internal_session {
     size_t        packet_size; /* size of buffer for packet data */
     struct timeval packet_deadline; /* incomplete stream frame deadline */
     int            accepted_stream;
+    int            stream_established; /* peer authenticated or authorized */
     int            stream_closing;     /* _sess_close_stream() in progress/done */
     int            close_deferred;     /* snmp_close() deferred until walk ends */
     unsigned int   read_depth;         /* nesting depth inside callbacks/reads */
@@ -2353,6 +2354,11 @@ snmp_close(netsnmp_session * session)
                     slp->internal->close_deferred = 1;
                     slp->internal->stream_closing = 1;
                     slp->internal->accepted_stream = 0;
+                    slp->internal->stream_established = 0;
+                    if (slp->session != NULL)
+                        slp->session->flags &=
+                            ~(SNMP_FLAGS_STREAM_ESTABLISHED |
+                              SNMP_FLAGS_STREAM_REFRESH_DEADLINE);
                     timerclear(&slp->internal->packet_deadline);
                     sessions_deferred_closes++;
                     deferred = 1;
@@ -5748,6 +5754,13 @@ _sess_async_send(struct session_list *slp,
         return 0;
     }
 
+    if (isp->accepted_stream && !isp->stream_established &&
+        (slp->session->flags & SNMP_FLAGS_STREAM_ESTABLISHED)) {
+        isp->stream_established = 1;
+        if (isp->packet_len == 0)
+            timerclear(&isp->packet_deadline);
+    }
+
     reqid = pdu->reqid;
 
     /*
@@ -6335,6 +6348,14 @@ _sess_process_packet_handle_pdu(struct session_list *slp, netsnmp_session * sp,
        * MTR snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION); 
        */
       handled = 1;
+      if (isp->accepted_stream && !isp->stream_established &&
+          ((transport->flags & NETSNMP_TRANSPORT_FLAG_TUNNELED) ||
+           (pdu->version == SNMP_VERSION_3 &&
+            pdu->securityLevel >= SNMP_SEC_LEVEL_AUTHNOPRIV &&
+            !(pdu->flags & UCD_MSG_FLAG_RESPONSE_PDU)))) {
+        isp->stream_established = 1;
+        timerclear(&isp->packet_deadline);
+      }
       sp->callback(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
 		   sp, pdu->reqid, pdu, sp->callback_magic);
       /*
@@ -6348,6 +6369,14 @@ _sess_process_packet_handle_pdu(struct session_list *slp, netsnmp_session * sp,
       return -2;
     snmp_increment_statistic(STAT_SNMPUNKNOWNPDUHANDLERS);
     DEBUGMSGTL(("sess_process_packet", "unhandled PDU\n"));
+  } else if (isp->accepted_stream && !isp->stream_established &&
+             ((sp->flags & SNMP_FLAGS_STREAM_ESTABLISHED) ||
+              (transport->flags & NETSNMP_TRANSPORT_FLAG_TUNNELED) ||
+              (pdu->version == SNMP_VERSION_3 &&
+               pdu->securityLevel >= SNMP_SEC_LEVEL_AUTHNOPRIV &&
+               !(pdu->flags & UCD_MSG_FLAG_RESPONSE_PDU)))) {
+    isp->stream_established = 1;
+    timerclear(&isp->packet_deadline);
   }
 
   snmp_free_pdu(pdu);
@@ -6441,6 +6470,46 @@ _sess_set_packet_deadline(struct snmp_internal_session *isp)
 {
     netsnmp_get_monotonic_clock(&isp->packet_deadline);
     isp->packet_deadline.tv_sec += NETSNMP_STREAM_FRAME_TIMEOUT;
+}
+
+/*
+ * Limit log messages that can be triggered by a peer of an accepted stream
+ * session that has not been established to one message per second.
+ */
+static int
+_sess_should_log_unest_stream_err(const struct snmp_internal_session *isp)
+{
+    static struct timeval last_log;
+    static int            has_last_log;
+    struct timeval        now, diff = { 0, 0 };
+    int                   should_log = 0;
+
+    if (isp == NULL || !isp->accepted_stream || isp->stream_established)
+        return 1;
+
+    netsnmp_get_monotonic_clock(&now);
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+    if (has_last_log)
+        NETSNMP_TIMERSUB(&now, &last_log, &diff);
+    if (!has_last_log || diff.tv_sec < 0 || diff.tv_sec >= 1) {
+        last_log = now;
+        has_last_log = 1;
+        should_log = 1;
+    }
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+    return should_log;
+}
+
+static void
+_sess_log_packet_deadline_expired(const struct snmp_internal_session *isp)
+{
+    const char *what = (!isp->stream_established && isp->packet_len == 0) ?
+        "Unestablished stream session" : "Incomplete stream frame";
+
+    if (_sess_should_log_unest_stream_err(isp))
+        snmp_log(LOG_WARNING, "%s timed out. Closing session.\n", what);
+    else
+        DEBUGMSGTL(("sess_read", "%s timed out. Closing session.\n", what));
 }
 
 static int
@@ -6579,6 +6648,10 @@ _sess_close_stream(struct session_list *slp)
      */
     isp->stream_closing = 1;
     isp->accepted_stream = 0;
+    isp->stream_established = 0;
+    if (sp != NULL)
+        sp->flags &= ~(SNMP_FLAGS_STREAM_ESTABLISHED |
+                       SNMP_FLAGS_STREAM_REFRESH_DEADLINE);
     timerclear(&isp->packet_deadline);
 
     if (sp != NULL && sp->callback != NULL) {
@@ -6632,6 +6705,7 @@ snmp_read2(netsnmp_large_fd_set * fdset)
                slp->internal->requests == NULL))))
             continue;
         if (_sess_packet_deadline_expired(slp->internal)) {
+            _sess_log_packet_deadline_expired(slp->internal);
             _sess_close_stream(slp);
             continue;
         }
@@ -6732,7 +6806,8 @@ _sess_read_accept(struct session_list *slp)
     nslp = NULL;
 
     new_transport->sock = data_sock;
-    new_transport->flags &= ~NETSNMP_TRANSPORT_FLAG_LISTEN;
+    new_transport->flags &= ~(NETSNMP_TRANSPORT_FLAG_LISTEN |
+                              NETSNMP_TRANSPORT_FLAG_AUTHENTICATED);
 
     nslp = snmp_sess_add_ex(sp, new_transport, isp->hook_pre, isp->hook_parse,
                          isp->hook_post, isp->hook_build,
@@ -6740,6 +6815,8 @@ _sess_read_accept(struct session_list *slp)
                          isp->hook_create_pdu);
 
     if (nslp != NULL) {
+        nslp->session->flags &= ~(SNMP_FLAGS_STREAM_ESTABLISHED |
+                                  SNMP_FLAGS_STREAM_REFRESH_DEADLINE);
         nslp->internal->accepted_stream = 1;
         nslp->internal->stream_peer_valid = peer_valid;
         if (peer_valid)
@@ -6758,8 +6835,13 @@ _sess_read_accept(struct session_list *slp)
             nslp->internal->read_depth--;
             if (nslp->internal->close_deferred &&
                 nslp->internal->read_depth == 0 &&
-                nslp->internal->poll_depth == 0)
+                nslp->internal->poll_depth == 0) {
                 _snmp_reap_deferred_closes();
+            } else if (nslp->internal->accepted_stream &&
+                       (nslp->session->flags & SNMP_FLAGS_STREAM_ESTABLISHED)) {
+                nslp->internal->stream_established = 1;
+                timerclear(&nslp->internal->packet_deadline);
+            }
             isp->read_depth--;
         }
     }
@@ -6997,6 +7079,13 @@ __sess_read(struct session_list *slp)
         return -1;
     }
 
+    if (isp->accepted_stream && !isp->stream_established &&
+        (transport->flags & NETSNMP_TRANSPORT_FLAG_AUTHENTICATED)) {
+        isp->stream_established = 1;
+        if (isp->packet_len == 0)
+            timerclear(&isp->packet_deadline);
+    }
+
     if (0 == length && transport->flags & NETSNMP_TRANSPORT_FLAG_EMPTY_PKT) {
         /* this allows for a transport that needs to return from
          * packet processing that doesn't necessarily have any
@@ -7048,8 +7137,12 @@ __sess_read(struct session_list *slp)
                 /*
                  * Illegal length, drop the connection.
                  */
-                snmp_log(LOG_ERR,
-                         "Received broken packet. Closing session.\n");
+                if (_sess_should_log_unest_stream_err(isp))
+                    snmp_log(LOG_ERR,
+                             "Received broken packet. Closing session.\n");
+                else
+                    DEBUGMSGTL(("sess_read",
+                                "Received broken packet. Closing session.\n"));
                 _sess_close_stream(slp);
                 SNMP_FREE(opaque);
                 return -1;
@@ -7129,7 +7222,13 @@ __sess_read(struct session_list *slp)
                 SNMP_FREE(opaque);
                 return -1;
             }
-            timerclear(&isp->packet_deadline);
+            if (!isp->accepted_stream || isp->stream_established) {
+                sp->flags &= ~SNMP_FLAGS_STREAM_REFRESH_DEADLINE;
+                timerclear(&isp->packet_deadline);
+            } else if (sp->flags & SNMP_FLAGS_STREAM_REFRESH_DEADLINE) {
+                sp->flags &= ~SNMP_FLAGS_STREAM_REFRESH_DEADLINE;
+                _sess_set_packet_deadline(isp);
+            }
 
             /*
              * ocopy has been free()d by _sess_process_packet by this point,
@@ -7165,7 +7264,8 @@ __sess_read(struct session_list *slp)
             SNMP_FREE(isp->packet);
             isp->packet_size = 0;
             isp->packet_len = 0;
-            timerclear(&isp->packet_deadline);
+            if (!isp->accepted_stream || isp->stream_established)
+                timerclear(&isp->packet_deadline);
             return rc;
         }
 
@@ -7701,8 +7801,7 @@ snmp_sess_timeout(struct session_list *slp)
     netsnmp_get_monotonic_clock(&now);
 
     if (_sess_packet_deadline_expired(isp)) {
-        snmp_log(LOG_WARNING,
-                 "Incomplete stream frame timed out. Closing session.\n");
+        _sess_log_packet_deadline_expired(isp);
         _sess_close_stream(slp);
         if (isp->close_deferred && isp->read_depth == 0 &&
             isp->poll_depth == 0)

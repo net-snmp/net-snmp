@@ -282,6 +282,8 @@ netsnmp_ssh_recv(netsnmp_transport *t, void *buf, int size,
                     return -1;
                 }
 
+                t->flags |= NETSNMP_TRANSPORT_FLAG_AUTHENTICATED;
+
                 if (rc == 1) {
                     /* the only packet we received was the starting one */
                     t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;

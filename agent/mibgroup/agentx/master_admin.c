@@ -546,6 +546,8 @@ handle_master_agentx_packet(int operation,
         asp->pdu->sessid = open_agentx_session(session, pdu);
         if (asp->pdu->sessid == -1)
             asp->status = session->s_snmp_errno;
+        else
+            session->flags |= SNMP_FLAGS_STREAM_ESTABLISHED;
         break;
 
     case AGENTX_MSG_CLOSE:

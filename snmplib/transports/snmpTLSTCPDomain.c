@@ -258,6 +258,7 @@ netsnmp_tlstcp_copy(const netsnmp_transport *oldt, netsnmp_transport *newt)
         SSL_set_accept_state(ssl);
         newtlsdata->ssl = ssl;
         newtlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_IN_PROGRESS;
+        newt->flags &= ~NETSNMP_TRANSPORT_FLAG_AUTHENTICATED;
 
         snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONACCEPTS);
     }
@@ -506,6 +507,7 @@ _tlstcp_step_handshake(netsnmp_transport *t)
             }
         }
         tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_COMPLETE;
+        t->flags |= NETSNMP_TRANSPORT_FLAG_AUTHENTICATED;
         return 1;
     }
 

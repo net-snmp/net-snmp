@@ -43,8 +43,14 @@ listing of all changes made to the code.
         derive TLSTM securityName from the verified certificate chain
       - Port DES support to the OpenSSL EVP API and load OpenSSL 3.0+
         legacy/default providers
-      - Add per-peer connection limits and frame timeouts for TCP/Unix
-        stream transports, and enable TCP_NODELAY
+      - Add per-peer connection limits, frame/idle timeouts, and
+        SNMP_FLAGS_STREAM_ESTABLISHED for accepted TCP/Unix/TLS stream
+        transports (custom callbacks accepting SNMPv1/v2c, noAuthNoPriv,
+        or custom parsers should set SNMP_FLAGS_STREAM_ESTABLISHED once
+        authorized to protect a session from the idle timeout and from
+        eviction; in snmptrapd with disableAuthorization yes, accepted
+        unauthenticated stream sessions remain unestablished and time
+        out after 30 s of inactivity), and enable TCP_NODELAY
       - Add support for IPV6_RECVPKTINFO
       - Split snmp_sess_poll() into snmp_poll() and snmp_sess_poll()
       - Significantly speed up MIB parsing for large MIB trees

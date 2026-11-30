@@ -11832,6 +11832,18 @@ ABI CHANGES
    the session are deferred until the library has finished processing that
    session. Callback data hence must remain valid until these callbacks have
    been invoked.
+ * Accepted stream sessions (e.g. TCP or Unix domain sockets) that have not
+   been established are closed after 30 seconds (unless refreshed via
+   SNMP_FLAGS_STREAM_REFRESH_DEADLINE) and may be evicted earlier at the
+   stream accept limits in oldest-accepted order. The library marks
+   tunneled transports (e.g. TLS) and authenticated SNMPv3 requests
+   established automatically; applications accepting SNMPv1, SNMPv2c,
+   noAuthNoPriv, or custom-parser traffic should set
+   SNMP_FLAGS_STREAM_ESTABLISHED on the session once authorized to protect it
+   from the idle timeout and from eviction. In snmptrapd, sessions
+   accepted with disableAuthorization yes remain unestablished so idle
+   senders time out after 30 seconds and stay evictable while active
+   senders refresh the idle deadline on each accepted notification.
  * The argument types of the following functions have been modified on 64-bit
    Windows systems:
    - _netsnmp_udp_sockopt_set()

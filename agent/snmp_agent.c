@@ -2342,6 +2342,7 @@ handle_snmp_packet(int op, netsnmp_session * session, int reqid,
         }
     }
 
+    session->flags |= SNMP_FLAGS_STREAM_ESTABLISHED;
     rc = netsnmp_handle_request(asp, status);
 
     /*

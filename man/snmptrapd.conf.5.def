@@ -126,6 +126,11 @@ snmpd.conf.
 .IP "disableAuthorization yes"
 will disable the above access control checks, and revert to the
 previous behaviour of accepting all incoming notifications.
+Unauthenticated stream sessions (TCP or Unix domain sockets using
+SNMPv1, SNMPv2c, or noAuthNoPriv) are not marked established when
+authorization is disabled, so idle connections are closed after 30
+seconds without a notification and may be evicted at the stream
+accept limits.
 .IP
 .\" XXX - Explain why this is a Bad Idea
 .\"
