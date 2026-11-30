@@ -278,9 +278,14 @@ _tlstcp_socket_send_all(NETSNMP_SOCKET sock, const void *buf, int len)
 {
     const char *p = (const char *)buf;
     int         remaining = len;
+#ifdef MSG_NOSIGNAL
+    const int   flags = MSG_NOSIGNAL;
+#else
+    const int   flags = 0;
+#endif
 
     while (remaining > 0) {
-        int sent = send(sock, p, remaining, 0);
+        int sent = send(sock, p, remaining, flags);
         if (sent < 0) {
             if (_tlstcp_is_intr(_tlstcp_last_sock_err()))
                 continue;
@@ -292,6 +297,35 @@ _tlstcp_socket_send_all(NETSNMP_SOCKET sock, const void *buf, int len)
         remaining -= sent;
     }
     return len;
+}
+
+static void
+_tlstcp_send_close_notify(netsnmp_transport *t)
+{
+    _netsnmpTLSBaseData *tlsdata = (_netsnmpTLSBaseData *) t->data;
+    SSL *ssl = tlsdata ? tlsdata->ssl : NULL;
+
+    if (!ssl || (tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR))
+        return;
+
+    ERR_clear_error();
+    SSL_shutdown(ssl);
+    {
+        BIO *write_bio = SSL_get_wbio(ssl);
+
+        if (write_bio) {
+            char out_buf[4096];
+            int out_bytes;
+
+            while ((out_bytes = BIO_read(write_bio, out_buf,
+                                         sizeof(out_buf))) > 0) {
+                if (_tlstcp_send_all(t->base_transport, out_buf,
+                                     out_bytes) < 0)
+                    break;
+            }
+        }
+    }
+    ERR_clear_error();
 }
 
 static int
@@ -334,7 +368,13 @@ _tlstcp_step_handshake(netsnmp_transport *t)
     /* Flush any handshake messages or alerts produced */
     if (write_bio) {
         while ((out_bytes = BIO_read(write_bio, out_buf, sizeof(out_buf))) > 0) {
+            if (tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR)
+                continue;
             if (_tlstcp_send_all(t->base_transport, out_buf, out_bytes) < 0) {
+                if (rc == 1) {
+                    tlsdata->flags |= NETSNMP_TLSBASE_PEER_WRITE_ERROR;
+                    continue;
+                }
                 tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
                 return -1;
             }
@@ -348,6 +388,7 @@ _tlstcp_step_handshake(netsnmp_transport *t)
             if (vrfy != SNMPERR_SUCCESS) {
                 snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONUNKNOWNSERVERCERTIFICATE);
                 snmp_log(LOG_ERR, "tlstcp: failed to verify ssl certificate\n");
+                _tlstcp_send_close_notify(t);
                 tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
                 return -1;
             }
@@ -362,6 +403,7 @@ _tlstcp_step_handshake(netsnmp_transport *t)
                                 "TLSTCP: Failed checking client certificate\n"));
                 }
                 snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDCLIENTCERTIFICATES);
+                _tlstcp_send_close_notify(t);
                 tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
                 return -1;
             }
@@ -415,6 +457,9 @@ _tlstcp_flush_buffered_data(netsnmp_transport *t)
     if (tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_COMPLETE)
         return 0;
 
+    if (tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR)
+        return -1;
+
     write_bio = SSL_get_wbio(ssl);
 
     ERR_clear_error();
@@ -438,13 +483,16 @@ _tlstcp_flush_buffered_data(netsnmp_transport *t)
         while ((out_bytes = BIO_read(write_bio, out_buf, sizeof(out_buf))) > 0) {
             if (_tlstcp_send_all(t->base_transport, out_buf, out_bytes) < 0) {
                 snmp_log(LOG_ERR, "TLSTCP: send failed\n");
+                tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
                 return -1;
             }
         }
     }
 
-    if (rc <= 0 && err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
+    if (rc <= 0 && err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+        tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
         return -1;
+    }
 
     return 0;
 }
@@ -464,6 +512,8 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
     BIO *read_bio;
     int out_bytes;
     int got_eof = 0;
+    int got_sock_err = 0;
+    int read_drained = 0;
     SSL *ssl;
     int err;
     int pending_before;
@@ -505,7 +555,10 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
      *    records first bounds read_bio memory and guarantees snmp_sess_poll()
      *    terminates instead of starving the event loop on a streaming peer.
      */
-    if (tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_COMPLETE ||
+    if (tlsdata->flags & NETSNMP_TLSBASE_PEER_READ_ERROR) {
+        got_eof = 1;
+        got_sock_err = 1;
+    } else if (tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_COMPLETE ||
         (SSL_pending(ssl) == 0 &&
          (tlsdata->want_read || !read_bio || BIO_pending(read_bio) == 0))) {
         do {
@@ -524,9 +577,7 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
                     BIO_write(read_bio, raw_buf, bytes_read) != bytes_read) {
                     DEBUGMSGTL(("tlstcp", "BIO_write failed\n"));
                     ERR_clear_error();
-                    if (tlsdata->handshake_state !=
-                        NETSNMP_TLS_HANDSHAKE_COMPLETE)
-                        tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
+                    tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
                     return -1;
                 }
                 DEBUGMSGTL(("tlstcp",
@@ -541,12 +592,20 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
                     DEBUGMSGTL(("tlstcp", "base recv error: %d\n", sock_err));
                     if (bytes_read_total > 0) {
                         got_eof = 1;
+                        got_sock_err = 1;
+                        tlsdata->flags |= NETSNMP_TLSBASE_PEER_READ_ERROR;
                         break;
                     }
-                    if (tlsdata->handshake_state !=
-                        NETSNMP_TLS_HANDSHAKE_COMPLETE)
-                        tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
+                    tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
                     return -1;
+                }
+                if (!_tlstcp_is_intr(sock_err)) {
+                    read_drained = 1;
+                    if (tlsdata->flags & NETSNMP_TLSBASE_PEER_WRITE_ERROR) {
+                        got_eof = 1;
+                        got_sock_err = 1;
+                        tlsdata->flags |= NETSNMP_TLSBASE_PEER_READ_ERROR;
+                    }
                 }
             }
         } while (bytes_read > 0 && bytes_read_total < 65536);
@@ -560,6 +619,13 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
         int h_rc = _tlstcp_step_handshake(t);
         if (h_rc < 0)
             return -1;
+        if ((tlsdata->flags & NETSNMP_TLSBASE_PEER_READ_ERROR) ||
+            ((tlsdata->flags & NETSNMP_TLSBASE_PEER_WRITE_ERROR) &&
+             read_drained)) {
+            got_eof = 1;
+            got_sock_err = 1;
+            tlsdata->flags |= NETSNMP_TLSBASE_PEER_READ_ERROR;
+        }
     }
 
     if (tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_COMPLETE) {
@@ -572,7 +638,8 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
     }
 
     /* 3. Flush any buffered outgoing writes */
-    if (tlsdata->write_cache_len > 0 && _tlstcp_flush_buffered_data(t) < 0)
+    if (!(tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR) &&
+        tlsdata->write_cache_len > 0 && _tlstcp_flush_buffered_data(t) < 0)
         return -1;
 
     /* 4. Read decrypted plaintext from SSL */
@@ -630,6 +697,8 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
         if (write_bio) {
             while ((out_bytes = BIO_read(write_bio, out_buf, sizeof(out_buf))) >
                    0) {
+                if (tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR)
+                    continue;
                 DEBUGMSGTL(("tlstcp",
                             "recv: writing %d bytes of ciphertext to base transport\n",
                             out_bytes));
@@ -637,7 +706,13 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
                     0) {
                     DEBUGMSGTL(("tlstcp",
                                 "recv: failed to send ciphertext reply\n"));
-                    break;
+                    tlsdata->flags |= NETSNMP_TLSBASE_PEER_WRITE_ERROR;
+                    if (read_drained) {
+                        tlsdata->flags |= NETSNMP_TLSBASE_PEER_READ_ERROR;
+                        got_eof = 1;
+                        got_sock_err = 1;
+                    }
+                    continue;
                 }
             }
         }
@@ -651,12 +726,17 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
     if (rc > 0 && write_bio) {
         /* Check if SSL wants to write something */
         while ((out_bytes = BIO_read(write_bio, out_buf, sizeof(out_buf))) > 0) {
+            if (tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR)
+                continue;
             DEBUGMSGTL(("tlstcp",
                         "recv: writing %d bytes of ciphertext to base transport\n",
                         out_bytes));
             if (_tlstcp_send_all(t->base_transport, out_buf, out_bytes) < 0) {
                 DEBUGMSGTL(("tlstcp", "recv: failed to send ciphertext reply\n"));
-                break;
+                tlsdata->flags |= NETSNMP_TLSBASE_PEER_WRITE_ERROR;
+                if (read_drained)
+                    tlsdata->flags |= NETSNMP_TLSBASE_PEER_READ_ERROR;
+                continue;
             }
         }
     }
@@ -673,9 +753,12 @@ netsnmp_tlstcp_recv(netsnmp_transport *t, void *buf, int size,
         if (rc == 0 || err == SSL_ERROR_ZERO_RETURN || got_eof) {
             DEBUGMSGTL(("tlstcp",
                         "remote side closed connection (SSL or socket)\n"));
+            if (got_sock_err || err != SSL_ERROR_ZERO_RETURN)
+                tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
             SNMP_FREE(tmStateRef);
             return -1;
         }
+        tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
         SNMP_FREE(tmStateRef);
         return rc;
     }
@@ -705,12 +788,18 @@ netsnmp_tlstcp_pending(netsnmp_transport *t)
     _netsnmpTLSBaseData *tlsdata = t->data;
 
     if (tlsdata && tlsdata->ssl) {
+        if (!(t->flags & NETSNMP_TRANSPORT_FLAG_LISTEN) &&
+            tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_FAILED) {
+            DEBUGMSGTL(("tlstcp", "pending: handshake/stream failed\n"));
+            return 1;
+        }
         if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_COMPLETE) {
             BIO *read_bio = SSL_get_rbio(tlsdata->ssl);
             int ssl_p = SSL_pending(tlsdata->ssl);
             int bio_p = read_bio ? BIO_pending(read_bio) : 0;
 
-            if (ssl_p > 0 || (bio_p > 0 && !tlsdata->want_read)) {
+            if ((tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR) ||
+                ssl_p > 0 || (bio_p > 0 && !tlsdata->want_read)) {
                 DEBUGMSGTL(("tlstcp", "pending: SSL %d, BIO %d (want_read %d)\n",
                             ssl_p, bio_p, tlsdata->want_read));
                 return 1;
@@ -743,8 +832,9 @@ netsnmp_tlstcp_send(netsnmp_transport *t, const void *buf, int size,
         return SNMPERR_GENERR;
     }
 
-    if (NULL == t->data) {
-        snmp_log(LOG_ERR, "netsnmp_tlstcp_send received no incoming data\n");
+    if (!t || !NETSNMP_IS_VALID_SOCKET(t->sock) || NULL == t->data ||
+        !t->base_transport) {
+        snmp_log(LOG_ERR, "netsnmp_tlstcp_send received invalid transport\n");
         return -1;
     }
 
@@ -762,7 +852,8 @@ netsnmp_tlstcp_send(netsnmp_transport *t, const void *buf, int size,
         !tlsdata->securityName && tmStateRef && tmStateRef->securityNameLen > 0)
         tlsdata->securityName = strdup(tmStateRef->securityName);
 
-    if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_FAILED)
+    if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_FAILED ||
+        (tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR))
         return -1;
 
     /* If handshake is still in progress or we have buffered data, queue this packet */
@@ -796,6 +887,7 @@ netsnmp_tlstcp_send(netsnmp_transport *t, const void *buf, int size,
             rc = size;
         } else {
             _openssl_log_error(rc, ssl, "SSL_write");
+            tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
             rc = -1;
         }
     } else {
@@ -807,6 +899,7 @@ netsnmp_tlstcp_send(netsnmp_transport *t, const void *buf, int size,
             int sent = _tlstcp_send_all(t->base_transport, out_buf, out_bytes);
             if (sent < 0) {
                 snmp_log(LOG_ERR, "TLSTCP: send failed\n");
+                tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
                 return -1;
             }
         }
@@ -842,7 +935,8 @@ _tlstcp_drain(netsnmp_transport *t)
     if (!tlsdata || !tlsdata->ssl ||
         !(tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT) ||
         tlsdata->write_cache_len == 0 ||
-        tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_FAILED)
+        tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_FAILED ||
+        (tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR))
         return;
 
     allow_blocking_drain = tlstcp_shutting_down ||
@@ -857,7 +951,8 @@ _tlstcp_drain(netsnmp_transport *t)
         netsnmp_large_fd_set_init(&readfs, FD_SETSIZE);
     }
     for (i = 0; i < 64 && tlsdata->write_cache_len > 0 &&
-                tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_FAILED; ++i) {
+                tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_FAILED &&
+                !(tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR); ++i) {
         int sel_rc, rc;
 
         if (tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_IN_PROGRESS) {
@@ -946,8 +1041,13 @@ netsnmp_tlstcp_close(netsnmp_transport *t)
     _tlstcp_drain(t);
 
     DEBUGMSGTL(("tlstcp", "Shutting down SSL connection\n"));
-    if (tlsdata->ssl) {
+    if (tlsdata->ssl && !(t->flags & NETSNMP_TRANSPORT_FLAG_LISTEN) &&
+        NETSNMP_IS_VALID_SOCKET(t->sock) &&
+        tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_COMPLETE &&
+        !(tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR)) {
+        ERR_clear_error();
         SSL_shutdown(tlsdata->ssl);
+        ERR_clear_error();
         /* Flush write_bio */
         write_bio = SSL_get_wbio(tlsdata->ssl);
         if (write_bio) {

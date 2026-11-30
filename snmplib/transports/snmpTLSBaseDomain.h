@@ -30,8 +30,12 @@ void _openssl_log_error(int rc, SSL *con, const char *location);
 SSL_CTX *get_client_ctx(void);
 SSL_CTX *get_server_ctx(void);
 
-#define NETSNMP_TLSBASE_IS_CLIENT     0x01
+#define NETSNMP_TLSBASE_IS_CLIENT        0x01
 #define NETSNMP_TLSBASE_CERT_FP_VERIFIED 0x02
+#define NETSNMP_TLSBASE_PEER_READ_ERROR  0x04
+#define NETSNMP_TLSBASE_PEER_WRITE_ERROR 0x08
+#define NETSNMP_TLSBASE_PEER_ERROR       \
+    (NETSNMP_TLSBASE_PEER_READ_ERROR | NETSNMP_TLSBASE_PEER_WRITE_ERROR)
 
 typedef enum {
     NETSNMP_TLS_HANDSHAKE_IDLE = 0,
