@@ -2090,7 +2090,9 @@ read_config_read_octet_string_const(const char *readfrom, u_char ** str,
         *len = ilen;
         cptr = *str;
         for (i = 0; i < ilen; i++) {
-            if (1 == sscanf(readfrom, "%2x", &tmp))
+            if (isxdigit((unsigned char) readfrom[0]) &&
+                isxdigit((unsigned char) readfrom[1]) &&
+                1 == sscanf(readfrom, "%2x", &tmp))
                 *cptr++ = (u_char) tmp;
             else {
                 goto err;

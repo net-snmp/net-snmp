@@ -59,6 +59,9 @@ listing of all changes made to the code.
       - Significantly speed up MIB parsing for large MIB trees
       - Update credentials when re-adding existing USM users from a session
       - Fix priority range filtering in -L* logging options
+      - Reject malformed 0x... hex byte pairs (such as 0xfg or 0x-1) in
+        read_config_read_octet_string() and
+        read_config_read_octet_string_const()
       - Numerous memory leak, buffer overflow, and crash fixes across ASN.1,
         MIB parsing, transports, and security models
       - Add NETSNMP_DS_LIB_NO_BLOCKING_CLOSE (and Perl default_store
