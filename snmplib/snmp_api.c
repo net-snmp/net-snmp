@@ -7323,7 +7323,7 @@ snmp_sess_timeout(struct session_list *slp)
 {
     netsnmp_session *sp;
     struct snmp_internal_session *isp;
-    netsnmp_request_list *rp, *orp = NULL, *freeme = NULL;
+    netsnmp_request_list *rp, *orp = NULL;
     struct timeval  now;
     snmp_callback   callback;
     void           *magic;
@@ -7348,14 +7348,8 @@ snmp_sess_timeout(struct session_list *slp)
     /*
      * For each request outstanding, check to see if it has expired.
      */
-    for (rp = isp->requests; rp; rp = rp->next_request) {
-        if (freeme != NULL) {
-            /*
-             * frees rp's after the for loop goes on to the next_request 
-             */
-            free(freeme);
-            freeme = NULL;
-        }
+    for (rp = isp->requests; rp; ) {
+        netsnmp_request_list *next_rp = rp->next_request;
 
         if ((timercmp(&rp->expireM, &now, <))) {
             if ((sptr = find_sec_mod(rp->pdu->securityModel)) != NULL &&
@@ -7379,27 +7373,54 @@ snmp_sess_timeout(struct session_list *slp)
                 }
 
                 /*
-                 * No more chances, delete this entry 
+                 * Unlink rp before invoking the callback so a re-entrant
+                 * snmp_timeout() cannot fire or free the same request twice.
                  */
+                if (orp)
+                    orp->next_request = rp->next_request;
+                else
+                    isp->requests = rp->next_request;
+                if (isp->requestsEnd == rp)
+                    isp->requestsEnd = orp;
+                rp->next_request = NULL;
                 if (callback) {
                     callback(NETSNMP_CALLBACK_OP_TIMED_OUT, sp,
                              rp->pdu->reqid, rp->pdu, magic);
                 }
-                remove_request(isp, orp, rp);
-                freeme = rp;
+                if (rp->cb_data_refcounted) {
+                    netsnmp_refcnt_void *aux =
+                        (netsnmp_refcnt_void *) rp->cb_data;
+                    if (aux) {
+                        aux->refcnt--;
+                        if (aux->refcnt <= 0)
+                            free(aux);
+                    }
+                }
+                snmp_free_pdu(rp->pdu);
+                free(rp);
+                if (callback) {
+                    orp = NULL;
+                    rp = isp->requests;
+                } else {
+                    rp = next_rp;
+                }
                 continue;       /* don't update orp below */
             } else {
+                int had_cb = (rp->callback != NULL);
+
                 if (snmp_resend_request(slp, orp, rp, TRUE)) {
                     break;
                 }
+                if (had_cb) {
+                    orp = NULL;
+                    rp = isp->requests;
+                    continue;
+                }
+                next_rp = rp->next_request;
             }
         }
         orp = rp;
-    }
-
-    if (freeme != NULL) {
-        free(freeme);
-        freeme = NULL;
+        rp = next_rp;
     }
 }
 
