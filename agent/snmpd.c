@@ -947,6 +947,14 @@ main(int argc, char *argv[])
 			       NETSNMP_DS_AGENT_ROLE, opts.agent_mode);
     }
 
+    /*
+     * Never stall the snmpd event loop waiting on unresponsive remote peers
+     * when closing client sessions (e.g., trap sinks removed at runtime).
+     * Process shutdown still flushes pending traps.
+     */
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_NO_BLOCKING_CLOSE, 1);
+
     if (init_agent(app_name) != 0) {
         snmp_log(LOG_ERR, "Agent initialization failed\n");
         goto out;

@@ -71,6 +71,7 @@ netsnmp_feature_require(cert_util);
 #include <net-snmp/library/cert_util.h>
 #include <net-snmp/library/snmp_openssl.h>
 #include <net-snmp/library/callback.h>
+#include <net-snmp/library/default_store.h>
 #include "snmpIPBaseDomain.h"
 #include "snmpTLSBaseDomain.h"
 
@@ -92,6 +93,7 @@ const oid       netsnmpTLSTCPDomain[] = { TRANSPORT_DOMAIN_TLS_TCP_IP };
 size_t          netsnmpTLSTCPDomain_len = OID_LENGTH(netsnmpTLSTCPDomain);
 
 static netsnmp_tdomain tlstcpDomain;
+static int tlstcp_shutting_down = 0;
 
 /*
  * Return a string representing the address in data, or else the "far end"
@@ -825,12 +827,17 @@ _tlstcp_drain(netsnmp_transport *t)
     int olen = 0;
     netsnmp_large_fd_set readfs;
     struct timeval deadline, now, budget, tv;
+    int allow_blocking_drain;
 
     /*
      * Only drain client connections that have buffered outgoing data (for
      * example, unconfirmed traps queued before the TLS handshake completes).
      * Never block in select() while closing accepted or listening
-     * connections.
+     * connections. Wait for the peer for a bounded time while closing a
+     * client connection, unless the application has requested not to block
+     * (NETSNMP_DS_LIB_NO_BLOCKING_CLOSE, e.g. while snmpd closes its trap
+     * sinks during a live reconfiguration) and the process is not shutting
+     * down. In that case, only process data that has already been received.
      */
     if (!tlsdata || !tlsdata->ssl ||
         !(tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT) ||
@@ -838,12 +845,17 @@ _tlstcp_drain(netsnmp_transport *t)
         tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_FAILED)
         return;
 
-    netsnmp_get_monotonic_clock(&now);
-    budget.tv_sec = 0;
-    budget.tv_usec = 500000;
-    NETSNMP_TIMERADD(&now, &budget, &deadline);
+    allow_blocking_drain = tlstcp_shutting_down ||
+        !netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                NETSNMP_DS_LIB_NO_BLOCKING_CLOSE);
 
-    netsnmp_large_fd_set_init(&readfs, FD_SETSIZE);
+    if (allow_blocking_drain) {
+        netsnmp_get_monotonic_clock(&now);
+        budget.tv_sec = 0;
+        budget.tv_usec = 500000;
+        NETSNMP_TIMERADD(&now, &budget, &deadline);
+        netsnmp_large_fd_set_init(&readfs, FD_SETSIZE);
+    }
     for (i = 0; i < 64 && tlsdata->write_cache_len > 0 &&
                 tlsdata->handshake_state != NETSNMP_TLS_HANDSHAKE_FAILED; ++i) {
         int sel_rc, rc;
@@ -862,6 +874,17 @@ _tlstcp_drain(netsnmp_transport *t)
 
         if (!NETSNMP_IS_VALID_SOCKET(t->sock))
             break;
+        if (!allow_blocking_drain) {
+            /* The socket is non-blocking: read what has been received. */
+            if (i > 0)
+                break;
+            rc = netsnmp_tlstcp_recv(t, drain_buf, sizeof(drain_buf),
+                                     &opaque, &olen);
+            SNMP_FREE(opaque);
+            if (rc < 0)
+                break;
+            continue;
+        }
         netsnmp_get_monotonic_clock(&now);
         NETSNMP_TIMERSUB(&deadline, &now, &tv);
         if (tv.tv_sec < 0 || (tv.tv_sec == 0 && tv.tv_usec <= 0))
@@ -889,7 +912,8 @@ _tlstcp_drain(netsnmp_transport *t)
             break;
         }
     }
-    netsnmp_large_fd_set_cleanup(&readfs);
+    if (allow_blocking_drain)
+        netsnmp_large_fd_set_cleanup(&readfs);
     if (tlsdata->write_cache_len > 0) {
         snmp_log(LOG_WARNING,
                  "TLSTCP: closing connection with %" NETSNMP_PRIz
@@ -1383,10 +1407,23 @@ netsnmp_tlstcp_create_ostring(const void *o, size_t o_len, int local)
         return NULL;
 }
 
+static int
+_tlstcp_shutdown_cb(int majorid, int minorid, void *serverarg, void *clientarg)
+{
+    (void)majorid;
+    (void)minorid;
+    (void)serverarg;
+    (void)clientarg;
+    tlstcp_shutting_down = 1;
+    return 0;
+}
+
 void
 netsnmp_tlstcp_ctor(void)
 {
     DEBUGMSGTL(("tlstcp", "registering TLS constructor\n"));
+
+    tlstcp_shutting_down = 0;
 
     /* config settings */
 
@@ -1402,6 +1439,10 @@ netsnmp_tlstcp_ctor(void)
 
     tlstcpDomain.f_create_from_tstring_new = netsnmp_tlstcp_create_tstring;
     tlstcpDomain.f_create_from_ostring     = netsnmp_tlstcp_create_ostring;
+
+    netsnmp_register_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_SHUTDOWN,
+                              _tlstcp_shutdown_cb, NULL,
+                              NETSNMP_CALLBACK_HIGHEST_PRIORITY);
 
     netsnmp_tdomain_register(&tlstcpDomain);
 }

@@ -106,6 +106,7 @@ extern          "C" {
 #define NETSNMP_DS_LIB_FILTER_SOURCE       46 /* filter pkt by source IP */
 #define NETSNMP_DS_LIB_ADD_FORWARDER_INFO  47 /* add info about forwarder to SNMP packets */
 #define NETSNMP_DS_LIB_SSH_AGENT           48 /* enable ssh agent forwarding */
+#define NETSNMP_DS_LIB_NO_BLOCKING_CLOSE   49 /* don't wait for the peer while closing a transport (overridden during SNMP_CALLBACK_SHUTDOWN) */
 #define NETSNMP_DS_LIB_MAX_BOOL_ID         64 /* match NETSNMP_DS_MAX_SUBIDS */
 
     /*

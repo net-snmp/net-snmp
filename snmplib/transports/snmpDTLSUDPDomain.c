@@ -203,6 +203,7 @@ static unsigned int dtls_expire_alarm_id = 0;
 static struct timeval dtls_last_expire;
 static int dtls_last_expire_valid = 0;
 static unsigned int dtls_config_gen = 1;
+static int dtlsudp_shutting_down = 0;
 static uint64_t dtls_next_session_id = 0;
 
 static int openssl_addr_index = -1;
@@ -2914,6 +2915,9 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
 
     /* if we have any remaining packets to send, try to send them */
     if (cachep->write_cache_len > 0) {
+        int allow_blocking_drain = dtlsudp_shutting_down ||
+            !netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                    NETSNMP_DS_LIB_NO_BLOCKING_CLOSE);
         int i = 0, j;
         char buf[8192];
         int rc;
@@ -2946,7 +2950,8 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
                     break;
  
                 /* if we've failed that, we probably need to wait for packets */
-                rc = _dtlsudp_wait_readable(t->sock, 50000);
+                rc = _dtlsudp_wait_readable(t->sock,
+                                            allow_blocking_drain ? 50000 : 0);
                 /*
                  * A DTLS handshake flight may consist of multiple datagrams.
                  * Process all datagrams that have already been received.
@@ -2965,6 +2970,8 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
                         break;
                     rc = _dtlsudp_wait_readable(t->sock, 0);
                 }
+                if (!allow_blocking_drain)
+                    break;
             } /* for loop */
 
             /* the handshake may have completed during the last iteration */
@@ -3307,6 +3314,18 @@ _dtlsudp_post_read_config_cb(int majorid, int minorid, void *serverarg,
 }
 
 static int
+_dtlsudp_pre_shutdown_cb(int majorid, int minorid, void *serverarg,
+                         void *clientarg)
+{
+    (void)majorid;
+    (void)minorid;
+    (void)serverarg;
+    (void)clientarg;
+    dtlsudp_shutting_down = 1;
+    return 0;
+}
+
+static int
 _dtlsudp_shutdown_cb(int majorid, int minorid, void *serverarg, void *clientarg)
 {
     (void)majorid;
@@ -3342,6 +3361,8 @@ netsnmp_dtlsudp_ctor(void)
 
     DEBUGMSGTL(("dtlsudp", "registering DTLS constructor\n"));
 
+    dtlsudp_shutting_down = 0;
+
     /* config settings */
 
     dtlsudpDomain.name = netsnmpDTLSUDPDomain;
@@ -3371,6 +3392,10 @@ netsnmp_dtlsudp_ctor(void)
     snmp_register_callback(SNMP_CALLBACK_LIBRARY,
                            SNMP_CALLBACK_POST_READ_CONFIG,
                            _dtlsudp_post_read_config_cb, NULL);
+    netsnmp_register_callback(SNMP_CALLBACK_LIBRARY,
+                              SNMP_CALLBACK_SHUTDOWN,
+                              _dtlsudp_pre_shutdown_cb, NULL,
+                              NETSNMP_CALLBACK_HIGHEST_PRIORITY);
     snmp_register_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_SHUTDOWN,
                            _dtlsudp_shutdown_cb, NULL);
 

@@ -310,9 +310,23 @@ init_agent_read_config(const char *app)
 void
 update_config(void)
 {
+    int             prev_no_blocking_close;
+
+    /*
+     * Do not stall the event loop on unresponsive trap sinks while their
+     * sessions are closed as part of a live reconfiguration.
+     */
+    prev_no_blocking_close =
+        netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_NO_BLOCKING_CLOSE);
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_NO_BLOCKING_CLOSE, 1);
     snmp_call_callbacks(SNMP_CALLBACK_APPLICATION,
                         SNMPD_CALLBACK_PRE_UPDATE_CONFIG, NULL);
     free_config();
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_NO_BLOCKING_CLOSE,
+                           prev_no_blocking_close);
     read_configs();
 }
 
