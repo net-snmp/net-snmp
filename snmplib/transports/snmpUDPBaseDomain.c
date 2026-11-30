@@ -42,6 +42,9 @@
 #ifdef HAVE_SYS_UIO_H
 #include <sys/uio.h>
 #endif
+#ifdef HAVE_SYS_TIME_H
+#include <sys/time.h>
+#endif
 #ifdef WIN32
 #include <mswsock.h>
 #endif
@@ -55,6 +58,7 @@
 #include <net-snmp/library/default_store.h>
 #include <net-snmp/library/system.h>
 #include <net-snmp/library/snmp_assert.h>
+#include <net-snmp/library/mt_support.h>
 
 #ifdef _AIX
 #define MSG_DONTWAIT MSG_NONBLOCK
@@ -63,6 +67,58 @@
 #ifndef  MSG_DONTWAIT
 #define MSG_DONTWAIT 0
 #endif
+
+static int
+_udpbase_timeval_lt(const struct timeval *a, const struct timeval *b)
+{
+    return a->tv_sec < b->tv_sec ||
+        (a->tv_sec == b->tv_sec && a->tv_usec < b->tv_usec);
+}
+
+static int
+_udpbase_should_log_send_err(NETSNMP_SOCKET sock, int site)
+{
+    static struct {
+        NETSNMP_SOCKET sock;
+        int            site;
+        struct timeval last;
+        int            used;
+    } slots[16];
+    struct timeval now, diff = { 0, 0 };
+    int            i, match = -1, oldest = 0;
+    int            should_log = 0;
+
+    netsnmp_get_monotonic_clock(&now);
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+    for (i = 0; i < (int)(sizeof(slots) / sizeof(slots[0])); i++) {
+        if (slots[i].used && slots[i].sock == sock && slots[i].site == site) {
+            match = i;
+            break;
+        }
+        if (!slots[i].used) {
+            if (slots[oldest].used)
+                oldest = i;
+        } else if (slots[oldest].used &&
+                   _udpbase_timeval_lt(&slots[i].last, &slots[oldest].last)) {
+            oldest = i;
+        }
+    }
+    if (match >= 0) {
+        NETSNMP_TIMERSUB(&now, &slots[match].last, &diff);
+        if (diff.tv_sec < 0 || diff.tv_sec >= 1) {
+            slots[match].last = now;
+            should_log = 1;
+        }
+    } else {
+        slots[oldest].sock = sock;
+        slots[oldest].site = site;
+        slots[oldest].last = now;
+        slots[oldest].used = 1;
+        should_log = 1;
+    }
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+    return should_log;
+}
 
 void
 _netsnmp_udp_sockopt_set(NETSNMP_SOCKET sock, int local)
@@ -370,8 +426,20 @@ int netsnmp_udpbase_sendto_unix(NETSNMP_SOCKET sock,
 
     rc = sendmsg(sock, &m, MSG_DONTWAIT);
     if (rc < 0) {
-        snmp_log(LOG_ERR, "udpbase:sendto: sendmsg fd %d err %d (\"%s\") msg_name=%p\n",
-                 sock, errno, strerror(errno), m.msg_name);
+        int saved_errno = errno;
+
+        if (saved_errno != EINTR) {
+            if (_udpbase_should_log_send_err(sock, 0)) {
+                snmp_log(LOG_ERR,
+                         "udpbase:sendto: sendmsg fd %d err %d (\"%s\") msg_name=%p\n",
+                         sock, saved_errno, strerror(saved_errno), m.msg_name);
+            } else {
+                DEBUGMSGTL(("udpbase:sendto",
+                            "sendmsg fd %d err %d (\"%s\") msg_name=%p\n",
+                            sock, saved_errno, strerror(saved_errno), m.msg_name));
+            }
+        }
+        errno = saved_errno;
     }
     return rc;
 }
@@ -559,12 +627,36 @@ netsnmp_udpbase_send(netsnmp_transport *t, const void *buf, int size,
                 }
             }
 #endif /* netsnmp_udpbase_recvfrom_sendto_defined */
-	    if (rc < 0 && errno != EINTR) {
-                snmp_log(LOG_ERR, "udpbase:send: sendto fd %" NETSNMP_FMT_SKT " err %d (\"%s\")\n",
-                         t->sock, errno, strerror(errno));
+            if (rc < 0) {
+#if defined(WIN32) && !defined(cygwin)
+                int saved_errno = WSAGetLastError();
+
+                if (saved_errno == WSAEINTR)
+                    continue;
+                if (_udpbase_should_log_send_err(t->sock, 1)) {
+                    snmp_log(LOG_ERR,
+                             "udpbase:send: sendto fd %" NETSNMP_FMT_SKT " err %d\n",
+                             t->sock, saved_errno);
+                }
+                DEBUGMSGTL(("netsnmp_udp", "sendto error, rc %d (err %d)\n",
+                            rc, saved_errno));
+                WSASetLastError(saved_errno);
+                break;
+#else
+                int saved_errno = errno;
+
+                if (saved_errno == EINTR)
+                    continue;
+                if (_udpbase_should_log_send_err(t->sock, 1)) {
+                    snmp_log(LOG_ERR,
+                             "udpbase:send: sendto fd %" NETSNMP_FMT_SKT " err %d (\"%s\")\n",
+                             t->sock, saved_errno, strerror(saved_errno));
+                }
                 DEBUGMSGTL(("netsnmp_udp", "sendto error, rc %d (errno %d)\n",
-                            rc, errno));
-		break;
+                            rc, saved_errno));
+                errno = saved_errno;
+                break;
+#endif
 	    }
 	}
     }
