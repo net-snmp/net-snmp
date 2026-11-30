@@ -1,0 +1,119 @@
+#!/bin/sh
+
+SNMP_TEST_TIMEOUT=180
+
+. ../support/simple_eval_tools.sh
+
+HEADER snmptrapd forwards traps over TLS-TCP
+
+SKIPIFNOT NETSNMP_TRANSPORT_TLSTCP_DOMAIN
+
+SNMP_TRANSPORT_SPEC=tlstcp
+
+. ./STlsVars
+
+#########################################
+# CERTIFICATE SETUP
+#
+
+HOSTNAME=`hostname`
+CAPTURE $NSCERT gencert -t receiver --cn "$HOSTNAME" $NSCERTARGS
+RECEIVERFP=`$NSCERT showcerts --fingerprint --brief receiver $NSCERTARGS`
+CHECKVALUEISNT "$RECEIVERFP" "" "generated fingerprint for receiver certificate"
+
+CAPTURE $NSCERT gencert -t forwarder --cn 'forwarder' $NSCERTARGS
+FORWARDERFP=`$NSCERT showcerts --fingerprint --brief forwarder $NSCERTARGS`
+CHECKVALUEISNT "$FORWARDERFP" "" "generated fingerprint for forwarder certificate"
+
+CAPTURE $NSCERT gencert -t snmpapp --cn 'testuser' $NSCERTARGS
+TESTUSERFP=`$NSCERT showcerts --fingerprint --brief snmpapp $NSCERTARGS`
+CHECKVALUEISNT "$TESTUSERFP" "" "generated fingerprint for testuser certificate"
+
+#########################################
+# RECEIVING SNMPTRAPD
+#
+
+FORWARDER_CONFIG_FILE="$SNMPTRAPD_CONFIG_FILE"
+FORWARDER_LOG_FILE="$SNMP_SNMPTRAPD_LOG_FILE"
+FORWARDER_PID_FILE="$SNMP_SNMPTRAPD_PID_FILE"
+FORWARDER_PORT="$SNMP_SNMPTRAPD_PORT"
+
+RECEIVER_LOG_FILE="$SNMP_TMPDIR/receiver.log"
+RECEIVER_PID_FILE="$SNMP_TMPDIR/receiver.pid"
+
+SNMPTRAPD_CONFIG_FILE="$SNMP_TMPDIR/receiver.conf"
+SNMP_SNMPTRAPD_LOG_FILE="$RECEIVER_LOG_FILE"
+SNMP_SNMPTRAPD_PID_FILE="$RECEIVER_PID_FILE"
+SNMP_SNMPTRAPD_PORT=0
+
+CONFIGTRAPD '[snmp]' localCert $RECEIVERFP
+CONFIGTRAPD certSecName 9 $FORWARDERFP --cn
+CONFIGTRAPD authuser log -s tsm forwarder authpriv
+
+cleanup_exit() {
+    if [ -f "$FORWARDER_PID_FILE" ]; then
+        STOPPROG "$FORWARDER_PID_FILE"
+        rm -f "$FORWARDER_PID_FILE"
+    fi
+    if [ -f "$RECEIVER_PID_FILE" ]; then
+        STOPPROG "$RECEIVER_PID_FILE"
+        rm -f "$RECEIVER_PID_FILE"
+    fi
+}
+
+SNMP_TEST_EXIT_HOOK=cleanup_exit
+
+STARTTRAPD
+RECEIVER_PORT="$SNMP_SNMPTRAPD_PORT"
+
+#########################################
+# FORWARDING SNMPTRAPD
+#
+
+SNMPTRAPD_CONFIG_FILE="$FORWARDER_CONFIG_FILE"
+SNMP_SNMPTRAPD_LOG_FILE="$FORWARDER_LOG_FILE"
+SNMP_SNMPTRAPD_PID_FILE="$FORWARDER_PID_FILE"
+SNMP_SNMPTRAPD_PORT="$FORWARDER_PORT"
+
+CONFIGTRAPD '[snmp]' localCert $FORWARDERFP
+CONFIGTRAPD '[snmp]' peerCert $RECEIVERFP
+CONFIGTRAPD certSecName 9 $TESTUSERFP --cn
+CONFIGTRAPD authuser log,net -s tsm testuser authpriv
+CONFIGTRAPD forward default tlstcp:${SNMP_TEST_DEST}${RECEIVER_PORT}
+
+CONFIGAPP localCert $TESTUSERFP
+CONFIGAPP peerCert $FORWARDERFP
+CONFIGAPP defSecurityModel tsm
+
+STARTTRAPD
+
+FLAGS="$FLAGS -v3 -On $SNMP_FLAGS tlstcp:$SNMP_TEST_DEST$SNMP_SNMPTRAPD_PORT"
+
+#########################################
+# ACTUAL TEST
+#
+# snmptrapd opens a new session for each forwarded trap and closes it
+# immediately after having queued the trap. Verify that the trap is sent
+# before the session is closed.
+#
+
+# IF-MIB::linkUp
+CAPTURE "snmptrap $FLAGS 0 .1.3.6.1.6.3.1.1.5.4 .1.3.6.1.2.1.1.4.0 s forwardedTrapTest"
+CHECKVALUEIS "$?" "0" "snmptrap succeeded"
+
+has_forwarded_trap() {
+    grep "STRING: .*forwardedTrapTest" "$RECEIVER_LOG_FILE" >/dev/null 2>&1
+}
+WAITFORCOND has_forwarded_trap
+
+CHECKTRAPD "STRING: .*forwardedTrapTest"
+CHECKFILE "$RECEIVER_LOG_FILE" "STRING: .*forwardedTrapTest"
+
+STOPTRAPD
+rm -f "$FORWARDER_PID_FILE"
+if [ -f "$RECEIVER_PID_FILE" ]; then
+    STOPPROG "$RECEIVER_PID_FILE"
+    rm -f "$RECEIVER_PID_FILE"
+fi
+
+FINISHED
