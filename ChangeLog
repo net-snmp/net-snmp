@@ -11826,6 +11826,12 @@ ABI CHANGES
    MIB handler) is NULL once the session that the request arrived on has been
    closed, e.g. because the peer of a TCP or Unix domain connection closed it
    before the request had been answered.
+ * snmp_close() no longer frees a session immediately if it is called from
+   inside a callback of that session. Closing the transport, invoking the
+   NETSNMP_CALLBACK_OP_TIMED_OUT callbacks of outstanding requests and freeing
+   the session are deferred until the library has finished processing that
+   session. Callback data hence must remain valid until these callbacks have
+   been invoked.
  * The argument types of the following functions have been modified on 64-bit
    Windows systems:
    - _netsnmp_udp_sockopt_set()
