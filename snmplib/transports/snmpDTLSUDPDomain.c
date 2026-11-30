@@ -33,6 +33,12 @@ netsnmp_feature_require(sockaddr_size);
 #include <sys/types.h>
 #include <ctype.h>
 #include <errno.h>
+#ifdef HAVE_STDINT_H
+#include <stdint.h>
+#endif
+#ifdef HAVE_INTTYPES_H
+#include <inttypes.h>
+#endif
 
 #ifdef HAVE_STRING_H
 #include <string.h>
@@ -69,6 +75,8 @@ netsnmp_feature_require(sockaddr_size);
 
 #include <net-snmp/library/snmp_transport.h>
 #include <net-snmp/library/mt_support.h>
+#include <net-snmp/library/snmp_secmod.h>
+#include <net-snmp/library/snmptsm.h>
 #include <net-snmp/library/system.h>
 #include <net-snmp/library/tools.h>
 #include <net-snmp/library/callback.h>
@@ -125,14 +133,17 @@ typedef struct bio_cache_s {
    size_t write_cache_len;
    _netsnmpTLSBaseData *tlsdata;
    netsnmp_transport *t;
+   uint64_t session_id;
 } bio_cache;
 
 /** bio_cache flags */
 #define NETSNMP_BIO_CONNECTED          0x0001 /* received decoded data */
 #define NETSNMP_BIO_DISCONNECTED       0x0002 /* peer shutdown */
+#define NETSNMP_BIO_AUTHENTICATED      0x0004 /* cert & wrapup verified */
 
 static bio_cache *biocache = NULL;
 static unsigned int dtls_config_gen = 1;
+static uint64_t dtls_next_session_id = 0;
 
 static int openssl_addr_index = -1;
 
@@ -151,6 +162,13 @@ static int netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
                                    unsigned int *cookie_len);
 static void _dtlsudp_cleanup_cookie_secrets(void);
 #endif
+
+static int
+_dtlsudp_is_server_cache(const bio_cache *cachep)
+{
+    return cachep && cachep->tlsdata &&
+        !(cachep->tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT);
+}
 
 static int
 _dtlsudp_is_server_transport(const netsnmp_transport *t)
@@ -652,6 +670,10 @@ start_new_cached_connection(netsnmp_transport *t,
         SSL_set_accept_state(tlsdata->ssl);
     }
 
+    if (++dtls_next_session_id == 0)
+        dtls_next_session_id = 1;
+    cachep->session_id = dtls_next_session_id;
+
     /* RFC5953: section 5.3.1, step 1:
        6)  The TLSTM-specific session identifier (tlstmSessionID) is set in
            the tmSessionID of the tmStateReference passed to the TLS
@@ -852,6 +874,88 @@ _dtlsudp_shutdown_and_free_cache(netsnmp_transport *t, bio_cache *cachep)
             _netsnmp_send_queued_dtls_pkts(t, cachep);
     }
     remove_and_free_bio_cache(cachep);
+}
+
+/*
+ * Verify the peer certificate, cipher authentication, and securityName mapping
+ * for a server bio_cache entry once its DTLS handshake has finished, promoting
+ * it to NETSNMP_BIO_AUTHENTICATED.
+ *
+ * Returns:
+ *   1 if the server session is now authenticated,
+ *   0 if the client certificate has not arrived yet,
+ *  -1 if verification failed (the bio_cache entry has been shut down and freed).
+ */
+static int
+_dtlsudp_authenticate_server_cache(netsnmp_transport *t, bio_cache *cachep,
+                                   const netsnmp_indexed_addr_pair *addr_pair)
+{
+    _netsnmpTLSBaseData *tlsdata = cachep->tlsdata;
+
+    if (cachep->flags & NETSNMP_BIO_AUTHENTICATED)
+        return 1;
+
+    if (!(cachep->flags & NETSNMP_BIO_CONNECTED)) {
+        DEBUGMSGTL(("dtlsudp", "connection established using %s\n",
+                    SSL_get_version(tlsdata->ssl)));
+        cachep->flags |= NETSNMP_BIO_CONNECTED;
+    }
+
+#ifndef NETSNMP_NO_LISTEN_SUPPORT
+    {
+        int             no_auth, no_priv;
+
+        if (0 == (tlsdata->flags & NETSNMP_TLSBASE_CERT_FP_VERIFIED)) {
+            int verifyresult =
+                netsnmp_tlsbase_verify_client_cert(tlsdata->ssl, tlsdata);
+
+            if (verifyresult != SNMPERR_SUCCESS) {
+                if (verifyresult == SNMPERR_TLS_NO_CERTIFICATE &&
+                    !SSL_is_init_finished(tlsdata->ssl))
+                    return 0;
+                snmp_log(LOG_ERR,
+                         "DTLSUDP: failed to verify ssl certificate (of the client)\n");
+                snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDCLIENTCERTIFICATES);
+                snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
+                _dtlsudp_shutdown_and_free_cache(t, cachep);
+                return -1;
+            }
+            tlsdata->flags |= NETSNMP_TLSBASE_CERT_FP_VERIFIED;
+            DEBUGMSGTL(("dtlsudp", "Verified the client's certificate\n"));
+        }
+
+        netsnmp_openssl_null_checks(tlsdata->ssl, &no_auth, &no_priv);
+        if (no_auth == 1) {
+            snmp_log(LOG_ERR, "tls connection with NULL authentication\n");
+            snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
+            _dtlsudp_shutdown_and_free_cache(t, cachep);
+            return -1;
+        }
+
+        if (!tlsdata->securityName) {
+            netsnmp_tlsbase_extract_security_name(tlsdata->ssl, tlsdata);
+            if (NULL != tlsdata->securityName) {
+                DEBUGMSGTL(("tls", "set SecName to: %s\n",
+                            tlsdata->securityName));
+            } else {
+                snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDCLIENTCERTIFICATES);
+                snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
+                _dtlsudp_shutdown_and_free_cache(t, cachep);
+                return -1;
+            }
+        }
+    }
+
+    _netsnmp_bio_cache_set_local(cachep, addr_pair);
+    cachep->flags |= NETSNMP_BIO_AUTHENTICATED;
+    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONACCEPTS);
+    return 1;
+#else /* NETSNMP_NO_LISTEN_SUPPORT */
+    (void)tlsdata;
+    (void)addr_pair;
+    _dtlsudp_shutdown_and_free_cache(t, cachep);
+    return -1;
+#endif /* NETSNMP_NO_LISTEN_SUPPORT */
 }
 
 /*
@@ -1105,14 +1209,13 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
         }
         cachep = start_new_cached_connection(t, &addr_pair.remote_addr,
                                              WE_ARE_SERVER);
-        if (NULL == cachep) {
-            snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONACCEPTS);
+        if (NULL == cachep)
             return -1;
-        }
     } else {
         DEBUGMSGT(("9:dtlsudp:bio_cache:found", "%p\n", cachep));
     }
-    _netsnmp_bio_cache_set_local(cachep, &addr_pair);
+    if (!(cachep->flags & NETSNMP_BIO_AUTHENTICATED))
+        _netsnmp_bio_cache_set_local(cachep, &addr_pair);
     tlsdata = cachep->tlsdata;
     if (NULL == tlsdata->ssl) {
         /*
@@ -1123,6 +1226,10 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
                  "DTLSUDP: missing tlsdata!\n");
         /*snmp_increment_statistic( XXX-rks ??? );*/
         remove_and_free_bio_cache(cachep);
+        if (_dtlsudp_is_server_transport(t)) {
+            t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+            return 0;
+        }
         return -1;
     }
 
@@ -1140,6 +1247,10 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
          * applications retry requests.
          */
         DEBUGMSGTL(("dtlsudp", "failed to pass %d bytes to OpenSSL\n", rc));
+        if (_dtlsudp_is_server_transport(t)) {
+            t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+            return 0;
+        }
         return -1;
     }
 
@@ -1206,6 +1317,16 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
         if (errnum == SSL_ERROR_WANT_READ || errnum == SSL_ERROR_WANT_WRITE) {
             DEBUGMSGTL(("9:dtlsudp", "ssl error want read/write\n"));
 
+            if (_dtlsudp_is_server_cache(cachep) &&
+                !(cachep->flags & NETSNMP_BIO_AUTHENTICATED) &&
+                SSL_is_init_finished(tlsdata->ssl)) {
+                if (_dtlsudp_authenticate_server_cache(t, cachep,
+                                                       &addr_pair) < 0) {
+                    t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+                    return 0;
+                }
+            }
+
             /* see if we have buffered write date to send out first */
             if (cachep->write_cache &&
                 _netsnmp_bio_try_and_write_buffered(t, cachep) ==
@@ -1224,6 +1345,10 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
             if (BIO_ctrl_pending(cachep->write_bio) > 0)
                 _netsnmp_send_queued_dtls_pkts(t, cachep);
             remove_and_free_bio_cache(cachep);
+            if (_dtlsudp_is_server_transport(t)) {
+                t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+                rc = 0;
+            }
         }
         return rc;
     }
@@ -1246,7 +1371,12 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
             if (BIO_ctrl_pending(cachep->write_bio) > 0)
                 _netsnmp_send_queued_dtls_pkts(t, cachep);
             remove_and_free_bio_cache(cachep);
-            return -1;
+            if (!_dtlsudp_is_server_transport(t))
+                return -1;
+        } else if (_dtlsudp_is_server_cache(cachep) &&
+                   !(cachep->flags & NETSNMP_BIO_AUTHENTICATED) &&
+                   SSL_is_init_finished(tlsdata->ssl)) {
+            (void)_dtlsudp_authenticate_server_cache(t, cachep, &addr_pair);
         }
         t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
         return rc;
@@ -1363,32 +1493,16 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
             tlsdata->flags |= NETSNMP_TLSBASE_CERT_FP_VERIFIED;
             DEBUGMSGTL(("dtlsudp", "Verified the server's certificate\n"));
         } else {
-#ifndef NETSNMP_NO_LISTEN_SUPPORT
-            /* verify that the client's certificate is the correct one */
-        
-            if ((verifyresult = netsnmp_tlsbase_verify_client_cert(tlsdata->ssl, tlsdata))
-                != SNMPERR_SUCCESS) {
-                if (verifyresult == SNMPERR_TLS_NO_CERTIFICATE) {
-                    /* assume we simply haven't received it yet and there
-                       is more data to wait-for or send */
-                    /* XXX: probably need to check for whether we should
-                       send stuff from our end to continue the transaction
-                    */
-                    return -1;
-                } else {
-                    snmp_log(LOG_ERR,
-                             "DTLSUDP: failed to verify ssl certificate (of the client)\n");
-                    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDCLIENTCERTIFICATES);
-                    _dtlsudp_shutdown_and_free_cache(t, cachep);
-                    return -1;
-                }
+            if (_dtlsudp_authenticate_server_cache(t, cachep, &addr_pair) <= 0) {
+                t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+                return 0;
             }
-            tlsdata->flags |= NETSNMP_TLSBASE_CERT_FP_VERIFIED;
-            DEBUGMSGTL(("dtlsudp", "Verified the client's certificate\n"));
-#else /* NETSNMP_NO_LISTEN_SUPPORT */
-            _dtlsudp_shutdown_and_free_cache(t, cachep);
-            return -1;
-#endif /* NETSNMP_NO_LISTEN_SUPPORT */
+        }
+    } else if (_dtlsudp_is_server_cache(cachep) &&
+               !(cachep->flags & NETSNMP_BIO_AUTHENTICATED)) {
+        if (_dtlsudp_authenticate_server_cache(t, cachep, &addr_pair) <= 0) {
+            t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+            return 0;
         }
     }
 
@@ -1412,8 +1526,13 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
     /* see if we have buffered write date to send out first */
     if (cachep->write_cache) {
         if (SNMPERR_ABORT ==
-            _netsnmp_bio_try_and_write_buffered(t, cachep))
+            _netsnmp_bio_try_and_write_buffered(t, cachep)) {
+            if (_dtlsudp_is_server_transport(t)) {
+                t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+                return 0;
+            }
             return -1;
+        }
     }
 
     /* Allocate tmStateRef only once decoded application data is ready */
@@ -1436,8 +1555,16 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
     if (netsnmp_tlsbase_wrapup_recv(tmStateRef, tlsdata, opaque, olength) !=
         SNMPERR_SUCCESS) {
         _dtlsudp_shutdown_and_free_cache(t, cachep);
+        if (_dtlsudp_is_server_transport(t)) {
+            t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+            return 0;
+        }
         return SNMPERR_GENERR;
     }
+    memcpy(tmStateRef->sessionID, &cachep->session_id,
+           sizeof(cachep->session_id));
+
+    _netsnmp_bio_cache_set_local(cachep, &addr_pair);
 
     /* RFC5953: section 5.1, step 4:
        4)  The TLS Transport Model passes the transportDomain,
@@ -1559,7 +1686,19 @@ netsnmp_dtlsudp_send(netsnmp_transport *t, const void *buf, int size,
     */
 
     /* we're always a client if we're sending to something unknown yet */
-    if (NULL ==
+    if (_dtlsudp_is_server_transport(t)) {
+        cachep = find_bio_cache(t, &addr_pair->remote_addr);
+        if (NULL == cachep || !(cachep->flags & NETSNMP_BIO_AUTHENTICATED) ||
+            (tmStateRef &&
+             tmStateRef->sameSecurity == NETSNMP_TM_USE_SAME_SECURITY &&
+             memcmp(tmStateRef->sessionID, &cachep->session_id,
+                    sizeof(cachep->session_id)) != 0)) {
+            snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONNOSESSIONS);
+            DEBUGMSGTL(("dtlsudp",
+                        "dtlsudp_send: no matching authenticated server session for peer\n"));
+            return -1;
+        }
+    } else if (NULL ==
         (cachep = find_or_create_bio_cache(t, &addr_pair->remote_addr,
                                            WE_ARE_CLIENT))) {
         snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
