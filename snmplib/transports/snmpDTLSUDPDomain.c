@@ -808,6 +808,28 @@ _dtlsudp_get_server_ctx(netsnmp_transport *t, int *ctx_shared)
     SSL_CTX_set_cookie_generate_cb(ctx, netsnmp_dtls_gen_cookie);
     SSL_CTX_set_cookie_verify_cb(ctx, netsnmp_dtls_verify_cookie);
 #endif
+#ifdef SSL_OP_NO_RENEGOTIATION
+    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
+#endif
+#if ((defined(HAVE_SSL_CTX_SET_MAX_PROTO_VERSION) && \
+      (!defined(OPENSSL_VERSION_NUMBER) || \
+       OPENSSL_VERSION_NUMBER >= 0x10100000L)) || \
+     defined(SSL_CTX_set_max_proto_version)) && \
+    defined(DTLS1_2_VERSION)
+    /*
+     * Cap the server context at DTLS 1.2: DTLSv1_listen() and
+     * SSL_OP_COOKIE_EXCHANGE only implement DTLS 1.0/1.2 HelloVerifyRequest
+     * cookies, and DTLS 1.3 requires separate stateless cookie handling to
+     * avoid unauthenticated state allocation and amplification.
+     */
+    if (SSL_CTX_set_max_proto_version(ctx, DTLS1_2_VERSION) != 1) {
+        snmp_log(LOG_ERR,
+                 "dtlsudp: SSL_CTX_set_max_proto_version(DTLS1_2_VERSION) failed\n");
+        SSL_CTX_free(ctx);
+        _dtlsudp_record_ctx_failure(tlsbase);
+        return NULL;
+    }
+#endif
 
     if (tlsbase) {
         if (tlsbase->ssl_context)
