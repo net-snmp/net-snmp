@@ -2122,6 +2122,33 @@ _snmpNotifyFilterTable_container_save_rows(int majorID, int minorID,
 
 
 
+static char *
+_snmpNotifyFilterTable_save_objid(char *buf, size_t buf_len,
+                                  const oid *objid, size_t len)
+{
+    size_t          i;
+    int             written;
+
+    if (len == 0) {
+        written = snprintf(buf, buf_len, "NULL");
+        if (written < 0 || (size_t) written >= buf_len)
+            return NULL;
+        return buf + written;
+    }
+    if (objid == NULL)
+        return NULL;
+
+    for (i = 0; i < len; ++i) {
+        written = snprintf(buf, buf_len, ".%" NETSNMP_PRIo "u", objid[i]);
+        if (written < 0 || (size_t) written >= buf_len)
+            return NULL;
+        buf += written;
+        buf_len -= (size_t) written;
+    }
+
+    return buf;
+}
+
 /************************************************************
  * _snmpNotifyFilterTable_container_row_save
  */
@@ -2160,7 +2187,7 @@ _snmpNotifyFilterTable_container_row_save(void *data, void *type)
      */
 
 #define MAX_ROW_SIZE (sizeof(row_token) + 1 +  \
-        ( 12 * 128 ) + /* ASN_OBJECT_ID snmpNotifyFilterSubtree and */ \
+        ( 21 * 128 ) + /* ASN_OBJECT_ID snmpNotifyFilterSubtree and */ \
                        /* ASN_OCTET_STR snmpNotifyFilterProfileName indices */ \
         ( ( 2 * sizeof(rowreq_ctx->data.snmpNotifyFilterMask) ) + 3 ) + /* ASN_OCTET_STR */ \
         ( 12 ) + /* ASN_INTEGER snmpNotifyFilterType */ \
@@ -2171,8 +2198,7 @@ _snmpNotifyFilterTable_container_row_save(void *data, void *type)
 
     char            buf[MAX_ROW_SIZE], *pos = buf;
     const char *const max = &buf[MAX_ROW_SIZE - 1];
-    char           *tmp;
-    int             i;
+    int             i, written;
 
     if (snmpNotifyFilterTable_container_should_save(rowreq_ctx) == 0) {
         return;
@@ -2181,20 +2207,22 @@ _snmpNotifyFilterTable_container_row_save(void *data, void *type)
     /*
      * build the line
      */
-    pos += snprintf(pos, sizeof(buf) - (pos - buf), "%s ", row_token);
-    pos = read_config_save_objid(pos, rowreq_ctx->oid_idx.oids,
-                                 rowreq_ctx->oid_idx.len);
-    if (NULL == pos) {
-        snmp_log(LOG_ERR, "error saving snmpNotifyFilterTable row "
-                 "to persistent file\n");
-        return;
-    }
-    *pos++ = ' ';
-    if (pos > max) {
+    written = snprintf(pos, max + 1 - pos, "%s ", row_token);
+    if (written < 0 || written >= max + 1 - pos) {
         snmp_log(LOG_ERR, "error saving snmpNotifyFilterTable row "
                  "to persistent file (too long)\n");
         return;
     }
+    pos += written;
+    pos = _snmpNotifyFilterTable_save_objid(pos, max + 1 - pos,
+                                            rowreq_ctx->oid_idx.oids,
+                                            rowreq_ctx->oid_idx.len);
+    if (NULL == pos || pos >= max) {
+        snmp_log(LOG_ERR, "error saving snmpNotifyFilterTable row "
+                 "to persistent file (too long)\n");
+        return;
+    }
+    *pos++ = ' ';
 
     /*
      * add each column
@@ -2205,18 +2233,14 @@ _snmpNotifyFilterTable_container_row_save(void *data, void *type)
         if ((0x1 << (i - 1)) & ~SNMPNOTIFYFILTERTABLE_SETTABLE_COLS)
             continue;
 
-        tmp = pos;
         pos = _snmpNotifyFilterTable_container_col_save(rowreq_ctx, i, pos,
                                                         max + 1 - pos);
-        if (NULL == pos)
-            pos = tmp;
-        else
-            *pos++ = ' ';
-        if (pos > max) {
+        if (NULL == pos || pos >= max) {
             snmp_log(LOG_ERR, "error saving snmpNotifyFilterTable row "
                      "to persistent file (too long)\n");
             return;
         }
+        *pos++ = ' ';
     }
 
     /*
@@ -2227,8 +2251,8 @@ _snmpNotifyFilterTable_container_row_save(void *data, void *type)
     /*
      * store the line
      */
-    pos += snprintf(pos, sizeof(buf) - (pos - buf), "%c", LINE_TERM_CHAR);
-    if (pos > max) {
+    written = snprintf(pos, max + 1 - pos, "%c", LINE_TERM_CHAR);
+    if (written < 0 || written >= max + 1 - pos) {
         snmp_log(LOG_ERR, "error saving snmpNotifyFilterTable row "
                  "to persistent file (too long)\n");
         return;
@@ -2378,8 +2402,9 @@ _snmpNotifyFilterTable_container_col_save(snmpNotifyFilterTable_rowreq_ctx
                                           char *buf, u_int buf_len)
 {
     const char *const end = buf + buf_len;
+    int             written;
 
-    if ((NULL == rowreq_ctx) || (NULL == buf)) {
+    if ((NULL == rowreq_ctx) || (NULL == buf) || (0 == buf_len)) {
         snmp_log(LOG_ERR, "bad parameter in "
                  "_snmpNotifyFilterTable_container_col_save\n");
         return NULL;
@@ -2391,7 +2416,10 @@ _snmpNotifyFilterTable_container_col_save(snmpNotifyFilterTable_rowreq_ctx
      * prefix with column number, so we don't ever depend on
      * order saved.
      */
-    buf += snprintf(buf, end - buf, "%u:", col);
+    written = snprintf(buf, end - buf, "%u:", col);
+    if (written < 0 || written >= end - buf)
+        return NULL;
+    buf += written;
 
     /*
      * save data for the column
@@ -2399,6 +2427,11 @@ _snmpNotifyFilterTable_container_col_save(snmpNotifyFilterTable_rowreq_ctx
     switch (col) {
 
     case COLUMN_SNMPNOTIFYFILTERMASK:   /** OCTETSTR = ASN_OCTET_STR */
+        if (rowreq_ctx->data.snmpNotifyFilterMask_len >
+            sizeof(rowreq_ctx->data.snmpNotifyFilterMask) ||
+            (size_t) (end - buf) <=
+            2 * rowreq_ctx->data.snmpNotifyFilterMask_len + 2)
+            return NULL;
         buf =
             read_config_save_octet_string(buf,
                                           (u_char *) rowreq_ctx->data.
@@ -2408,18 +2441,27 @@ _snmpNotifyFilterTable_container_col_save(snmpNotifyFilterTable_rowreq_ctx
         break;
 
     case COLUMN_SNMPNOTIFYFILTERTYPE:   /** INTEGER = ASN_INTEGER */
-        buf += snprintf(buf, end - buf, "%lu",
-                        rowreq_ctx->data.snmpNotifyFilterType);
+        written = snprintf(buf, end - buf, "%lu",
+                           rowreq_ctx->data.snmpNotifyFilterType);
+        if (written < 0 || written >= end - buf)
+            return NULL;
+        buf += written;
         break;
 
     case COLUMN_SNMPNOTIFYFILTERSTORAGETYPE:   /** StorageType = ASN_INTEGER */
-        buf += snprintf(buf, end - buf, "%lu",
-                        rowreq_ctx->data.snmpNotifyFilterStorageType);
+        written = snprintf(buf, end - buf, "%lu",
+                           rowreq_ctx->data.snmpNotifyFilterStorageType);
+        if (written < 0 || written >= end - buf)
+            return NULL;
+        buf += written;
         break;
 
     case COLUMN_SNMPNOTIFYFILTERROWSTATUS:   /** RowStatus = ASN_INTEGER */
-        buf += snprintf(buf, end - buf, "%lu",
-                        rowreq_ctx->data.snmpNotifyFilterRowStatus);
+        written = snprintf(buf, end - buf, "%lu",
+                           rowreq_ctx->data.snmpNotifyFilterRowStatus);
+        if (written < 0 || written >= end - buf)
+            return NULL;
+        buf += written;
         break;
 
     default:
