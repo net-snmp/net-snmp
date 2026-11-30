@@ -1070,6 +1070,14 @@ snmp_synch_response_cb(netsnmp_session * ss,
 
     while (state->waiting) {
         snmp_poll();
+        if (!state->waiting) {
+            if (ss->flags & SNMP_FLAGS_RESP_CALLBACK) {
+                void (*cb)(void);
+                cb = (void (*)(void))(ss->myvoid);
+                cb();
+            }
+            break;
+        }
 
         numfds = 0;
         NETSNMP_LARGE_FD_ZERO(&fdset);
@@ -1166,6 +1174,8 @@ snmp_sess_synch_response(struct session_list *slp,
 
     while (state->waiting) {
         snmp_sess_poll(slp);
+        if (!state->waiting)
+            break;
 
         numfds = 0;
         NETSNMP_LARGE_FD_ZERO(&fdset);
