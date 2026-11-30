@@ -742,9 +742,10 @@ _mfd_snmpNotifyFilterTable_post_request(netsnmp_mib_handler *handler, netsnmp_ha
     DEBUGMSGTL(("internal:snmpNotifyFilterTable:_mfd_snmpNotifyFilterTable_post_request", "called\n"));
 
     /*
-     * release row context, if deleted
+     * release row context, if deleted or created without being committed
      */
-    if (rowreq_ctx && (rowreq_ctx->rowreq_flags & MFD_ROW_DELETED))
+    if (rowreq_ctx &&
+        (rowreq_ctx->rowreq_flags & (MFD_ROW_DELETED | MFD_ROW_CREATED)))
         snmpNotifyFilterTable_release_rowreq_ctx(rowreq_ctx);
 
     /*
@@ -1839,19 +1840,33 @@ _mfd_snmpNotifyFilterTable_irreversible_commit(netsnmp_mib_handler
      */
     rowreq_ctx->rowreq_flags &= ~MFD_ROW_DIRTY;
     if (rowreq_ctx->rowreq_flags & MFD_ROW_DELETED) {
-        if (NULL != c && !(rowreq_ctx->rowreq_flags & MFD_ROW_CREATED))
-            CONTAINER_REMOVE(c, rowreq_ctx);
+        if (!(rowreq_ctx->rowreq_flags & MFD_ROW_CREATED)) {
+            if (NULL == c || CONTAINER_REMOVE(c, rowreq_ctx) != 0) {
+                snmp_log(LOG_ERR,
+                         "error removing snmpNotifyFilterTable row\n");
+                rowreq_ctx->rowreq_flags &= ~MFD_ROW_DELETED;
+            }
+        }
     } else {
         if (rowreq_ctx->column_set_flags) {
             rowreq_ctx->column_set_flags = 0;
         }
         if (rowreq_ctx->rowreq_flags & MFD_ROW_CREATED) {
-            rowreq_ctx->rowreq_flags &= ~MFD_ROW_CREATED;
-            if (NULL != c)
-                CONTAINER_INSERT(c, rowreq_ctx);
+            if (NULL != c && CONTAINER_INSERT(c, rowreq_ctx) == 0) {
+                rowreq_ctx->rowreq_flags &= ~MFD_ROW_CREATED;
+            } else {
+                snmp_log(LOG_ERR,
+                         "error inserting snmpNotifyFilterTable row\n");
+            }
         }
     }
 
+    /*
+     * Return SNMP_ERR_NOERROR even if container insert/remove failed:
+     * MODE_SET_COMMIT has no recovery path, and returning a non-zero
+     * status would abort baby_steps before undo_cleanup and
+     * post_request release undo and uncommitted row state.
+     */
     return SNMP_ERR_NOERROR;
 }                               /* _mfd_snmpNotifyFilterTable_irreversible_commit */
 #endif /* NETSNMP_NO_WRITE_SUPPORT || NETSNMP_DISABLE_SET_SUPPORT */
@@ -2271,13 +2286,18 @@ _snmpNotifyFilterTable_container_row_restore(const char *token, char *buf)
 
     DEBUGMSGTL(("internal:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_row_restore", "inserting row\n"));
 
-    /*
-     * copy oid index and insert row
-     */
-    rowreq_ctx->oid_idx.len = index.len;
-    memcpy(rowreq_ctx->oid_idx.oids, index.oids, index.len * sizeof(oid));
+    if (CONTAINER_FIND(container, &rowreq_ctx->oid_idx) != NULL) {
+        DEBUGMSGTL(("internal:snmpNotifyFilterTable:"
+                    "_snmpNotifyFilterTable_container_row_restore",
+                    "skipping already-loaded row\n"));
+        snmpNotifyFilterTable_release_rowreq_ctx(rowreq_ctx);
+        return;
+    }
 
-    CONTAINER_INSERT(container, rowreq_ctx);
+    if (CONTAINER_INSERT(container, rowreq_ctx) != 0) {
+        snmp_log(LOG_ERR, "error inserting restored snmpNotifyFilterTable row\n");
+        snmpNotifyFilterTable_release_rowreq_ctx(rowreq_ctx);
+    }
 }
 
 /************************************************************
