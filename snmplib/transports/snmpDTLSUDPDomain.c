@@ -186,6 +186,10 @@ typedef struct bio_cache_s {
    struct timeval created;
    struct timeval last_active;
    uint64_t session_id;
+#ifdef NETSNMP_DTLS_USE_LISTEN
+   unsigned char ch_random[32];
+   int has_ch_random;
+#endif
 } bio_cache;
 
 /** bio_cache flags */
@@ -341,13 +345,63 @@ _dtlsudp_fmt_sockaddr(const netsnmp_sockaddr_storage *sas)
     return strdup("DTLSUDP: unknown");
 }
 
-/* this stores remote connections in a list to search through */
-/* XXX: optimize for searching */
-/* XXX: handle state issues for new connections to reduce DOS issues */
-/*      (TLS should do this, but openssl can't do more than one ctx per sock */
-static bio_cache *find_bio_cache(netsnmp_transport *t, const netsnmp_sockaddr_storage *from_addr)
+static int
+_dtlsudp_cache_matches_peer(const bio_cache *cachep,
+                            const netsnmp_transport *t,
+                            const netsnmp_sockaddr_storage *from_addr)
 {
-    bio_cache *cachep = NULL;
+    if (t != NULL && cachep->t != NULL && cachep->t != t) {
+        DEBUGMSGTL(("dtlsudp:cache", "    transport mismatch: %p != %p\n",
+                    cachep->t, t));
+        return 0;
+    }
+
+    if (cachep->sas.sa.sa_family != from_addr->sa.sa_family) {
+        DEBUGMSGTL(("dtlsudp:cache", "    family mismatch: %d != %d\n",
+                    cachep->sas.sa.sa_family, from_addr->sa.sa_family));
+        return 0;
+    }
+
+    if (from_addr->sa.sa_family == AF_INET) {
+        if (cachep->sas.sin.sin_addr.s_addr != from_addr->sin.sin_addr.s_addr) {
+            DEBUGMSGTL(("dtlsudp:cache", "    IP mismatch\n"));
+            return 0;
+        }
+        if (cachep->sas.sin.sin_port != from_addr->sin.sin_port) {
+            DEBUGMSGTL(("dtlsudp:cache", "    port mismatch: %d != %d\n",
+                        ntohs(cachep->sas.sin.sin_port),
+                        ntohs(from_addr->sin.sin_port)));
+            return 0;
+        }
+        return 1;
+    }
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+    if (from_addr->sa.sa_family == AF_INET6) {
+        return cachep->sas.sin6.sin6_port == from_addr->sin6.sin6_port &&
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+            cachep->sas.sin6.sin6_scope_id == from_addr->sin6.sin6_scope_id &&
+#endif
+            memcmp(cachep->sas.sin6.sin6_addr.s6_addr,
+                   from_addr->sin6.sin6_addr.s6_addr,
+                   sizeof(from_addr->sin6.sin6_addr.s6_addr)) == 0;
+    }
+#endif
+    return 0;
+}
+
+/*
+ * Search biocache for an entry matching (t, from_addr).
+ * auth_filter:
+ *   1: authenticated entries only
+ *   0: unauthenticated entries only
+ *  -1: any entry, preferring an authenticated entry when both exist
+ */
+static bio_cache *
+_dtlsudp_find_bio_cache_filtered(netsnmp_transport *t,
+                                 const netsnmp_sockaddr_storage *from_addr,
+                                 int auth_filter)
+{
+    bio_cache *cachep, *fallback = NULL;
 
     if (from_addr == NULL)
         return NULL;
@@ -360,6 +414,8 @@ static bio_cache *find_bio_cache(netsnmp_transport *t, const netsnmp_sockaddr_st
     }
 
     for (cachep = biocache; cachep; cachep = cachep->next) {
+        int is_auth;
+
         DEBUGIF("dtlsudp:cache") {
             if (cachep->sas.sa.sa_family == AF_INET
 #ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
@@ -374,47 +430,29 @@ static bio_cache *find_bio_cache(netsnmp_transport *t, const netsnmp_sockaddr_st
             }
         }
 
-        if (t != NULL && cachep->t != NULL && cachep->t != t) {
-            DEBUGMSGTL(("dtlsudp:cache", "    transport mismatch: %p != %p\n", cachep->t, t));
+        if (!_dtlsudp_cache_matches_peer(cachep, t, from_addr))
             continue;
-        }
-
-        if (cachep->sas.sa.sa_family != from_addr->sa.sa_family) {
-            DEBUGMSGTL(("dtlsudp:cache", "    family mismatch: %d != %d\n", cachep->sas.sa.sa_family, from_addr->sa.sa_family));
+        is_auth = (cachep->flags & NETSNMP_BIO_AUTHENTICATED) != 0;
+        if (auth_filter >= 0 && is_auth != auth_filter)
             continue;
-        }
-
-        if (from_addr->sa.sa_family == AF_INET) {
-            if (cachep->sas.sin.sin_addr.s_addr != from_addr->sin.sin_addr.s_addr) {
-                DEBUGMSGTL(("dtlsudp:cache", "    IP mismatch\n"));
-                continue;
-            }
-            if (cachep->sas.sin.sin_port != from_addr->sin.sin_port) {
-                DEBUGMSGTL(("dtlsudp:cache", "    port mismatch: %d != %d\n", ntohs(cachep->sas.sin.sin_port), ntohs(from_addr->sin.sin_port)));
-                continue;
-            }
-        }
-#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
-        else if (from_addr->sa.sa_family == AF_INET6) {
-            if ((cachep->sas.sin6.sin6_port != from_addr->sin6.sin6_port) ||
-#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
-                (cachep->sas.sin6.sin6_scope_id !=
-                 from_addr->sin6.sin6_scope_id) ||
-#endif
-                (memcmp(cachep->sas.sin6.sin6_addr.s6_addr,
-                        from_addr->sin6.sin6_addr.s6_addr,
-                        sizeof(from_addr->sin6.sin6_addr.s6_addr)) != 0))
-                continue;
-        }
-#endif
-        else {
+        if (auth_filter < 0 && !is_auth) {
+            if (fallback == NULL)
+                fallback = cachep;
             continue;
         }
         /* found an existing connection */
         DEBUGMSGTL(("dtlsudp:cache", "    FOUND MATCH!\n"));
-        break;
+        return cachep;
     }
-    return cachep;
+    if (fallback != NULL)
+        DEBUGMSGTL(("dtlsudp:cache", "    FOUND MATCH!\n"));
+    return fallback;
+}
+
+/* this stores remote connections in a list to search through */
+static bio_cache *find_bio_cache(netsnmp_transport *t, const netsnmp_sockaddr_storage *from_addr)
+{
+    return _dtlsudp_find_bio_cache_filtered(t, from_addr, -1);
 }
 
 /* removes a single cache entry and returns SUCCESS on finding and
@@ -1699,6 +1737,26 @@ _dtlsudp_authenticate_server_cache(netsnmp_transport *t, bio_cache *cachep,
     _netsnmp_bio_cache_set_local(cachep, addr_pair);
     netsnmp_get_monotonic_clock(&cachep->last_active);
     cachep->flags |= NETSNMP_BIO_AUTHENTICATED;
+    {
+        bio_cache *entry, *next;
+
+        /*
+         * RFC 6347 section 4.2.8: now that the replacement handshake has
+         * completed and authenticated the peer, retire any prior established
+         * entry for the same (transport, peer address).
+         */
+        for (entry = biocache; entry; entry = next) {
+            next = entry->next;
+            if (entry != cachep && _dtlsudp_is_server_cache(entry) &&
+                (entry->flags & NETSNMP_BIO_AUTHENTICATED) &&
+                _dtlsudp_cache_matches_peer(entry, t, &cachep->sas)) {
+                DEBUGMSGTL(("dtlsudp:cache",
+                            "replacing established bio_cache %p with %p\n",
+                            entry, cachep));
+                remove_and_free_bio_cache(entry);
+            }
+        }
+    }
     snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONACCEPTS);
     _dtlsudp_enforce_established_limit(cachep);
     return 1;
@@ -1831,6 +1889,10 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
     netsnmp_tmStateReference *tmStateRef = NULL;
     _netsnmpTLSBaseData *tlsdata;
     bio_cache *cachep;
+#ifdef NETSNMP_DTLS_USE_LISTEN
+    bio_cache *stale_pend_cachep = NULL;
+    uint64_t   stale_pend_session_id = 0;
+#endif
 
     DEBUGTRACETOK("9:dtlsudp");
 
@@ -1953,7 +2015,69 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
     /* if we don't have a cachep for this connection then
        we're receiving something new and are the server
        side */
+#ifdef NETSNMP_DTLS_USE_LISTEN
+    if (_dtlsudp_is_server_transport(t)) {
+        bio_cache *auth_cachep =
+            _dtlsudp_find_bio_cache_filtered(t, &addr_pair.remote_addr, 1);
+        bio_cache *pend_cachep =
+            _dtlsudp_find_bio_cache_filtered(t, &addr_pair.remote_addr, 0);
+
+        if (pend_cachep != NULL && _dtls_is_client_hello(buf, rc) &&
+            (!pend_cachep->has_ch_random ||
+             memcmp(pend_cachep->ch_random,
+                    (const unsigned char *)buf + 27,
+                    sizeof(pend_cachep->ch_random)) != 0)) {
+            /*
+             * Verify a ClientHello with a different ClientHello.random
+             * statelessly whether or not auth_cachep exists, so a genuine
+             * restarted client can get a HelloVerifyRequest and replace a
+             * stalled pending entry (e.g. left by a replayed CH2 or an
+             * aborted handshake from the same source port) without touching
+             * auth_cachep, and a spoofed ClientHello cannot trigger
+             * ServerHello flight retransmission amplification on pend_cachep.
+             */
+            stale_pend_cachep = pend_cachep;
+            stale_pend_session_id = pend_cachep->session_id;
+            cachep = NULL;
+        } else if (auth_cachep != NULL && pend_cachep != NULL) {
+            /*
+             * RFC 6347 section 4.2.8: keep the established association alive
+             * until the replacement handshake completes and authenticates.
+             * Route epoch 0 records and epoch 1 Handshake (Finished) records
+             * to pend_cachep, and all other epoch >= 1 records to auth_cachep.
+             */
+            const unsigned char *pkt = (const unsigned char *)buf;
+            int is_handshake_flight =
+                rc >= 13 &&
+                ((pkt[3] == 0 && pkt[4] == 0) ||
+                 (pkt[0] == 22 && pkt[3] == 0 && pkt[4] == 1));
+
+            cachep = is_handshake_flight ? pend_cachep : auth_cachep;
+        } else if (auth_cachep != NULL && _dtls_is_client_hello(buf, rc)) {
+            /*
+             * RFC 6347 section 4.2.8: an epoch 0 ClientHello from the address
+             * of an established session indicates that the peer may have lost
+             * its state, e.g. because it has been restarted. Verify the cookie
+             * statelessly and start a pending replacement entry without
+             * tearing down auth_cachep until the new handshake completes, so a
+             * replayed second ClientHello cannot kill an active session.
+             */
+            cachep = NULL;
+        } else {
+            cachep = auth_cachep ? auth_cachep : pend_cachep;
+        }
+    } else {
+        cachep = find_bio_cache(t, &addr_pair.remote_addr);
+    }
+#else
+    /*
+     * Without stateless DTLSv1_listen() cookie verification, do not replace an
+     * established session on an epoch 0 ClientHello; if a client's 240 s idle
+     * close_notify is lost, reconnecting from the same source port waits for
+     * the 300 s server idle timeout.
+     */
     cachep = find_bio_cache(t, &addr_pair.remote_addr);
+#endif
     if (NULL == cachep) {
         if (!_dtlsudp_is_server_transport(t)) {
             DEBUGMSGTL(("dtlsudp",
@@ -1985,6 +2109,20 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
                 SSL_free(accepted_ssl);
                 t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
                 return 0;
+            }
+            memcpy(cachep->ch_random, (const unsigned char *)buf + 27,
+                   sizeof(cachep->ch_random));
+            cachep->has_ch_random = 1;
+            if (stale_pend_cachep) {
+                bio_cache *entry;
+
+                for (entry = biocache; entry; entry = entry->next) {
+                    if (entry == stale_pend_cachep &&
+                        entry->session_id == stale_pend_session_id) {
+                        remove_and_free_bio_cache(stale_pend_cachep);
+                        break;
+                    }
+                }
             }
             already_fed = 1;
         }
