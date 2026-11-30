@@ -80,6 +80,8 @@ netsnmp_feature_require(sockaddr_size);
 #include <net-snmp/library/system.h>
 #include <net-snmp/library/tools.h>
 #include <net-snmp/library/callback.h>
+#include <net-snmp/library/default_store.h>
+#include <net-snmp/library/snmp_alarm.h>
 #include <net-snmp/library/large_fd_set.h>
 
 #include "openssl/bio.h"
@@ -108,6 +110,24 @@ netsnmp_feature_require(sockaddr_size);
 #define WE_ARE_SERVER 0
 #define WE_ARE_CLIENT 1
 
+/*
+ * Server-side DTLS bio_cache limits and timeouts. Pending handshakes are
+ * bounded separately from established authenticated sessions so unauthenticated
+ * peers cannot exhaust memory or evict active sessions.
+ */
+#define NETSNMP_DTLS_MAX_PENDING_HANDSHAKES   64
+#define NETSNMP_DTLS_MAX_PENDING_PER_IP       8
+#define NETSNMP_DTLS_HANDSHAKE_TIMEOUT_SEC    30
+#define NETSNMP_DTLS_MAX_ESTABLISHED_SESSIONS 1024
+#define NETSNMP_DTLS_IDLE_TIMEOUT_SEC         300
+/*
+ * A client starts a new handshake instead of using a session that has been
+ * idle for this long. Must be less than NETSNMP_DTLS_IDLE_TIMEOUT_SEC such
+ * that a client does not send data over a session that the server may have
+ * expired.
+ */
+#define NETSNMP_DTLS_CLIENT_IDLE_TIMEOUT_SEC  240
+#define NETSNMP_DTLS_EXPIRE_INTERVAL_SEC      30
 #define NETSNMP_DTLS_COOKIE_ROTATE_SEC        60
 #define NETSNMP_DTLS_CTX_RETRY_SEC            30
 
@@ -133,6 +153,8 @@ typedef struct bio_cache_s {
    size_t write_cache_len;
    _netsnmpTLSBaseData *tlsdata;
    netsnmp_transport *t;
+   struct timeval created;
+   struct timeval last_active;
    uint64_t session_id;
 } bio_cache;
 
@@ -140,12 +162,22 @@ typedef struct bio_cache_s {
 #define NETSNMP_BIO_CONNECTED          0x0001 /* received decoded data */
 #define NETSNMP_BIO_DISCONNECTED       0x0002 /* peer shutdown */
 #define NETSNMP_BIO_AUTHENTICATED      0x0004 /* cert & wrapup verified */
+#define NETSNMP_BIO_COOKIE_VERIFIED    0x0008 /* DTLS cookie verified */
 
 static bio_cache *biocache = NULL;
+static unsigned int dtls_expire_alarm_id = 0;
+static struct timeval dtls_last_expire;
+static int dtls_last_expire_valid = 0;
 static unsigned int dtls_config_gen = 1;
 static uint64_t dtls_next_session_id = 0;
 
 static int openssl_addr_index = -1;
+#ifdef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
+static int openssl_cache_index = -1;
+#endif
+
+static void _dtlsudp_shutdown_and_free_cache(netsnmp_transport *t,
+                                             bio_cache *cachep);
 
 static char *netsnmp_dtlsudp_fmtaddr(netsnmp_transport *t, const void *data, int len,
                         const char *pfx,
@@ -184,6 +216,85 @@ _dtlsudp_is_server_transport(const netsnmp_transport *t)
     return 1;
 }
 
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+static int
+_dtlsudp_is_v4mapped(const struct in6_addr *addr)
+{
+    static const unsigned char v4mapped_prefix[12] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+    };
+
+    return memcmp(addr->s6_addr, v4mapped_prefix, sizeof(v4mapped_prefix)) == 0;
+}
+#endif
+
+static int
+_dtlsudp_sockaddr_same_ip(const netsnmp_sockaddr_storage *a,
+                          const netsnmp_sockaddr_storage *b)
+{
+    if (a->sa.sa_family == AF_INET && b->sa.sa_family == AF_INET)
+        return a->sin.sin_addr.s_addr == b->sin.sin_addr.s_addr;
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+    if (a->sa.sa_family == AF_INET6 && b->sa.sa_family == AF_INET6) {
+        if (_dtlsudp_is_v4mapped(&a->sin6.sin6_addr) ||
+            _dtlsudp_is_v4mapped(&b->sin6.sin6_addr))
+            return memcmp(a->sin6.sin6_addr.s6_addr,
+                          b->sin6.sin6_addr.s6_addr,
+                          sizeof(a->sin6.sin6_addr.s6_addr)) == 0;
+        /*
+         * Group native IPv6 peers by /64 prefix so a single /64 cannot
+         * bypass the per-peer pending handshake limit.
+         */
+        return
+#ifdef HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID
+            a->sin6.sin6_scope_id == b->sin6.sin6_scope_id &&
+#endif
+            memcmp(a->sin6.sin6_addr.s6_addr, b->sin6.sin6_addr.s6_addr,
+                   8) == 0;
+    }
+    if (a->sa.sa_family == AF_INET && b->sa.sa_family == AF_INET6 &&
+        _dtlsudp_is_v4mapped(&b->sin6.sin6_addr))
+        return memcmp(&a->sin.sin_addr.s_addr,
+                      &b->sin6.sin6_addr.s6_addr[12], 4) == 0;
+    if (a->sa.sa_family == AF_INET6 && b->sa.sa_family == AF_INET &&
+        _dtlsudp_is_v4mapped(&a->sin6.sin6_addr))
+        return memcmp(&a->sin6.sin6_addr.s6_addr[12],
+                      &b->sin.sin_addr.s_addr, 4) == 0;
+#endif
+    return 0;
+}
+
+static int64_t
+_dtlsudp_elapsed_sec(const struct timeval *then, const struct timeval *now)
+{
+    int64_t sec = (int64_t)now->tv_sec - (int64_t)then->tv_sec;
+
+    if (now->tv_usec < then->tv_usec)
+        sec--;
+    return sec;
+}
+
+static int
+_dtlsudp_has_server_cache(void)
+{
+    const bio_cache *cachep;
+
+    for (cachep = biocache; cachep; cachep = cachep->next) {
+        if (_dtlsudp_is_server_cache(cachep))
+            return 1;
+    }
+    return 0;
+}
+
+static void
+_dtlsudp_maybe_stop_expire_alarm(void)
+{
+    if (dtls_expire_alarm_id != 0 && !_dtlsudp_has_server_cache()) {
+        snmp_alarm_unregister(dtls_expire_alarm_id);
+        dtls_expire_alarm_id = 0;
+    }
+}
+
 static char *
 _dtlsudp_fmt_sockaddr(const netsnmp_sockaddr_storage *sas)
 {
@@ -204,7 +315,6 @@ _dtlsudp_fmt_sockaddr(const netsnmp_sockaddr_storage *sas)
 /* XXX: optimize for searching */
 /* XXX: handle state issues for new connections to reduce DOS issues */
 /*      (TLS should do this, but openssl can't do more than one ctx per sock */
-/* XXX: put a timer on the cache for expirary purposes */
 static bio_cache *find_bio_cache(netsnmp_transport *t, const netsnmp_sockaddr_storage *from_addr)
 {
     bio_cache *cachep = NULL;
@@ -322,6 +432,249 @@ static void remove_and_free_bio_cache(bio_cache *cachep)
     DEBUGMSGTL(("9:dtlsudp:bio_cache", "remove_and_free_bio_cache %p\n", cachep));
     remove_bio_cache(cachep);
     free_bio_cache(cachep);
+    _dtlsudp_maybe_stop_expire_alarm();
+}
+
+static void
+_dtlsudp_expire_bio_cache(int force)
+{
+    struct timeval  now;
+    bio_cache      *cachep, *prev, *next;
+    int             expired = 0;
+
+    if (!biocache)
+        return;
+
+    netsnmp_get_monotonic_clock(&now);
+    if (!force && dtls_last_expire_valid &&
+        _dtlsudp_elapsed_sec(&dtls_last_expire, &now) < 1)
+        return;
+    dtls_last_expire = now;
+    dtls_last_expire_valid = 1;
+
+    prev = NULL;
+    for (cachep = biocache; cachep; cachep = next) {
+        int64_t age;
+        int     is_expired = 0;
+
+        next = cachep->next;
+        if (!_dtlsudp_is_server_cache(cachep)) {
+            prev = cachep;
+            continue;
+        }
+        if (cachep->flags & NETSNMP_BIO_AUTHENTICATED) {
+            age = _dtlsudp_elapsed_sec(&cachep->last_active, &now);
+            if (age >= NETSNMP_DTLS_IDLE_TIMEOUT_SEC)
+                is_expired = 1;
+        } else {
+            age = _dtlsudp_elapsed_sec(&cachep->created, &now);
+            if (age >= NETSNMP_DTLS_HANDSHAKE_TIMEOUT_SEC)
+                is_expired = 1;
+        }
+        if (is_expired) {
+            if (cachep->flags & NETSNMP_BIO_AUTHENTICATED) {
+                /*
+                 * Send close_notify before releasing an established session so
+                 * long-lived clients drop their cached epoch and re-handshake
+                 * cleanly on their next request.
+                 */
+                _dtlsudp_shutdown_and_free_cache(cachep->t, cachep);
+            } else {
+                if (prev == NULL)
+                    biocache = next;
+                else
+                    prev->next = next;
+                free_bio_cache(cachep);
+            }
+            expired++;
+        } else {
+            prev = cachep;
+        }
+    }
+
+    if (expired > 0) {
+        DEBUGMSGTL(("dtlsudp:cache", "expired %d stale bio_cache entries\n",
+                    expired));
+        _dtlsudp_maybe_stop_expire_alarm();
+    }
+}
+
+static int
+_dtlsudp_timeval_le(const struct timeval *a, const struct timeval *b)
+{
+    return a->tv_sec < b->tv_sec ||
+        (a->tv_sec == b->tv_sec && a->tv_usec <= b->tv_usec);
+}
+
+static void
+_dtlsudp_expire_alarm(unsigned int clientreg, void *clientarg)
+{
+    (void)clientreg;
+    (void)clientarg;
+    _dtlsudp_expire_bio_cache(1);
+}
+
+static void
+_dtlsudp_ensure_expire_alarm(void)
+{
+    /*
+     * Only register a periodic alarm when signal-based SIGALRM delivery is
+     * disabled (e.g., snmpd / snmptrapd). Running SSL_free() / free() from an
+     * asynchronous SIGALRM handler would not be async-signal-safe.
+     */
+    if (dtls_expire_alarm_id == 0 &&
+        netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_ALARM_DONT_USE_SIG))
+        dtls_expire_alarm_id =
+            snmp_alarm_register(NETSNMP_DTLS_EXPIRE_INTERVAL_SEC, SA_REPEAT,
+                                _dtlsudp_expire_alarm, NULL);
+}
+
+static int
+_dtlsudp_can_accept_pending(const netsnmp_sockaddr_storage *from_addr,
+                            int incoming_verified)
+{
+    bio_cache      *cachep, *oldest_ip_unverified, *oldest_ip_verified;
+    int             pending_total, pending_ip;
+    int             attempt;
+
+    for (attempt = 0; attempt < 2; attempt++) {
+        pending_total = 0;
+        pending_ip = 0;
+        oldest_ip_unverified = NULL;
+        oldest_ip_verified = NULL;
+
+        for (cachep = biocache; cachep; cachep = cachep->next) {
+            if (!_dtlsudp_is_server_cache(cachep) ||
+                (cachep->flags & NETSNMP_BIO_AUTHENTICATED))
+                continue;
+            pending_total++;
+            if (_dtlsudp_sockaddr_same_ip(&cachep->sas, from_addr)) {
+                pending_ip++;
+                if (cachep->flags & NETSNMP_BIO_COOKIE_VERIFIED) {
+                    if (!oldest_ip_verified ||
+                        _dtlsudp_timeval_le(&cachep->created,
+                                            &oldest_ip_verified->created))
+                        oldest_ip_verified = cachep;
+                } else {
+                    if (!oldest_ip_unverified ||
+                        _dtlsudp_timeval_le(&cachep->created,
+                                            &oldest_ip_unverified->created))
+                        oldest_ip_unverified = cachep;
+                }
+            }
+        }
+        if (pending_total < NETSNMP_DTLS_MAX_PENDING_HANDSHAKES &&
+            pending_ip < NETSNMP_DTLS_MAX_PENDING_PER_IP)
+            return 1;
+        if (attempt == 0)
+            _dtlsudp_expire_bio_cache(1);
+    }
+
+    if (pending_ip >= NETSNMP_DTLS_MAX_PENDING_PER_IP) {
+        bio_cache      *victim = oldest_ip_unverified ? oldest_ip_unverified :
+            oldest_ip_verified;
+
+        if (!victim)
+            return 0;
+        DEBUGMSGTL(("dtlsudp:cache",
+                    "evicting pending DTLS handshake %p (per-IP limit %d reached)\n",
+                    victim, NETSNMP_DTLS_MAX_PENDING_PER_IP));
+        remove_and_free_bio_cache(victim);
+        pending_ip--;
+        pending_total--;
+    }
+
+    if (pending_total >= NETSNMP_DTLS_MAX_PENDING_HANDSHAKES) {
+        bio_cache      *pending[NETSNMP_DTLS_MAX_PENDING_HANDSHAKES];
+        bio_cache      *oldest_any_unverified = NULL;
+        bio_cache      *oldest_multi_unverified = NULL;
+        bio_cache      *oldest_any_verified = NULL;
+        bio_cache      *oldest_multi_verified = NULL;
+        bio_cache      *victim;
+        int             max_multi_unverified = 0;
+        int             max_multi_verified = 0;
+        size_t          n_pending = 0, i, j;
+
+        /*
+         * Prefer evicting an unverified pending handshake before a
+         * cookie-verified one, and prefer peers holding the most pending
+         * handshakes so a flood from a few source prefixes cannot displace a
+         * legitimate peer's in-progress handshake(s). Allow evicting
+         * oldest_multi_verified even when !incoming_verified (fallback mode
+         * without DTLSv1_listen()) so 8 multi-slot prefixes cannot lock out
+         * all other IPs, while never letting an unverified incoming
+         * ClientHello displace a peer's single cookie-verified handshake.
+         */
+        for (cachep = biocache; cachep; cachep = cachep->next) {
+            if (!_dtlsudp_is_server_cache(cachep) ||
+                (cachep->flags & NETSNMP_BIO_AUTHENTICATED))
+                continue;
+            if (cachep->flags & NETSNMP_BIO_COOKIE_VERIFIED) {
+                if (!oldest_any_verified ||
+                    _dtlsudp_timeval_le(&cachep->created,
+                                        &oldest_any_verified->created))
+                    oldest_any_verified = cachep;
+            } else {
+                if (!oldest_any_unverified ||
+                    _dtlsudp_timeval_le(&cachep->created,
+                                        &oldest_any_unverified->created))
+                    oldest_any_unverified = cachep;
+            }
+            if (n_pending < NETSNMP_DTLS_MAX_PENDING_HANDSHAKES)
+                pending[n_pending++] = cachep;
+        }
+        for (i = 0; i < n_pending; i++) {
+            int             peer_pending = 0;
+
+            cachep = pending[i];
+            for (j = 0; j < n_pending; j++) {
+                if (_dtlsudp_sockaddr_same_ip(&cachep->sas, &pending[j]->sas))
+                    peer_pending++;
+            }
+            if (peer_pending > 1) {
+                if (cachep->flags & NETSNMP_BIO_COOKIE_VERIFIED) {
+                    if (peer_pending > max_multi_verified ||
+                        (peer_pending == max_multi_verified &&
+                         (!oldest_multi_verified ||
+                          _dtlsudp_timeval_le(&cachep->created,
+                                              &oldest_multi_verified->created)))) {
+                        max_multi_verified = peer_pending;
+                        oldest_multi_verified = cachep;
+                    }
+                } else {
+                    if (peer_pending > max_multi_unverified ||
+                        (peer_pending == max_multi_unverified &&
+                         (!oldest_multi_unverified ||
+                          _dtlsudp_timeval_le(&cachep->created,
+                                              &oldest_multi_unverified->created)))) {
+                        max_multi_unverified = peer_pending;
+                        oldest_multi_unverified = cachep;
+                    }
+                }
+            }
+        }
+        if (oldest_multi_unverified)
+            victim = oldest_multi_unverified;
+        else if (oldest_any_unverified)
+            victim = oldest_any_unverified;
+        else if (oldest_multi_verified)
+            victim = oldest_multi_verified;
+        else if (incoming_verified)
+            victim = oldest_any_verified;
+        else
+            victim = NULL;
+        if (!victim)
+            return 0;
+        DEBUGMSGTL(("dtlsudp:cache",
+                    "evicting pending DTLS handshake %p (global limit %d reached)\n",
+                    victim, NETSNMP_DTLS_MAX_PENDING_HANDSHAKES));
+        remove_and_free_bio_cache(victim);
+        pending_total--;
+    }
+
+    return pending_total < NETSNMP_DTLS_MAX_PENDING_HANDSHAKES &&
+        pending_ip < NETSNMP_DTLS_MAX_PENDING_PER_IP;
 }
 
 /*
@@ -427,9 +780,7 @@ _dtlsudp_get_server_ctx(netsnmp_transport *t, int *ctx_shared)
             struct timeval now;
 
             netsnmp_get_monotonic_clock(&now);
-            if (now.tv_sec < tlsbase->ctx_retry_after.tv_sec ||
-                (now.tv_sec == tlsbase->ctx_retry_after.tv_sec &&
-                 now.tv_usec < tlsbase->ctx_retry_after.tv_usec))
+            if (!_dtlsudp_timeval_le(&tlsbase->ctx_retry_after, &now))
                 return NULL;
         }
     }
@@ -480,11 +831,14 @@ start_new_cached_connection(netsnmp_transport *t,
         DIEHERE("no socket passed in to start_new_cached_connection\n");
     if (!remote_addr)
         DIEHERE("no remote_addr passed in to start_new_cached_connection\n");
-        
+
+    if (!we_are_client && !_dtlsudp_can_accept_pending(remote_addr, 0))
+        return NULL;
+
     cachep = SNMP_MALLOC_TYPEDEF(bio_cache);
     if (!cachep)
         return NULL;
-    
+
     /* allocate our TLS specific data */
     if (NULL == (tlsdata = netsnmp_tlsbase_allocate_tlsdata(t, !we_are_client))) {
         SNMP_FREE(cachep);
@@ -666,10 +1020,19 @@ start_new_cached_connection(netsnmp_transport *t,
             free_bio_cache(cachep);
             DIEHERE("failed to attach peer address to SSL object");
         }
+#ifdef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
+        if (openssl_cache_index < 0 ||
+            !SSL_set_ex_data(tlsdata->ssl, openssl_cache_index, cachep)) {
+            free_bio_cache(cachep);
+            DIEHERE("failed to attach bio_cache to SSL object");
+        }
+#endif
 
         SSL_set_accept_state(tlsdata->ssl);
     }
 
+    netsnmp_get_monotonic_clock(&cachep->created);
+    cachep->last_active = cachep->created;
     if (++dtls_next_session_id == 0)
         dtls_next_session_id = 1;
     cachep->session_id = dtls_next_session_id;
@@ -688,6 +1051,8 @@ start_new_cached_connection(netsnmp_transport *t,
     */
     cachep->next = biocache;
     biocache = cachep;
+    if (!we_are_client)
+        _dtlsudp_ensure_expire_alarm();
     DEBUGMSGT(("9:dtlsudp:bio_cache:created", "%p\n", cachep));
 
     return cachep;
@@ -876,6 +1241,42 @@ _dtlsudp_shutdown_and_free_cache(netsnmp_transport *t, bio_cache *cachep)
     remove_and_free_bio_cache(cachep);
 }
 
+#ifndef NETSNMP_NO_LISTEN_SUPPORT
+static void
+_dtlsudp_enforce_established_limit(bio_cache *keep)
+{
+    int             attempt;
+
+    for (attempt = 0; attempt < 2; attempt++) {
+        bio_cache      *cachep, *lru = NULL;
+        int             established = 0;
+
+        for (cachep = biocache; cachep; cachep = cachep->next) {
+            if (!_dtlsudp_is_server_cache(cachep) ||
+                !(cachep->flags & NETSNMP_BIO_AUTHENTICATED))
+                continue;
+            established++;
+            if (cachep == keep)
+                continue;
+            if (!lru ||
+                _dtlsudp_timeval_le(&cachep->last_active, &lru->last_active))
+                lru = cachep;
+        }
+        if (established <= NETSNMP_DTLS_MAX_ESTABLISHED_SESSIONS)
+            return;
+        if (attempt == 0) {
+            _dtlsudp_expire_bio_cache(1);
+            continue;
+        }
+        if (lru) {
+            DEBUGMSGTL(("dtlsudp:cache",
+                        "evicting LRU established bio_cache %p\n", lru));
+            _dtlsudp_shutdown_and_free_cache(lru->t, lru);
+        }
+    }
+}
+#endif /* NETSNMP_NO_LISTEN_SUPPORT */
+
 /*
  * Verify the peer certificate, cipher authentication, and securityName mapping
  * for a server bio_cache entry once its DTLS handshake has finished, promoting
@@ -957,8 +1358,10 @@ _dtlsudp_authenticate_server_cache(netsnmp_transport *t, bio_cache *cachep,
     }
 
     _netsnmp_bio_cache_set_local(cachep, addr_pair);
+    netsnmp_get_monotonic_clock(&cachep->last_active);
     cachep->flags |= NETSNMP_BIO_AUTHENTICATED;
     snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONACCEPTS);
+    _dtlsudp_enforce_established_limit(cachep);
     return 1;
 #else /* NETSNMP_NO_LISTEN_SUPPORT */
     (void)tlsdata;
@@ -1032,8 +1435,10 @@ _netsnmp_bio_try_and_write_buffered(netsnmp_transport *t, bio_cache *cachep)
                        cachep->write_cache_len);
     }
 
-    if (rc > 0)
+    if (rc > 0) {
         cachep->msgnum++;
+        netsnmp_get_monotonic_clock(&cachep->last_active);
+    }
     
     if (_netsnmp_send_queued_dtls_pkts(t, cachep) > 0) {
         SNMP_FREE(cachep->write_cache);
@@ -1199,6 +1604,12 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
            tmSessionID  = The tlstmSessionID described in step 1 above.
     */
 
+    /*
+     * Expire stale server entries before lookup so an expired session does
+     * not block a peer from reconnecting from the same source port.
+     */
+    _dtlsudp_expire_bio_cache(0);
+
     /* if we don't have a cachep for this connection then
        we're receiving something new and are the server
        side */
@@ -1219,8 +1630,10 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
         }
         cachep = start_new_cached_connection(t, &addr_pair.remote_addr,
                                              WE_ARE_SERVER);
-        if (NULL == cachep)
-            return -1;
+        if (NULL == cachep) {
+            t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+            return 0;
+        }
     } else {
         DEBUGMSGT(("9:dtlsudp:bio_cache:found", "%p\n", cachep));
     }
@@ -1608,6 +2021,7 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
            sizeof(cachep->session_id));
 
     _netsnmp_bio_cache_set_local(cachep, &addr_pair);
+    netsnmp_get_monotonic_clock(&cachep->last_active);
 
     /* RFC5953: section 5.1, step 4:
        4)  The TLS Transport Model passes the transportDomain,
@@ -1630,6 +2044,33 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
 }
 
 
+
+/*
+ * A server releases sessions that have been idle for
+ * NETSNMP_DTLS_IDLE_TIMEOUT_SEC seconds and silently drops data that is
+ * received from unknown peers. Since the close_notify alert a server sends
+ * when it releases a session may get lost, close client sessions that have
+ * been idle for a long time such that a new handshake is started.
+ */
+static void
+_dtlsudp_close_idle_client_session(netsnmp_transport *t,
+                                   const netsnmp_sockaddr_storage *remote_addr)
+{
+    bio_cache      *cachep = find_bio_cache(t, remote_addr);
+    struct timeval  now;
+
+    if (!cachep || _dtlsudp_is_server_cache(cachep) ||
+        !cachep->tlsdata || !cachep->tlsdata->ssl ||
+        cachep->write_cache_len > 0)
+        return;
+    netsnmp_get_monotonic_clock(&now);
+    if (_dtlsudp_elapsed_sec(&cachep->last_active, &now) <
+        NETSNMP_DTLS_CLIENT_IDLE_TIMEOUT_SEC)
+        return;
+    DEBUGMSGTL(("dtlsudp:cache", "closing idle client bio_cache %p\n",
+                cachep));
+    _dtlsudp_shutdown_and_free_cache(t, cachep);
+}
 
 static int
 netsnmp_dtlsudp_send(netsnmp_transport *t, const void *buf, int size,
@@ -1727,6 +2168,9 @@ netsnmp_dtlsudp_send(netsnmp_transport *t, const void *buf, int size,
                 return an error indication to the calling module and stop
                 processing of the message.
     */
+
+    if (!_dtlsudp_is_server_transport(t))
+        _dtlsudp_close_idle_client_session(t, &addr_pair->remote_addr);
 
     /* we're always a client if we're sending to something unknown yet */
     if (_dtlsudp_is_server_transport(t)) {
@@ -1856,8 +2300,10 @@ netsnmp_dtlsudp_send(netsnmp_transport *t, const void *buf, int size,
         rc = SSL_write(tlsdata->ssl, buf, size);
     }
 
-    if (rc > 0)
+    if (rc > 0) {
         cachep->msgnum++;
+        netsnmp_get_monotonic_clock(&cachep->last_active);
+    }
 
     /* for memory bios, we now read from openssl's write buffer (ie,
        the packet to go out) and send it out the udp port manually */
@@ -2364,6 +2810,10 @@ _dtlsudp_shutdown_cb(int majorid, int minorid, void *serverarg, void *clientarg)
     (void)minorid;
     (void)serverarg;
     (void)clientarg;
+    if (dtls_expire_alarm_id != 0) {
+        snmp_alarm_unregister(dtls_expire_alarm_id);
+        dtls_expire_alarm_id = 0;
+    }
     snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
                              SNMP_CALLBACK_POST_READ_CONFIG,
                              _dtlsudp_post_read_config_cb, NULL, 1);
@@ -2377,6 +2827,9 @@ void
 netsnmp_dtlsudp_ctor(void)
 {
     static const char indexname[] = "_netsnmp_addr_info";
+#ifdef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
+    static const char cacheindexname[] = "_netsnmp_bio_cache";
+#endif
     static const char *prefixes[] = { "dtlsudp", "dtls"
 #ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
                                       , "dtlsudp6", "dtls6"
@@ -2405,6 +2858,12 @@ netsnmp_dtlsudp_ctor(void)
         openssl_addr_index =
             SSL_get_ex_new_index(0, NETSNMP_REMOVE_CONST(void *, indexname),
                                  NULL, NULL, NULL);
+#ifdef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
+    if (openssl_cache_index < 0)
+        openssl_cache_index =
+            SSL_get_ex_new_index(0, NETSNMP_REMOVE_CONST(void *, cacheindexname),
+                                 NULL, NULL, NULL);
+#endif
 
     snmp_register_callback(SNMP_CALLBACK_LIBRARY,
                            SNMP_CALLBACK_POST_READ_CONFIG,
@@ -2517,16 +2976,6 @@ _dtlsudp_compute_cookie(const netsnmp_sockaddr_storage *peer,
     }
 
     return 1;
-}
-
-static int64_t
-_dtlsudp_elapsed_sec(const struct timeval *then, const struct timeval *now)
-{
-    int64_t sec = (int64_t)now->tv_sec - (int64_t)then->tv_sec;
-
-    if (now->tv_usec < then->tv_usec)
-        sec--;
-    return sec;
 }
 
 static int
@@ -2686,6 +3135,13 @@ netsnmp_dtls_verify_cookie(SSL *ssl,
         OPENSSL_cleanse(cur_secret, sizeof(cur_secret));
     if (have_prev)
         OPENSSL_cleanse(prev_secret, sizeof(prev_secret));
+
+    if (rc && openssl_cache_index >= 0) {
+        bio_cache *cachep = SSL_get_ex_data(ssl, openssl_cache_index);
+
+        if (cachep)
+            cachep->flags |= NETSNMP_BIO_COOKIE_VERIFIED;
+    }
 
     DEBUGMSGT(("dtlsudp:cookie", "verify cookie: %d\n", rc));
 
