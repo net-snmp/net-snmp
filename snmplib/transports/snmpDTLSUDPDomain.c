@@ -33,6 +33,7 @@ netsnmp_feature_require(sockaddr_size);
 #include <sys/types.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #ifdef HAVE_STDINT_H
 #include <stdint.h>
 #endif
@@ -1164,6 +1165,17 @@ _find_remote_sockaddr(netsnmp_transport *t, const void *opaque, int olen)
 }
 
 
+static void
+_dtlsudp_drain_bio(BIO *bio)
+{
+    unsigned char   discard[1024];
+
+    while (BIO_ctrl_pending(bio) > 0) {
+        if (BIO_read(bio, discard, sizeof(discard)) <= 0)
+            break;
+    }
+}
+
 /*
  * Reads data from @write_bio and sends it out the UDP port. Each chunk that
  * is read from the BIO is sent as a separate UDP datagram. A datagram memory
@@ -1183,15 +1195,22 @@ _netsnmp_send_dtls_wbio(netsnmp_transport *t, BIO *write_bio,
     for (;;) {
         netsnmp_indexed_addr_pair addr_pair;
         void *outbuf, *opaque = &addr_pair;
+        size_t pending;
         int outsize, rc2, socksize, olen = sizeof(addr_pair);
 
-        outsize = BIO_ctrl_pending(write_bio);
-        if (outsize <= 0)
+        pending = BIO_ctrl_pending(write_bio);
+        if (pending == 0)
             break;
+        if (pending > INT_MAX) {
+            _dtlsudp_drain_bio(write_bio);
+            return -1;
+        }
+        outsize = (int)pending;
         outbuf = malloc(outsize);
         if (!outbuf) {
             DEBUGMSGTL(("9:dtlsudp", "buffer allocation failed\n"));
-            return total > 0 ? total : -1;
+            _dtlsudp_drain_bio(write_bio);
+            return -1;
         }
 
         DEBUGMSGTL(("dtlsudp", "have %d bytes to send\n", outsize));
@@ -1207,6 +1226,7 @@ _netsnmp_send_dtls_wbio(netsnmp_transport *t, BIO *write_bio,
             snmp_log(LOG_ERR, "%s: unsupported address family %d\n",
                      NETSNMP_FUNCTION, dest->sa_family);
             free(outbuf);
+            _dtlsudp_drain_bio(write_bio);
             return -1;
         }
         /*
@@ -1221,11 +1241,15 @@ _netsnmp_send_dtls_wbio(netsnmp_transport *t, BIO *write_bio,
         addr_pair.if_index = if_index;
         rc2 = t->base_transport->f_send(t, outbuf, outsize, &opaque, &olen);
         free(outbuf);
-        if (rc2 == -1) {
+        if (rc2 < 0) {
             snmp_log(LOG_ERR, "failed to send a DTLS specific packet\n");
+            _dtlsudp_drain_bio(write_bio);
             return -1;
         }
-        total += outsize;
+        if (total <= INT_MAX - outsize)
+            total += outsize;
+        else
+            total = INT_MAX;
     }
 
     if (total == 0)
