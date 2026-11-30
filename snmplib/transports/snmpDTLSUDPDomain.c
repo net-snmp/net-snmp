@@ -1196,7 +1196,7 @@ _netsnmp_send_dtls_wbio(netsnmp_transport *t, BIO *write_bio,
         netsnmp_indexed_addr_pair addr_pair;
         void *outbuf, *opaque = &addr_pair;
         size_t pending;
-        int outsize, rc2, socksize, olen = sizeof(addr_pair);
+        int outsize, rc2, saved_errno, socksize, olen = sizeof(addr_pair);
 
         pending = BIO_ctrl_pending(write_bio);
         if (pending == 0)
@@ -1240,10 +1240,63 @@ _netsnmp_send_dtls_wbio(netsnmp_transport *t, BIO *write_bio,
             addr_pair.local_addr = *local_addr;
         addr_pair.if_index = if_index;
         rc2 = t->base_transport->f_send(t, outbuf, outsize, &opaque, &olen);
+#if defined(WIN32) && !defined(cygwin)
+        saved_errno = WSAGetLastError();
+#else
+        saved_errno = errno;
+#endif
         free(outbuf);
         if (rc2 < 0) {
-            snmp_log(LOG_ERR, "failed to send a DTLS specific packet\n");
+            static struct {
+                NETSNMP_SOCKET sock;
+                struct timeval last;
+                int            used;
+            } slots[8];
+            struct timeval now;
+            int            i, match = -1, oldest = 0;
+            int            should_log = 0;
+
+            netsnmp_get_monotonic_clock(&now);
+            snmp_res_lock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+            for (i = 0; i < (int)(sizeof(slots) / sizeof(slots[0])); i++) {
+                if (slots[i].used && slots[i].sock == t->sock) {
+                    match = i;
+                    break;
+                }
+                if (!slots[i].used) {
+                    if (slots[oldest].used)
+                        oldest = i;
+                } else if (slots[oldest].used &&
+                           !_dtlsudp_timeval_le(&slots[oldest].last,
+                                                &slots[i].last)) {
+                    oldest = i;
+                }
+            }
+            if (match >= 0) {
+                int64_t elapsed = _dtlsudp_elapsed_sec(&slots[match].last, &now);
+
+                if (elapsed < 0 || elapsed >= 1) {
+                    slots[match].last = now;
+                    should_log = 1;
+                }
+            } else {
+                slots[oldest].sock = t->sock;
+                slots[oldest].last = now;
+                slots[oldest].used = 1;
+                should_log = 1;
+            }
+            snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+            if (should_log) {
+                snmp_log(LOG_ERR, "failed to send a DTLS specific packet\n");
+            } else {
+                DEBUGMSGTL(("dtlsudp", "failed to send a DTLS specific packet\n"));
+            }
             _dtlsudp_drain_bio(write_bio);
+#if defined(WIN32) && !defined(cygwin)
+            WSASetLastError(saved_errno);
+#else
+            errno = saved_errno;
+#endif
             return -1;
         }
         if (total <= INT_MAX - outsize)
