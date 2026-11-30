@@ -65,6 +65,10 @@ typedef struct _netsnmpTLSBaseData_s {
     unsigned int               config_gen;
     unsigned int               ctx_fail_gen;
     struct timeval             ctx_retry_after;
+#if defined(HAVE_BIO_ADDR_NEW) && \
+    (!defined(OPENSSL_VERSION_NUMBER) || OPENSSL_VERSION_NUMBER >= 0x10100000L)
+    BIO_ADDR                  *listen_peer;
+#endif
 } _netsnmpTLSBaseData;
 
 #define VRFY_PARENT_WAS_OK 1

@@ -56,11 +56,15 @@ listing of all changes made to the code.
         DTLS 1.3 clients (DTLS servers are capped at DTLS 1.2 so
         incoming ClientHellos use stateless HelloVerifyRequest cookie
         verification)
-      - Bound and expire server-side DTLS/UDP bio_cache entries (300 s
+      - Verify DTLS/UDP cookies statelessly with DTLSv1_listen(), and
+        bound and expire server-side DTLS/UDP bio_cache entries (300 s
         idle timeout with close_notify on servers, 240 s idle timeout
         on clients, and silent drop of non-ClientHello datagrams from
         unknown peers; older or third-party clients that miss
-        close_notify must re-handshake after 300 s of inactivity)
+        close_notify must re-handshake after 300 s of inactivity, and on
+        servers built without stateless DTLSv1_listen() a lost 240 s
+        client close_notify delays same-port reconnection until the
+        300 s server idle timeout)
 
     perl & python:
       - python: Add DontCheckOrdering and Cc session options to walk()

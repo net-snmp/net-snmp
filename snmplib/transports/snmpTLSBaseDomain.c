@@ -1313,6 +1313,11 @@ void netsnmp_tlsbase_free_tlsdata(_netsnmpTLSBaseData *tlsbase) {
         SSL_CTX_free(tlsbase->ssl_context);
     if (tlsbase->accept_bio)
         BIO_free(tlsbase->accept_bio);
+#if defined(HAVE_BIO_ADDR_NEW) && \
+    (!defined(OPENSSL_VERSION_NUMBER) || OPENSSL_VERSION_NUMBER >= 0x10100000L)
+    if (tlsbase->listen_peer)
+        BIO_ADDR_free(tlsbase->listen_peer);
+#endif
 
     /* free the config data */
     SNMP_FREE(tlsbase->securityName);

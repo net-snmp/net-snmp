@@ -143,6 +143,24 @@ netsnmp_feature_require(sockaddr_size);
 #define NETSNMP_DTLS_HAVE_SET_MTU 1
 #endif
 
+/*
+ * Use DTLSv1_listen() for stateless first-flight cookie verification when
+ * available (OpenSSL >= 1.1.1, which buffers the verified ClientHello
+ * internally instead of relying on BIO_CTRL_DGRAM_SET_PEEK_MODE).
+ * DTLSv1_listen() and SSL_OP_COOKIE_EXCHANGE only support DTLS 1.0/1.2
+ * (HelloVerifyRequest) and not DTLS 1.3; cap the server SSL_CTX at DTLS 1.2
+ * whenever SSL_CTX_set_max_proto_version() is available so unauthenticated
+ * peers cannot bypass cookie verification or trigger DTLS 1.3
+ * reflection/amplification.
+ */
+#if defined(HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB) && \
+    defined(HAVE_DTLSV1_LISTEN) && defined(HAVE_BIO_ADDR_NEW) && \
+    defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L && \
+    !defined(LIBRESSL_VERSION_NUMBER) && !defined(LIBWOLFSSL_VERSION_HEX) && \
+    !defined(OPENSSL_IS_BORINGSSL) && defined(DTLS1_2_VERSION)
+#define NETSNMP_DTLS_USE_LISTEN 1
+#endif
+
 const oid       netsnmpDTLSUDPDomain[] = { TRANSPORT_DOMAIN_DTLS_UDP_IP };
 size_t          netsnmpDTLSUDPDomain_len = OID_LENGTH(netsnmpDTLSUDPDomain);
 
@@ -584,6 +602,15 @@ _dtlsudp_can_accept_pending(const netsnmp_sockaddr_storage *from_addr,
     }
 
     if (pending_ip >= NETSNMP_DTLS_MAX_PENDING_PER_IP) {
+        /*
+         * Prefer evicting an unverified entry from the same IP/prefix. Fall
+         * back to oldest_ip_verified even when !incoming_verified (fallback
+         * mode without DTLSv1_listen()) so 8 abandoned post-cookie handshakes
+         * cannot lock out new ClientHellos from that IP for 30s; once one
+         * unverified entry occupies a slot, subsequent spoofed ClientHellos
+         * evict oldest_ip_unverified and leave the remaining 7 verified slots
+         * intact.
+         */
         bio_cache      *victim = oldest_ip_unverified ? oldest_ip_unverified :
             oldest_ip_verified;
 
@@ -606,17 +633,20 @@ _dtlsudp_can_accept_pending(const netsnmp_sockaddr_storage *from_addr,
         bio_cache      *victim;
         int             max_multi_unverified = 0;
         int             max_multi_verified = 0;
+        int             unverified_total = 0;
         size_t          n_pending = 0, i, j;
 
         /*
          * Prefer evicting an unverified pending handshake before a
          * cookie-verified one, and prefer peers holding the most pending
          * handshakes so a flood from a few source prefixes cannot displace a
-         * legitimate peer's in-progress handshake(s). Allow evicting
-         * oldest_multi_verified even when !incoming_verified (fallback mode
-         * without DTLSv1_listen()) so 8 multi-slot prefixes cannot lock out
-         * all other IPs, while never letting an unverified incoming
-         * ClientHello displace a peer's single cookie-verified handshake.
+         * legitimate peer's in-progress handshake(s). In fallback mode
+         * (!incoming_verified), reserve up to NETSNMP_DTLS_MAX_PENDING_PER_IP
+         * unverified slots ahead of multi-slot verified peers so 8 prefixes
+         * holding abandoned verified handshakes plus a trickle of spoofed
+         * ClientHellos cannot starve legitimate single-slot handshakes, while
+         * never letting an unverified incoming ClientHello displace a peer's
+         * single cookie-verified handshake.
          */
         for (cachep = biocache; cachep; cachep = cachep->next) {
             if (!_dtlsudp_is_server_cache(cachep) ||
@@ -628,6 +658,7 @@ _dtlsudp_can_accept_pending(const netsnmp_sockaddr_storage *from_addr,
                                         &oldest_any_verified->created))
                     oldest_any_verified = cachep;
             } else {
+                unverified_total++;
                 if (!oldest_any_unverified ||
                     _dtlsudp_timeval_le(&cachep->created,
                                         &oldest_any_unverified->created))
@@ -668,10 +699,14 @@ _dtlsudp_can_accept_pending(const netsnmp_sockaddr_storage *from_addr,
         }
         if (oldest_multi_unverified)
             victim = oldest_multi_unverified;
-        else if (oldest_any_unverified)
+        else if (oldest_any_unverified &&
+                 (incoming_verified || !oldest_multi_verified ||
+                  unverified_total >= NETSNMP_DTLS_MAX_PENDING_PER_IP))
             victim = oldest_any_unverified;
         else if (oldest_multi_verified)
             victim = oldest_multi_verified;
+        else if (oldest_any_unverified)
+            victim = oldest_any_unverified;
         else if (incoming_verified)
             victim = oldest_any_verified;
         else
@@ -811,11 +846,12 @@ _dtlsudp_get_server_ctx(netsnmp_transport *t, int *ctx_shared)
 #ifdef SSL_OP_NO_RENEGOTIATION
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
 #endif
-#if ((defined(HAVE_SSL_CTX_SET_MAX_PROTO_VERSION) && \
-      (!defined(OPENSSL_VERSION_NUMBER) || \
-       OPENSSL_VERSION_NUMBER >= 0x10100000L)) || \
-     defined(SSL_CTX_set_max_proto_version)) && \
-    defined(DTLS1_2_VERSION)
+#if defined(NETSNMP_DTLS_USE_LISTEN) || \
+    (((defined(HAVE_SSL_CTX_SET_MAX_PROTO_VERSION) && \
+       (!defined(OPENSSL_VERSION_NUMBER) || \
+        OPENSSL_VERSION_NUMBER >= 0x10100000L)) || \
+      defined(SSL_CTX_set_max_proto_version)) && \
+     defined(DTLS1_2_VERSION))
     /*
      * Cap the server context at DTLS 1.2: DTLSv1_listen() and
      * SSL_OP_COOKIE_EXCHANGE only implement DTLS 1.0/1.2 HelloVerifyRequest
@@ -830,8 +866,22 @@ _dtlsudp_get_server_ctx(netsnmp_transport *t, int *ctx_shared)
         return NULL;
     }
 #endif
+#ifdef NETSNMP_DTLS_USE_LISTEN
+    DEBUGMSGTL(("dtlsudp", "server stateless DTLSv1_listen enabled\n"));
+#elif defined(LIBRESSL_VERSION_NUMBER) || defined(LIBWOLFSSL_VERSION_HEX) || \
+    defined(OPENSSL_IS_BORINGSSL)
+    DEBUGMSGTL(("dtlsudp",
+                "server stateless DTLSv1_listen disabled "
+                "(unsupported TLS library)\n"));
+#else
+    DEBUGMSGTL(("dtlsudp", "server stateless DTLSv1_listen disabled\n"));
+#endif
 
     if (tlsbase) {
+        if (tlsbase->ssl) {
+            SSL_free(tlsbase->ssl);
+            tlsbase->ssl = NULL;
+        }
         if (tlsbase->ssl_context)
             SSL_CTX_free(tlsbase->ssl_context);
         tlsbase->ssl_context = ctx;
@@ -893,7 +943,7 @@ _dtlsudp_create_server_ssl(SSL_CTX *ctx, int sa_family,
 static bio_cache *
 start_new_cached_connection(netsnmp_transport *t,
                             const netsnmp_sockaddr_storage *remote_addr,
-                            int we_are_client)
+                            int we_are_client, SSL *accepted_ssl)
 {
     bio_cache *cachep = NULL;
     _netsnmpTLSBaseData *tlsdata;
@@ -912,7 +962,8 @@ start_new_cached_connection(netsnmp_transport *t,
     if (!remote_addr)
         DIEHERE("no remote_addr passed in to start_new_cached_connection\n");
 
-    if (!we_are_client && !_dtlsudp_can_accept_pending(remote_addr, 0))
+    if (!we_are_client &&
+        !_dtlsudp_can_accept_pending(remote_addr, accepted_ssl != NULL))
         return NULL;
 
     cachep = SNMP_MALLOC_TYPEDEF(bio_cache);
@@ -1046,6 +1097,34 @@ start_new_cached_connection(netsnmp_transport *t,
                     1500 - 20 - 8 : 1500 - 40 - 8);
 #endif
         SSL_set_connect_state(tlsdata->ssl);
+    } else if (accepted_ssl) {
+        /*
+         * Server connection already verified via DTLSv1_listen(): attach
+         * ex_data before taking ownership of the handed-off SSL object so the
+         * caller frees accepted_ssl on failure without a double-free. The
+         * shared server SSL_CTX is owned by the listening transport.
+         */
+        if (openssl_addr_index < 0 ||
+            !SSL_set_ex_data(accepted_ssl, openssl_addr_index, &cachep->sas)) {
+            free_bio_cache(cachep);
+            DIEHERE("failed to attach peer address to SSL object");
+        }
+#ifdef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
+        if (openssl_cache_index < 0 ||
+            !SSL_set_ex_data(accepted_ssl, openssl_cache_index, cachep)) {
+            SSL_set_ex_data(accepted_ssl, openssl_addr_index, NULL);
+            free_bio_cache(cachep);
+            DIEHERE("failed to attach bio_cache to SSL object");
+        }
+#endif
+        tlsdata->ssl = accepted_ssl;
+        cachep->read_bio = SSL_get_rbio(accepted_ssl);
+        cachep->write_bio = SSL_get_wbio(accepted_ssl);
+        cachep->flags |= NETSNMP_BIO_COOKIE_VERIFIED;
+#ifdef NETSNMP_DTLS_HAVE_SET_MTU
+        SSL_set_mtu(tlsdata->ssl, cachep->sas.sa.sa_family == AF_INET ?
+                    1500 - 20 - 8 : 1500 - 40 - 8);
+#endif
     } else {
         int ctx_shared = 0;
 
@@ -1117,7 +1196,7 @@ find_or_create_bio_cache(netsnmp_transport *t,
 
     if (NULL == cachep) {
         /* none found; need to start a new context */
-        cachep = start_new_cached_connection(t, from_addr, we_are_client);
+        cachep = start_new_cached_connection(t, from_addr, we_are_client, NULL);
         if (NULL == cachep) {
             snmp_log(LOG_ERR, "failed to open a new dtls connection\n");
         }
@@ -1420,6 +1499,123 @@ _dtlsudp_enforce_established_limit(bio_cache *keep)
 }
 #endif /* NETSNMP_NO_LISTEN_SUPPORT */
 
+#ifdef NETSNMP_DTLS_USE_LISTEN
+/* 13-byte DTLS record header + RFC 6347 max 16384-byte plaintext fragment. */
+#define NETSNMP_DTLS_MAX_LISTEN_RECORD (13 + 16384)
+
+/*
+ * Statelessly process an initial DTLS 1.0/1.2 ClientHello from an unseen peer
+ * using a single reusable listener SSL object on the server transport.
+ *
+ * Returns:
+ *   1 if the peer's DTLS cookie was verified (*accepted_ssl receives the
+ *     handed-off SSL object, which has already consumed @buf),
+ *   0 if the datagram was handled statelessly (HelloVerifyRequest sent,
+ *     invalid cookie, or ignored packet) without creating a bio_cache entry,
+ *  -1 on fatal setup error (e.g., missing server certificate).
+ */
+static int
+_dtlsudp_stateless_listen(netsnmp_transport *t,
+                          const netsnmp_indexed_addr_pair *addr_pair,
+                          const void *buf, int len, SSL **accepted_ssl)
+{
+    _netsnmpTLSBaseData *tlsbase;
+    SSL_CTX             *ctx;
+    SSL                 *listen_ssl;
+    BIO                 *rbio, *wbio;
+    int                  ctx_shared = 0;
+    int                  rc;
+
+    *accepted_ssl = NULL;
+    if (!t || !t->data || t->data_length != sizeof(_netsnmpTLSBaseData))
+        return -1;
+    if (len <= 0 || len > NETSNMP_DTLS_MAX_LISTEN_RECORD) {
+        DEBUGMSGTL(("dtlsudp",
+                    "dropping oversized ClientHello datagram (%d bytes)\n",
+                    len));
+        return 0;
+    }
+
+    tlsbase = t->data;
+    ctx = _dtlsudp_get_server_ctx(t, &ctx_shared);
+    if (!ctx)
+        return -1;
+    if (!ctx_shared) {
+        SSL_CTX_free(ctx);
+        return -1;
+    }
+
+    if (!tlsbase->ssl) {
+        tlsbase->ssl = _dtlsudp_create_server_ssl(
+            ctx, addr_pair->remote_addr.sa.sa_family, NULL, NULL);
+        if (!tlsbase->ssl) {
+            DEBUGMSGTL(("dtlsudp",
+                        "_dtlsudp_create_server_ssl() failed for listener\n"));
+            return -1;
+        }
+    }
+    listen_ssl = tlsbase->ssl;
+    rbio = SSL_get_rbio(listen_ssl);
+    wbio = SSL_get_wbio(listen_ssl);
+
+    if (!tlsbase->listen_peer) {
+        tlsbase->listen_peer = BIO_ADDR_new();
+        if (!tlsbase->listen_peer) {
+            DEBUGMSGTL(("dtlsudp", "BIO_ADDR_new() failed\n"));
+            return -1;
+        }
+    }
+
+    if (BIO_write(rbio, buf, len) != len) {
+        _dtlsudp_drain_bio(rbio);
+        ERR_clear_error();
+        return 0;
+    }
+
+    if (openssl_addr_index < 0 ||
+        !SSL_set_ex_data(listen_ssl, openssl_addr_index,
+                         NETSNMP_REMOVE_CONST(void *, &addr_pair->remote_addr))) {
+        _dtlsudp_drain_bio(rbio);
+        ERR_clear_error();
+        return -1;
+    }
+    ERR_clear_error();
+    rc = DTLSv1_listen(listen_ssl, tlsbase->listen_peer);
+    SSL_set_ex_data(listen_ssl, openssl_addr_index, NULL);
+
+    if (BIO_ctrl_pending(wbio) > 0) {
+        (void)_netsnmp_send_dtls_wbio(t, wbio, &addr_pair->remote_addr.sa,
+                                      &addr_pair->local_addr,
+                                      addr_pair->if_index);
+    }
+
+    if (rc > 0) {
+        if (BIO_ctrl_pending(rbio) > 0)
+            _dtlsudp_drain_bio(rbio);
+        if (BIO_ctrl_pending(wbio) > 0)
+            _dtlsudp_drain_bio(wbio);
+        *accepted_ssl = listen_ssl;
+        tlsbase->ssl = NULL;
+        return 1;
+    }
+
+    if (rc < 0) {
+        DEBUGMSGTL(("dtlsudp", "DTLSv1_listen() returned %d; resetting listener\n",
+                    rc));
+        ERR_clear_error();
+        SSL_free(listen_ssl);
+        tlsbase->ssl = NULL;
+        return 0;
+    }
+
+    _dtlsudp_drain_bio(rbio);
+    if (BIO_ctrl_pending(wbio) > 0)
+        _dtlsudp_drain_bio(wbio);
+    ERR_clear_error();
+    return 0;
+}
+#endif /* NETSNMP_DTLS_USE_LISTEN */
+
 /*
  * Verify the peer certificate, cipher authentication, and securityName mapping
  * for a server bio_cache entry once its DTLS handshake has finished, promoting
@@ -1630,6 +1826,7 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
     int             rc = -1;
     int             recv_err = 0;
     int             errnum = SSL_ERROR_NONE;
+    int             already_fed = 0;
     netsnmp_indexed_addr_pair addr_pair;
     netsnmp_tmStateReference *tmStateRef = NULL;
     _netsnmpTLSBaseData *tlsdata;
@@ -1771,12 +1968,34 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
             t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
             return 0;
         }
+#ifdef NETSNMP_DTLS_USE_LISTEN
+        {
+            SSL *accepted_ssl = NULL;
+            int  listen_rc;
+
+            listen_rc = _dtlsudp_stateless_listen(t, &addr_pair, buf, rc,
+                                                  &accepted_ssl);
+            if (listen_rc <= 0) {
+                t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+                return 0;
+            }
+            cachep = start_new_cached_connection(t, &addr_pair.remote_addr,
+                                                 WE_ARE_SERVER, accepted_ssl);
+            if (NULL == cachep) {
+                SSL_free(accepted_ssl);
+                t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+                return 0;
+            }
+            already_fed = 1;
+        }
+#else
         cachep = start_new_cached_connection(t, &addr_pair.remote_addr,
-                                             WE_ARE_SERVER);
+                                             WE_ARE_SERVER, NULL);
         if (NULL == cachep) {
             t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
             return 0;
         }
+#endif
     } else {
         DEBUGMSGT(("9:dtlsudp:bio_cache:found", "%p\n", cachep));
     }
@@ -1806,8 +2025,11 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
          specs) then we create one automatically here.
     */
 
-    /* write the received buffer to the memory-based input bio */
-    if (BIO_write(cachep->read_bio, buf, rc) != rc) {
+    /*
+     * Write the received buffer to the memory-based input BIO unless
+     * DTLSv1_listen() already consumed it into the handed-off SSL object.
+     */
+    if (!already_fed && BIO_write(cachep->read_bio, buf, rc) != rc) {
         /*
          * Drop the datagram. DTLS retransmits handshake messages and SNMP
          * applications retry requests.
