@@ -2248,6 +2248,41 @@ _sess_in_sessions_list(const struct session_list *target)
     return 0;
 }
 
+int
+_netsnmp_sess_cancel_if_closing(struct session_list *slp,
+                                netsnmp_session *ss,
+                                long reqid, void *cb_data)
+{
+    struct snmp_internal_session *isp;
+    netsnmp_request_list *rp, *orp = NULL;
+    int closing = 0;
+
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (slp == NULL && ss != NULL) {
+        for (slp = Sessions; slp; slp = slp->next) {
+            if (slp->session == ss)
+                break;
+        }
+    }
+    isp = slp ? slp->internal : NULL;
+    if (isp != NULL &&
+        (isp->close_deferred || isp->stream_closing ||
+         slp->transport == NULL ||
+         !NETSNMP_IS_VALID_SOCKET(slp->transport->sock))) {
+        closing = 1;
+        for (rp = isp->requests; rp; orp = rp, rp = rp->next_request) {
+            if (rp->pdu != NULL && rp->pdu->reqid == reqid &&
+                (rp->cb_data == cb_data || rp->cb_data == NULL)) {
+                remove_request(isp, orp, rp);
+                free(rp);
+                break;
+            }
+        }
+    }
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    return closing;
+}
+
 static void
 _snmp_reap_deferred_closes(void)
 {
@@ -5641,6 +5676,11 @@ _sess_async_send(struct session_list *slp,
     session = slp->session;
     isp = slp->internal;
     transport = slp->transport;
+
+    if (isp->close_deferred || isp->stream_closing) {
+        session->s_snmp_errno = SNMPERR_BAD_SESSION;
+        return 0;
+    }
 
     if (NULL == isp->opacket) {
         result = _build_initial_pdu_packet(slp, pdu, 0);

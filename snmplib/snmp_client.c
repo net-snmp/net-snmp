@@ -1078,6 +1078,11 @@ snmp_synch_response_cb(netsnmp_session * ss,
             }
             break;
         }
+        if (_netsnmp_sess_cancel_if_closing(NULL, ss, state->reqid, state)) {
+            state->status = STAT_ERROR;
+            state->waiting = 0;
+            break;
+        }
 
         numfds = 0;
         NETSNMP_LARGE_FD_ZERO(&fdset);
@@ -1176,6 +1181,11 @@ snmp_sess_synch_response(struct session_list *slp,
         snmp_sess_poll(slp);
         if (!state->waiting)
             break;
+        if (_netsnmp_sess_cancel_if_closing(slp, ss, state->reqid, state)) {
+            state->status = STAT_ERROR;
+            state->waiting = 0;
+            break;
+        }
 
         numfds = 0;
         NETSNMP_LARGE_FD_ZERO(&fdset);

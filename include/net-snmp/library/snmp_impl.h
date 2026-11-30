@@ -139,6 +139,11 @@ SOFTWARE.
     u_char         *snmp_comstr_build(u_char *, size_t *, u_char *,
                                       size_t *, long *, size_t);
 
+    struct session_list;
+    int             _netsnmp_sess_cancel_if_closing(struct session_list *slp,
+                                                    netsnmp_session *ss,
+                                                    long reqid, void *cb_data);
+
     int             has_access(u_char, int, int, int);
 #ifdef __cplusplus
 }
