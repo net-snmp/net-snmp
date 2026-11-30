@@ -27,6 +27,9 @@ listing of all changes made to the code.
       - HOST-RESOURCES-MIB: Fix crashes in macOS disk/partition/software
         tables
       - DISMAN-PING-MIB: Fix IPv6 ping support and timeout loops
+      - Abort MODE_SET_RESERVE1 across the table registration in the
+        table helper when any varbind fails validation, returning
+        notWritable for columns rejected by valid_columns
       - SNMP-NOTIFICATION-MIB: Fix snmpNotifyFilterMask out-of-bounds
         copy and container type confusion; notificationFilter config
         rows are now readOnly, immutable via SNMP SET, and purged and

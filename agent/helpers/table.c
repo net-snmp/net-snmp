@@ -54,6 +54,12 @@ netsnmp_feature_child_of(table_sparse, table_all);
 static void     table_helper_cleanup(netsnmp_agent_request_info *reqinfo,
                                      netsnmp_request_info *request,
                                      int status);
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+static void     table_helper_abort_set(netsnmp_agent_request_info *reqinfo,
+                                       netsnmp_request_info *requests,
+                                       netsnmp_request_info *request,
+                                       int status);
+#endif /* NETSNMP_NO_WRITE_SUPPORT */
 static void     table_data_free_func(void *data);
 static int
 sparse_table_helper_handler(netsnmp_mib_handler *handler,
@@ -288,11 +294,15 @@ table_helper_handler(netsnmp_mib_handler *handler,
          * to clean up, if they were called in the first place (i.e. have
          * a valid table info pointer).
          */
-        if(NULL == netsnmp_extract_table_info(requests)) {
+        for (request = requests; request; request = request->next) {
+            if (NULL != netsnmp_extract_table_info(request)) {
+                need_processing = 1;
+                break;
+            }
+        }
+        if (!need_processing) {
             DEBUGMSGTL(("helper:table","no table info for set - skipping\n"));
         }
-        else
-            need_processing = 1;
     }
     else {
 #endif /* NETSNMP_NO_WRITE_SUPPORT */
@@ -416,10 +426,12 @@ table_helper_handler(netsnmp_mib_handler *handler,
              *  Reject requests of the form 'myTable.N'   (N != 1)
              */
 #ifndef NETSNMP_NO_WRITE_SUPPORT
-            if (reqinfo->mode == MODE_SET_RESERVE1)
-                table_helper_cleanup(reqinfo, request,
-                                     SNMP_ERR_NOTWRITABLE);
-            else
+            if (reqinfo->mode == MODE_SET_RESERVE1) {
+                table_helper_abort_set(reqinfo, requests, request,
+                                       SNMP_ERR_NOTWRITABLE);
+                need_processing = 0;
+                break;
+            } else
 #endif /* NETSNMP_NO_WRITE_SUPPORT */
             if (reqinfo->mode == MODE_GET)
                 table_helper_cleanup(reqinfo, request,
@@ -439,6 +451,14 @@ table_helper_handler(netsnmp_mib_handler *handler,
         if (NULL == tbl_req_info) {
             tbl_req_info = SNMP_MALLOC_TYPEDEF(netsnmp_table_request_info);
             if (tbl_req_info == NULL) {
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                if (reqinfo->mode == MODE_SET_RESERVE1) {
+                    table_helper_abort_set(reqinfo, requests, request,
+                                           SNMP_ERR_GENERR);
+                    need_processing = 0;
+                    break;
+                }
+#endif /* NETSNMP_NO_WRITE_SUPPORT */
                 table_helper_cleanup(reqinfo, request,
                                      SNMP_ERR_GENERR);
                 continue;
@@ -496,10 +516,12 @@ table_helper_handler(netsnmp_mib_handler *handler,
                  *  Reject requests of the form 'myEntry.N'   (invalid N)
                  */
 #ifndef NETSNMP_NO_WRITE_SUPPORT
-                if (reqinfo->mode == MODE_SET_RESERVE1)
-                    table_helper_cleanup(reqinfo, request,
-                                         SNMP_ERR_NOTWRITABLE);
-                else
+                if (reqinfo->mode == MODE_SET_RESERVE1) {
+                    table_helper_abort_set(reqinfo, requests, request,
+                                           SNMP_ERR_NOTWRITABLE);
+                    need_processing = 0;
+                    break;
+                } else
 #endif /* NETSNMP_NO_WRITE_SUPPORT */
                 if (reqinfo->mode == MODE_GET)
                     table_helper_cleanup(reqinfo, request,
@@ -520,9 +542,26 @@ table_helper_handler(netsnmp_mib_handler *handler,
                 /*
                  * xxx-rks: document why the continue...
                  */
-                if (tbl_req_info->colnum == 0)
+                if (tbl_req_info->colnum == 0) {
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                    if (reqinfo->mode == MODE_SET_RESERVE1) {
+                        table_helper_abort_set(reqinfo, requests, request,
+                                               SNMP_ERR_NOTWRITABLE);
+                        need_processing = 0;
+                        break;
+                    }
+#endif /* NETSNMP_NO_WRITE_SUPPORT */
                     continue;
+                }
                 if (tbl_req_info->colnum != var->name[oid_column_pos]) {
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                    if (reqinfo->mode == MODE_SET_RESERVE1) {
+                        table_helper_abort_set(reqinfo, requests, request,
+                                               SNMP_ERR_NOTWRITABLE);
+                        need_processing = 0;
+                        break;
+                    }
+#endif /* NETSNMP_NO_WRITE_SUPPORT */
                     DEBUGMSGTL(("helper:table:col",
                                 "    which doesn't match req "
                                 "%" NETSNMP_PRIo "d - truncating index info\n",
@@ -573,7 +612,10 @@ table_helper_handler(netsnmp_mib_handler *handler,
                 table_helper_cleanup(reqinfo, request, SNMP_NOSUCHOBJECT);
 #ifndef NETSNMP_NO_WRITE_SUPPORT
             } else if (reqinfo->mode == MODE_SET_RESERVE1 ) {
-                table_helper_cleanup(reqinfo, request, SNMP_ERR_NOTWRITABLE);
+                table_helper_abort_set(reqinfo, requests, request,
+                                       SNMP_ERR_NOTWRITABLE);
+                need_processing = 0;
+                break;
 #endif /* NETSNMP_NO_WRITE_SUPPORT */
             }
             continue;
@@ -703,10 +745,8 @@ table_helper_handler(netsnmp_mib_handler *handler,
                  * no point in continuing without indexes for set.
                  */
                 netsnmp_assert(reqinfo->mode == MODE_SET_RESERVE1);
-                /** clear first request so we wont try to run FREE mode */
-                netsnmp_free_request_data_sets(requests);
-                /** set actual error */
-                table_helper_cleanup(reqinfo, request, SNMP_ERR_NOCREATION);
+                table_helper_abort_set(reqinfo, requests, request,
+                                       SNMP_ERR_NOCREATION);
                 need_processing = 0; /* don't call next handler */
                 break;
             }
@@ -1134,6 +1174,20 @@ table_helper_cleanup(netsnmp_agent_request_info *reqinfo,
         return;
     request->parent_data = NULL;
 }
+
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+static void
+table_helper_abort_set(netsnmp_agent_request_info *reqinfo,
+                       netsnmp_request_info *requests,
+                       netsnmp_request_info *request, int status)
+{
+    netsnmp_request_info *r;
+
+    for (r = requests; r; r = r->next)
+        netsnmp_request_remove_list_data(r, TABLE_HANDLER_NAME);
+    netsnmp_set_request_error(reqinfo, request, status);
+}
+#endif /* NETSNMP_NO_WRITE_SUPPORT */
 
 
 /*
