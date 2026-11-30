@@ -849,7 +849,11 @@ _sslctx_common_setup(SSL_CTX *the_ctx, _netsnmpTLSBaseData *tlsbase) {
         return NULL;
     }
 #if !defined(HAVE_BIO_S_DGRAM_MEM) && \
-    defined(SSL_CTX_set_max_proto_version) && defined(DTLS1_2_VERSION)
+    ((defined(HAVE_SSL_CTX_SET_MAX_PROTO_VERSION) && \
+      (!defined(OPENSSL_VERSION_NUMBER) || \
+       OPENSSL_VERSION_NUMBER >= 0x10100000L)) || \
+     defined(SSL_CTX_set_max_proto_version)) && \
+    defined(DTLS1_2_VERSION)
     /*
      * Without datagram memory BIO, the DTLS/UDP transport passes DTLS records
      * to and from OpenSSL through stream-oriented memory BIOs and sends all
