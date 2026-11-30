@@ -2304,7 +2304,7 @@ _snmpNotifyFilterTable_container_row_restore(const char *token, char *buf)
          * parse value
          */
         DEBUGMSGTL(("_snmpNotifyFilterTable_container_row_restore",
-                    "parsing column %d\n", col));
+                    "parsing column %u\n", col));
         buf =
             _snmpNotifyFilterTable_container_col_restore(rowreq_ctx, col,
                                                          buf);
@@ -2312,7 +2312,7 @@ _snmpNotifyFilterTable_container_row_restore(const char *token, char *buf)
     }
     if (0 == found) {
         snmp_log(LOG_ERR,
-                 "error parsing snmpNotifyFilterTable row; no columns found");
+                 "error parsing snmpNotifyFilterTable row; no columns found\n");
         snmpNotifyFilterTable_release_rowreq_ctx(rowreq_ctx);
         return;
     }
@@ -2330,7 +2330,7 @@ _snmpNotifyFilterTable_container_row_restore(const char *token, char *buf)
     if ((buf == NULL) || (*buf != LINE_TERM_CHAR) ||
         skip_white(buf + 1) != NULL) {
         snmp_log(LOG_ERR,
-                 "error parsing snmpNotifyFilterTable row around column %d",
+                 "error parsing snmpNotifyFilterTable row around column %u\n",
                  col);
         snmpNotifyFilterTable_release_rowreq_ctx(rowreq_ctx);
         return;
@@ -2385,7 +2385,7 @@ _snmpNotifyFilterTable_container_col_save(snmpNotifyFilterTable_rowreq_ctx
         return NULL;
     }
 
-    DEBUGMSGTL(("internal:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_col_save", "processing column %d\n", col));
+    DEBUGMSGTL(("internal:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_col_save", "processing column %u\n", col));
 
     /*
      * prefix with column number, so we don't ever depend on
@@ -2408,23 +2408,23 @@ _snmpNotifyFilterTable_container_col_save(snmpNotifyFilterTable_rowreq_ctx
         break;
 
     case COLUMN_SNMPNOTIFYFILTERTYPE:   /** INTEGER = ASN_INTEGER */
-        buf += snprintf(buf, end - buf, "%ld",
+        buf += snprintf(buf, end - buf, "%lu",
                         rowreq_ctx->data.snmpNotifyFilterType);
         break;
 
     case COLUMN_SNMPNOTIFYFILTERSTORAGETYPE:   /** StorageType = ASN_INTEGER */
-        buf += snprintf(buf, end - buf, "%ld",
+        buf += snprintf(buf, end - buf, "%lu",
                         rowreq_ctx->data.snmpNotifyFilterStorageType);
         break;
 
     case COLUMN_SNMPNOTIFYFILTERROWSTATUS:   /** RowStatus = ASN_INTEGER */
-        buf += snprintf(buf, end - buf, "%ld",
+        buf += snprintf(buf, end - buf, "%lu",
                         rowreq_ctx->data.snmpNotifyFilterRowStatus);
         break;
 
     default:
             /** We shouldn't get here */
-        snmp_log(LOG_ERR, "unknown column %d in "
+        snmp_log(LOG_ERR, "unknown column %u in "
                  "_snmpNotifyFilterTable_container_col_save\n", col);
         return NULL;
     }
@@ -2465,7 +2465,7 @@ static char    *_snmpNotifyFilterTable_container_col_restore
         return NULL;
     }
 
-    DEBUGMSGTL(("verbose:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_col_restore", "processing column %d\n", col));
+    DEBUGMSGTL(("verbose:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_col_restore", "processing column %u\n", col));
 
     /*
      * restore data for the column
@@ -2546,7 +2546,7 @@ static char    *_snmpNotifyFilterTable_container_col_restore
 
     default:
             /** We shouldn't get here */
-        snmp_log(LOG_ERR, "unknown column %d in "
+        snmp_log(LOG_ERR, "unknown column %u in "
                  "_snmpNotifyFilterTable_container_col_restore\n", col);
         return NULL;
     }
