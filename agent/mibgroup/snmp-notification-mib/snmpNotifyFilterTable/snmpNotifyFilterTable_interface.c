@@ -1837,6 +1837,7 @@ _mfd_snmpNotifyFilterTable_irreversible_commit(netsnmp_mib_handler
      * check for and handle row creation/deletion
      * and update column exist flags...
      */
+    rowreq_ctx->rowreq_flags &= ~MFD_ROW_DIRTY;
     if (rowreq_ctx->rowreq_flags & MFD_ROW_DELETED) {
         if (NULL != c && !(rowreq_ctx->rowreq_flags & MFD_ROW_CREATED))
             CONTAINER_REMOVE(c, rowreq_ctx);
