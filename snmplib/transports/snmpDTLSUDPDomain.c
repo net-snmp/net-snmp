@@ -913,8 +913,13 @@ _dtlsudp_authenticate_server_cache(netsnmp_transport *t, bio_cache *cachep,
                 if (verifyresult == SNMPERR_TLS_NO_CERTIFICATE &&
                     !SSL_is_init_finished(tlsdata->ssl))
                     return 0;
-                snmp_log(LOG_ERR,
-                         "DTLSUDP: failed to verify ssl certificate (of the client)\n");
+                if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_DTLS)) {
+                    snmp_log(LOG_ERR,
+                             "DTLSUDP: failed to verify ssl certificate (of the client)\n");
+                } else {
+                    DEBUGMSGTL(("dtlsudp",
+                                "DTLSUDP: failed to verify ssl certificate (of the client)\n"));
+                }
                 snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDCLIENTCERTIFICATES);
                 snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
                 _dtlsudp_shutdown_and_free_cache(t, cachep);
@@ -926,7 +931,12 @@ _dtlsudp_authenticate_server_cache(netsnmp_transport *t, bio_cache *cachep,
 
         netsnmp_openssl_null_checks(tlsdata->ssl, &no_auth, &no_priv);
         if (no_auth == 1) {
-            snmp_log(LOG_ERR, "tls connection with NULL authentication\n");
+            if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_DTLS)) {
+                snmp_log(LOG_ERR, "tls connection with NULL authentication\n");
+            } else {
+                DEBUGMSGTL(("dtlsudp",
+                            "tls connection with NULL authentication\n"));
+            }
             snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
             _dtlsudp_shutdown_and_free_cache(t, cachep);
             return -1;
@@ -1341,7 +1351,31 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
             t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
             rc = 0;
         } else {
-            _openssl_log_error(rc, tlsdata->ssl, "SSL_read");
+            int log_err = 1;
+
+            if (_dtlsudp_is_server_cache(cachep) &&
+                !(cachep->flags & NETSNMP_BIO_AUTHENTICATED)) {
+#ifdef SSL_R_COOKIE_MISMATCH
+                {
+                    unsigned long ssl_err = ERR_peek_error();
+
+                    if (ERR_GET_LIB(ssl_err) == ERR_LIB_SSL &&
+                        ERR_GET_REASON(ssl_err) == SSL_R_COOKIE_MISMATCH)
+                        log_err = 0;
+                }
+#endif
+                if (log_err)
+                    log_err =
+                        netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_DTLS);
+            }
+            if (log_err) {
+                _openssl_log_error(rc, tlsdata->ssl, "SSL_read");
+            } else {
+                DEBUGMSGTL(("dtlsudp",
+                            "unauthenticated SSL_read error %d; dropping session\n",
+                            errnum));
+                ERR_clear_error();
+            }
             if (BIO_ctrl_pending(cachep->write_bio) > 0)
                 _netsnmp_send_queued_dtls_pkts(t, cachep);
             remove_and_free_bio_cache(cachep);
@@ -1367,7 +1401,16 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
         } else if (errnum != SSL_ERROR_NONE &&
                    errnum != SSL_ERROR_WANT_READ &&
                    errnum != SSL_ERROR_WANT_WRITE) {
-            _openssl_log_error(rc, tlsdata->ssl, "SSL_read");
+            if (!_dtlsudp_is_server_cache(cachep) ||
+                (cachep->flags & NETSNMP_BIO_AUTHENTICATED) ||
+                netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_DTLS)) {
+                _openssl_log_error(rc, tlsdata->ssl, "SSL_read");
+            } else {
+                DEBUGMSGTL(("dtlsudp",
+                            "unauthenticated SSL_read error %d; dropping session\n",
+                            errnum));
+                ERR_clear_error();
+            }
             if (BIO_ctrl_pending(cachep->write_bio) > 0)
                 _netsnmp_send_queued_dtls_pkts(t, cachep);
             remove_and_free_bio_cache(cachep);
@@ -2454,8 +2497,9 @@ _dtlsudp_compute_cookie(const netsnmp_sockaddr_storage *peer,
         break;
 #endif
     default:
-        snmp_log(LOG_ERR, "dtls cookie: unknown address family %d\n",
-                 peer->sa.sa_family);
+        if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_DTLS_COOKIE))
+            snmp_log(LOG_ERR, "dtls cookie: unknown address family %d\n",
+                     peer->sa.sa_family);
         return 0;
     }
 
@@ -2467,7 +2511,8 @@ _dtlsudp_compute_cookie(const netsnmp_sockaddr_storage *peer,
               buffer, length, result, resultlength) ||
 #endif
         *resultlength == 0) {
-        snmp_log(LOG_ERR, "dtls: HMAC calculation failed\n");
+        if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_DTLS_COOKIE))
+            snmp_log(LOG_ERR, "dtls: HMAC calculation failed\n");
         return 0;
     }
 
@@ -2497,7 +2542,8 @@ _dtlsudp_get_cookie_secret(unsigned char *secret_out)
     if (!cookie_initialized) {
         if (RAND_bytes(cookie_secret, NETSNMP_COOKIE_SECRET_LENGTH) != 1) {
             snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_TRANSID);
-            snmp_log(LOG_ERR, "dtls: error setting random cookie secret\n");
+            if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_DTLS_COOKIE))
+                snmp_log(LOG_ERR, "dtls: error setting random cookie secret\n");
             return 0;
         }
         MAKE_MEM_DEFINED(cookie_secret, NETSNMP_COOKIE_SECRET_LENGTH);
@@ -2511,8 +2557,9 @@ _dtlsudp_get_cookie_secret(unsigned char *secret_out)
         if (elapsed >= NETSNMP_DTLS_COOKIE_ROTATE_SEC) {
             if (RAND_bytes(new_secret, NETSNMP_COOKIE_SECRET_LENGTH) != 1) {
                 snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_TRANSID);
-                snmp_log(LOG_ERR,
-                         "dtls: error rotating random cookie secret\n");
+                if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_DTLS_COOKIE))
+                    snmp_log(LOG_ERR,
+                             "dtls: error rotating random cookie secret\n");
                 return 0;
             }
             MAKE_MEM_DEFINED(new_secret, NETSNMP_COOKIE_SECRET_LENGTH);
@@ -2556,7 +2603,8 @@ netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
         SSL_get_ex_data(ssl, openssl_addr_index) : NULL;
     if (!peer) {
         OPENSSL_cleanse(secret, sizeof(secret));
-        snmp_log(LOG_ERR, "dtls: failed to get the peer address\n");
+        if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_DTLS_COOKIE))
+            snmp_log(LOG_ERR, "dtls: failed to get the peer address\n");
         return 0;
     }
 
@@ -2566,8 +2614,9 @@ netsnmp_dtls_gen_cookie(SSL *ssl, unsigned char *cookie,
         return 0;
 #ifdef DTLS1_COOKIE_LENGTH
     if (resultlength > DTLS1_COOKIE_LENGTH) {
-        snmp_log(LOG_ERR, "dtls: computed cookie length %u exceeds limit\n",
-                 resultlength);
+        if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_DTLS_COOKIE))
+            snmp_log(LOG_ERR, "dtls: computed cookie length %u exceeds limit\n",
+                     resultlength);
         return 0;
     }
 #endif
@@ -2600,7 +2649,8 @@ netsnmp_dtls_verify_cookie(SSL *ssl,
     peer = openssl_addr_index >= 0 ?
         SSL_get_ex_data(ssl, openssl_addr_index) : NULL;
     if (!peer) {
-        snmp_log(LOG_ERR, "dtls: failed to get the peer address\n");
+        if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_DTLS_COOKIE))
+            snmp_log(LOG_ERR, "dtls: failed to get the peer address\n");
         return 0;
     }
 

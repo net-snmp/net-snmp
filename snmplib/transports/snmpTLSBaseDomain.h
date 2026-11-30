@@ -91,7 +91,17 @@ int netsnmp_tlsbase_config(struct netsnmp_transport_s *t,
 
 int netsnmp_tlsbase_session_init(struct netsnmp_transport_s *,
                                  struct snmp_session *sess);
+typedef enum {
+    NETSNMP_TLS_LOG_VERIFY = 0,
+    NETSNMP_TLS_LOG_FINGERPRINT,
+    NETSNMP_TLS_LOG_DTLS,
+    NETSNMP_TLS_LOG_DTLS_COOKIE,
+    NETSNMP_TLS_LOG_TLSTCP,
+    NETSNMP_TLS_LOG_MAX
+} netsnmp_tls_log_bucket;
+
 int tls_get_verify_info_index(void);
+int netsnmp_tlsbase_should_log_unauth_err(netsnmp_tls_log_bucket bucket);
 
 void netsnmp_tlsbase_free_tlsdata(_netsnmpTLSBaseData *tlsbase);
 

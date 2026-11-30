@@ -291,9 +291,14 @@ _tlstcp_step_handshake(netsnmp_transport *t)
         } else {
             vrfy = netsnmp_tlsbase_verify_client_cert(ssl, tlsdata);
             if (vrfy != SNMPERR_SUCCESS) {
-                snmp_log(LOG_ERR, "TLSTCP: Failed checking client certificate\n");
+                if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_TLSTCP)) {
+                    snmp_log(LOG_ERR, "TLSTCP: Failed checking client certificate\n");
+                    snmp_log(LOG_ERR, "TLSTCP: Failed SSL_accept\n");
+                } else {
+                    DEBUGMSGTL(("tlstcp",
+                                "TLSTCP: Failed checking client certificate\n"));
+                }
                 snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDCLIENTCERTIFICATES);
-                snmp_log(LOG_ERR, "TLSTCP: Failed SSL_accept\n");
                 tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
                 return -1;
             }
@@ -310,11 +315,18 @@ _tlstcp_step_handshake(netsnmp_transport *t)
     }
 
     tlsdata->handshake_state = NETSNMP_TLS_HANDSHAKE_FAILED;
-    if (!(tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT))
-        snmp_log(LOG_ERR, "TLSTCP: Failed SSL_accept\n");
-    else
+    if (!(tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT)) {
+        if (netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_TLSTCP)) {
+            snmp_log(LOG_ERR, "TLSTCP: Failed SSL_accept\n");
+            _openssl_log_error(rc, ssl, "SSL_do_handshake");
+        } else {
+            DEBUGMSGTL(("tlstcp", "TLSTCP: Failed SSL_accept\n"));
+            ERR_clear_error();
+        }
+    } else {
         snmp_log(LOG_ERR, "tlstcp: failed to ssl_connect\n");
-    _openssl_log_error(rc, ssl, "SSL_do_handshake");
+        _openssl_log_error(rc, ssl, "SSL_do_handshake");
+    }
     return -1;
 }
 

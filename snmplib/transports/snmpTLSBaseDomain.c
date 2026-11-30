@@ -46,6 +46,7 @@ netsnmp_feature_require(cert_util);
 #include <net-snmp/library/snmp_debug.h>
 #include <net-snmp/library/snmp_assert.h>
 #include <net-snmp/library/snmp_impl.h>
+#include <net-snmp/library/mt_support.h>
 #include <net-snmp/library/snmp_transport.h>
 #include <net-snmp/library/snmp_secmod.h>
 #include <net-snmp/library/read_config.h>
@@ -109,6 +110,46 @@ _x509_store_num_objects(X509_STORE *store)
 #else
     return sk_X509_OBJECT_num(X509_STORE_get0_objects(store));
 #endif
+}
+
+int
+netsnmp_tlsbase_should_log_unauth_err(netsnmp_tls_log_bucket bucket)
+{
+    static struct timeval last_unauth_err[NETSNMP_TLS_LOG_MAX];
+    static int            has_last_unauth_err[NETSNMP_TLS_LOG_MAX];
+    struct timeval        now, diff = { 0, 0 };
+    int                   should_log = 0;
+#if defined(WIN32) && !defined(cygwin)
+    int                   saved_wsa_err = WSAGetLastError();
+#endif
+    int                   saved_errno = errno;
+
+    if ((unsigned int)bucket >= NETSNMP_TLS_LOG_MAX)
+        bucket = NETSNMP_TLS_LOG_VERIFY;
+
+    netsnmp_get_monotonic_clock(&now);
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+    if (has_last_unauth_err[bucket])
+        NETSNMP_TIMERSUB(&now, &last_unauth_err[bucket], &diff);
+    if (!has_last_unauth_err[bucket] || diff.tv_sec < 0 || diff.tv_sec >= 1) {
+        last_unauth_err[bucket] = now;
+        has_last_unauth_err[bucket] = 1;
+        should_log = 1;
+    }
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_TRANSID);
+    errno = saved_errno;
+#if defined(WIN32) && !defined(cygwin)
+    WSASetLastError(saved_wsa_err);
+#endif
+    return should_log;
+}
+
+static int
+_tlsbase_should_log_verify_err(SSL *ssl)
+{
+    if (!ssl || !SSL_is_server(ssl) || SSL_is_init_finished(ssl))
+        return 1;
+    return netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_VERIFY);
 }
 
 /* this is called during negotiation */
@@ -177,7 +218,21 @@ int verify_callback(int ok, X509_STORE_CTX *ctx) {
         } else {
             DEBUGMSGTL(("tls_x509:verify", "  no matching fp found\n"));
             /* log where we are and why called */
-            snmp_log(LOG_ERR, "tls verification failure: ok=%d ctx=%p depth=%d fp=%s subject='%s' issuer='%s' err=%i:%s\n", ok, ctx, depth, fingerprint, subject, issuer, err, X509_verify_cert_error_string(err));
+            if (_tlsbase_should_log_verify_err(ssl)) {
+                snmp_log(LOG_ERR,
+                         "tls verification failure: ok=%d ctx=%p depth=%d fp=%s subject='%s' issuer='%s' err=%i:%s\n",
+                         ok, ctx, depth,
+                         fingerprint ? fingerprint : "unknown",
+                         subject, issuer, err,
+                         X509_verify_cert_error_string(err));
+            } else {
+                DEBUGMSGTL(("tls_x509:verify",
+                            "tls verification failure: ok=%d ctx=%p depth=%d fp=%s subject='%s' issuer='%s' err=%i:%s\n",
+                            ok, ctx, depth,
+                            fingerprint ? fingerprint : "unknown",
+                            subject, issuer, err,
+                            X509_verify_cert_error_string(err)));
+            }
             SNMP_FREE(fingerprint);
             return 0;
         }
@@ -197,9 +252,18 @@ int verify_callback(int ok, X509_STORE_CTX *ctx) {
 #endif
     }
 
-    if (0 == ok)
-        snmp_log(LOG_ERR, "tls verification failure: ok=%d ctx=%p depth=%d err=%i:%s\n", ok, ctx, depth, err, X509_verify_cert_error_string(err));
-    else
+    if (0 == ok) {
+        if (_tlsbase_should_log_verify_err(ssl)) {
+            snmp_log(LOG_ERR,
+                     "tls verification failure: ok=%d ctx=%p depth=%d err=%i:%s\n",
+                     ok, ctx, depth, err, X509_verify_cert_error_string(err));
+        } else {
+            DEBUGMSGTL(("tls_x509:verify",
+                        "tls verification failure: ok=%d ctx=%p depth=%d err=%i:%s\n",
+                        ok, ctx, depth, err,
+                        X509_verify_cert_error_string(err)));
+        }
+    } else
         DEBUGMSGTL(("tls_x509:verify", "verify_callback called with: ok=%d ctx=%p depth=%d err=%i:%s\n", ok, ctx, depth, err, X509_verify_cert_error_string(err)));
     DEBUGMSGTL(("tls_x509:verify", "  returning the passed in value of %d\n",
                 ok));
@@ -308,7 +372,12 @@ _netsnmp_tlsbase_verify_remote_fingerprint(X509 *remote_cert,
 
     if (!fingerprint) {
         /* no peer cert */
-        snmp_log(LOG_ERR, "failed to get fingerprint of remote certificate\n");
+        if ((tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT) ||
+            netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_FINGERPRINT))
+            snmp_log(LOG_ERR, "failed to get fingerprint of remote certificate\n");
+        else
+            DEBUGMSGTL(("tls_x509:verify",
+                        "failed to get fingerprint of remote certificate\n"));
         return FAILED_FINGERPRINT_VERIFY;
     }
 
@@ -339,9 +408,16 @@ _netsnmp_tlsbase_verify_remote_fingerprint(X509 *remote_cert,
     if (tlsdata->their_fingerprint) {
         netsnmp_fp_lowercase_and_strip_colon(tlsdata->their_fingerprint);
         if (0 != strcmp(tlsdata->their_fingerprint, fingerprint)) {
-            snmp_log(LOG_ERR, "The fingerprint from the remote side's certificate didn't match the expected\n");
-            snmp_log(LOG_ERR, "  got %s, expected %s\n",
-                     fingerprint, tlsdata->their_fingerprint);
+            if ((tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT) ||
+                netsnmp_tlsbase_should_log_unauth_err(NETSNMP_TLS_LOG_FINGERPRINT)) {
+                snmp_log(LOG_ERR, "The fingerprint from the remote side's certificate didn't match the expected\n");
+                snmp_log(LOG_ERR, "  got %s, expected %s\n",
+                         fingerprint, tlsdata->their_fingerprint);
+            } else {
+                DEBUGMSGTL(("tls_x509:verify",
+                            "The fingerprint from the remote side's certificate didn't match the expected (got %s, expected %s)\n",
+                            fingerprint, tlsdata->their_fingerprint));
+            }
             free(fingerprint);
             return FAILED_FINGERPRINT_VERIFY;
         }
