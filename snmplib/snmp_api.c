@@ -6702,7 +6702,8 @@ __sess_read(struct session_list *slp)
             if ((isp->packet = (u_char *) malloc(rxbuf_len)) == NULL) {
                 DEBUGMSGTL(("sess_read", "can't malloc %" NETSNMP_PRIz
                             "u bytes for rxbuf\n", rxbuf_len));
-                return 0;
+                _sess_close_stream(slp);
+                return -1;
             } else {
                 rxbuf = isp->packet;
                 isp->packet_size = rxbuf_len;
@@ -6724,7 +6725,8 @@ __sess_read(struct session_list *slp)
                                 "can't malloc %" NETSNMP_PRIz
                                 "u more for rxbuf (%" NETSNMP_PRIz "u tot)\n",
                                 rxbuf_len, isp->packet_len + rxbuf_len));
-                    return 0;
+                    _sess_close_stream(slp);
+                    return -1;
                 } else {
                     isp->packet = newbuf;
                     isp->packet_size = isp->packet_len + rxbuf_len;
@@ -6763,21 +6765,22 @@ __sess_read(struct session_list *slp)
     }
 
     {
-        u_char *pptr = isp->packet;
-	void *ocopy = NULL;
+        void *ocopy = NULL;
+        int   processed = 0;
 
         isp->packet_len += length;
 
-        while (isp->packet_len > 0) {
+        while (isp->packet != NULL && isp->packet_len > 0) {
+            u_char *pktbuf;
 
             /*
              * Get the total data length we're expecting (and need to wait
              * for).
              */
             if (isp->check_packet) {
-                pdulen = isp->check_packet(pptr, isp->packet_len);
+                pdulen = isp->check_packet(isp->packet, isp->packet_len);
             } else {
-                pdulen = asn_check_packet(pptr, isp->packet_len);
+                pdulen = asn_check_packet(isp->packet, isp->packet_len);
             }
 
             DEBUGMSGTL(("sess_read",
@@ -6799,16 +6802,15 @@ __sess_read(struct session_list *slp)
             if (pdulen > isp->packet_len || pdulen == 0) {
                 /*
                  * We don't have a complete packet yet.  If we've already
-                 * processed a packet, break out so we'll shift this packet
-                 * to the start of the buffer. If we're already at the
-                 * start, simply return and wait for more data to arrive.
+                 * processed a packet, break out so we'll shrink the buffer.
+                 * Otherwise simply return and wait for more data to arrive.
                  */
                 DEBUGMSGTL(("sess_read",
                             "pkt not complete (need %" NETSNMP_PRIz "u got %"
                             NETSNMP_PRIz "u so far)\n", pdulen,
                             isp->packet_len));
 
-                if (pptr != isp->packet)
+                if (processed)
                     break; /* opaque freed for us outside of loop. */
 
                 if (!timerisset(&isp->packet_deadline))
@@ -6817,53 +6819,72 @@ __sess_read(struct session_list *slp)
                 return 0;
             }
 
-            /*  We have *at least* one complete packet in the buffer now.  If
-		we have possibly more than one packet, we must copy the opaque
-		pointer because we may need to reuse it for a later packet.  */
+            /*
+             * Detach the complete PDU from isp->packet before invoking
+             * _sess_process_packet() so a re-entrant __sess_read() on the
+             * same session cannot re-dispatch it, invalidate pointers via
+             * realloc(), or underflow isp->packet_len.
+             */
+            if (pdulen < isp->packet_len) {
+                pktbuf = netsnmp_memdup(isp->packet, pdulen);
+                if (pktbuf == NULL) {
+                    snmp_log(LOG_ERR, "can't malloc %" NETSNMP_PRIz
+                             "u bytes for stream PDU\n", pdulen);
+                    _sess_close_stream(slp);
+                    SNMP_FREE(opaque);
+                    return -1;
+                }
+                isp->packet_len -= pdulen;
+                memmove(isp->packet, isp->packet + pdulen, isp->packet_len);
+                if (olength > 0 && opaque != NULL) {
+                    ocopy = malloc(olength);
+                    if (ocopy != NULL) {
+                        memcpy(ocopy, opaque, olength);
+                    }
+                }
+            } else {
+                /* Common case -- exactly one packet. */
+                pktbuf = isp->packet;
+                isp->packet = NULL;
+                isp->packet_size = 0;
+                isp->packet_len = 0;
+                ocopy = opaque;
+                opaque = NULL;
+            }
 
-	    if (pdulen < isp->packet_len) {
-		if (olength > 0 && opaque != NULL) {
-		    ocopy = malloc(olength);
-		    if (ocopy != NULL) {
-			memcpy(ocopy, opaque, olength);
-		    }
-		}
-	    } else if (pdulen == isp->packet_len) {
-		/*  Common case -- exactly one packet.  No need to copy the
-		    opaque pointer.  */
-		ocopy = opaque;
-		opaque = NULL;
-	    }
-
-            if ((rc = _sess_process_packet(slp, sp, isp, transport,
-                                           ocopy, ocopy?olength:0, pptr,
-                                           pdulen))) {
+            processed = 1;
+            rc = _sess_process_packet(slp, sp, isp, transport,
+                                      ocopy, ocopy ? olength : 0, pktbuf,
+                                      pdulen);
+            SNMP_FREE(pktbuf);
+            if (rc) {
                 /*
                  * Something went wrong while processing this packet -- set the
-                 * errno.  
+                 * errno.
                  */
                 if (sp->s_snmp_errno != 0) {
                     SET_SNMP_ERROR(sp->s_snmp_errno);
                 }
             }
+            if (!NETSNMP_IS_VALID_SOCKET(transport->sock)) {
+                SNMP_FREE(opaque);
+                return -1;
+            }
             timerclear(&isp->packet_deadline);
 
-	    /*  ocopy has been free()d by _sess_process_packet by this point,
-		so set it to NULL.  */
-
-	    ocopy = NULL;
-
-	    /*  Step past the packet we've just dealt with.  */
-
-            pptr += pdulen;
-            isp->packet_len -= pdulen;
+            /*
+             * ocopy has been free()d by _sess_process_packet by this point,
+             * so set it to NULL.
+             */
+            ocopy = NULL;
         }
 
-	/*  If we had more than one packet, then we were working with copies
-	    of the opaque pointer, so we still need to free() the opaque
-	    pointer itself.  */
-
-	SNMP_FREE(opaque);
+        /*
+         * If we had more than one packet, then we were working with copies
+         * of the opaque pointer, so we still need to free() the opaque
+         * pointer itself.
+         */
+        SNMP_FREE(opaque);
 
         if (isp->packet_len >= stream_limit) {
             /*
@@ -6891,19 +6912,14 @@ __sess_read(struct session_list *slp)
 
         /*
          * If we get here, then there is a partial packet of length
-         * isp->packet_len bytes starting at pptr left over.  Move that to the
-         * start of the buffer, and then realloc() the buffer down to size to
-         * reduce the memory footprint.  
+         * isp->packet_len bytes at the start of isp->packet left over.
+         * Shrink the buffer down to size to reduce the memory footprint.
          */
-
-        memmove(isp->packet, pptr, isp->packet_len);
         if (!timerisset(&isp->packet_deadline))
             _sess_set_packet_deadline(isp);
         DEBUGMSGTL(("sess_read",
-                    "end: memmove(%p, %p, %" NETSNMP_PRIz "u); realloc(%p, %"
-                    NETSNMP_PRIz "u)\n",
-                    isp->packet, pptr, isp->packet_len,
-		    isp->packet, isp->packet_len));
+                    "end: realloc(%p, %" NETSNMP_PRIz "u)\n",
+                    isp->packet, isp->packet_len));
 
         if ((rxbuf = (u_char *)realloc(isp->packet, isp->packet_len)) == NULL) {
             /*
@@ -6996,8 +7012,10 @@ snmp_sess_poll(struct session_list *sessp)
 
     while (sessp->transport && NETSNMP_IS_VALID_SOCKET(sessp->transport->sock) &&
            sessp->transport->f_pending &&
-           sessp->transport->f_pending(sessp->transport))
-        __sess_read(sessp);
+           sessp->transport->f_pending(sessp->transport)) {
+        if (__sess_read(sessp) < 0)
+            break;
+    }
 }
 
 /**
