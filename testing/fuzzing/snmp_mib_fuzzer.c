@@ -73,6 +73,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     // Read the file
     read_mib(filename);
 
+    /* Also exercise the MIB tree printing code with the parsed tree:
+     * it processes attacker-controlled tree structure (e.g. OID chains
+     * built from the fuzzed MIB) and is not covered by parsing alone. */
+    FILE *fpnull = fopen("/dev/null", "w");
+    if (fpnull) {
+        print_mib_tree(fpnull, get_tree_head(), 80);
+        fclose(fpnull);
+    }
+
     shutdown_mib();
 
     unlink(filename);

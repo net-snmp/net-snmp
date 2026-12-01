@@ -6119,7 +6119,10 @@ find_module(int mid)
 #endif /* NETSNMP_FEATURE_REMOVE_FIND_MODULE */
 
 
-static char     leave_indent[256];
+/* The MIB tree depth is capped at MAX_OID_LEN (see do_subtree), and
+ * each level adds 3 indent characters, so this buffer is large enough
+ * for the deepest tree the parser can build. */
+static char     leave_indent[3 * MAX_OID_LEN + 2];
 static int      leave_was_simple;
 
 static void
@@ -6282,7 +6285,9 @@ print_mib_leaves(FILE * f, struct tree *tp, int width)
         }
     }
     *ip = last_ipch;
-    strcat(leave_indent, "  |");
+    if (strlen(leave_indent)
+        < sizeof(leave_indent) - sizeof("  |"))
+        strcat(leave_indent, "  |");
     leave_was_simple = tp->type != TYPE_OTHER;
 
     {
