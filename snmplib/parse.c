@@ -6334,7 +6334,9 @@ print_mib_tree(FILE * f, struct tree *tp, int width)
     leave_indent[0] = ' ';
     leave_indent[1] = 0;
     leave_was_simple = 1;
-    print_mib_leaves(f, tp, width);
+    /* The MIB tree is empty if no MIB module has been loaded. */
+    if (tp)
+        print_mib_leaves(f, tp, width);
 }
 
 
