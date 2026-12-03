@@ -1678,10 +1678,7 @@ free_agent_snmp_session(netsnmp_agent_session *asp)
         snmp_free_pdu(asp->orig_pdu);
     if (asp->pdu)
         snmp_free_pdu(asp->pdu);
-    if (asp->reqinfo)
-        netsnmp_free_agent_request_info(asp->reqinfo);
-    SNMP_FREE(asp->treecache);
-    SNMP_FREE(asp->bulkcache);
+    /* Request data may contain non-owning pointers into agent data. */
     if (asp->requests) {
         int             i;
         for (i = 0; i < asp->vbcount; i++) {
@@ -1689,6 +1686,10 @@ free_agent_snmp_session(netsnmp_agent_session *asp)
         }
         SNMP_FREE(asp->requests);
     }
+    if (asp->reqinfo)
+        netsnmp_free_agent_request_info(asp->reqinfo);
+    SNMP_FREE(asp->treecache);
+    SNMP_FREE(asp->bulkcache);
     if (asp->cache_store) {
         netsnmp_free_cachemap(asp->cache_store);
         asp->cache_store = NULL;

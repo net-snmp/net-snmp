@@ -23,6 +23,69 @@ netsnmp_feature_require(cache_get_head);
 extern netsnmp_cache *netsnmp_cache_get_head(void);
 
 
+#define NSCACHE_DEFERRED_FREE "nsCache:deferred-free"
+
+/* Cache rows can be referenced by later SET handlers in the same PDU. */
+typedef struct nsCache_deferred_free_s {
+    netsnmp_cache *cache;
+    struct nsCache_deferred_free_s *next;
+} nsCache_deferred_free;
+
+static void
+nsCache_free_deferred(void *data)
+{
+    nsCache_deferred_free *entry = data;
+
+    while (entry) {
+        nsCache_deferred_free *next = entry->next;
+
+        if (entry->cache->free_cache)
+            entry->cache->free_cache(entry->cache, entry->cache->magic);
+        free(entry->cache->timestampM);
+        entry->cache->timestampM = NULL;
+        entry->cache->valid = 0;
+        free(entry);
+        entry = next;
+    }
+}
+
+static int
+nsCache_defer_free(netsnmp_agent_request_info *reqinfo,
+                   netsnmp_cache *cache)
+{
+    nsCache_deferred_free *head;
+    nsCache_deferred_free *entry;
+    netsnmp_data_list *data_list;
+
+    head = netsnmp_agent_get_list_data(reqinfo, NSCACHE_DEFERRED_FREE);
+    for (entry = head; entry; entry = entry->next) {
+        if (entry->cache == cache)
+            return SNMP_ERR_NOERROR;
+    }
+
+    entry = SNMP_MALLOC_TYPEDEF(nsCache_deferred_free);
+    if (!entry)
+        return SNMP_ERR_RESOURCEUNAVAILABLE;
+    entry->cache = cache;
+    entry->next = head;
+
+    if (head) {
+        netsnmp_data_list *node =
+            netsnmp_get_list_node(reqinfo->agent_data, NSCACHE_DEFERRED_FREE);
+        node->data = entry;
+        return SNMP_ERR_NOERROR;
+    }
+
+    data_list = netsnmp_create_data_list(NSCACHE_DEFERRED_FREE, entry,
+                                         nsCache_free_deferred);
+    if (!data_list) {
+        free(entry);
+        return SNMP_ERR_RESOURCEUNAVAILABLE;
+    }
+    netsnmp_agent_add_list_data(reqinfo, data_list);
+    return SNMP_ERR_NOERROR;
+}
+
 #define nsCache 1, 3, 6, 1, 4, 1, 8072, 1, 5
 
 /*
@@ -414,11 +477,15 @@ handle_nsCacheTable(netsnmp_mib_handler *handler,
                         cache_entry->enabled = 0;
                         break;
 		    case NSCACHE_STATUS_EMPTY:
-                        if (cache_entry->free_cache) {
-                            cache_entry->free_cache(cache_entry, cache_entry->magic);
+                        if (nsCache_defer_free(reqinfo, cache_entry) !=
+                            SNMP_ERR_NOERROR) {
+                            netsnmp_set_request_error(
+                                reqinfo, request,
+                                SNMP_ERR_RESOURCEUNAVAILABLE);
+                            return SNMP_ERR_RESOURCEUNAVAILABLE;
                         }
-                        free(cache_entry->timestampM);
-                        cache_entry->timestampM = NULL;
+                        cache_entry->valid = 0;
+                        cache_entry->expired = 1;
                         break;
 		}
 	        break;
