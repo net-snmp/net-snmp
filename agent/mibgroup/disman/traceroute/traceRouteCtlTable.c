@@ -5132,7 +5132,7 @@ run_traceRoute_ipv6(struct traceRouteCtlTable_data *item)
     } else {
         memset(&saddr, '\0', sizeof(struct sockaddr_in6));
         saddr.sin6_family = AF_INET6;
-        if (inet_pton(AF_INET6, source, &saddr.sin6_addr) < 0) {
+        if (inet_pton(AF_INET6, source, &saddr.sin6_addr) <= 0) {
             Printf("traceroute: unknown addr %s\n", source);
             goto out;
         }
