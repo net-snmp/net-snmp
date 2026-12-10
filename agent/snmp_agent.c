@@ -1500,6 +1500,17 @@ init_master_agent(void)
         return 0;               /*  No error if ! MASTER_AGENT  */
     }
 
+    /*
+     * Refuse to start a master agent without an access control module (e.g.
+     * vacm_conf) since otherwise any SNMP request would be granted.
+     * We perform this check before any agent transport is opened.
+     */
+    if (snmp_callback_available(SNMP_CALLBACK_APPLICATION,
+                                SNMPD_CALLBACK_ACM_CHECK) != SNMPERR_SUCCESS) {
+        snmp_log(LOG_ERR, "No access control module (e.g. vacm_conf) has been registered; refusing to start the master agent\n");
+        return 1;
+    }
+
 #ifndef NETSNMP_NO_LISTEN_SUPPORT
     /*
      * Have specific agent ports been specified?  
