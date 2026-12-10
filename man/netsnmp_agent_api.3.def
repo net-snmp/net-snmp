@@ -114,7 +114,9 @@ control, for instance.   Please see the
 manual pages for further details on this subject.
 .IP "init_master_agent(void)"
 Initializes the master agent and causes it to listen for SNMP requests 
-on its default UDP port of 161.
+on its default UDP port of 161. Returns 0 upon success. Returns a
+nonzero value if no access control module (e.g. vacm_conf) has been
+registered or if one of the agent transports could not be opened.
 .IP "agent_check_and_process(int block)"
 This checks for packets arriving on the SNMP port and processes them
 if some are found.  If 
