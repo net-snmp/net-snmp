@@ -5,6 +5,13 @@
 /* these go into both the mini agent and the full agent */
 config_require(snmpv3mibs);
 
+/*
+ * Always require the VACM access control modules explicitly such that
+ * these are built even if the mibII module has been excluded.
+ */
+config_require(mibII/vacm_vars);
+config_require(mibII/vacm_conf);
+
 /* very few default mibs */
 config_add_mib(SNMPv2-MIB);
 config_add_mib(IF-MIB);
@@ -18,8 +25,6 @@ config_add_mib(UDP-MIB);
 config_require(mibII/snmp_mib);
 config_require(mibII/system_mib);
 config_require(mibII/sysORTable);
-config_require(mibII/vacm_vars);
-config_require(mibII/vacm_conf);
 
 #else /* !NETSNMP_MINI_AGENT == the full shabang */
 
