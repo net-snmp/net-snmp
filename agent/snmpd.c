@@ -754,6 +754,7 @@ main(int argc, char *argv[])
 {
     struct netsnmp_options opts;
     int             i, ret, exit_code = 1;
+    int             master_agent_failed = 0;
 #ifndef WIN32
     int             prepared_sockets = 0;
 #endif
@@ -971,6 +972,7 @@ main(int argc, char *argv[])
          * Some error opening one of the specified agent transports.  
          */
         snmp_log(LOG_ERR, "Server Exiting with code 1\n");
+        master_agent_failed = 1;
         goto shutdown;
     }
 
@@ -1163,7 +1165,7 @@ shutdown:
     SNMP_FREE(argvrestartp);
 #endif /* USING_UTIL_FUNCS_RESTART_MODULE */
 
-    exit_code = 0;
+    exit_code = master_agent_failed ? 1 : 0;
 
 out:
     SOCK_CLEANUP;
