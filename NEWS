@@ -3,6 +3,20 @@ Please see the CHANGES file for a more detailed list of specific bugs/patches
 that have been fixed/applied, and the ChangeLog file for a comprehensive
 listing of all changes made to the code.
 
+*5.10.rc2*:
+    snmpd:
+      - SECURITY: Always include the VACM modules regardless of configure
+        detections, or warn if they have been explicitly excluded.
+      - SECURITY: Make NET-SNMP-EXTEND-MIB read-only by default again in
+        5.10+ (CVE-2020-15862 regression). Build with
+        -DENABLE_EXTEND_WRITE_ACCESS=1 to allow write access
+      - Make the errorFix object of the extend module (UCD-SNMP-MIB
+        extTable) read-only unless built with
+        -DENABLE_EXTEND_WRITE_ACCESS=1
+      - Make init_master_agent() fail, and hence make snmpd refuse to start
+        as a master agent, if no access control module (e.g. vacm_conf)
+        has been registered.
+
 *5.10.rc1*:
 
     snmpd:
