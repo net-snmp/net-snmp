@@ -387,17 +387,25 @@ init_snmp("snmpd");
  */
 #if defined(USING_AGENT_EXTEND_MODULE) && defined(USING_AGENT_NSLOGGING_MODULE)
 {
-    oid ext_oid1[] = { 1, 3, 6, 1, 4, 1, 8072, 1, 3, 2, 2, 1, 21, 4, 'e', 'x', 't', '1' };
-    oid ext_oid2[] = { 1, 3, 6, 1, 4, 1, 8072, 1, 3, 2, 2, 1, 3, 4, 'e', 'x', 't', '1' };
     netsnmp_mib_handler *handler;
     netsnmp_handler_registration *reginfo;
     netsnmp_agent_request_info *reqinfo;
-    netsnmp_request_info *req1, *req2;
-    netsnmp_table_request_info *tinfo1, *tinfo2;
-    netsnmp_table_data *td;
-    netsnmp_variable_list vb1, vb2;
-    long status_val = RS_CREATEANDWAIT;
+    netsnmp_request_info *req1;
+    netsnmp_table_request_info *tinfo1;
+    netsnmp_variable_list vb1;
     int rc;
+#if ENABLE_EXTEND_WRITE_ACCESS
+    /*
+     * The nsExtendConfigTable SET tests require write access to the
+     * extend MIB. See also ENABLE_EXTEND_WRITE_ACCESS in agent/extend.h.
+     */
+    oid ext_oid1[] = { 1, 3, 6, 1, 4, 1, 8072, 1, 3, 2, 2, 1, 21, 4, 'e', 'x', 't', '1' };
+    oid ext_oid2[] = { 1, 3, 6, 1, 4, 1, 8072, 1, 3, 2, 2, 1, 3, 4, 'e', 'x', 't', '1' };
+    netsnmp_request_info *req2;
+    netsnmp_table_request_info *tinfo2;
+    netsnmp_table_data *td;
+    netsnmp_variable_list vb2;
+    long status_val = RS_CREATEANDWAIT;
 
     handler = netsnmp_create_handler("nsExtendConfigTable",
                                      handle_nsExtendConfigTable);
@@ -469,6 +477,28 @@ init_snmp("snmpd");
     netsnmp_table_data_delete_table(td);
     handler->myvoid = NULL;
     netsnmp_handler_registration_free(reginfo);
+#else /* ENABLE_EXTEND_WRITE_ACCESS */
+    {
+        /* nsExtendStatus column of nsExtendConfigTable */
+        oid cfg_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 1, 3, 2, 2, 1, 21 };
+        netsnmp_subtree *st;
+
+        st = netsnmp_subtree_find(cfg_oid, OID_LENGTH(cfg_oid), NULL, "");
+        OK(st && st->reginfo && !(st->reginfo->modes & HANDLER_CAN_SET),
+           "nsExtendConfigTable is read-only if write access is disabled");
+    }
+#ifndef USING_UCD_SNMP_EXTENSIBLE_MODULE
+    {
+        /* errorFix column of the old-style UCD-SNMP-MIB extTable */
+        oid fix_oid[] = { 1, 3, 6, 1, 4, 1, 2021, 8, 1, 102 };
+        netsnmp_subtree *st;
+
+        st = netsnmp_subtree_find(fix_oid, OID_LENGTH(fix_oid), NULL, "");
+        OK(st && st->reginfo && !(st->reginfo->modes & HANDLER_CAN_SET),
+           "errorFix is read-only if write access is disabled");
+    }
+#endif
+#endif /* ENABLE_EXTEND_WRITE_ACCESS */
 
     /* 4b. handle_nsLoggingTable: RS_DESTROY on a non-existent row (logh == NULL) */
     {
