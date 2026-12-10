@@ -148,6 +148,8 @@ case "$MODE" in
 	)
 	CFLAGS="$CFLAGS ${SANITIZE_FLAGS[*]}"
 	LDFLAGS="$LDFLAGS ${SANITIZE_FLAGS[*]}"
+	# Exercise the NET-SNMP-EXTEND-MIB write code with sanitizers enabled.
+	CPPFLAGS="$CPPFLAGS -DENABLE_EXTEND_WRITE_ACCESS=1"
 	;;
     *)
 	;;
@@ -185,6 +187,9 @@ case "$MODE" in
 	    --without-perl-modules
 	    --without-python-modules
 	)
+	# default_modules has been excluded. Add VACM. mibII/vacm_vars requires
+	# mibII/vacm_conf.
+	mibs+=(mibII/vacm_vars)
         ;;
     *)
         mibs+=(examples/data_set)
