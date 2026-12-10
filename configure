@@ -29015,6 +29015,21 @@ done # while test "x$new_module_list" != "x"; do
 echo ""
 
 #--------------------
+# Warn if the VACM module has been excluded in --with-out-mib-modules.
+#
+if test "x$enable_agent" != "xno" &&
+   ! echo " $module_list " | $GREP " mibII/vacm_conf " > /dev/null; then
+  mib_cfg_msg="Warning: mib module 'mibII/vacm_conf' is not enabled. Unless another access control module is provided, snmpd will refuse to start."
+  { printf '%s\n' "$as_me:${as_lineno-$LINENO}: WARNING: $mib_cfg_msg" >&5
+printf '%s\n' "$as_me: WARNING: $mib_cfg_msg" >&2;}
+
+  cat >> configure-summary << EOF
+  *** MIB Module warning *** $mib_cfg_msg
+EOF
+
+fi
+
+#--------------------
 # construct the dll code files and make rules.  This can't be done
 # until now because duplicate use of a module means it gets removed
 # from the dll and put into the main agent.
