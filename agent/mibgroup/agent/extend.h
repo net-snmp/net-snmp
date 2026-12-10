@@ -67,4 +67,15 @@ void                 extend_parse_config(const char*, char*);
 #define NS_EXTEND_RTYPE_RONLY   1
 #define NS_EXTEND_RTYPE_RWRITE  2
 
+/*
+ * This MIB should only be made writable when operators understand that doing
+ * so allows anyone with SNMP write access to the MIB table to run arbitrary
+ * commands, essentially running as an administrator.
+ */
+#ifndef ENABLE_EXTEND_WRITE_ACCESS
+#define ENABLE_EXTEND_WRITE_ACCESS 0
+#elif (ENABLE_EXTEND_WRITE_ACCESS != 1 && ENABLE_EXTEND_WRITE_ACCESS != 0)
+#error "ENABLE_EXTEND_WRITE_ACCESS must be defined as 0 or 1"
+#endif
+
 #endif /* NETSNMP_EXTEND_H */
