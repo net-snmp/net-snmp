@@ -16,6 +16,11 @@ for arg in args:
 
 netsnmp_libs = os.popen(basedir + 'net-snmp-config --libs').read()
 base_cflags = os.popen(basedir + 'net-snmp-config --base-cflags').read()
+compile_args = [
+    arg
+    for d in re.findall(r"(?:^|\s+)-isystem\s*(\S+)", base_cflags)
+    for arg in ("-isystem", d)
+]
 for opt in base_cflags.split(' '):
     if opt[0:2] == "-D":
         e = opt[2:].split('=')
@@ -31,7 +36,7 @@ if intree:
     libdir += os.popen(basedir + 'net-snmp-config --ldflags').read()
     incdir = os.popen(basedir + 'net-snmp-config --build-includes ' + basedir).read()
     incdir += " "
-    incdir += os.popen(basedir + 'net-snmp-config --base-cflags ').read()
+    incdir += base_cflags
     libs = re.findall(r"(?:^|\s+)-l(\S+)", netsnmp_libs)
     libdirs = re.findall(r"(?:^|\s+)-L(\S+)", libdir)
     incdirs = re.findall(r"(?:^|\s+)-I(\S+)", incdir)
@@ -46,6 +51,7 @@ setup(
                  define_macros=defines,
                  library_dirs=libdirs,
                  include_dirs=incdirs,
+                 extra_compile_args=compile_args,
                  libraries=libs )
        ]
     )
