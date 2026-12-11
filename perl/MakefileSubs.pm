@@ -122,7 +122,11 @@ sub AddCommonParams {
 	# variables in the .xs files.
 	$cflags =~ s/-Wmaybe-uninitialized//g;
 	append($Params->{'CCFLAGS'}, $cflags);
-	append($Params->{'CCFLAGS'}, $Config{'ccflags'});
+	my $perl_ccflags = $Config{'ccflags'};
+	if ($cflags =~ /(?:^|\s)-isystem\s/) {
+	    $perl_ccflags =~ s/(^|\s)-I\s*(?=\S)(?!-)/$1-isystem /g;
+	}
+	append($Params->{'CCFLAGS'}, $perl_ccflags);
 	# Suppress warnings about old-style function definitions.
 	append($Params->{'CCFLAGS'}, '-Wno-old-style-definition');
 	# Suppress known Perl header shortcomings.
