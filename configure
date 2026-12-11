@@ -23496,7 +23496,11 @@ then
     unset ac_cv_header_pkg_h
     netsnmp_save_CPPFLAGS="$CPPFLAGS"
     netsnmp_save_LDFLAGS="$LDFLAGS"
-    CPPFLAGS="$CPPFLAGS -I/usr/local/include"
+    if test "x$GCC" = "xyes"; then
+        CPPFLAGS="$CPPFLAGS -isystem /usr/local/include"
+    else
+        CPPFLAGS="$CPPFLAGS -I/usr/local/include"
+    fi
     LDFLAGS="$LDFLAGS -L/usr/local/lib"
            for ac_header in pkg.h
 do :
@@ -32549,6 +32553,9 @@ if test "x$embed_perl" != "xno" ; then
 printf %s "checking for Perl CFLAGS... " >&6; }
     perlcflags=`$myperl -MExtUtils::Embed -e ccopts`
     if test "x$perlcflags" != "x" ; then
+      if test "x$GCC" = "xyes" ; then
+        perlcflags=`printf '%s\n' "$perlcflags" | $myperl -pe 's/(^|\s)-I\s*(?=\S)(?!-)/$1-isystem /g'`
+      fi
       { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $perlcflags" >&5
 printf '%s\n' "$perlcflags" >&6; }
       CFLAGS="$CFLAGS $perlcflags"

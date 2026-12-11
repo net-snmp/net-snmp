@@ -194,6 +194,9 @@ if test "x$embed_perl" != "xno" ; then
     AC_MSG_CHECKING([for Perl CFLAGS])
     perlcflags=`$myperl -MExtUtils::Embed -e ccopts`
     if test "x$perlcflags" != "x" ; then
+      if test "x$GCC" = "xyes" ; then
+        perlcflags=`printf '%s\n' "$perlcflags" | $myperl -pe 's/(^|\s)-I\s*(?=\S)(?!-)/$1-isystem /g'`
+      fi
       AC_MSG_RESULT([$perlcflags])
       CFLAGS="$CFLAGS $perlcflags"
     else

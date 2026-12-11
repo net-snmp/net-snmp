@@ -405,7 +405,11 @@ then
     unset ac_cv_header_pkg_h
     netsnmp_save_CPPFLAGS="$CPPFLAGS"
     netsnmp_save_LDFLAGS="$LDFLAGS"
-    CPPFLAGS="$CPPFLAGS -I/usr/local/include"
+    if test "x$GCC" = "xyes"; then
+        CPPFLAGS="$CPPFLAGS -isystem /usr/local/include"
+    else
+        CPPFLAGS="$CPPFLAGS -I/usr/local/include"
+    fi
     LDFLAGS="$LDFLAGS -L/usr/local/lib"
     AC_CHECK_HEADERS(pkg.h,
         NETSNMP_SEARCH_LIBS(pkg_init, pkg,
