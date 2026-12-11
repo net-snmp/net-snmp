@@ -10,12 +10,60 @@ listing of all changes made to the code.
       - SECURITY: Make NET-SNMP-EXTEND-MIB read-only by default again in
         5.10+ (CVE-2020-15862 regression). Build with
         -DENABLE_EXTEND_WRITE_ACCESS=1 to allow write access
+      - SECURITY: SNMP-NOTIFICATION-MIB: Fix a multi-varbind heap buffer
+        overflow in write_snmpNotifyTag() by rejecting SET PDUs containing
+        multiple snmpNotifyTag varbinds or concurrent row creations in
+        write_snmpNotifyRowStatus()
       - Make the errorFix object of the extend module (UCD-SNMP-MIB
         extTable) read-only unless built with
         -DENABLE_EXTEND_WRITE_ACCESS=1
       - Make init_master_agent() fail, and hence make snmpd refuse to start
         as a master agent, if no access control module (e.g. vacm_conf)
         has been registered.
+      - DISMAN-TRACEROUTE-MIB: Fix inet_pton() error checking for invalid
+        inputs and unsupported address families
+
+    snmplib:
+      - Restore C and C++ standard compliance for OID_LENGTH()
+      - Restore the one-octet default width for DISPLAY-HINT specs without
+        an explicit length while keeping explicit zero-width specs
+      - Ignore RFC 5343 contextEngineID discovery probes that fail
+        security/authentication parsing
+      - Scope stream accept limits per transport domain and parser type
+        (normalizing IPv4-mapped IPv6 addresses and grouping native IPv6
+        unestablished sessions by /64) and evict oldest unestablished
+        sessions at accept limits
+      - Harden TLS-TCP transport: reject unmapped client certificates and
+        NULL-authentication ciphersuites during the handshake, handle
+        premature EOF without busy-spinning, cap per-call ciphertext reads,
+        disable OpenSSL read-ahead, avoid blocking on close, and fix
+        Winsock error handling and large-FD support
+      - Harden DTLS/UDP transport: share one lazily initialized server
+        SSL_CTX per listener with session tickets disabled, rotate and
+        harden DTLS cookie secrets (SHA-256 HMAC, constant-time compare),
+        support RFC 6347 replacement handshakes, release bio_cache entries
+        on errors and close, verify authenticated sessions on sends,
+        rate-limit unauthenticated TLS/DTLS and UDP send error logs, and
+        fix large-FD, MTU, NULL-address formatting, and Winsock handling
+      - Fix re-entrancy and session lifecycle bugs in snmp_read2(),
+        snmp_sess_timeout(), snmp_close(), and synchronous response loops
+      - Fix a global buffer overflow in print_mib_leaves()
+        for deeply nested MIB trees and a NULL pointer dereference in
+        print_mib_tree() when no MIB is loaded
+      - Fix port truncation and overflow in netsnmp_parse_ep_str() for
+        leading-zero or out-of-range (> 65535) port numbers
+
+    building:
+      - Output @CPPFLAGS@ before @CFLAGS@ in net-snmp-config and
+        use/forward -isystem paths in configure, Perl MakeMaker, and
+        python/setup.py so --with-openssl=PATH headers take precedence over
+        system headers
+      - Fix linking on QNX 8.0 (link libnetsnmp with libregex, link
+        libnetsnmptrapd with @LIBS@, and check libsocket for kvm functions)
+
+    misc:
+      - Add a SECURITY.md file with vulnerability reporting and contact
+        details
 
 *5.10.rc1*:
 
