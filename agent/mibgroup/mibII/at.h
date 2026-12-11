@@ -26,6 +26,7 @@
 /* InfiniBand uses HW addr > 6 */
 #define MAX_MAC_ADDR_LEN 32
 
+#if !defined(__linux__) || defined(HAVE_NETLINK_ROUTE_ADDR_H)
 #if defined(WIN32) || defined(cygwin)
 config_require(mibII/data_access/at_iphlpapi);
 #elif defined(solaris2)
@@ -41,5 +42,6 @@ config_require(mibII/data_access/at_unix);
 config_require(mibII/data_access/at_nlist);
 config_require(mibII/data_access/at_unix);
 #endif
+#endif /* !linux ||  HAVE_NETLINK_ROUTE_ADDR_H */
 
 #endif                          /* _MIBGROUP_AT_H */

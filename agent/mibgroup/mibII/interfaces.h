@@ -15,9 +15,11 @@ config_require(util_funcs/header_generic);
  */
 config_exclude(if-mib/ifTable/ifTable);
 
+#if !defined(__linux__) || defined(HAVE_NETLINK_ROUTE_ADDR_H)
 #if !defined(WIN32) && !defined(cygwin)
 config_require(if-mib/data_access/interface);
 #endif
+#endif /* !linux ||  HAVE_NETLINK_ROUTE_ADDR_H */
 
 #if defined(solaris2)
 config_require(kernel_sunos5);

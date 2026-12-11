@@ -2,6 +2,7 @@
  * module to include the modules
  */
 
+#if !defined(__linux__) || defined(HAVE_NETLINK_ROUTE_ADDR_H)
 config_require(ip-mib/ipAddressTable);
 config_require(ip-mib/ipAddressPrefixTable);
 config_require(ip-mib/ipDefaultRouterTable);
@@ -13,3 +14,4 @@ config_require(ip-mib/ipv6ScopeZoneIndexTable);
 config_require(ip-mib/ipIfStatsTable);
 #endif
 config_add_mib(IP-MIB);
+#endif /* !linux ||  HAVE_NETLINK_ROUTE_ADDR_H */

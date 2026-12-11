@@ -7,6 +7,8 @@ config_require(mibII/sysORTable);
 config_require(mibII/snmp_mib);
 config_require(mibII/vacm_vars);
 config_require(mibII/setSerialNo);
+
+#if !defined(__linux__) || defined(HAVE_NETLINK_ROUTE_ADDR_H)
 #if !defined(cygwin) || defined(HAVE_IPHLPAPI_H)
 config_require(mibII/at);
 config_require(mibII/ifTable);
@@ -56,3 +58,4 @@ config_require(ip-mib/ipSystemStatsTable ip-mib/ipIfStatsTable);
  * ip-mib/ipv6ScopeZoneIndexTable
  */
 #endif
+#endif /* !linux ||  HAVE_NETLINK_ROUTE_ADDR_H */
