@@ -159,10 +159,10 @@ else
       ;;
     #################################################### compile
     --base-cflags)
-      echo @CFLAGS@ @CPPFLAGS@ -I${NSC_INCLUDEDIR} | filter_cflags
+      echo @CPPFLAGS@ @CFLAGS@ -I${NSC_INCLUDEDIR} | filter_cflags
       ;;
     --cflags|--cf*)
-      echo @CFLAGS@ @DEVFLAGS@ @CPPFLAGS@ -I. -I${NSC_INCLUDEDIR} |
+      echo @CPPFLAGS@ @CFLAGS@ @DEVFLAGS@ -I. -I${NSC_INCLUDEDIR} |
 	filter_cflags
       ;;
     --srcdir)
@@ -205,7 +205,7 @@ else
       echo $result
       ;;
     --build-command)
-      echo "@CC@ @CFLAGS@ @DEVFLAGS@ @CPPFLAGS@" | filter_cflags
+      echo "@CC@ @CPPFLAGS@ @CFLAGS@ @DEVFLAGS@" | filter_cflags
       ;;
     #################################################### client lib
     --libs)
@@ -677,7 +677,7 @@ EOF
         echo "Ack.  Can't create $tmpfile."
 	exit 1
       fi
-      cmd="@CC@ $cflags @CFLAGS@ @DEVFLAGS@ -I. -I${NSC_INCLUDEDIR} -o $outname $tmpfile $cfiles $NSC_LDFLAGS $NSC_LIBDIR $NSC_BASE_AGENT_LIBS $NSC_AGENTLIBS $ldflags"
+      cmd="@CC@ $cflags @CPPFLAGS@ @CFLAGS@ @DEVFLAGS@ -I. -I${NSC_INCLUDEDIR} -o $outname $tmpfile $cfiles $NSC_LDFLAGS $NSC_LIBDIR $NSC_BASE_AGENT_LIBS $NSC_AGENTLIBS $ldflags"
       echo "running: $cmd"
       $cmd
       result=$?
