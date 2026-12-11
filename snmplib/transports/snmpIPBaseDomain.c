@@ -30,7 +30,7 @@ static int netsnmp_isnumber(const char *cp)
 int netsnmp_parse_ep_str(struct netsnmp_ep_str *ep_str, const char *endpoint)
 {
     char *dup, *cp, *addrstr = NULL, *iface = NULL, *portstr = NULL;
-    unsigned port;
+    unsigned long port;
 
     if (!endpoint)
         return 0;
@@ -84,9 +84,9 @@ int netsnmp_parse_ep_str(struct netsnmp_ep_str *ep_str, const char *endpoint)
     if (iface)
         strlcpy(ep_str->iface, iface, sizeof(ep_str->iface));
     if (portstr) {
-        port = atoi(portstr);
+        port = strtoul(portstr, NULL, 10);
         if (port <= 0xffff)
-            strlcpy(ep_str->port, portstr, sizeof(ep_str->port));
+            snprintf(ep_str->port, sizeof(ep_str->port), "%lu", port);
         else
             goto err;
     }
