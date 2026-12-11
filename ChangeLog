@@ -1,5 +1,2294 @@
 # -*- text -*-
 
+Changes: V5.10.rc1 -> V5.10.rc2
+
+commit ba91e5399e32509c0e324f463d83ff2ba2f7cc1c
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Fri Dec 11 15:20:46 2026 -0800
+
+    Version number update: 5.10.rc2
+
+commit 5633725557e15e29a0722a2af51243442cbd0d44
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Fri Dec 11 15:10:37 2026 -0800
+
+    add details about versions and how to obtain credit
+
+commit 582a851d22cbd3cb5af717dbbc37a7a29d4a9b2a
+Author: Moshe Kaplan <mosheekaplan@gmail.com>
+Date:   Wed Nov 18 22:22:06 2026 -0500
+
+    Fix typos in READMEs and root docs
+
+commit f68c66657fc7a092f5dd3b2d3b4c2d7236c50887
+Author: Moshe Kaplan <mosheekaplan@gmail.com>
+Date:   Wed Nov 18 22:31:03 2026 -0500
+
+    Fix typos in manpages and HTML docs
+
+commit 024021962071e32202a45b3975b8e119deeb9b59
+Author: albe <albertomaschietto9@gmail.com>
+Date:   Thu Dec 3 17:58:07 2026 +0100
+
+    Defer cache eviction until SET request cleanup
+
+commit 4d8f475da9656383af9685376e83ea6d931deefe
+Author: Josh Gao <josh@jmgao.dev>
+Date:   Sun Dec 6 16:52:54 2026 -0800
+
+    DISMAN-MIB-TRACEROUTE: Fix inet_pton error check
+    
+    inet_pton has multiple erroneous return values: 0 for invalid input, and
+    -1 for unsupported address family (e.g. AF_UNIX).
+
+commit 0bc02a520bd603d08894a414e98ac11674f9cebc
+Author: trestoncuzzort <235123374+trestoncuzzort@users.noreply.github.com>
+Date:   Fri Dec 11 11:16:29 2026 -0800
+
+    libsnmp: Fix port truncation in netsnmp_parse_ep_str()
+    
+    netsnmp_parse_ep_str() checked the port with atoi() but copied the
+    text into the five-digit port[] with strlcpy(), which cut it to five
+    characters. "0000161" was used as port 1 and "0010161" as port 101.
+    "4294967297" passed the check on LP64 (atoi() gives 1) and became
+    port 42949. Convert the port with strtoul() and store the number with
+    snprintf(), so that "0000161" gives port 161 and a number above 65535
+    is refused. Ports without leading zeros are unchanged.
+    
+    Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+commit 12135df07eeb1a0e651bf3295f101699ed7e9dc3
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Fri Dec 11 12:30:26 2026 -0800
+
+    snmpd: Preserve exit code 1 across shutdown error paths
+    
+    Set exit_code to 0 only after SnmpTrapNodeDown() completes on normal
+    agent termination instead of overwriting exit_code at the shutdown
+    label, and remove the master_agent_failed flag.
+    
+    Ensure all post-initialization error paths that jump to shutdown
+    (init_master_agent(), netsnmp_daemonize(), PID file open() and
+    fdopen(), and setgid()/setgroups()/initgroups()/setuid() failures) exit
+    with status 1 instead of silently exiting 0 as introduced when those
+    goto out; branches were converted to goto shutdown; and only partially
+    fixed for init_master_agent().
+    
+    Fixes: cd9192116977 ("snmpd: Shut down the agent if it has been initialized")
+    Fixes: 6f5668e75816 ("Patch from Bart: exit with the proper error code (1)")
+
+commit 79780d9c1dafda719956d83284e38b963d32ab1c
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Fri Dec 11 12:30:26 2026 -0800
+
+    snmpd: Handle parent exit separately from daemonize fork errors
+    
+    Check ret < 0 and ret > 0 separately when netsnmp_daemonize() returns
+    non-zero instead of treating all ret != 0 values as errors. Log
+    "Server Exiting with code 1" and jump to shutdown only on a fork failure
+    (ret < 0); when NETSNMP_DS_AGENT_QUIT_IMMEDIATELY is set and the parent
+    returns the child PID (ret > 0), set exit_code to 0 and jump to out.
+    
+    Avoid logging a spurious error or returning exit status 1 in the parent
+    process, and skip shutdown in the parent so it does not race with the
+    running daemon child on snmp_shutdown() or unlinking opts.pid_file.
+    
+    Fixes: 0fa42b532e97 ("use new netsnmp_daemonize library call")
+    Fixes: cd9192116977 ("snmpd: Shut down the agent if it has been initialized")
+
+commit 2c849b59048af8667373fa990f5263ef78c32be0
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Fri Dec 11 10:52:12 2026 -0800
+
+    ci: Remove the macOS job from buildtest.yml
+    
+    Remove the macos-latest entry from .github/workflows/buildtest.yml since
+    the GitHub macOS CI runners are broken and fail builds.
+    
+    Simplify the build_and_test job back to runs-on: ubuntu-latest with a
+    single matrix mode list instead of repeating os: ubuntu-latest across an
+    include list.
+
+commit c4358db03c1c83fd57af4e6aae903120e3e12853
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Fri Dec 11 10:42:41 2026 -0800
+
+    ci: Run the openssl-main build daily
+    
+    Add a daily schedule trigger (cron '15 1 * * *') to
+    .github/workflows/buildtest.yml so MODE=openssl-main runs against new
+    upstream OpenSSL commits every day even when no new Net-SNMP changes
+    are published.
+    
+    Move MODE=openssl-main out of the build_and_test matrix into a
+    dedicated openssl_main job on ubuntu-latest and gate build_and_test on
+    github.event_name != 'schedule' so daily scheduled runs execute only
+    openssl_main while push and pull_request events continue running all
+    configurations. Share the checkout, install, build, and test steps
+    between both jobs via a YAML anchor (&build_steps / *build_steps) to
+    avoid duplicating the step definitions.
+
+commit cccc9c52372d37981a60e696ec94472266b4ad31
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Fri Dec 11 10:15:29 2026 -0800
+
+    ci: Add MODE=openssl-main
+    
+    Add a MODE=openssl-main CI configuration matching MODE=regular while
+    building and testing Net-SNMP against the OpenSSL main development
+    branch to catch compatibility issues early.
+    
+    Add ci/openssl-main.sh to shallow-clone OpenSSL into ../openssl and
+    install it into ../openssl-inst relative to the repository root,
+    configuring it with no-docs and running make -sj"${nproc}" and
+    make -s install. Refresh and clean any existing ../openssl checkout and
+    remove any previous ../openssl-inst directory before building on reruns,
+    ignore /openssl/ in .gitignore, and invoke ci/openssl-main.sh via
+    run_as_user() in ci/install.sh for MODE=openssl-main.
+    
+    Update ci/net-snmp-configure to accept MODE=openssl-main, pass
+    --with-openssl="${openssl_dir}", and skip Homebrew OpenSSL on Darwin.
+    Probe openssl-inst/lib64 before openssl-inst/lib to prepend -L and
+    -Wl,-rpath to LDFLAGS and prepend pkgconfig/ to PKG_CONFIG_PATH so
+    configure and runtime linking use the local OpenSSL instead of system
+    libssl-dev even when OpenSSL installs into lib64/ or sudo clears
+    LD_LIBRARY_PATH in ci/test.sh.
+    
+    Enable fuzz target compilation for MODE=openssl-main in ci/build.sh and
+    add an ubuntu-latest MODE=openssl-main entry to
+    .github/workflows/buildtest.yml.
+
+commit a6594fcffbd7f71f8f98705427074ecc1703b9d4
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Fri Dec 11 10:15:28 2026 -0800
+
+    ci/install.sh: Introduce run_as_user()
+    
+    Extract the SUDO_UID/SUDO_GID privilege-dropping logic from the wolfssl
+    case in ci/install.sh into a reusable run_as_user() helper function, and
+    use it to invoke ci/wolfssl.sh.
+    
+    Prepare ci/install.sh so upcoming CI modes that clone and build external
+    repositories can drop root privileges when ci/install.sh runs under sudo
+    without duplicating the setpriv and sudo fallback code.
+
+commit 644e792b1ce7a24a0a6405f1234570ad9fce536e
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Fri Dec 11 10:50:02 2026 -0800
+
+    python/setup.py: Forward -isystem flags from net-snmp-config
+    
+    Extract -isystem include paths from net-snmp-config --base-cflags and
+    pass them to Extension(..., extra_compile_args=...) while reusing the
+    already queried base_cflags string instead of calling
+    net-snmp-config --base-cflags a second time.
+    
+    Preserve -isystem paths in extra_compile_args instead of converting them
+    to -I so --with-openssl=PATH paths precede -isystem /usr/local/include
+    without promoting system directories ahead of -isystem paths. Without
+    this, re.findall() for -I flags drops -isystem paths added by
+    AC_ADD_SEARCH_PATH and compiles python/netsnmp/client_intf.c against
+    system /usr/include/openssl headers instead of the configured OpenSSL
+    headers.
+    
+    Fixes: 7babf86b4387 ("python: Ensure that linking succeeds if the openssl path has been specified explicitly")
+    Fixes: 8f6d3c1f7300 ("configure: Use -isystem instead of -I for external include search paths")
+
+commit 9a62ad825c0a4e36025bdd6173b058ae26e575c9
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Fri Dec 11 10:13:27 2026 -0800
+
+    perl: Use -isystem for Perl ccflags include paths
+    
+    Convert -I include flags in $Config{'ccflags'} to -isystem inside
+    AddCommonParams() whenever net-snmp-config --cflags already contains an
+    -isystem option.
+    
+    Prevent Perl's -I/usr/local/include (or similar prefix include flags)
+    from taking precedence over -isystem paths such as --with-openssl=PATH
+    when compiling Perl XS modules, because Net-SNMP headers included by the
+    XS code transitively include OpenSSL headers.
+    
+    Fixes: df5ac81d2a66 ("Perl, MakeMaker: Introduce AddCommonParams()")
+    Fixes: 8f6d3c1f7300 ("configure: Use -isystem instead of -I for external include search paths")
+
+commit a1607462aaef70cd0fff7ee8c3838beba56c3b93
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Fri Dec 11 10:13:27 2026 -0800
+
+    configure: Use -isystem for /usr/local/include and Perl include paths
+    
+    Convert -I flags emitted by perl -MExtUtils::Embed -e ccopts to -isystem
+    when $GCC is "yes", and use -isystem /usr/local/include instead of
+    -I/usr/local/include during the fallback pkg.h check.
+    
+    Prevent -I/usr/local/include from overriding -isystem paths added to
+    CPPFLAGS by AC_ADD_SEARCH_PATH for options such as --with-openssl=PATH,
+    because GCC and Clang search all -I directories ahead of all -isystem
+    directories regardless of command-line order. Regenerate configure with
+    autoconf.
+    
+    Fixes: ce3091cbc48b ("BUG #a2537: Support *BSD pkg-ng")
+    Fixes: 8f6d3c1f7300 ("configure: Use -isystem instead of -I for external include search paths")
+
+commit a12b989bf7e67734a3c0a493581c8ebe4cfe0728
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Fri Dec 11 10:13:27 2026 -0800
+
+    net-snmp-config.in: Output @CPPFLAGS@ before @CFLAGS@
+    
+    Place @CPPFLAGS@ before @CFLAGS@ in the --base-cflags, --cflags, and
+    --build-command outputs so external -isystem include paths added to
+    CPPFLAGS by AC_ADD_SEARCH_PATH precede any -isystem paths added to CFLAGS
+    by Perl's ExtUtils::Embed ccopts, matching the $(CPPFLAGS) $(CFLAGS)
+    compilation order in Makefile.top. Include @CPPFLAGS@ before @CFLAGS@ in
+    --compile-subagent as well so subagent builds receive the configured
+    CPPFLAGS search paths.
+    
+    Fixes: 7c676e6efd75 ("add --compile-subagent for automatted subagent compilation from mibmodule .c files ;-)")
+    Fixes: 2e2bf5aeb8b4 ("add cppflags to --cflags")
+    Fixes: b2ff05cb4cc7 ("c tests: Ensure that linking succeeds if the openssl path has been specified explicitly")
+    Fixes: 8f6d3c1f7300 ("configure: Use -isystem instead of -I for external include search paths")
+
+commit 1c6e1eef7ef075511d19140b5fca80578b342cd9
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Fri Dec 11 10:37:01 2026 -0800
+
+    Add a SECURITY.md contact information file
+
+commit b6eeb2c48bd43bbf5982fc919f73261a34062795
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Fri Dec 11 10:07:45 2026 -0800
+
+    fix the simple trap generation test cases
+
+commit e290b5e449588996ed66b0f93cff697056de0bbe
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Thu Dec 10 17:31:35 2026 -0800
+
+    move all configure libnl module excludes into header files
+
+commit 940c53fdf275eada9318ac8b84cbee8f5e6313da
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Thu Dec 10 12:58:10 2026 -0800
+
+    start news for rc2
+
+commit 706a7ad40f3c296fef18ebe5b6e4b8c21cc093c4
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Thu Dec 10 12:52:03 2026 -0800
+
+    don't include extended mib write access by default to match 5.9.x
+
+commit 0413e29db93bbc68f09e7c9c6c446a08ca5f1d54
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Thu Dec 10 12:34:03 2026 -0800
+
+    enable write extended testing by default
+
+commit c04f639717f7c451c56620b4a308bc93a3f61c4d
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Thu Dec 10 12:32:29 2026 -0800
+
+    patch from Bart; refuse starting the agent without an ACM installed
+
+commit f5f32b0387904abfafde8f5e2e2fe1f7d2c82ea9
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Thu Dec 10 12:31:40 2026 -0800
+
+    always force inclusion of the VACM
+
+commit 75fa92e5810ed0f1bcdac17d5e9fa9a65311c0d4
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Thu Dec 10 12:30:50 2026 -0800
+
+    patch from Bart: limit tests dependent on ENABLE_EXTEND_WRITE_ACCESS
+
+commit 4a8bcc4bc19610d2b7da47bef59592dae821dc0e
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Thu Dec 10 12:30:08 2026 -0800
+
+    warn when VACM was explicitly ignored
+
+commit 8fcdbe54e7126ebd937bcd366e1dfa07d77f2fcc
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Thu Dec 10 12:25:04 2026 -0800
+
+    document the exit status
+
+commit 6f5668e7581672c433cbf702f2e6eba89c469384
+Author: Wes Hardaker <opensource@hardakers.net>
+Date:   Thu Dec 10 12:22:39 2026 -0800
+
+    Patch from Bart: exit with the proper error code (1)
+    
+    Previously the error init_master_agent function error didn't propagate
+    to the exit code
+
+commit 50e3d09af97def9607eaba323288f1b2e8370e04
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Thu Dec 3 08:56:07 2026 -0800
+
+    libsnmp: Fix a NULL pointer dereference in print_mib_tree()
+    
+    Do not call print_mib_leaves() if the tree pointer is NULL.
+    get_tree_head() returns NULL if no MIB module has been loaded, e.g.
+    after read_mib() failed to parse its input file. This has been
+    detected by the MIB fuzzer, which passes the result of
+    get_tree_head() to print_mib_tree().
+    
+    Fixes: https://issues.oss-fuzz.com/issues/592700363
+
+commit 084fb8a60ed670153193e1c4ac0ff075dc3b19a5
+Author: 17krishna8 <17krishna8@users.noreply.github.com>
+Date:   Tue Dec 1 17:19:03 2026 +0000
+
+    libsnmp: Fix leave_indent overflow in print_mib_leaves()
+    
+    print_mib_leaves() grows the static leave_indent buffer by three
+    characters per level of MIB tree depth without checking the buffer
+    size. A MIB that defines OID chains more than 85 levels deep (the
+    parser allows trees up to MAX_OID_LEN levels) overflows leave_indent
+    when the tree is printed, e.g. by snmptranslate -Tp:
+    
+      ERROR: AddressSanitizer: global-buffer-overflow ... WRITE of size 4
+        #1 print_mib_leaves snmplib/parse.c:6285
+        #2 print_mib_leaves snmplib/parse.c:6317 (recursion)
+    
+    Size the buffer for the deepest tree the parser can build and guard
+    the append so the indentation cannot grow beyond the buffer.
+    
+    Also make the snmp_mib fuzzer print the parsed MIB tree so the tree
+    printing code path gains fuzzing coverage.
+
+commit f22e6936070114c1f02fcc3bfbdab24449087197
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:30 2026 -0800
+
+    testing: Add snmpNotifyFilterTable mask and row storage unit test
+    
+    Add testing/fulltests/unit-tests/T122snmp_notify_filter_cagentlib.c to
+    verify 16-octet mask conversion, netsnmp_view_get() matching, and adjacent
+    vacm_viewEntry field integrity, rejection of 17-octet masks, invalid filter
+    types, and oversized or empty profile names, high-bit profile name
+    indexing, notificationFilter config parsing (accepting 16-octet masks and
+    32-byte names while rejecting 17-octet/33-byte hex and plain values,
+    malformed hex masks, and empty NULL subtrees), MFD persistence checks
+    across StorageType values, active/inactive MFD row filtering,
+    createAndWait -> notInService and StorageType undo_setup/transition rules
+    (including ST_PERMANENT and ST_READONLY write/destroy rejection),
+    end-to-end handle_pdu() createAndWait, createAndGo, destroy, failed-create
+    cleanup, multi-varbind invalid-column + createAndGo leak protection, and
+    multi-row destroy rollback (MFD_ROW_DIRTY / MFD_ROW_DELETED cleanup),
+    persisted row restoration (0-octet, printable 16-octet, hex 16-octet, and
+    ST_PERMANENT accept; legacy ST_READONLY/ST_VOLATILE/ST_OTHER skip;
+    17-octet, malformed hex, invalid/non-numeric/oversized/quoted integer,
+    notReady/destroy/missing RowStatus, overflowed column, empty or
+    out-of-range index, missing mask value, and duplicate reject), SIGHUP
+    (free_config) cleanup of ST_READONLY rows, snmpd's dependency-first
+    shutdown order, and standalone "-I snmpNotifyFilterTable" init/shutdown
+    lifecycle.
+
+commit 901f3fc2cb1bae033d5e52004330f8e3d7a87a0a
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:25:49 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Use bounded snprintf() when saving filter rows
+    
+    Replace the unbounded read_config_save_objid() (sprintf() with signed
+    %ld) call in _snmpNotifyFilterTable_container_row_save() with bounded
+    _snmpNotifyFilterTable_save_objid() using snprintf() and unsigned oid
+    sub-IDs. Widen the OID allowance in MAX_ROW_SIZE for 64-bit oid values,
+    check every snprintf() return value in row and column serialization, and
+    verify remaining buffer space before calling
+    read_config_save_octet_string().
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit 13c9f8523913b96a481cb787330b06d2fed7f85d
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:25:48 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Fix filter persistence log and save formats
+    
+    Add the missing newlines to the snmpNotifyFilterTable restore error logs,
+    format the u_int column number with %u instead of %d in save and restore
+    logs, and format the u_long columns with %lu instead of %ld when saving
+    rows.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit 2fba145efc35e84686388702202e02378c0513d4
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:30 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Check restored filter column numbers
+    
+    Parse the column number of each persisted snmpNotifyFilterTable column with
+    strtoul() and check it for overflow. Previously the result of strtol() was
+    cast to u_int without any check such that an out-of-range column number was
+    silently truncated to another column number.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit 596e909022e36efbb4e778c8eea02308c0d93cbd
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:30 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Validate restored filter integer columns
+    
+    Parse ASN_INTEGER columns (snmpNotifyFilterType,
+    snmpNotifyFilterStorageType, and snmpNotifyFilterRowStatus) directly from
+    the input buffer into a local int variable using strtol() before assigning
+    to the u_long fields, avoiding strict aliasing violations, upper-32-bit
+    corruption on LP64 big-endian platforms, and silent truncation of oversized
+    or quoted tokens. Validate each restored enum range, require active or
+    notInService RowStatus on every restored row (rejecting unactivatable
+    notReady rows), and skip legacy persisted rows whose StorageType is not
+    persistent (readOnly, volatile, or other) so removed notificationFilter
+    config entries and volatile rows are not resurrected on restart/upgrade.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit c1621205cc89ec1697bb98786b76106ac3b36c9d
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:30 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Fix persisted filter mask restore
+    
+    Read COLUMN_SNMPNOTIFYFILTERMASK in
+    _snmpNotifyFilterTable_container_col_restore() into a dynamically allocated
+    buffer using read_config_read_octet_string() and validate its length before
+    copying it into the row. Previously, passing the 16-byte destination array
+    directly silently turned valid persisted 16-octet hex masks into
+    0-length wildcards and truncated 16-octet plain-string masks to 15
+    octets (because space is needed for a NUL terminator), and using a
+    fixed-size stack buffer would silently turn oversized hex masks into
+    0-length wildcards or truncate oversized plain-string masks.
+    Reject a missing mask value ("2:" followed by white
+    space) instead of restoring it as a 0-octet mask.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit 5fd93b05bcfbadb4ba2b69c1ae248a08bf211d49
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Persist only nonVolatile and permanent filter rows
+    
+    Update snmpNotifyFilterTable_container_should_save() to persist only rows
+    whose snmpNotifyFilterStorageType is SNMP_STORAGE_NONVOLATILE or
+    SNMP_STORAGE_PERMANENT, matching store_snmpNotifyFilterProfileTable().
+    Avoid duplicating readOnly static notificationFilter rows from snmpd.conf
+    into the persistent configuration file.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit c052d7ed8b8b5d73b40c1950a45bcad3c69e05ef
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Unregister filter handlers on shutdown
+    
+    Unregister the snmpNotifyFilterTable MIB handler (and free its table
+    index varbinds), the notificationFilter and snmpNotifyFilterTable
+    config handlers, and the STORE_DATA callback when the modules that
+    registered these are shut down so no handler or callback holds a
+    dangling pointer to the freed container or remains registered after
+    shutdown. Guard both register_config_handler(NULL, ...) and
+    unregister_config_handler(NULL, ...) against a NULL
+    NETSNMP_DS_LIB_APPTYPE since both dereference the application type,
+    which may not be set.
+    
+    Track MIB table registration via a registered flag so initialization is
+    idempotent and teardown only unregisters a registered table, free
+    handler if netsnmp_handler_registration_create() fails, and track
+    _config_handler_registered so a subsequent
+    init_snmpNotifyFilterTable_data_storage() call registers the
+    notificationFilter handler once NETSNMP_DS_LIB_APPTYPE is set.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+    Fixes: de8bc3c2d4ac ("separate notification storage from MIB implementation")
+
+commit b9681d85cc367c09579775140bec42d64c3730e5
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:24:56 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Release rows that are not in the container
+    
+    Check CONTAINER_INSERT() in irreversible_commit() and only clear
+    MFD_ROW_CREATED if the row has been inserted. Symmetrically, check
+    CONTAINER_REMOVE() (and c != NULL) for existing MFD_ROW_DELETED rows
+    and clear MFD_ROW_DELETED on failure so _post_request() does not free a
+    row that was not removed from the container. Release uncommitted
+    MFD_ROW_CREATED rows in _post_request() and release duplicate restored
+    rows to keep _active accurate. Previously such rows were leaked. Also
+    remove the redundant oid_idx copy in
+    _snmpNotifyFilterTable_container_row_restore() since
+    _mfd_snmpNotifyFilterTable_rowreq_from_index() already copies it.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit f7ce36bf0fcc1743370fa669afacdca52b93568f
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 12:21:08 2026 -0800
+
+    snmpd: Clean up SET table state consistently across multi-varbind PDUs
+    
+    In table_helper_handler(), an out-of-range table or column varbind during
+    MODE_SET_RESERVE1 freed that varbind's table_info and continued processing
+    subsequent varbinds, allowing child MFD handlers to allocate uncommitted
+    row contexts for later varbinds in the same SET PDU. During MODE_SET_FREE,
+    table_helper_handler() checked only the first varbind for table_info and
+    skipped child handlers whenever varbind 1 lacked table_info, leaking all
+    uncommitted row contexts created for later varbinds.
+    
+    Abort MODE_SET_RESERVE1 cleanly via table_helper_abort_set() (clearing
+    table_info on every request in the list and skipping child handlers)
+    whenever any varbind fails table validation, and scan all requests in
+    subsequent SET modes before deciding to skip child handlers.
+    
+    Fixes: 8cd6f78578b8 ("don't call handlers for error recovery if they hadn't been called for at least reserve1 (e.g. set w/invalid indexes)")
+
+commit 1894843f25993368d138edb7f162bdb3092002b6
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:24:55 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Clear MFD_ROW_DIRTY on irreversible commit
+    
+    snmpNotifyFilterTable_commit() sets MFD_ROW_DIRTY on committed rows, and
+    snmpNotifyFilterTable_post_request() resets only the table-level dirty
+    counter, leaving MFD_ROW_DIRTY set on the row. If a later multi-row SET
+    rolls back on that row, _mfd_snmpNotifyFilterTable_undo_commit() sees
+    the stale flag and trips netsnmp_assert(d != 0).
+    
+    Clear MFD_ROW_DIRTY in _mfd_snmpNotifyFilterTable_irreversible_commit()
+    once the commit can no longer be undone.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit 35c790d48882af7397f8715526fe8eb3f4140f2d
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Clear MFD_ROW_DELETED on SET undo
+    
+    check_dependencies() sets MFD_ROW_DELETED for a destroy request. If the
+    SET is rolled back later on, the row stays in the container but the flag
+    remains set and _post_request() releases the row. Clear MFD_ROW_DELETED
+    on SET undo so rolled-back destroy requests do not free rows remaining in
+    the container.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit 22f5488935de3a2db526786d9d1690e2223c32de
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Move createAndWait rows to notInService
+    
+    createAndWait is an action and not a state. A row created with
+    createAndWait however kept that value as its RowStatus. Transition
+    createAndWait rows to notInService in check_dependencies().
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit 973796278eff6d9d754d8410a239db6fee622f69
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Enforce the StorageType rules for SETs
+    
+    Reject SNMP writes/deletes to ST_READONLY rows explicitly such that rows
+    that come from a notificationFilter directive cannot be modified or
+    destroyed by a management application. Preserve SNMP_STORAGE_NONE in
+    StorageType undo_setup for created rows and save the StorageType of
+    existing rows in the undo data even when StorageType is not part of the
+    SET PDU. Enforce check_storage_transition() on StorageType changes and
+    check_rowstatus_with_storagetype_transition() on RowStatus.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit 3bbc8a3494fed705585fa972c7669b8280696ef9
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Purge notificationFilter rows on SIGHUP
+    
+    Rows created by notificationFilter directives survive a configuration
+    reload. Directives that have been removed from the configuration file
+    hence remain in effect and directives that have been kept fail because
+    their row already exists. Register a free_config releaser that purges
+    ST_READONLY config rows on SIGHUP.
+    
+    Fixes: de8bc3c2d4ac ("separate notification storage from MIB implementation")
+
+commit 0eb0e42898fdef412803a399461bb21243cdbc2d
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Parse notificationFilter into dynamic buffers
+    
+    Use dynamically allocated buffers with read_config_read_octet_string() in
+    _snmpNotifyFilter_parse() so full 32-byte profile names and 16-octet hex
+    or plain masks are accepted while oversized values and empty subtrees are
+    rejected instead of being silently zeroed or truncated. Check the line
+    pointer before printing it in a debug message.
+    
+    Fixes: de8bc3c2d4ac ("separate notification storage from MIB implementation")
+
+commit 8a433e8535846d7e12c29eb7d36c13e5168e8bc3
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 12:20:20 2026 -0800
+
+    libsnmp: Validate hex digits in read_config_read_octet_string_const()
+    
+    Require both characters of every byte pair in a 0x... hex octet string to
+    be hexadecimal digits before calling sscanf(readfrom, "%2x", &tmp).
+    Previously, sscanf("%2x") accepted 1-digit hex prefixes followed by a
+    non-hex character (e.g., "0xfg" -> 0x0f, "0x0x" -> 0x00) as well as signed
+    prefixes (e.g., "0x-1" -> 0xff, "0x+1" -> 0x01), silently decoding
+    malformed hex values such as notification filter masks into valid octets.
+    
+    Fixes: 083bab6e9ad5 ("- (parse.c, read_config.c, read_config.h):   - fixes from Michael Slifcak.   - misc read_config functions pulled in from the v3 work.")
+
+commit f85964a7ee94dd81fadef843e25aa0308a185b27
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Reject unrepresentable profile name indexes
+    
+    Reject profile name index sub-identifiers above 255 and profile name
+    lengths above 32 in snmpNotifyFilterTable_index_from_oid() since
+    parse_oid_indexes() truncates these silently, which made the OID index
+    of a row disagree with its parsed index. Translate index-parsing
+    failures in _mfd_snmpNotifyFilterTable_rowreq_from_index() to
+    SNMP_ERR_NOCREATION instead of returning SNMP_ERR_GENERR or -1. Do not
+    call memcpy() for an empty index value.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit d7d1595f6d45b2de79c2b7680faf66c93c0d12fe
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Validate filter storage API arguments
+    
+    Validate name, non-empty subtree, filterMask, filterType, OID index
+    length, and container pointers in the storage API and MFD index checks
+    instead of dereferencing NULL pointers, copying from a NULL mask,
+    storing an unknown filter type or overflowing the OID index buffer of a
+    row. Compare the subtree length in sub-identifiers instead of in bytes
+    such that the length check cannot be defeated by an integer truncation.
+    Ignore a restore request without data.
+    
+    Fixes: de8bc3c2d4ac ("separate notification storage from MIB implementation")
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit b754d17304bdb7e869c39d36c7bd3a6949e8f8ee
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Skip filter rows that are not active
+    
+    RFC 3413 section 6 only lets active snmpNotifyFilterTable rows take part
+    in notification filtering. snmpNotifyFilter_vacm_view_subtree() however
+    uses every row that matches the profile name, including rows that are
+    notInService or notReady. Skip non-active rows.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit dc074a876093cf711aec418589ffdcc8d21d6c77
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Unify filter row storage
+    
+    Unify snmpNotifyFilter_data_storage with snmpNotifyFilterTable_rowreq_ctx
+    in snmpNotifyFilterTable_data_storage.h so both the notificationFilter
+    config path and the MFD table implementation store the same row structure
+    in the shared container. Previously, notificationFilter inserted a smaller
+    1952-byte struct while MFD callbacks cast container items to the 1992-byte
+    snmpNotifyFilterTable_rowreq_ctx, causing heap out-of-bounds reads and
+    writes on StorageType, RowStatus, undo, and flag fields during persistence
+    saves, SNMP walks, and SET operations.
+    
+    Route MFD row allocation and release through
+    snmpNotifyFilter_storage_alloc() and snmpNotifyFilter_storage_dispose()
+    such that every row in the container is allocated, counted and freed in
+    the same way. Initialize config rows as ST_READONLY and RS_ACTIVE. Convert
+    the profile name characters to unsigned char when building the OID index
+    since the profile name is now stored as a char array. Wire data_storage
+    init/shutdown via config_require and win32/mib_module_*.h, reference-count
+    init/shutdown in data_storage, and invoke them from
+    init/shutdown_snmpNotifyFilterTable() so the shared container stays alive
+    until the MIB table unregisters and also cleans up properly under
+    "-I snmpNotifyFilterTable".
+    
+    Fixes: de8bc3c2d4ac ("separate notification storage from MIB implementation")
+
+commit 35f3365b49afe619a1706d5630f465f1881c1627
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Look up the live filter storage container
+    
+    The container that holds the snmpNotifyFilterTable rows is owned and
+    freed by snmpNotifyFilterTable_data_storage.c. The MFD interface code
+    however caches a pointer to that container in its interface context and
+    in the client argument of the STORE_DATA callback. That pointer dangles
+    as soon as shutdown_snmpNotifyFilterTable_data_storage() runs before
+    the MFD table is shut down.
+    
+    Add snmpNotifyFilter_storage_container_get() and consult the live
+    storage container in the MFD accessors, shutdown, save and restore code
+    so that a dependency-first shutdown never uses a dangling pointer. Do
+    nothing if the container no longer exists (or if NETSNMP_DS_LIB_APPTYPE
+    is NULL when saving rows). Stop duplicating the container pointer for
+    the STORE_DATA callback since that copy is no longer needed.
+    
+    Fixes: de8bc3c2d4ac ("separate notification storage from MIB implementation")
+
+commit b89c1d53c8a18e4d38679ad3c657b4bf83159a3b
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 07:22:29 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Fix the snmpNotifyFilterMask over-copy
+    
+    Remove the erroneous sizeof(oid) multiplier when copying the octet-counted
+    snmpNotifyFilterMask in snmpNotifyFilter_vacm_view_subtree(). On LP64
+    platforms where sizeof(oid) is 8, a 16-octet mask produced a 128-byte
+    memcpy() from a 16-byte source array into a 34-byte vacm_viewEntry viewMask
+    field, causing a heap buffer over-read past the row allocation and
+    corrupting adjacent vacm_viewEntry fields (viewMaskLen, viewStorageType,
+    viewStatus, bitMask, reserved) as well as the following array element.
+    
+    Clamp viewMaskLen against both source and destination buffer sizes. Check
+    the profile, viewName (accounting for the length prefix and NUL terminator)
+    and non-empty viewSubtree bounds before copying a row. Fix the off-by-one
+    profile OID loop, which stored the NUL terminator of the profile name
+    past the end of the search index, and convert the profile name characters
+    to unsigned char such that the search index matches the OID index of the
+    stored rows.
+    
+    Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+commit a806c267559053ab2c6e65fc97cf14935631465f
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 16:02:39 2026 -0800
+
+    testing: Add snmptrapd TLS-TCP trap forwarding test
+    
+    Add testing/fulltests/tls/T124TlsTrapForward_simple to verify that a trap
+    received by snmptrapd over TLS-TCP is forwarded over TLS-TCP to a second
+    snmptrapd instance. The forward handler opens a session, queues the trap
+    and closes the session immediately. Hence this test fails if closing a
+    TLS-TCP client session discards data that has been queued before the TLS
+    handshake completed.
+
+commit adf822474ab1ad2d03c2cd0c426a875aafd58b3f
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:46 2026 -0800
+
+    testing: Add TLS-TCP idle connection and handshake DoS test
+    
+    Add testing/fulltests/tls/T162TlsDos_simple to verify that holding 1 or 12
+    silent TCP connections open to a tlstcp: listener (exceeding the per-peer
+    limit of 8) does not block UDP, TCP, or legitimate TLS-TCP queries, that
+    unestablished silent stream sessions are evicted, that immediate peer EOF
+    before a TLS ClientHello closes cleanly without entering a busy-spin loop,
+    and that unsolicited SNMPv2c Response PDUs on older unestablished TCP
+    connections cannot refresh packet_deadline or invert eviction order.
+
+commit 50398b029a759ded2cb1b566930836a2c2135d2f
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:46 2026 -0800
+
+    testing: Run CAPTURE() commands asynchronously so timeouts fire
+    
+    Run the child command inside CAPTURE() asynchronously with wait and stop
+    it via stop_capture() in simple_run on exit or timeout so the POSIX sh
+    SIGTERM watchdog trap fires immediately and terminates a spinning
+    foreground command (such as snmpget on a client-side busy-spin
+    regression) instead of hanging past SNMP_TEST_TIMEOUT.
+    
+    Duplicate stdin onto fd 3 around the backgrounded command and redirect
+    <&3 3<&- on the child so POSIX shells that redirect stdin of asynchronous
+    lists to /dev/null before explicit redirections (such as dash and OpenBSD
+    sh) still pass redirected stdin (e.g. in T163cli_tools_bounds_simple).
+
+commit 40c7ed33e5079cb8fe50879108e413a5ffb8c92d
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:46 2026 -0800
+
+    testing: Support SNMP_TEST_EXIT_HOOK in simple_run
+    
+    Let testing/fulltests/support/simple_run invoke the shell function named
+    in SNMP_TEST_EXIT_HOOK when a test exits or times out so tests can stop
+    helper processes without replacing the EXIT trap of simple_run.
+
+commit e68782134256e6f3d0b588c501efa8ca29b1834e
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:46 2026 -0800
+
+    libsnmp: Evict unestablished stream sessions at accept limits
+    
+    New stream connections are rejected once
+    NETSNMP_STREAM_MAX_SESSIONS_PER_PEER or NETSNMP_STREAM_MAX_SESSIONS has
+    been reached. Without eviction, 8 idle TCP connections from one source IP
+    (or 32 across multiple IPs) exhausted the stream accept limits and blocked
+    legitimate TLS-TCP and TCP clients for NETSNMP_STREAM_FRAME_TIMEOUT
+    seconds or indefinitely if refreshed.
+    
+    When a limit is reached, evict the oldest unestablished stream session
+    (ordered by an immutable stream_accepted monotonic timestamp, breaking
+    equal-timestamp ties in favor of the oldest entry in the newest-first
+    Sessions list, and preferring peers that hold multiple unestablished
+    sessions on domain-wide eviction) via _sess_close_stream() instead of
+    rejecting new connections. Never evict established sessions. Group native
+    IPv6 peers by /64 prefix for unestablished session limits and domain-wide
+    multi-session eviction while keeping per-peer established session
+    accounting at /128 so distinct legitimate hosts on a /64 LAN do not block
+    each other. Move _sess_close_stream() in front of
+    _sess_stream_accept_allowed() for this purpose.
+    
+    Fixes: dfa3edb2a6e2 ("libsnmp: Add per-peer limit and timeout for stream connections")
+
+commit aa0773817edc0d3273b655b0309ce0a82d014cae
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 11:14:39 2026 -0800
+
+    libsnmp: Time out accepted stream sessions until established
+    
+    The packet deadline of an accepted stream session is cleared as soon as
+    one complete frame has been received, whether or not that frame has been
+    authenticated. A peer hence only has to send a single arbitrary PDU to
+    keep a slot of the stream accept limits for as long as it likes.
+    
+    Track whether each accepted stream session has been established via
+    stream_established in struct snmp_internal_session, and keep
+    packet_deadline active on accepted stream sessions until they become
+    established. Do not refresh packet_deadline on arbitrary unhandled or
+    rejected PDUs; instead add the one-shot SNMP_FLAGS_STREAM_REFRESH_DEADLINE
+    flag so a callback (such as snmptrapd with disableAuthorization yes after
+    netsnmp_trapd_auth() accepts a notification) can explicitly refresh the
+    30-second idle deadline without marking the session established.
+    Unestablished sessions remain subject to eviction at the stream accept
+    limits. Mark an accepted stream session established when a transport sets
+    NETSNMP_TRANSPORT_FLAG_AUTHENTICATED (set by TLS-TCP in
+    _tlstcp_step_handshake() after client certificate verification and
+    certSecName mapping succeed, and by SSH in netsnmp_ssh_recv() after
+    Unix-socket peer credentials are extracted), when a handled PDU arrives on
+    a tunneled transport or via an authenticated SNMPv3 request (securityLevel
+    >= SNMP_SEC_LEVEL_AUTHNOPRIV), or when an application explicitly sets
+    SNMP_FLAGS_STREAM_ESTABLISHED on the session (set by snmpd in
+    handle_snmp_packet() after check_access() succeeds, by AgentX master in
+    handle_master_agentx_packet() after open_agentx_session() succeeds, and by
+    snmptrapd only when netsnmp_trapd_auth() succeeds with authorization
+    enabled and no auth handler aborts processing). Check that flag after
+    NETSNMP_CALLBACK_OP_CONNECT, after a PDU has been handled, and when a PDU
+    is sent on the session. Avoid inferring authorization from
+    SNMP_MSG_RESPONSE or hook_parse so pre-VACM --disable-set-support SET
+    rejections and rejected AgentX PDUs cannot pin stream slots. Clear the
+    flag (and NETSNMP_TRANSPORT_FLAG_AUTHENTICATED) when a stream session is
+    accepted and when it is closed.
+    
+    Log deadline expirations consistently in snmp_read2() and
+    snmp_sess_timeout() and report whether an unestablished session or an
+    incomplete frame timed out. Limit these messages and the "Received broken
+    packet" message to one per second for unestablished sessions since
+    unauthenticated peers can trigger these.
+    
+    Document SNMP_FLAGS_STREAM_ESTABLISHED and
+    SNMP_FLAGS_STREAM_REFRESH_DEADLINE in snmp_api.h, NEWS, and ChangeLog.
+    This is a behavior change for applications that accept stream connections:
+    accepted sessions that only carry SNMPv1, SNMPv2c or noAuthNoPriv requests
+    or that use a custom parser are closed after NETSNMP_STREAM_FRAME_TIMEOUT
+    (30) seconds unless refreshed via SNMP_FLAGS_STREAM_REFRESH_DEADLINE and
+    can be evicted at the stream accept limits unless the application sets
+    this flag.
+    
+    Fixes: dfa3edb2a6e2 ("libsnmp: Add per-peer limit and timeout for stream connections")
+
+commit 89c774d0dacf3806d9f8bf31b494a5743ef5d0df
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:24:24 2026 -0800
+
+    libsnmp: Reject unmapped TLS-TCP client certificates during handshake
+    
+    Extract the TSM security name via netsnmp_tlsbase_extract_security_name()
+    in _tlstcp_step_handshake() right after verifying the client certificate.
+    Previously, a client presenting a CA-signed certificate without a
+    certSecName mapping completed the TLS handshake and remained open until
+    application data arrived, allowing unmapped CA-signed clients to pin
+    accepted TLS-TCP sessions.
+    
+    Also reject NULL-authentication ciphersuites (no_auth == 1) with
+    rate-limited logging before marking the handshake complete. If no
+    securityName mapping exists, increment the invalid client certificate and
+    session open error statistics, send an orderly TLS close_notify alert via
+    _tlstcp_send_close_notify(), mark the handshake failed, and return -1.
+    
+    Fixes: 89a7dccb64cb ("libsnmp: Make TLS-TCP transport fully asynchronous and non-blocking")
+
+commit bc6f9a967d930086f21a7392228a11aad7aeb71a
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:24:00 2026 -0800
+
+    libsnmp: Cancel synchronous waits and sends on closing sessions
+    
+    Add _netsnmp_sess_cancel_if_closing() so snmp_synch_response_cb() and
+    snmp_sess_synch_response() abort with STAT_ERROR and unlink their pending
+    request when close_deferred or stream_closing is set or the transport is
+    closed on the waited session, and reject new sends in _sess_async_send()
+    with SNMPERR_BAD_SESSION while close_deferred or stream_closing is set.
+    This avoids indefinite hangs and stack use-after-free on deferred reap
+    when a session is closed or disconnected during a synchronous wait or
+    nested callback.
+
+commit c071cc15b88b3842c745c5b62c12fbc73cc55ec4
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:24:00 2026 -0800
+
+    libsnmp: Defer session cleanup and deadline checks during nested reads
+    
+    Track per-session nesting depth via read_depth and poll_depth in struct
+    snmp_internal_session around callbacks, f_accept(), f_recv(), and
+    pdu_timeout() in _sess_read_accept(), _sess_close_stream(), __sess_read(),
+    snmp_sess_poll(), and snmp_sess_timeout(), and track global Sessions-list
+    traversal depth via sessions_walk_depth across snmp_read2(),
+    snmp_timeout(), snmp_poll(), _sess_process_packet() (for shared
+    transports), and snmp_sess_select_info2_flags() (locking MT_LIB_SESSION
+    when walking Sessions).
+    
+    While read_depth > 0 or poll_depth > 0, defer closing that session in
+    snmp_close() via close_deferred and _snmp_reap_deferred_closes(). When
+    sessions_walk_depth > 0 but the session is not active on the stack, keep a
+    NULL shell node linked in Sessions until the outer walk ends while closing
+    its security state, pending requests, transport, socket, and session
+    immediately so pipelined handlers (e.g. snmptrapd forwarding) do not
+    accumulate open sockets or SSL contexts and synchronous snmp_close()
+    callback semantics are preserved. Defer deletion of closed-socket sessions
+    in snmp_sess_select_info2_flags() while active (or nested for
+    single-session), break out of the loop for non-NULL sessp, and unlink via
+    snmp_close() if sessp belongs to Sessions.
+    
+    Mark sessions as stream_closing before invoking the DISCONNECT callback in
+    _sess_close_stream() so nested event-loop iterations cannot select,
+    read, or re-close the session while the callback runs. During nested
+    global loops, skip active sessions whose read_depth > 0 or poll_depth > 0
+    and requests == NULL in snmp_sess_select_info2_flags(), snmp_read2(), and
+    snmp_sess_poll() so queued data cannot re-enter them out of order, while
+    still allowing same-session re-entrant requests (requests != NULL) to
+    drain buffered TLS replies without stalling. Suppress packet_deadline
+    expiration and timeout clamping whenever read_depth > 0 or poll_depth > 0,
+    reload isp after _sess_read() in snmp_sess_read2(), and document the
+    deferred snmp_close() behavior in ChangeLog.
+    
+    Fixes: dfa3edb2a6e2 ("libsnmp: Add per-peer limit and timeout for stream connections")
+    Fixes: 233b1d7233bb ("libsnmp: Split snmp_sess_poll() into snmp_poll() and snmp_sess_poll()")
+
+commit af50b11422a5ffc2aacf7914ec564337fae2bd48
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:24:00 2026 -0800
+
+    libsnmp: Make snmp_sess_timeout() safe against re-entrant callbacks
+    
+    Unlink each expired request before invoking NETSNMP_CALLBACK_OP_TIMED_OUT
+    in snmp_sess_timeout() and restart traversal from isp->requests after a
+    timeout callback or after snmp_resend_request() invokes a request
+    callback, so a re-entrant read, poll, or timeout inside the callback
+    cannot fire, unlink, or free the same request twice or leave rp/orp
+    dangling.
+
+commit d66d9f44c0a8225b6497e92c33100f19c5449670
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:24:00 2026 -0800
+
+    libsnmp: Detach stream PDUs before processing and handle rxbuf OOM
+    
+    Detach each complete stream PDU from isp->packet in __sess_read() before
+    calling _sess_process_packet() so a re-entrant __sess_read() on the same
+    session cannot re-dispatch the same PDU, invalidate pointers via
+    realloc(), or underflow isp->packet_len. Close the stream and return -1 on
+    stream rxbuf malloc()/realloc() failure instead of returning 0, stop
+    processing queued PDUs if the transport socket was closed during a
+    callback, and break out of snmp_sess_poll() when __sess_read() returns
+    < 0 to avoid busy-spinning on errors.
+    
+    Fixes: 233b1d7233bb ("libsnmp: Split snmp_sess_poll() into snmp_poll() and snmp_sess_poll()")
+
+commit 43b012da01190f9d752b0482c4029a03ad26a573
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:46 2026 -0800
+
+    libsnmp: Scope stream accept limits per transport domain
+    
+    _sess_stream_accept_allowed() counts all accepted stream sessions of the
+    process, no matter which listening transport accepted these. Hence
+    connections to a plain TCP listener consume the session budget of the
+    TLS-TCP and AgentX listeners. Additionally, a peer that connects to an
+    IPv4 listener and, via an IPv4-mapped IPv6 address, to a dual-stack IPv6
+    listener is counted as two different peers.
+    
+    Scope NETSNMP_STREAM_MAX_SESSIONS_PER_PEER and NETSNMP_STREAM_MAX_SESSIONS
+    per transport domain and parser type (custom parser vs standard SNMP) and
+    normalize IPv4-mapped IPv6 peer addresses so unauthenticated TCP traffic
+    cannot starve TLS-TCP, Unix-domain AgentX, or AgentX-over-TCP listeners.
+    Treat the TCP over IPv4 and TCP over IPv6 domains as a single domain. Add
+    _sess_same_stream_domain() and _sess_is_tcp_domain() for this purpose and
+    pass the listening transport and its parser type to
+    _sess_stream_accept_allowed(). Compare the scope ID of IPv6 peer
+    addresses in _sess_same_stream_peer() since identical link-local
+    addresses on different links are different peers.
+    
+    Fixes: dfa3edb2a6e2 ("libsnmp: Add per-peer limit and timeout for stream connections")
+
+commit 07005a240b9ed8502a4cff51b733583dd5bd227b
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:46 2026 -0800
+
+    libsnmp: Ignore RFC 5343 probes that fail security parsing
+    
+    _snmp_parse() answers RFC 5343 contextEngineID discovery requests
+    itself. The code that does this runs after the security parsing error
+    handling but does not check whether parsing succeeded, so a probe for
+    which authentication failed still triggers a response.
+    
+    Gate RFC 5343 contextEngineID probe responses in _snmp_parse() on
+    authentication/security parsing succeeding so unauthenticated probes
+    cannot trigger a response. Preserve the security parse error code when
+    parsing fails and report SNMPERR_JUST_A_CONTEXT_PROBE only when parsing
+    succeeded so the probe is still dropped by the rest of the stack.
+    
+    Fixes: 897e1489a7d5 ("- NEWS: snmplib: Implemented RFC5343 contextEngineID probing.  This allows for probing of the contextEngineID without requiring the USM security model.   - implemented entirely within the library for both clients and servers.")
+
+commit fa3916cdcf4fce82406343ebfd0c69c9bed31122
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:46 2026 -0800
+
+    libsnmp: Skip sessions with a closed socket in the read paths
+    
+    _sess_close_stream() closes the transport socket but leaves the session
+    in the Sessions list with transport->sock set to an invalid value until
+    the session is removed, e.g. by the next snmp_sess_select_info2_flags()
+    call. If such a session is passed to _sess_read() before it has been
+    removed, NETSNMP_LARGE_FD_ISSET() is called with an invalid descriptor
+    and triggers netsnmp_assert(fd >= 0) in netsnmp_large_fd_is_set().
+    Likewise, snmp_sess_poll() keeps calling the f_pending() callback of a
+    transport that __sess_read() has just closed.
+    
+    Validate transport->sock with NETSNMP_IS_VALID_SOCKET() in _sess_read()
+    and snmp_sess_poll() so sessions that have been closed earlier in the
+    same snmp_read2() pass are skipped. This is also a prerequisite for
+    closing a stream session while another session is being read.
+    
+    Fixes: dfa3edb2a6e2 ("libsnmp: Add per-peer limit and timeout for stream connections")
+    Fixes: 233b1d7233bb ("libsnmp: Split snmp_sess_poll() into snmp_poll() and snmp_sess_poll()")
+
+commit add28aed482d29bc81c3452021b2b83b6fcb73a7
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Allocate TLS-TCP SSL state in netsnmp_tlstcp_copy()
+    
+    Move per-connection SSL, Memory BIO, and _netsnmp_verify_info creation out
+    of netsnmp_tlstcp_accept() and into netsnmp_tlstcp_copy(), zero-initialize
+    the copied _netsnmpTLSBaseData before duplicating fields, check
+    SSL_set_ex_data() for failure, and clean up all allocations on error.
+    
+    Allocating SSL state in netsnmp_tlstcp_accept() ran before
+    _sess_stream_accept_allowed() checked connection limits, wasting OpenSSL
+    allocations on rejected connections and leaving an orphaned SSL object on
+    the listening transport until the next accept or server shutdown.
+    
+    Fixes: f35e11c3625e ("libsnmp: Refactor TLS-TCP transport to use Memory BIOs")
+
+commit 2c4cd4db144b79b6d1ded66c6484f1f3177e784a
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Fail if TLS-TCP non-blocking mode cannot be set
+    
+    Fail instead of only logging a debug message when
+    netsnmp_set_non_blocking_mode() fails in netsnmp_tlstcp_accept(),
+    netsnmp_tlstcp_open_client(), and netsnmp_tlstcp_open_server(), since
+    netsnmp_tlstcp_recv() reads until no more data is available and hence
+    would block the event loop on a blocking socket. Also guard the local
+    tlsdata pointer in netsnmp_tlstcp_open_server() with
+    NETSNMP_NO_LISTEN_SUPPORT.
+    
+    Fixes: 89a7dccb64cb ("libsnmp: Make TLS-TCP transport fully asynchronous and non-blocking")
+
+commit 6261e0efa7d7cd140f64bcf5dd62368b4323d9a9
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Check SSL_set_ex_data() in netsnmp_tlstcp_open_client()
+    
+    Check SSL_set_ex_data() for failure in netsnmp_tlstcp_open_client() and
+    free the _netsnmp_verify_info structure if it could not be attached to the
+    SSL object. Previously that structure was leaked and the certificate
+    verification callback ran without it.
+    
+    Fixes: b441fb08c71d ("add mechanisms for specifying and expecting the hostname of the far side")
+
+commit 720335514465066b28cb0f7c9d795f3d56c5bd01
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Check for failures in netsnmp_transport_copy()
+    
+    Check both netsnmp_transport_copy(t->base_transport) and t->f_copy()
+    for failure in netsnmp_transport_copy() and free the partially
+    initialized transport copy on error. Previously a failed copy of the
+    base transport or a failed f_copy() callback was ignored and a
+    transport without base transport or with incompletely copied transport
+    data was returned to the caller.
+    
+    Fixes: 2f453338a64e ("add the ability for f_copy and f_config")
+    Fixes: d60c3cb2e6af ("NEWS: snmplib: add IPv6 support to DTLSUDP transport CHANGES: snmplib: use new netsnmp_sockaddr_storage in netsnmp_addr_pair CHANGES: snmplib: add base_transport ptr for tunneled transports")
+
+commit 114588a832b7d962e08bd7c8e4d76e0573c5531b
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 11:09:02 2026 -0800
+
+    libsnmp: Only call SSL_shutdown() on established TLS-TCP sessions
+    
+    Guard SSL_shutdown() in netsnmp_tlstcp_close() so it runs only on
+    non-listening sockets with a completed TLS handshake and no fatal TLS or
+    socket error, avoiding spurious OpenSSL shutdown calls on listening,
+    half-open, or failed sockets. Mark the session failed on fatal SSL_read()
+    (including rc == 0 errors where err != SSL_ERROR_ZERO_RETURN),
+    SSL_write(), socket receive, socket send, or unclean socket EOF errors,
+    and track read-side and write-side peer socket errors separately via
+    NETSNMP_TLSBASE_PEER_READ_ERROR and NETSNMP_TLSBASE_PEER_WRITE_ERROR
+    (with NETSNMP_TLSBASE_PEER_ERROR as their union) so _tlstcp_drain(),
+    _tlstcp_step_handshake(), _tlstcp_flush_buffered_data(), and
+    netsnmp_tlstcp_recv() do not write to dead sockets while draining
+    buffered records, netsnmp_tlstcp_pending() schedules teardown both when
+    buffered records remain on a failed peer and when a non-listening
+    connection enters NETSNMP_TLS_HANDSHAKE_FAILED (e.g. after a fatal
+    SSL_write() or socket send failure), and netsnmp_tlstcp_close() does not
+    call SSL_shutdown() and write to a reset socket (which triggers SIGPIPE
+    in client applications). Promote NETSNMP_TLSBASE_PEER_WRITE_ERROR to
+    NETSNMP_TLSBASE_PEER_READ_ERROR (and set got_eof and got_sock_err) only
+    once f_recv() drains the socket with would-block, so queued ciphertext
+    past the 65,536-byte per-call cap is still read and delivered instead of
+    being dropped as a truncated EOF.
+    
+    Extract _tlstcp_send_close_notify() and send an orderly close_notify on
+    post-handshake certificate verification failures when
+    NETSNMP_TLSBASE_PEER_ERROR is not set.
+    
+    Fixes: 89a7dccb64cb ("libsnmp: Make TLS-TCP transport fully asynchronous and non-blocking")
+
+commit 9291c9b67a3d11e01805b7d9d08cee5a075a0755
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 14:46:50 2026 -0800
+
+    libsnmp: Exit synch response loops when polling finishes the wait
+    
+    Check state->waiting immediately after snmp_poll() in
+    snmp_synch_response_cb() and after snmp_sess_poll() in
+    snmp_sess_synch_response(). Previously, if polling delivered a buffered
+    response or processed a buffered close_notify / peer error (calling the
+    disconnect callback, clearing state->waiting, and closing the socket),
+    control fell through to snmp_sess_select_info2_flags(). That deleted and
+    freed the closed session and returned numfds == 0 with block == 1,
+    causing select() to block indefinitely on POSIX or fail with WSAEINVAL
+    on Windows and trigger a use-after-free on ss.
+    
+    Fixes: f35e11c3625e ("libsnmp: Refactor TLS-TCP transport to use Memory BIOs")
+    Fixes: 233b1d7233bb ("libsnmp: Split snmp_sess_poll() into snmp_poll() and snmp_sess_poll()")
+
+commit 7a4028b8b010f0f8706080667d6cbae4b578a8ee
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 11:07:40 2026 -0800
+
+    libsnmp: Add NETSNMP_DS_LIB_NO_BLOCKING_CLOSE
+    
+    Add the NETSNMP_DS_LIB_NO_BLOCKING_CLOSE library flag and expose it in
+    the Perl NetSNMP::default_store bindings (perl/default_store/*). Enable
+    it in agent/snmpd.c at startup and around
+    SNMPD_CALLBACK_PRE_UPDATE_CONFIG and free_config() in update_config()
+    so closing stalled trap sink sessions never stalls snmpd's event loop
+    during runtime or live reconfigurations. While that flag is set and the
+    process is not shutting down (SNMP_CALLBACK_SHUTDOWN), only process
+    data that has already been received in _tlstcp_drain() and
+    netsnmp_dtlsudp_close() instead of waiting in select(). Document the
+    flag in NEWS.
+
+commit 2ca728e870d87cd21ea4f3be4435de35a70d8b55
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Support large file descriptors in _tlstcp_drain()
+    
+    Use netsnmp_large_fd_set instead of a raw fd_set in _tlstcp_drain().
+    Previously buffered data was not drained for sockets with a file descriptor
+    number at or above FD_SETSIZE, and on Winsock, where socket handles are not
+    small integers, comparing the socket with FD_SETSIZE and passing t->sock +
+    1 to select() was meaningless.
+    
+    Fixes: 89a7dccb64cb ("libsnmp: Make TLS-TCP transport fully asynchronous and non-blocking")
+
+commit 577249abf15594fcd39cb00e912fbbeec63d712f
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Avoid blocking event loop in _tlstcp_drain() on close
+    
+    Restrict _tlstcp_drain() in snmplib/transports/snmpTLSTCPDomain.c to
+    client connections (NETSNMP_TLSBASE_IS_CLIENT) that have buffered
+    outgoing writes and a non-failed handshake, and exit the drain loop
+    immediately if _tlstcp_step_handshake(), _tlstcp_flush_buffered_data(),
+    netsnmp_tlstcp_recv(), or select() fails fatally. Previously,
+    _tlstcp_drain() ran up to ten 50 ms select() calls whenever
+    handshake_state was NETSNMP_TLS_HANDSHAKE_IN_PROGRESS, causing each
+    timed-out silent TLS-TCP client to stall snmpd's single-threaded event
+    loop for 500 ms.
+    
+    Keep waiting for the peer for a bounded monotonic deadline (500 ms via
+    netsnmp_get_monotonic_clock(), with a 64-iteration safety cap so EINTR
+    or multi-flight handshake reads do not prematurely exhaust a small
+    iteration counter) while closing client connections such that
+    applications that open a session, send an unconfirmed trap and close
+    the session, e.g. the snmptrapd forward handler, still deliver that
+    trap. Log a warning if buffered outgoing data remains unsent when
+    draining stops.
+    
+    Fixes: 89a7dccb64cb ("libsnmp: Make TLS-TCP transport fully asynchronous and non-blocking")
+
+commit ba4e3454732378f98f845da9821ce2ff122ec405
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Report fatal SSL_write() errors when sending TLS-TCP data
+    
+    Return -1 from _tlstcp_flush_buffered_data() on fatal SSL_write() errors
+    and log these errors. Previously only SSL_ERROR_WANT_READ and
+    SSL_ERROR_WANT_WRITE could be told apart from success by the callers, so
+    callers kept retrying to flush data over a broken TLS connection.
+    
+    Also return -1 from netsnmp_tlstcp_send() on fatal SSL_write() return
+    values (including rc == 0, such as SSL_ERROR_ZERO_RETURN) after flushing
+    any alert queued in write_bio so _sess_async_send() does not treat a 0
+    return as a successful send.
+    
+    Fixes: 89a7dccb64cb ("libsnmp: Make TLS-TCP transport fully asynchronous and non-blocking")
+    Fixes: f35e11c3625e ("libsnmp: Refactor TLS-TCP transport to use Memory BIOs")
+
+commit d53abe893b96e0dd745ae1bd53a6adbd52a3e901
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Clear the OpenSSL error queue around TLS-TCP I/O
+    
+    Clear the OpenSSL error queue before each SSL_do_handshake(), SSL_read()
+    and SSL_write() call and after an SSL_read() error that is not logged
+    because the peer closed the connection. SSL_get_error() reports
+    SSL_ERROR_WANT_READ as a fatal error if the error queue of the current
+    thread is not empty, so a stale error would break an unrelated connection.
+    
+    Call SSL_get_error() and log failures, which empties the error queue,
+    immediately after SSL_do_handshake() and SSL_read() instead of after the
+    ciphertext produced by these calls, e.g. an alert, has been flushed. This
+    guarantees that the queue is emptied even if flushing fails. Since the
+    SSL_read() loop now flushes write_bio on every failure, only flush after
+    the loop if SSL_read() succeeded, and skip flushing if there is no
+    write_bio.
+    
+    Fixes: 89a7dccb64cb ("libsnmp: Make TLS-TCP transport fully asynchronous and non-blocking")
+    Fixes: f35e11c3625e ("libsnmp: Refactor TLS-TCP transport to use Memory BIOs")
+
+commit c8679b0e058e61a7b00269a2296da57b78a3d888
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Bound the ciphertext read by netsnmp_tlstcp_recv()
+    
+    netsnmp_tlstcp_recv() copies ciphertext from the socket into read_bio
+    until the socket has been drained, without checking whether BIO_write()
+    succeeded, while it decrypts at most one record per call. A peer that
+    keeps sending hence makes read_bio grow without bound and keeps the
+    caller busy.
+    
+    Verify BIO_write() wrote all bytes; fail the receive call otherwise and
+    mark the handshake state as NETSNMP_TLS_HANDSHAKE_FAILED if the handshake
+    has not completed. Cap ciphertext reads to 65536 bytes per
+    netsnmp_tlstcp_recv() call, and drain already-buffered
+    read_bio/SSL_pending() records before reading more ciphertext from the
+    socket so streaming peers cannot grow read_bio unboundedly or starve the
+    event loop across snmp_sess_poll() iterations.
+    
+    Fixes: 89a7dccb64cb ("libsnmp: Make TLS-TCP transport fully asynchronous and non-blocking")
+    Fixes: f35e11c3625e ("libsnmp: Refactor TLS-TCP transport to use Memory BIOs")
+
+commit 4b77140688bd2669872692163ea20fc720c981d6
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Disable OpenSSL read-ahead for TLS-TCP connections
+    
+    The SSL context enables read-ahead because DTLS requires it. With
+    read-ahead enabled OpenSSL pulls additional TLS records out of read_bio
+    into its internal buffer, where neither BIO_pending() nor SSL_pending()
+    can see them. netsnmp_tlstcp_pending() then reports that no data is
+    pending although complete records are waiting to be processed.
+    
+    Disable OpenSSL read-ahead on TLS-TCP SSL objects via
+    SSL_set_read_ahead(ssl, 0) so OpenSSL consumes one record at a time from
+    read_bio and does not hide buffered records from BIO_pending() or
+    netsnmp_tlstcp_pending().
+    
+    Fixes: f35e11c3625e ("libsnmp: Refactor TLS-TCP transport to use Memory BIOs")
+
+commit b7e4dd697bd4420f5e7ef50ed737f9d0fcdf1a83
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Handle EOF during the TLS-TCP handshake
+    
+    Remove the early return inside the NETSNMP_TLS_HANDSHAKE_IN_PROGRESS
+    branch of netsnmp_tlstcp_recv() so that peer EOF is detected whenever the
+    TLS handshake has not completed. Previously, returning 0 with
+    NETSNMP_TRANSPORT_FLAG_EMPTY_PKT bypassed the subsequent got_eof check,
+    leaving both snmpd and synchronous clients spinning at 100% CPU on
+    level-triggered readable EOF sockets (until packet_deadline expiry on the
+    server or indefinitely in snmp_synch_response() on the client).
+    
+    Mark the handshake state as NETSNMP_TLS_HANDSHAKE_FAILED and return -1 on
+    premature EOF or fatal base-transport recv errors, and fail immediately
+    on subsequent recv/send calls once NETSNMP_TLS_HANDSHAKE_FAILED is set.
+    Propagate _tlstcp_flush_buffered_data() errors in netsnmp_tlstcp_recv()
+    while still completing the handshake and draining records when final
+    handshake bytes arrive before EOF. Also propagate _tlstcp_step_handshake()
+    and _tlstcp_flush_buffered_data() errors in netsnmp_tlstcp_send() instead
+    of reporting that the data has been sent.
+    
+    Fixes: 89a7dccb64cb ("libsnmp: Make TLS-TCP transport fully asynchronous and non-blocking")
+
+commit ff32b32165e4d3cb9144727d3c29737b369601f9
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Use Winsock error codes in the TLS-TCP I/O paths
+    
+    netsnmp_tlstcp_recv(), _tlstcp_send_all(), and _tlstcp_socket_send_all()
+    examine errno to find out why I/O on the underlying socket failed.
+    Winsock does not set errno, so on Windows a would-block or interrupted
+    condition on the socket is not recognized. Additionally, the base
+    transport allocates opaque data that is freed immediately, and malloc()
+    may clobber the socket error.
+    
+    Check WSAGetLastError() for WSAEWOULDBLOCK/WSAEINTR on Windows instead
+    of errno. Introduce _tlstcp_last_sock_err(), _tlstcp_is_intr(), and
+    _tlstcp_is_wouldblock_or_intr() for this purpose and sample the socket
+    error immediately after the receive and send calls. Pass NULL opaque
+    pointers to base_transport->f_recv() so malloc() does not clobber
+    socket errors.
+    
+    Fixes: f35e11c3625e ("libsnmp: Refactor TLS-TCP transport to use Memory BIOs")
+    Fixes: 89a7dccb64cb ("libsnmp: Make TLS-TCP transport fully asynchronous and non-blocking")
+
+commit e9cddef9c5407f5e325c315b5d474677e5130e8f
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Validate the netsnmp_tlstcp_recv() arguments up front
+    
+    netsnmp_tlstcp_recv() only clears *opaque and *olength on some of its
+    return paths and dereferences both pointers without checking these (and
+    netsnmp_tlsbase_wrapup_recv() also dereferences them unconditionally).
+    It also dereferences t->base_transport without checking whether a base
+    transport is attached.
+    
+    Reset *opaque and *olength once at the start of the function if these
+    pointers are not NULL, reject NULL opaque/olength or a missing base
+    transport up front as an invalid invocation, and remove the redundant
+    assignments from the individual return paths. This prepares for adding
+    more return paths to this function.
+    
+    Fixes: f35e11c3625e ("libsnmp: Refactor TLS-TCP transport to use Memory BIOs")
+
+commit c8e8d8181ba280963e2b7a79759e4a0d676afe86
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 19:26:45 2026 -0800
+
+    libsnmp: Preserve socket errors in netsnmp_tcpbase_recv() and _send()
+    
+    Callers of netsnmp_tcpbase_recv() inspect errno, or WSAGetLastError() on
+    Windows, after a failed receive to tell a would-block condition from a
+    fatal error. DEBUGMSGTL() and malloc() may modify that error code before
+    the caller sees it. Additionally, recvfrom() and sendto() do not set errno
+    on Windows, so the EINTR checks tested a stale value.
+    
+    Save the socket error immediately after recvfrom() fails and restore it
+    after DEBUGMSGTL() has been called. Retry on WSAEINTR on Windows and on
+    EINTR elsewhere in both netsnmp_tcpbase_recv() and netsnmp_tcpbase_send().
+    Do not allocate the opaque transport data if receiving failed, such that
+    malloc() cannot clobber the socket error. Pass MSG_NOSIGNAL when
+    defined in netsnmp_tcpbase_send() to avoid SIGPIPE on closed peers.
+    
+    Fixes: 31d9037967d5 ("move TCP common functions to a TCPBase domain implementation")
+
+commit 8a3c465d126fef75e2d0699c8277cd1e3eaad825
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    testing: Add DTLS/UDP stateless cookie and bio_cache DoS test
+    
+    Add testing/fulltests/tls/T161DtlsDos_simple to verify that a DTLS/UDP
+    snmpd listener drops non-ClientHello garbage datagrams without creating
+    bio_cache entries, handles unverified and invalid-cookie ClientHello floods
+    statelessly when DTLSv1_listen() is enabled without disrupting legitimate
+    clients, and enforces the per-IP pending handshake limit via eviction when
+    peers complete the cookie exchange, which is verified by checking for the
+    ServerHello, and abandon the handshake while keeping legitimate queries
+    working.
+
+commit 1e39ef495c18d162d54d2a8e4e43d86affe08a16
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 05:56:31 2026 -0800
+
+    libsnmp: Support RFC 6347 4.2.8 DTLS/UDP replacement handshakes
+    
+    When stateless DTLSv1_listen() cookie verification is active, route an
+    epoch 0 ClientHello from the address of an established session through
+    DTLSv1_listen() and create a pending replacement bio_cache entry while
+    keeping the established entry alive until the replacement handshake
+    completes and authenticates (RFC 6347 section 4.2.8), so a replayed second
+    ClientHello cannot kill an active session.
+    
+    Extract _dtlsudp_cache_matches_peer() and
+    _dtlsudp_find_bio_cache_filtered() (preferring authenticated entries in
+    find_bio_cache()), route epoch 0 records and epoch 1 Handshake (Finished)
+    records to the pending replacement entry and other epoch >= 1 records to
+    the established entry, and retire any superseded established entry inside
+    _dtlsudp_authenticate_server_cache() once authentication succeeds. Record
+    ClientHello.random on pending entries and route mismatched ClientHellos
+    through DTLSv1_listen() whether or not an established entry exists, so a
+    genuinely restarted client can replace a stalled pending entry without
+    waiting for its 30 s expiry and spoofed ClientHellos cannot trigger
+    ServerHello flight retransmission amplification.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+
+commit e50e761123b2a38cc8da3d4eb747ecf796bc2ac1
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 05:56:31 2026 -0800
+
+    libsnmp: Verify DTLS cookies statelessly with DTLSv1_listen()
+    
+    Previously, every ClientHello from an unseen (IP, port) pair made
+    netsnmp_dtlsudp_recv() allocate a bio_cache entry, an SSL object, and two
+    memory BIOs before verifying any DTLS cookie. Hence, peers that spoof
+    their source address could occupy all pending handshake slots.
+    
+    Use a single reusable stateless listener SSL object and per-transport
+    cached BIO_ADDR (stored in _netsnmpTLSBaseData) with DTLSv1_listen() when
+    DTLSv1_listen(), BIO_ADDR_new(), and cookie callbacks are available on
+    OpenSSL >= 1.1.1. Allocate a bio_cache entry only after cookie
+    verification succeeds, pass whether the incoming handshake is already
+    cookie-verified to _dtlsudp_can_accept_pending() (and reserve up to
+    NETSNMP_DTLS_MAX_PENDING_PER_IP unverified slots ahead of multi-slot
+    verified peers in fallback mode), and drain both rbio and wbio on
+    stateless return paths. Hand the listener SSL object, which has consumed
+    the verified ClientHello, off to the new bio_cache entry via the new
+    accepted_ssl parameter of start_new_cached_connection(), skip re-writing
+    the datagram into read_bio, and create a new listener SSL object for the
+    next ClientHello. Free the listener SSL object together with the replaced
+    server SSL_CTX after a configuration reload.
+    
+    Distinguish unsupported TLS libraries (LibreSSL, wolfSSL, BoringSSL) in
+    the DTLSv1_listen() mode debug message and update NEWS to note stateless
+    cookie verification.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+
+commit ac5f3f285ed9aa3f5513a5c0113d8f6b38a6d168
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 05:56:31 2026 -0800
+
+    libsnmp: Cap DTLS/UDP server SSL_CTX at DTLS 1.2
+    
+    Cap the shared DTLS/UDP server SSL_CTX at DTLS1_2_VERSION whenever
+    SSL_CTX_set_max_proto_version() is available so all incoming ClientHellos
+    use DTLS 1.0/1.2 HelloVerifyRequest cookie verification instead of
+    bypassing it or triggering DTLS 1.3 reflection/amplification, and log and
+    back off if SSL_CTX_set_max_proto_version() fails. Also set
+    SSL_OP_NO_RENEGOTIATION when available, and document the DTLS 1.2 server
+    cap in NEWS.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+
+commit e3076c602cd77c8ddd7c144272bbc2f8cb0d0e39
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 05:56:31 2026 -0800
+
+    libsnmp: Check HAVE_SSL_CTX_SET_MAX_PROTO_VERSION in _sslctx_common_setup()
+    
+    Also check HAVE_SSL_CTX_SET_MAX_PROTO_VERSION in _sslctx_common_setup() so
+    DTLS contexts without BIO_s_dgram_mem() are capped at DTLS 1.2 on TLS
+    libraries where SSL_CTX_set_max_proto_version() is a function rather than
+    a macro.
+    
+    Fixes: f8478fbe673c ("libsnmp: Restrict DTLS to version 1.2")
+
+commit b63a790e50472e46d5bdeb8431c8f1dc8b8c2fd0
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:22:52 2026 -0800
+
+    libsnmp: Rate-limit UDP base transport send error logs
+    
+    Rate-limit LOG_ERR send failures to at most once per second per socket and
+    call site in netsnmp_udpbase_sendto_unix() and netsnmp_udpbase_send()
+    using netsnmp_get_monotonic_clock(), preserving errno across logging and
+    synchronizing the shared rate-limiter state with MT_LIB_TRANSID, so
+    spoofed unroutable UDP floods cannot flood syslog. On Windows, inspect and
+    restore WSAGetLastError() and retry on WSAEINTR in netsnmp_udpbase_send().
+    
+    Fixes: a74d7087e536 ("libsnmp: Split netsnmp_udpbase_sendto()")
+
+commit cba12535230c426cc72268a9d2b2f7891175b684
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:22:52 2026 -0800
+
+    libsnmp: Rate-limit DTLS/UDP send error logs
+    
+    Rate-limit LOG_ERR send failures in _netsnmp_send_dtls_wbio() to at most
+    once per second per socket using netsnmp_get_monotonic_clock(), preserving
+    errno / WSAGetLastError() across logging and synchronizing the shared
+    rate-limiter state with MT_LIB_TRANSID, so spoofed unroutable UDP floods
+    cannot flood syslog.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+
+commit d7883bc9d9aa5431273d6a94b81d214c0742b900
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:22:52 2026 -0800
+
+    libsnmp: Drain write_bio on _netsnmp_send_dtls_wbio() failure
+    
+    Add _dtlsudp_drain_bio() and drain remaining queued datagrams from
+    write_bio whenever _netsnmp_send_dtls_wbio() fails (checking rc2 < 0 and
+    BIO_ctrl_pending() <= INT_MAX, and saturating total at INT_MAX) so tail
+    fragments of a failed multi-datagram DTLS flight are not stranded in
+    write_bio.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+
+commit 680f0ae0e7d2814721830521b6a37e9e6eba837e
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:22:51 2026 -0800
+
+    libsnmp: Split _netsnmp_send_dtls_wbio() off
+    
+    Move the code that sends the contents of a memory BIO as UDP datagrams
+    from _netsnmp_send_dtls_bio_data() into the new function
+    _netsnmp_send_dtls_wbio(), which accepts a BIO, a destination address,
+    a local address and an interface index instead of a bio_cache entry.
+    Determine the destination address once in _netsnmp_send_dtls_bio_data()
+    instead of once per datagram to prepare for sending DTLS records on
+    behalf of an SSL object that is not associated with a bio_cache entry.
+
+commit ce6a41ed0135fa59660d0363e245a58845173c67
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Introduce _dtlsudp_create_server_ssl()
+    
+    Move the code that creates a server-side SSL object and its two memory
+    BIOs from start_new_cached_connection() into the new function
+    _dtlsudp_create_server_ssl(). As a result, the client and the server code
+    paths in start_new_cached_connection() no longer share code and the client
+    code path sets up its SSL object inside the we_are_client branch. This
+    prepares for creating a server-side SSL object that is not associated with
+    a bio_cache entry.
+    
+    Also check strdup() failures when copying parent _netsnmpTLSBaseData
+    strings in start_new_cached_connection(), and report a failure to allocate
+    a server-side memory BIO as a failure to create the SSL session structure.
+
+commit d2c61a01c9f0936ee65be855c8a4ee464372e4a4
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Configure DTLS/UDP MTU on BIO_s_mem() builds
+    
+    Configure SSL_OP_NO_QUERY_MTU and SSL_set_mtu() on BIO_s_mem() builds as
+    well as BIO_s_dgram_mem() builds so OpenSSL does not fall back to its
+    minimum MTU and split DTLS handshake messages into small datagrams. Guard
+    via NETSNMP_DTLS_HAVE_SET_MTU so non-macro SSL_set_mtu() declarations are
+    supported too.
+    
+    Fixes: 7163f4edb6e4 ("libsnmp: Add DTLS 1.3 support")
+
+commit f88d7639160b9c2bfb9892dbacc18f60851cbc30
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:22:25 2026 -0800
+
+    libsnmp: Bound and expire server-side DTLS/UDP bio_cache entries
+    
+    Prevent remote unauthenticated memory exhaustion on DTLS/UDP server
+    listeners. The global biocache list had no entry cap and no expiry.
+    Hence, a peer that sends ClientHello messages from many (IP, port)
+    pairs could make the bio_cache list grow without bound.
+    
+    Bound and expire server-side bio_cache entries using
+    netsnmp_get_monotonic_clock() and a periodic alarm (only when
+    NETSNMP_DS_LIB_ALARM_DONT_USE_SIG is set so SIGALRM never invokes
+    SSL_free()/free() asynchronously), keeping pending handshakes (capped
+    globally and per source IP, normalizing IPv4-mapped IPv6 peers and
+    grouping native IPv6 peers by /64 prefix, with eviction of oldest
+    pending entries preferring multi-pending peers on global eviction
+    without re-scanning established sessions, allowing multi-slot verified
+    peers to be evicted so 8 prefixes cannot lock out other IPs in fallback
+    mode while refusing to let unverified incoming ClientHellos globally
+    evict a peer's single cookie-verified pending handshake) separate from
+    established authenticated sessions (idle timeout and LRU eviction,
+    refreshing last_active on reads, sends, and buffered-write flushes) so
+    unauthenticated peers cannot evict active sessions or lock out
+    legitimate peers. Also expire stale entries before looking up the
+    bio_cache entry for a received datagram such that expiry does not depend
+    on the alarm, and track cookie verification per SSL object via an SSL
+    ex_data index. Since refusing a new handshake is now an expected
+    condition, report an empty packet instead of an error if no bio_cache
+    entry can be created for an unseen peer.
+    
+    Since a server silently drops data from peers whose session has been
+    released and since the close_notify alert that is sent when an idle
+    session is released may get lost, let clients close sessions that have
+    been idle for NETSNMP_DTLS_CLIENT_IDLE_TIMEOUT_SEC seconds before
+    sending data such that a new handshake is started before the server
+    expires the session.
+    
+    Document the DTLS/UDP bio_cache bounds and idle timeouts in NEWS.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+
+commit 15bc9e26414cae52311daa54d22010fe19cb1964
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:22:24 2026 -0800
+
+    libsnmp: Rate-limit unauthenticated TLS/DTLS handshake error logs
+    
+    Add netsnmp_tlsbase_should_log_unauth_err() using
+    netsnmp_get_monotonic_clock() synchronized with MT_LIB_TRANSID (preserving
+    errno / WSAGetLastError()) to rate-limit unauthenticated server handshake
+    error logs to at most once per second across verify_callback(),
+    _netsnmp_tlsbase_verify_remote_fingerprint(), DTLS/UDP SSL_read() and
+    cookie callbacks, and TLS-TCP _tlstcp_step_handshake(). Also suppress
+    SSL_R_COOKIE_MISMATCH error logs (checking both ERR_GET_LIB() and
+    ERR_GET_REASON()) so invalid-cookie, invalid-certificate, or malformed
+    handshake floods cannot spam syslog.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+    Fixes: a8a1e291a0b6 ("moving logging around so that openssl errors are printed on failures")
+
+commit baa3d2e9ac6c11aa927140190ac787830ad1f8d1
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 08:21:54 2026 -0800
+
+    libsnmp: Track authenticated DTLS/UDP server sessions and verify sends
+    
+    Track whether each DTLS/UDP server bio_cache entry has completed
+    certificate verification, cipher checks, and securityName extraction
+    via NETSNMP_BIO_AUTHENTICATED, and assign each bio_cache entry a
+    monotonic 64-bit session_id stored in tmStateRef->sessionID.
+    
+    Verify and promote completed server handshakes as soon as
+    SSL_is_init_finished() becomes true (even before the first SNMP PDU
+    arrives) so idle established sessions are not treated as pending
+    handshakes and unmapped client certificates are rejected immediately.
+    Increment STAT_TLSTM_SNMPTLSTMSESSIONACCEPTS when a server session
+    becomes authenticated instead of when start_new_cached_connection()
+    fails. Update local_addr on authenticated sessions only after
+    SSL_read() succeeds so unauthenticated spoofed datagrams cannot
+    overwrite the reply interface of an established session. In
+    netsnmp_dtlsudp_send(), verify that a server transport has an existing
+    authenticated bio_cache entry with a matching sessionID instead of
+    opening a client connection to an unknown peer.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+    Fixes: 643e95fbf20b ("counter and comment improvements")
+
+commit a3de204b28eb1cda214066acd1ea83e578866853
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Drop unexpected DTLS/UDP datagrams before allocating state
+    
+    Previously, every UDP datagram from an unseen (IP, port) pair made
+    netsnmp_dtlsudp_recv() allocate a bio_cache entry, an SSL object, and
+    two memory BIOs without even checking whether the datagram was a
+    ClientHello. Additionally, a datagram received on a client transport
+    from an unseen peer created a server-side bio_cache entry.
+    
+    Drop non-ClientHello datagrams from unseen peers before allocating
+    state, and drop unsolicited datagrams arriving on client transports.
+    Validate the DTLS 1.0/1.2 record version (0xfeff or 0xfefd), epoch 0,
+    record length bounds, ClientHello handshake type, zero fragment offset,
+    and minimum initial fragment length before accepting a ClientHello from
+    an unknown peer.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+
+commit 166e0c74c4fa8ee3cf6ce8dde620de443b9e13c7
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Defer the DTLS/UDP tmStateReference allocation
+    
+    netsnmp_dtlsudp_recv() allocates a netsnmp_tmStateReference before
+    receiving a datagram and has to free it again for every datagram that
+    does not yield application data, e.g. DTLS handshake messages and
+    datagrams that are dropped. Receive the peer address into a local
+    variable and defer netsnmp_tmStateReference allocation until decoded
+    application data is ready. This removes the need to free that data
+    structure in the error paths. Initialize *opaque and *olength upon
+    entry such that these are also initialized if no application data is
+    returned.
+
+commit f85a6f2276b4f50c92f6aa5c57f1ec9ff0447f36
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Share one server SSL_CTX per DTLS/UDP listening transport
+    
+    Previously, every UDP datagram from an unseen (IP, port) pair made
+    netsnmp_dtlsudp_recv() allocate a bio_cache entry with its own server
+    SSL_CTX via sslctx_server_setup(). Creating an SSL_CTX is expensive in
+    terms of CPU time and memory since it involves loading the server
+    certificate, the private key and the trusted certificates.
+    
+    Allocate _netsnmpTLSBaseData for server transports in _transport_common(),
+    share a single lazily initialized server SSL_CTX per listening transport
+    instead of allocating one per peer, and rebuild it lazily after
+    configuration reloads (SNMP_CALLBACK_POST_READ_CONFIG). Add config_gen,
+    ctx_fail_gen, and ctx_retry_after to _netsnmpTLSBaseData so configuration
+    reloads rebuild the context immediately while transient SSL_CTX creation
+    failures back off for NETSNMP_DTLS_CTX_RETRY_SEC seconds instead of
+    pinning a failed NULL context until SIGHUP. Fail closed if rebuilding the
+    context fails after a configuration reload: release the context that has
+    been built from the previous configuration instead of accepting new
+    connections with a stale identity and trust store. SSL objects of existing
+    connections keep the SSL_CTX they have been created from alive since
+    SSL_CTX objects are reference counted.
+    
+    Also disable stateless session tickets via SSL_OP_NO_TICKET and
+    SSL_CTX_set_num_tickets(ctx, 0) alongside SSL_SESS_CACHE_OFF in
+    _sslctx_common_setup() so sharing a server SSL_CTX across connections does
+    not enable RFC 5077 / TLS 1.3 ticket resumption (which drops
+    SSL_get0_verified_chain() for CA-mapped certSecName lookups and bypasses
+    verify_callback() on resumed handshakes).
+    
+    Fixes: 3712822c2fd7 ("use common context creation code")
+
+commit b76b7f0d1dd67094e9076085c2c10d80090f527f
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Release DTLS/UDP bio_cache entries on errors and on close
+    
+    The global biocache list did not release entries on protocol errors,
+    certificate verification failures, or server transport close. Hence,
+    every failed DTLS handshake attempt of a remote unauthenticated peer
+    leaked a bio_cache entry, including its SSL_CTX, its SSL object and
+    its two memory BIOs, on DTLS/UDP server listeners.
+    
+    Release bio_cache entries on fatal SSL_read()/SSL_write() errors
+    (including rc == 0 fatal errors and buffered-write failures in
+    _netsnmp_bio_try_and_write_buffered(), which returns SNMPERR_ABORT so
+    callers do not touch freed cache entries), certificate verification and
+    wrapup failures, and server transport close (zeroing t->data_length);
+    re-validate cachep in netsnmp_dtlsudp_close() after calling
+    netsnmp_dtlsudp_recv() to avoid use-after-free. The latter was already
+    possible because netsnmp_dtlsudp_recv() releases the bio_cache entry if
+    the peer shuts down the connection.
+    
+    Introduce _dtlsudp_shutdown_and_free_cache() to send a close_notify
+    alert for established connections before releasing a bio_cache entry.
+    Send pending DTLS records, e.g. alerts, before releasing a bio_cache
+    entry after a fatal error or a peer shutdown. Since a bio_cache entry
+    is now released if SSL_read() fails, no longer treat
+    SSL_ERROR_WANT_WRITE as a fatal SSL_read() error, reuse the saved
+    SSL_get_error() result instead of calling it again after UDP sends, and
+    log a fatal SSL_read() error once instead of twice. Also release the
+    bio_cache entry if it has no SSL object, and return -1 instead of NULL
+    from netsnmp_dtlsudp_recv() if NETSNMP_NO_LISTEN_SUPPORT has been
+    defined.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+
+commit 53199190f6be2370a2ddc575c9478ecfacce961d
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Count DTLS/UDP server transport closes as server closes
+    
+    RFC 5953 section 5.4 step 1 requires to increment either the
+    snmpTlstmSessionClientCloses or the snmpTlstmSessionServerCloses
+    counter as appropriate. netsnmp_dtlsudp_close() always increments
+    snmpTlstmSessionClientCloses. Introduce _dtlsudp_is_server_transport()
+    and increment snmpTlstmSessionServerCloses instead of
+    snmpTlstmSessionClientCloses when closing a transport that is not a
+    client transport, skipping the counter update if the transport has
+    already been closed (invalid socket and NULL data) so repeated closes
+    of a client transport do not skew server close statistics.
+    
+    Fixes: e1720d8a5d51 ("comments for 5.4 for dtls")
+
+commit e70e499b6b1256d0f100224e8182976db61adde6
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Harden the DTLS cookie callbacks
+    
+    Harden DTLS cookie callbacks: keep cookie secrets static inside the cookie
+    callback guard, require RAND_bytes() == 1, rotate the secret periodically
+    while tracking cookie_prev_time so expired secrets cannot be resurrected
+    after an idle gap, cleanse secrets with OPENSSL_cleanse(), use a stack
+    buffer instead of malloc(), include sin6_scope_id for IPv6 when available,
+    use SHA-256 (under HAVE_EVP_SHA224) with HMAC() and DTLS1_COOKIE_LENGTH
+    checks, and compare cookies in constant time (CRYPTO_memcmp() with
+    volatile fallback).
+    
+    Previously the cookie secret was generated once and never changed, a
+    RAND_bytes() return value of -1 was treated as success, the HMAC() return
+    value was not checked and the generation and verification callbacks each
+    had their own copy of the code that computes a cookie. Move that code into
+    _dtlsudp_compute_cookie(). Increase the secret length from 16 to 32 bytes.
+    Accept cookies that have been generated with the current or with the
+    previous secret such that a secret rotation between the HelloVerifyRequest
+    and the second ClientHello does not make the handshake fail. Register an
+    SNMP_CALLBACK_SHUTDOWN callback that cleanses the secrets when the library
+    is shut down.
+    
+    Fixes: 2c9e5332f79c ("implement DTLS cookies semi-properly (state is still saved, which still needs to change)")
+
+commit e48a645c173e2a9f3646bde39e3810f09fdb33d5
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Pass the peer address to the DTLS cookie callbacks
+    
+    The DTLS cookie callbacks only need the address of the peer. Store a
+    pointer to the peer address instead of a pointer to the bio_cache entry
+    as SSL ex data such that the cookie callbacks no longer depend on
+    struct bio_cache. This prepares for computing cookies for SSL objects
+    that are not associated with a bio_cache entry.
+    
+    Initialize openssl_addr_index to -1 instead of 0, check < 0 / >= 0
+    since 0 is a valid SSL ex_data index while -1 indicates failure or
+    uninitialized state, check SSL_set_ex_data() in
+    start_new_cached_connection(), and remove the unused openssl_addr_index6
+    static variable.
+    
+    Remove the NETSNMP_BIO_HAVE_COOKIE flag since it can no longer be set
+    from the cookie verification callback. Remove the only code that tests
+    this flag since that code has been disabled with #if 0.
+    
+    Fixes: 2c9e5332f79c ("implement DTLS cookies semi-properly (state is still saved, which still needs to change)")
+
+commit cf3c3b74394ceac7badd51369c55e784cb116da6
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Clear the OpenSSL error queue before DTLS/UDP I/O
+    
+    SSL_get_error() only yields a reliable result if the OpenSSL error
+    queue of the current thread was empty before the TLS/SSL I/O operation
+    was attempted. Clear the OpenSSL error queue before each SSL_write()
+    and SSL_read() call such that a stale error cannot make SSL_get_error()
+    report a fatal error. This prepares for releasing the bio_cache entry
+    if a fatal error is reported.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+
+commit 2363df3cc9a4961c3821af0cd1a49677b792c3aa
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Use netsnmp_large_fd_set in netsnmp_dtlsudp_close()
+    
+    FD_SET() writes outside the fd_set if the socket number is larger than
+    or equal to FD_SETSIZE. Use netsnmp_large_fd_set in
+    netsnmp_dtlsudp_close() to support sockets >= FD_SETSIZE. Move the code
+    that waits until the socket becomes readable into the new function
+    _dtlsudp_wait_readable() since that code occurs twice.
+    
+    Fixes: 018449dc9a3c ("first working support for a delayed close() to attempt to sending outstanding packets in the queue; this is required for snmptrap to work at all when sending traps (not informs) over DTLS")
+
+commit 7a60b45d365f5968e10f65959aeea52c2cf519e4
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Handle a NULL addr_string in netsnmp_dtlsudp_fmtaddr()
+    
+    The DTLS/UDP transport never sets the addr_string member of
+    _netsnmpTLSBaseData and passing a NULL pointer to asprintf() for a %s
+    conversion triggers undefined behavior. Handle a NULL addr_string
+    safely in netsnmp_dtlsudp_fmtaddr(): format the address the addr member
+    points at if it has been set and return "<pfx>: unknown" otherwise.
+    Also use the caller's pfx parameter (e.g. "DTLSUDP" or "DTLSUDP6")
+    instead of hardcoding "DTLSUDP".
+    
+    Fixes: c49ebd86ac12 ("snmplib/transports/snmp*TLS*Domain.c: Fix address formatting")
+
+commit f06c2c627e999c5c05fbf9f6ae3dc9d1dbc29d49
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Fix and guard DTLS/UDP debug address formatting
+    
+    find_bio_cache() and netsnmp_dtlsudp_close() pass a bare socket address
+    to netsnmp_dtlsudp_fmtaddr(). That function has no case for a bare
+    socket address and hence produces "DTLSUDP: len <n>" instead of the
+    address. Additionally, the address string is allocated and freed for
+    every cache lookup, even if debug output has been disabled.
+    
+    Introduce _dtlsudp_fmt_sockaddr() to format a socket address and guard
+    AF_INET6 and address formatting in find_bio_cache() and
+    netsnmp_dtlsudp_close() with DEBUGIF/NETSNMP_TRANSPORT_UDPIPV6_DOMAIN.
+    
+    Fixes: a2568f585c85 ("libsnmp: Fix DTLS/UDP transport caching and SSL_CTX leaks")
+
+commit 2eb5c0d0ffbe474200c4a9d9515984a39ca72b83
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Use Winsock error codes in netsnmp_dtlsudp_recv()
+    
+    Save and restore the socket error across SNMP_FREE() and DEBUGMSGTL() in
+    netsnmp_dtlsudp_recv(), and on Windows inspect and restore
+    WSAGetLastError() and retry on WSAEINTR instead of errno and EINTR.
+    
+    Fixes: 08fb959b06f7 ("An early experimental implementation of the DTLS over UDP transport from the IETF ISMS working group")
+
+commit ed938f2c94178028db4941802a07d41ec23798c6
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Guard sin6_scope_id and unknown families in find_bio_cache()
+    
+    Guard sin6_scope_id in find_bio_cache() with
+    HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID such that this code also builds on
+    platforms where struct sockaddr_in6 has no sin6_scope_id member, and skip
+    entries with an unsupported address family instead of falling through to a
+    match.
+    
+    Fixes: d60c3cb2e6af ("NEWS: snmplib: add IPv6 support to DTLSUDP transport CHANGES: snmplib: use new netsnmp_sockaddr_storage in netsnmp_addr_pair CHANGES: snmplib: add base_transport ptr for tunneled transports")
+
+commit 585dd26240b753e83b88574668b8111998283018
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    libsnmp: Include <openssl/evp.h> and <openssl/hmac.h> in DTLS/UDP
+    
+    Include <openssl/evp.h> and <openssl/hmac.h> explicitly when available
+    instead of relying on other OpenSSL headers to provide the declarations of
+    EVP_sha1() and HMAC().
+    
+    Fixes: 2c9e5332f79c ("implement DTLS cookies semi-properly (state is still saved, which still needs to change)")
+
+commit 5f5612812d4d10a09146895d217b68b3375ab37c
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sat Nov 28 18:06:15 2026 -0800
+
+    configure: Check BIO_ADDR_new(), DTLSv1_listen(), SSL_CTX_set_num_tickets
+    
+    Prepare for performing stateless DTLS cookie verification with
+    DTLSv1_listen() and BIO_ADDR in the DTLS/UDP transport, capping server
+    DTLS contexts at DTLS 1.2 via SSL_CTX_set_max_proto_version() across both
+    macro- and function-based TLS libraries, and disabling TLS 1.3 session
+    tickets via SSL_CTX_set_num_tickets(). Include <openssl/bio.h> explicitly
+    in the OpenSSL symbol and DTLSv1_listen() configure probes, define
+    OPENSSL_API_COMPAT in the DTLSv1_listen() probe, include OPENSSL_CFLAGS
+    and OPENSSL_LIBS ahead of LIBCRYPTO so pkg-config non-default prefixes
+    link reliably, and link-verify DTLSv1_listen(SSL *, BIO_ADDR *),
+    BIO_ADDR_new(), and BIO_ADDR_free() when DTLS is enabled (using
+    -Werror=incompatible-pointer-types when supported, without an unreachable
+    return statement) so OpenSSL 1.0 / LibreSSL macro wrappers taking struct
+    sockaddr * do not set HAVE_DTLSV1_LISTEN. Update configure,
+    include/net-snmp/net-snmp-config.h.in, and
+    win32/net-snmp/net-snmp-config.h{,.in} (also defining
+    HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB, HAVE_SSL_CTX_SET_MAX_PROTO_VERSION,
+    and HAVE_SSL_CTX_SET_NUM_TICKETS for Win32).
+
+commit c6cd76c9a7de6c6f292f074e74fdf7706aa58782
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 17:47:07 2026 -0800
+
+    configure: Regenerate by running autoreconf
+    
+    Regenerate configure with Autoconf 2.73 ahead of the upcoming configure.d
+    changes so the subsequent configure diff contains only the new probes.
+
+commit d2c2a0f2c7838908e2111127ec6592fc4c07247b
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 30 12:02:31 2026 -0800
+
+    testing: Avoid sysUpTime.0 dependency in T165snmpNotifyTable_simple
+    
+    Query the destroyed snmpNotifyRowStatus instances instead of
+    sysUpTime.0 (.1.3.6.1.2.1.1.3.0) at the end of
+    T165snmpNotifyTable_simple to verify that the agent remains responsive
+    and that row deletion succeeds.
+    
+    Do not depend on mibII/system_mib in this test: on Linux builds
+    configured with --without-nl, configure excludes mibII, which causes
+    the sysUpTime.0 GET to return No Such Object and fail subtest 18 even
+    though notification/snmpNotifyTable is enabled and passes all prior
+    checks.
+    
+    Fixes: 5f1760cda7d7 ("SNMP-NOTIFICATION-MIB: Fix multi-varbind heap buffer overflow in write_snmpNotifyTag")
+
+commit 903bc8a77180adb2328f9ed85013778e28a2e5d3
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 29 13:01:41 2026 -0800
+
+    testing: Guard VACM OID parser tests with USING_MIBII_VACM_VARS_MODULE
+    
+    Replace defined(HAVE_LIBNL3) with defined(USING_MIBII_VACM_VARS_MODULE) in
+    testing/fulltests/unit-tests/T031vacm_parse_oid_clib.c and update the
+    matching #endif comment to reflect both guard conditions.
+    
+    Tie the access_parse_oid(), view_parse_oid(), and sec2group_parse_oid()
+    regression tests directly to whether agent/mibgroup/mibII/vacm_vars.c is
+    compiled into libnetsnmpmibs instead of to the Linux-only HAVE_LIBNL3
+    macro. Enable these parser regression tests on every platform and build
+    configuration that includes mibII/vacm_vars (including macOS, BSDs,
+    Windows, and Linux mini-agent builds without libnl3), and avoid link
+    failures on Linux builds that have libnl3 but exclude mibII/vacm_vars.
+    
+    Fixes: 11a86c9aeb31 ("testing: Add regression unit tests for VACM OID parsing and display hints")
+
+commit b44e7f15bdb9014e5cb199c81f787ce9398c7d14
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Fri Nov 27 15:51:39 2026 -0800
+
+    NEWS: Credit Michalis Vasileiadis for VACM, AgentX, and DISPLAY-HINT fixes
+    
+    Add explicit SECURITY entries to the 5.10.rc1 section of NEWS to document
+    the VACM OID parsing, AgentX, and DISPLAY-HINT security fixes and credit
+    Michalis Vasileiadis (GitHub: vmihalis; swarm.security), via Hacker Bob
+    v2.0.1 for the upcoming 5.10 release:
+    
+    - Under snmpd, record the out-of-bounds memory access and integer overflow
+      fixes in VACM OID parsing (commit e96e212a101d) and the use-after-free
+      and illegal state transition fixes in AgentX (commits 11c2c20929ae and
+      51c83ddd7c7f).
+    - Under snmplib, record the out-of-bounds read fix for numeric
+      DISPLAY-HINT formatting in sprint_realloc_octet_string() (commit
+      30532763d66d).
+    
+    Make these security fixes and their reporter attribution visible in the
+    5.10 release notes rather than leaving them grouped only under the generic
+    crash and bounds-check summaries.
+
+commit 5f1760cda7d7311526c4286bf2583477b1b76607
+Author: liyunqing <liyunqing@kylinos.cn>
+Date:   Mon Nov 23 09:51:07 2026 +0800
+
+    SNMP-NOTIFICATION-MIB: Fix multi-varbind heap buffer overflow in write_snmpNotifyTag
+    
+    In write_snmpNotifyTag(), RESERVE2 overwrites StorageTmp->snmpNotifyTag
+    with a buffer sized to the current varbind's length without checking
+    whether an earlier varbind in the same SET PDU already reserved a
+    buffer. When a single SET PDU contains multiple snmpNotifyTag varbinds
+    for the same row (e.g. a 255-byte value followed by a 1-byte value),
+    the second RESERVE2 replaces StorageTmp->snmpNotifyTag with a 2-byte
+    buffer and ACTION then copies 255 bytes into it, causing a heap buffer
+    overflow write.
+    
+    Reject multiple snmpNotifyTag varbinds in one SET PDU during RESERVE2
+    with SNMP_ERR_GENERR. Note that this rejects any SET PDU containing
+    more than one snmpNotifyTag varbind, including varbinds targeting
+    different rows (which previously succeeded while leaking the earlier
+    row's old tag). Track the exact row whose buffer was reserved (and
+    whether it was StorageNew) so FREE/UNDO restores the right row
+    regardless of rollback order or prior StorageNew disposal, and reject
+    multiple concurrent row creations in write_snmpNotifyRowStatus().
+    
+    Add regression test T165snmpNotifyTable_simple under
+    testing/fulltests/default/.
+
+commit baf1288a6c7af93cbb38f0e61998d4f790b73ec6
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Mon Nov 16 08:17:24 2026 -0800
+
+    libsnmp: Make OID_LENGTH() again compliant with the C and C++ standards
+    
+    __builtin_types_compatible_p() is a GNU C extension and is not supported
+    in C++ mode by GCC or Clang. Since g++ and clang++ define __GNUC__ and do
+    not define __STRICT_ANSI__ in their default gnu++ modes, C++ code that
+    uses OID_LENGTH() fails to compile. Additionally, for arrays the removed
+    definition evaluates sizeof(int[0]) and zero-size arrays are a GNU
+    extension too, which triggers a warning with -Wpedantic in gnu modes.
+    
+    Make the OID_LENGTH() definition again compliant with the C and C++
+    standards. This intentionally drops the compile-time check that rejects
+    pointer arguments.
+    
+    Fixes: 589e9c56fad2 ("libsnmp: Make OID_LENGTH() more strict")
+
+commit 3abef17de03f54ec0e0a542a15ee19803e5ca8a5
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Sun Nov 15 13:04:09 2026 -0800
+
+    configure: Regenerate by running autoreconf
+
+commit ee23c7d6b342eb48c6b1c9a0d12b1357432dc492
+Author: Helen Kwok <107752876+helenkwok@users.noreply.github.com>
+Date:   Fri Nov 13 08:45:31 2026 +1030
+
+    apps/Makefile.in: Link libnetsnmptrapd with LIBS
+    
+    libnetsnmptrapd is linked with -no-undefined, but its link line lists
+    none of the system libraries configure found. snmptrapd_handlers.c and
+    snmptrapd_log.c call inet_ntoa() and getnameinfo(), which are in
+    libsocket on QNX, so the link fails there:
+    
+      snmptrapd_log.c: undefined reference to `getnameinfo'
+    
+    Add @LIBS@, as libnetsnmpagent and libnetsnmpmibs do with @AGENTLIBS@.
+    On QNX 8.0 it is "-lsocket -lregex"; on Linux it is empty, so the
+    library links with nothing new there.
+
+commit e3b6c5f0336ab817c950088b18f314bcca85f34f
+Author: Helen Kwok <107752876+helenkwok@users.noreply.github.com>
+Date:   Fri Nov 13 08:45:30 2026 +1030
+
+    configure: Also look for the kvm functions in libsocket
+    
+    QNX 8.0 has <kvm.h> but no libkvm: kvm_openfiles() and kvm_read() are
+    in libsocket. The search only tried libkvm, so HAVE_KVM_OPENFILES stayed
+    undefined and agent/kernel.c fell back to kvm_open(), which QNX does not
+    have:
+    
+      kernel.c: undefined reference to `kvm_open'
+    
+    Search libsocket after libkvm, so kernel.c uses kvm_openfiles() there.
+    libkvm is tried first, so other systems keep what they find today.
+
+commit f8dea0ab9ef010dc709e30271da64df40941f5d9
+Author: Helen Kwok <107752876+helenkwok@users.noreply.github.com>
+Date:   Fri Nov 13 08:45:30 2026 +1030
+
+    configure: Link libnetsnmp with libregex when regcomp() is there
+    
+    On QNX (and MinGW) regcomp() is in libregex. The libregex check keeps
+    -lregex in LIBS, but libnetsnmp is linked with LNETSNMPLIBS, which never
+    gets it, and with -no-undefined the link of libnetsnmp fails on QNX 8.0:
+    
+      parse.c: undefined reference to `regcomp'
+    
+    snmplib/parse.c calls regcomp() itself, so add -lregex to LNETSNMPLIBS
+    when the check keeps it. Nothing changes where regcomp() is in libc.
+
+commit 209b2011d3fb172e26e263b1e2e96a52b12caf6e
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Wed Nov 11 06:31:41 2026 -0800
+
+    SNMP-NOTIFICATION-MIB: Fix prototype guard for _undo_column()
+    
+    Guard the prototype of _snmpNotifyFilterTable_undo_column() with #if
+    !(defined(NETSNMP_NO_WRITE_SUPPORT) ||
+    defined(NETSNMP_DISABLE_SET_SUPPORT)). Prevent a compiler warning about
+    a static function declared but never defined when compiling Net-SNMP with
+    --enable-read-only. Match the guards used for the function definition
+    and for other MFD tables.
+
+commit d49c6724b6d41c3334b20a0e1caa01d63cc4a388
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Wed Nov 11 06:31:17 2026 -0800
+
+    DISMAN-EVENT-MIB: Guard write-only variables with NETSNMP_NO_WRITE_SUPPORT
+    
+    Guard declarations of variables only used in SET handling code with
+    #ifndef NETSNMP_NO_WRITE_SUPPORT across event MIB handlers.
+    Fix compiler warnings about unused variables when building Net-SNMP
+    with --enable-read-only. Align these handlers with mteEventTable.
+
+commit df110d199b7397cd978780a7ab7e316d7fd745d1
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Wed Nov 11 06:30:26 2026 -0800
+
+    NET-SNMP-VACM-MIB: Guard write-only variables in nsVacmAccessTable
+    
+    Guard the declarations of 'ret', 'gName', 'cPrefix', 'model', and 'level'
+    in nsVacmAccessTable_handler() with #ifndef NETSNMP_NO_WRITE_SUPPORT.
+    Suppress unused variable compiler warnings when building Net-SNMP with
+    --enable-read-only. Note that these variables are only referenced in the
+    SET handling code paths.
+
+commit 1e9e9df2f50a02ea02a27fa0946bbf67544325da
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Wed Nov 11 06:30:09 2026 -0800
+
+    NET-SNMP-AGENT-MIB: Guard write-only variable in handle_nsLoggingTable()
+    
+    Guard the declaration of 'idx' in handle_nsLoggingTable() with #ifndef
+    NETSNMP_NO_WRITE_SUPPORT. Suppress an unused variable compiler warning
+    when compiling Net-SNMP with --enable-read-only. Observe that 'idx' is
+    only used in the MODE_SET_RESERVE1 handling block.
+
+commit a9723696e1865a8090c11a40b97f1077dc792ddc
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Wed Nov 11 06:29:53 2026 -0800
+
+    SNMP-TARGET-MIB: Guard write-only code in snmpTargetAddrEntry
+    
+    Guard snmpTargetAddrOIDLen, snmpTargetAddrOID, and
+    snmpTargetAddr_rowStatusCheck() with #ifndef NETSNMP_NO_WRITE_SUPPORT.
+    Suppress compiler warnings for unused variable 'snmpTargetAddrOID' and
+    unused function 'snmpTargetAddr_rowStatusCheck' when building Net-SNMP
+    with --enable-read-only. Note that these definitions are only referenced
+    by write handler functions.
+
+commit 29b5a29ff0f4d874916b14604872e6750d96cd29
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Wed Nov 11 06:29:38 2026 -0800
+
+    snmpd: Suppress unused variable warning in netsnmp_wrap_up_request()
+    
+    Guard the declaration of 'command' with #ifndef NETSNMP_NO_WRITE_SUPPORT.
+    Fix a compiler warning when compiling Net-SNMP with --enable-read-only.
+    Observe that 'command' is only read when updating SNMP statistics for SET
+    PDUs in write-enabled builds. Avoid declaring 'command' when write support
+    is disabled.
+
+commit 19358384b7a9f4bd742d85ba1adb781e0e274dd5
+Author: Bart Van Assche <bvanassche@acm.org>
+Date:   Wed Nov 11 06:29:19 2026 -0800
+
+    libsnmp: Remove unnecessary fallthrough annotation in _snmp_build()
+    
+    Remove the NETSNMP_FALLTHROUGH macro invocation after case
+    SNMP_MSG_GETNEXT. Prevent a compiler warning when configuring Net-SNMP
+    with --enable-read-only (NETSNMP_NO_WRITE_SUPPORT). In that configuration,
+    case SNMP_MSG_SET is compiled out, leaving NETSNMP_FALLTHROUGH directly
+    preceding a normal statement instead of a case label. Avoid this warning
+    by removing the unnecessary fallthrough annotation, since consecutive case
+    labels without statements do not require fallthrough annotations.
+
+commit 33d75f8ead9e87f7f73f71a2753126819c31355b
+Author: Jellyfrog <Jellyfrog@users.noreply.github.com>
+Date:   Fri Nov 13 14:04:38 2026 +0100
+
+    libsnmp: Use one octet for display hint specs without a length
+    
+    Commit 4d779b690 ("Fix zero-width display hint handling per RFC 2579")
+    removed the width = 1 fallback for malformed hint strings. A spec
+    without an octet length, e.g. DISPLAY-HINT "t" in EQLGROUP-MIB, is now
+    handled as a zero-width spec and the value prints as an empty string.
+    
+    Only treat an explicit zero length (e.g. "0a[") as a zero-width spec and
+    use one octet for a spec without a length, like before.
+
+
 Changes: V5.10.pre3 -> V5.10.rc1
 
 commit bf617292870115097f3579037daa27c922ef3026
