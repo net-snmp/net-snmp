@@ -992,9 +992,16 @@ main(int argc, char *argv[])
         /*
          * xxx-rks: do we care if fork fails? I think we should...
          */
-        if(ret != 0) {
+        if (ret < 0) {
             snmp_log(LOG_ERR, "Server Exiting with code 1\n");
             goto shutdown;
+        }
+        if (ret > 0) {
+            /*
+             * Parent process returning cleanly when QUIT_IMMEDIATELY is set.
+             */
+            exit_code = 0;
+            goto out;
         }
     }
 
