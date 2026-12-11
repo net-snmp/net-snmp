@@ -103,20 +103,23 @@ case "$(uname -a)" in
 	;;
 esac
 
+run_as_user() {
+    if [ -n "$SUDO_UID" ] && [ -n "$SUDO_GID" ]; then
+	if type setpriv >/dev/null 2>&1; then
+	    setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
+		    --inh-caps=-CHOWN,-SETUID,-SETGID "$@"
+	elif [ -n "${SUDO_USER}" ]; then
+	    sudo -u "${SUDO_USER}" "$@"
+	else
+	    "$@"
+	fi
+    else
+	"$@"
+    fi
+}
+
 case "$MODE" in
     wolfssl)
-	if [ -n "$SUDO_UID" ] && [ -n "$SUDO_GID" ]; then
-	    if type setpriv >/dev/null 2>&1; then
-		setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --init-groups \
-			--inh-caps=-CHOWN,-SETUID,-SETGID \
-			"${scriptdir}/wolfssl.sh"
-	    elif [ -n "${SUDO_USER}" ]; then
-		sudo -u "${SUDO_USER}" "${scriptdir}/wolfssl.sh"
-	    else
-		"${scriptdir}/wolfssl.sh"
-	    fi
-	else
-	    "${scriptdir}/wolfssl.sh"
-	fi
+	run_as_user "${scriptdir}/wolfssl.sh"
 	;;
 esac
