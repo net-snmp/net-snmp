@@ -119,6 +119,9 @@ run_as_user() {
 }
 
 case "$MODE" in
+    openssl-main)
+	run_as_user "${scriptdir}/openssl-main.sh"
+	;;
     wolfssl)
 	run_as_user "${scriptdir}/wolfssl.sh"
 	;;

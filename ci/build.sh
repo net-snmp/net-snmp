@@ -29,7 +29,7 @@ else
 fi
 make -s -j"${nproc}" || exit $?
 case "$MODE" in
-    regular)
+    regular|openssl-main)
 	if [ -e testing/fuzzing ]; then
 	    make -C testing -s fuzz-tests || exit $?
 	fi

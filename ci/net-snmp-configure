@@ -295,8 +295,14 @@ case "$(uname):${MODE}" in
               mibs+=(Rmon)
               ;;
       esac
-      # Use the Homebrew OpenSSL library because it includes AES support.
-      options+=("--with-openssl=$(brew --prefix openssl)")
+      case "$MODE" in
+          openssl-main|wolfssl)
+              ;;
+          *)
+              # Use the Homebrew OpenSSL library because it includes AES support.
+              options+=("--with-openssl=$(brew --prefix openssl)")
+              ;;
+      esac
     ;;
   FreeBSD*)
       case "$MODE" in
@@ -375,6 +381,26 @@ esac
 
 with_openssl=""
 case "$MODE" in
+    openssl-main)
+	openssl_dir=$(dirname "${scriptdir}")/../openssl-inst
+	if [ ! -d "${openssl_dir}" ]; then
+	    echo "Error: ${openssl_dir} does not exist. Run MODE=openssl-main ci/install.sh first." >&2
+	    exit 1
+	fi
+	with_openssl="${openssl_dir}"
+	options+=("--with-openssl=${openssl_dir}")
+	for d in "${openssl_dir}/lib64" "${openssl_dir}/lib"; do
+	    if [ -d "${d}/pkgconfig" ] || [ -e "${d}/libssl.so" ] ||
+		   [ -e "${d}/libssl.dylib" ] || [ -e "${d}/libssl.a" ]; then
+		LDFLAGS="-L${d} -Wl,-rpath,${d}${LDFLAGS:+ $LDFLAGS}"
+		if [ -d "${d}/pkgconfig" ]; then
+		    export PKG_CONFIG_PATH="${d}/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+		fi
+		break
+	    fi
+	done
+	ssl_include_path=$(ssl_include_path)
+	;;
     wolfssl)
 	with_openssl=wolfssl
 	wolfssl_dir=$(dirname "${scriptdir}")/wolfssl-inst
@@ -469,7 +495,7 @@ case "$MODE" in
         options+=(--enable-read-only);;
     without-nl)
 	options+=(--without-nl);;
-    asan|regular|wolfssl|Android|"")
+    asan|openssl-main|regular|wolfssl|Android|"")
         ;;
     *)
         echo "Error: unknown build type $MODE"

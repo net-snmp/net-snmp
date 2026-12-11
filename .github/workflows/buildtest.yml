@@ -25,6 +25,8 @@ jobs:
           - os: ubuntu-latest
             mode: mini
           - os: ubuntu-latest
+            mode: openssl-main
+          - os: ubuntu-latest
             mode: read-only
           - os: ubuntu-latest
             mode: without-nl

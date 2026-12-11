@@ -90,6 +90,7 @@ net-snmp-create-v3-user
 netsnmp-agent.pc
 netsnmp.pc
 NEWS.new*
+/openssl/
 perl/*.json
 perl/*.yml
 perl/*/*.def
