@@ -5,11 +5,135 @@
 }
 
 #include <net-snmp/agent/agent_callbacks.h>
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+#include <net-snmp/library/snmpCallbackDomain.h>
+#endif
 
 extern int      check_acm(netsnmp_agent_session *asp, u_char type);
 extern int      netsnmp_create_subtree_cache(netsnmp_agent_session *asp);
 extern int      handle_var_requests(netsnmp_agent_session *asp);
 extern int      handle_getnext_loop(netsnmp_agent_session *asp);
+extern int      netsnmp_wrap_up_request(netsnmp_agent_session *asp, int status);
+
+static int _t124_data_free_count = 0;
+
+static void
+_t124_data_free(void *ptr)
+{
+    free(ptr);
+    _t124_data_free_count++;
+}
+
+static void
+_t124_init_single_req(netsnmp_agent_session *asp,
+                      netsnmp_variable_list *start,
+                      netsnmp_variable_list *vb,
+                      int orig_repeat, int repeat)
+{
+    asp->vbcount = 1;
+    asp->requests = calloc(1, sizeof(netsnmp_request_info));
+    asp->treecache_len = 1;
+    asp->treecache_num = 0;
+    asp->treecache = calloc(1, sizeof(netsnmp_tree_cache));
+    asp->treecache[0].requests_begin = &asp->requests[0];
+    asp->requests[0].requestvb_start = start;
+    asp->requests[0].requestvb = vb;
+    asp->requests[0].orig_repeat = orig_repeat;
+    asp->requests[0].repeat = repeat;
+}
+
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+static int
+_t124_capture_cb(int op, netsnmp_session *sess, int reqid,
+                 netsnmp_pdu *pdu, void *magic)
+{
+    netsnmp_pdu **out = magic;
+
+    (void)sess;
+    (void)reqid;
+
+    if (op == NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE && pdu && out && !*out)
+        *out = snmp_clone_pdu(pdu);
+    return 1;
+}
+
+static void
+_t124_configure_loopback_session(netsnmp_session *sess, const netsnmp_pdu *pdu)
+{
+    sess->version = pdu->version;
+    if (pdu->version == SNMP_VERSION_3) {
+        sess->securityName = strdup("restricted");
+        sess->securityNameLen = 10;
+        sess->securityModel = SNMP_SEC_MODEL_USM;
+        sess->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+#ifndef NETSNMP_DISABLE_SNMPV2C
+    } else {
+        free(sess->community);
+        sess->community = (u_char *)strdup("restricted");
+        sess->community_len = 10;
+#endif
+    }
+}
+
+static netsnmp_pdu *
+_t124_run_bulk_wrapup(netsnmp_pdu *pdu)
+{
+    netsnmp_session *srv_ss, *cli_ss, *to_cli_ss;
+    netsnmp_agent_session *asp;
+    netsnmp_pdu *req_copy, *captured = NULL;
+    int reqid = 0, i;
+
+    srv_ss = netsnmp_callback_open(0, NULL, NULL, NULL);
+    cli_ss = netsnmp_callback_open(srv_ss ? srv_ss->local_port : 1,
+                                   NULL, NULL, NULL);
+    to_cli_ss = netsnmp_callback_open(cli_ss ? cli_ss->local_port : 2,
+                                      NULL, NULL, NULL);
+    req_copy = pdu ? snmp_clone_pdu(pdu) : NULL;
+    if (pdu && srv_ss && cli_ss && to_cli_ss && req_copy) {
+        _t124_configure_loopback_session(cli_ss, pdu);
+        _t124_configure_loopback_session(to_cli_ss, pdu);
+        reqid = snmp_async_send(cli_ss, req_copy, _t124_capture_cb,
+                                &captured);
+        if (reqid != 0) {
+            req_copy = NULL;
+            asp = init_agent_snmp_session(to_cli_ss, pdu);
+            if (asp) {
+                asp->vbcount = count_varbinds(asp->pdu->variables);
+                asp->requests = calloc(asp->vbcount,
+                                       sizeof(netsnmp_request_info));
+                netsnmp_create_subtree_cache(asp);
+                asp->mode = asp->pdu->command;
+                handle_var_requests(asp);
+                handle_getnext_loop(asp);
+                asp->pdu->reqid = reqid;
+                netsnmp_wrap_up_request(asp, SNMP_ERR_NOERROR);
+
+                for (i = 0; i < 4 && !captured; i++) {
+                    fd_set fdset;
+                    struct timeval tv;
+                    int numfds = 0, block = 0;
+
+                    FD_ZERO(&fdset);
+                    snmp_select_info(&numfds, &fdset, &tv, &block);
+                    tv.tv_sec = 0;
+                    tv.tv_usec = 100000;
+                    if (select(numfds, &fdset, NULL, NULL, &tv) > 0)
+                        snmp_read(&fdset);
+                }
+            }
+        }
+    }
+    if (req_copy)
+        snmp_free_pdu(req_copy);
+    if (to_cli_ss)
+        snmp_close(to_cli_ss);
+    if (cli_ss)
+        snmp_close(cli_ss);
+    if (srv_ss)
+        snmp_close(srv_ss);
+    return captured;
+}
+#endif
 
 static int
 _oid_has_prefix(const oid *name, size_t namelen,
@@ -110,6 +234,7 @@ _t124_mib_handler(netsnmp_mib_handler *handler,
     static const oid oid_10_2[] = { 1, 3, 6, 1, 99, 10, 2, 0 };
     static const oid oid_20_1[] = { 1, 3, 6, 1, 99, 20, 1, 0 };
     static const oid oid_40_1[] = { 1, 3, 6, 1, 99, 40, 1, 0 };
+    static const oid oid_60_1[] = { 1, 3, 6, 1, 99, 60, 1, 0 };
     netsnmp_request_info *req;
 
     (void)handler;
@@ -166,6 +291,18 @@ _t124_mib_handler(netsnmp_mib_handler *handler,
                 val = 41;
                 snmp_set_var_objid(req->requestvb, oid_40_1,
                                    OID_LENGTH(oid_40_1));
+                snmp_set_var_typed_integer(req->requestvb, ASN_INTEGER, val);
+            } else {
+                snmp_set_var_typed_value(req->requestvb, SNMP_ENDOFMIBVIEW,
+                                         NULL, 0);
+            }
+        } else if (sub[5] == 60) {
+            if (snmp_oid_compare(req->requestvb->name,
+                                 req->requestvb->name_length,
+                                 oid_60_1, OID_LENGTH(oid_60_1)) < 0) {
+                val = 61;
+                snmp_set_var_objid(req->requestvb, oid_60_1,
+                                   OID_LENGTH(oid_60_1));
                 snmp_set_var_typed_integer(req->requestvb, ASN_INTEGER, val);
             } else {
                 snmp_set_var_typed_value(req->requestvb, SNMP_ENDOFMIBVIEW,
@@ -444,6 +581,165 @@ test_main(void)
             free_agent_snmp_session(asp);
         }
         snmp_free_pdu(pdu);
+
+        /*
+         * 1f. SNMP_NOSUCHOBJECT and SNMP_NOSUCHINSTANCE on excluded OIDs must
+         *     still be checked against VACM (never skipped like endOfMibView).
+         */
+        pdu = _t124_create_restricted_bulk_pdu(0, 1);
+        OK(pdu != NULL, "allocated PDU for check_acm test 1f");
+        snmp_pdu_add_variable(pdu, deny_oid_1, OID_LENGTH(deny_oid_1),
+                              SNMP_NOSUCHOBJECT, NULL, 0);
+        asp = init_agent_snmp_session(NULL, pdu);
+        if (asp) {
+            r1_0 = asp->pdu->variables;
+            _t124_init_single_req(asp, r1_0, r1_0, 0, 0);
+            ret = check_acm(asp, ASN_PRIV_RETRY);
+            OK(ret == 1 && r1_0->type == ASN_PRIV_RETRY,
+               "check_acm rejects excluded SNMP_NOSUCHOBJECT varbind");
+            free_agent_snmp_session(asp);
+        }
+        snmp_free_pdu(pdu);
+
+        pdu = _t124_create_restricted_bulk_pdu(0, 1);
+        snmp_pdu_add_variable(pdu, deny_oid_1, OID_LENGTH(deny_oid_1),
+                              SNMP_NOSUCHINSTANCE, NULL, 0);
+        asp = init_agent_snmp_session(NULL, pdu);
+        if (asp) {
+            r1_0 = asp->pdu->variables;
+            _t124_init_single_req(asp, r1_0, r1_0, 0, 0);
+            ret = check_acm(asp, ASN_PRIV_RETRY);
+            OK(ret == 1 && r1_0->type == ASN_PRIV_RETRY,
+               "check_acm rejects excluded SNMP_NOSUCHINSTANCE varbind");
+            free_agent_snmp_session(asp);
+        }
+        snmp_free_pdu(pdu);
+
+        /*
+         * 1g. GET/SET check_acm(..., SNMP_NOSUCHOBJECT), NULL/RETRY skipping,
+         *     and requestvb_start == NULL fallback with orig_repeat > 0.
+         */
+        pdu = _t124_create_restricted_bulk_pdu(0, 1);
+        pdu->command = SNMP_MSG_GET;
+        snmp_pdu_add_variable(pdu, deny_oid_1, OID_LENGTH(deny_oid_1),
+                              ASN_INTEGER, &val, sizeof(val));
+        snmp_pdu_add_variable(pdu, deny_oid_2, OID_LENGTH(deny_oid_2),
+                              ASN_NULL, NULL, 0);
+        snmp_pdu_add_variable(pdu, deny_oid_1, OID_LENGTH(deny_oid_1),
+                              ASN_PRIV_RETRY, NULL, 0);
+        asp = init_agent_snmp_session(NULL, pdu);
+        if (asp) {
+            r1_0 = asp->pdu->variables;
+            r1_1 = r1_0->next_variable;
+            r1_2 = r1_1->next_variable;
+
+            asp->vbcount = 3;
+            asp->requests = calloc(3, sizeof(netsnmp_request_info));
+            asp->treecache_len = 1;
+            asp->treecache_num = 0;
+            asp->treecache = calloc(1, sizeof(netsnmp_tree_cache));
+            asp->treecache[0].requests_begin = &asp->requests[0];
+            asp->requests[0].next = &asp->requests[1];
+            asp->requests[1].next = &asp->requests[2];
+            asp->requests[0].requestvb_start = NULL;
+            asp->requests[0].requestvb = r1_0;
+            asp->requests[0].orig_repeat = 2;
+            asp->requests[0].inclusive = 1;
+            asp->requests[1].requestvb = r1_1;
+            asp->requests[2].requestvb = r1_2;
+
+            ret = check_acm(asp, SNMP_NOSUCHOBJECT);
+            OK(ret == 1 && r1_0->type == SNMP_NOSUCHOBJECT &&
+               asp->requests[0].inclusive == 1 &&
+               r1_1->type == ASN_NULL && r1_2->type == ASN_PRIV_RETRY,
+               "check_acm handles GET/SET SNMP_NOSUCHOBJECT, NULL/RETRY, and "
+               "NULL requestvb_start");
+            free_agent_snmp_session(asp);
+        }
+        snmp_free_pdu(pdu);
+
+        /*
+         * 1h. All-denied [deny, deny, deny] and all-accepted [accept, accept].
+         */
+        pdu = _t124_create_restricted_bulk_pdu(0, 3);
+        snmp_pdu_add_variable(pdu, deny_oid_1, OID_LENGTH(deny_oid_1),
+                              ASN_INTEGER, &val, sizeof(val));
+        snmp_pdu_add_variable(pdu, deny_oid_2, OID_LENGTH(deny_oid_2),
+                              ASN_INTEGER, &val, sizeof(val));
+        snmp_pdu_add_variable(pdu, deny_oid_1, OID_LENGTH(deny_oid_1),
+                              ASN_INTEGER, &val, sizeof(val));
+        asp = init_agent_snmp_session(NULL, pdu);
+        if (asp) {
+            r1_0 = asp->pdu->variables;
+            r1_1 = r1_0->next_variable;
+            r1_2 = r1_1->next_variable;
+            _t124_init_single_req(asp, r1_0, r1_2, 2, 0);
+
+            ret = check_acm(asp, ASN_PRIV_RETRY);
+            OK(ret == 3 && asp->requests[0].repeat == 2 &&
+               asp->requests[0].requestvb == r1_0 &&
+               r1_0->type == ASN_PRIV_RETRY &&
+               r1_1->type == ASN_NULL && r1_2->type == ASN_NULL,
+               "check_acm handles [deny, deny, deny] without losing repeat");
+            free_agent_snmp_session(asp);
+        }
+        snmp_free_pdu(pdu);
+
+        pdu = _t124_create_restricted_bulk_pdu(0, 2);
+        snmp_pdu_add_variable(pdu, ok_oid_1, OID_LENGTH(ok_oid_1),
+                              ASN_INTEGER, &val, sizeof(val));
+        snmp_pdu_add_variable(pdu, ok_oid_2, OID_LENGTH(ok_oid_2),
+                              ASN_INTEGER, &val, sizeof(val));
+        asp = init_agent_snmp_session(NULL, pdu);
+        if (asp) {
+            r1_0 = asp->pdu->variables;
+            r1_1 = r1_0->next_variable;
+            _t124_init_single_req(asp, r1_0, r1_1, 1, 0);
+
+            ret = check_acm(asp, ASN_PRIV_RETRY);
+            OK(ret == 0 && asp->requests[0].repeat == 0 &&
+               r1_0->type == ASN_INTEGER && r1_1->type == ASN_INTEGER,
+               "check_acm preserves [accept, accept] unchanged");
+            free_agent_snmp_session(asp);
+        }
+        snmp_free_pdu(pdu);
+
+        /*
+         * 1i. Cleared trailing slots must immediately free heap OID, heap
+         *     value, and data/dataFreeHook inside check_acm().
+         */
+        pdu = _t124_create_restricted_bulk_pdu(0, 3);
+        snmp_pdu_add_variable(pdu, long_deny_oid, long_deny_len,
+                              ASN_OCTET_STR, long_str, strlen(long_str));
+        snmp_pdu_add_variable(pdu, ok_oid_1, OID_LENGTH(ok_oid_1),
+                              ASN_INTEGER, &val, sizeof(val));
+        r1_2 = snmp_pdu_add_variable(pdu, long_ok_oid, long_ok_len,
+                                     ASN_OCTET_STR, long_str,
+                                     strlen(long_str));
+        asp = init_agent_snmp_session(NULL, pdu);
+        if (asp) {
+            r1_0 = asp->pdu->variables;
+            r1_1 = r1_0->next_variable;
+            r1_2 = r1_1->next_variable;
+            r1_2->data = malloc(16);
+            r1_2->dataFreeHook = _t124_data_free;
+            _t124_data_free_count = 0;
+            _t124_init_single_req(asp, r1_0, r1_2, 2, 0);
+
+            /*
+             * Mark slot 2 denied too so slot 2 is cleared as a trailing slot
+             * after slot 1 compacts into slot 0 and retry moves to slot 1.
+             */
+            snmp_set_var_objid(r1_2, long_deny_oid, long_deny_len);
+            ret = check_acm(asp, ASN_PRIV_RETRY);
+            OK(ret == 2 && _t124_data_free_count == 1 &&
+               r1_2->type == ASN_NULL && r1_2->name == r1_2->name_loc &&
+               r1_2->name_length == 0 && r1_2->val.string == r1_2->buf &&
+               r1_2->data == NULL && r1_2->dataFreeHook == NULL,
+               "_reset_bulk_varbind frees heap buffers and dataFreeHook");
+            free_agent_snmp_session(asp);
+        }
+        snmp_free_pdu(pdu);
     }
 
     /*
@@ -456,10 +752,12 @@ test_main(void)
         static const oid root_30[] = { 1, 3, 6, 1, 99, 30 };
         static const oid root_40[] = { 1, 3, 6, 1, 99, 40 };
         static const oid start_r2[] = { 1, 3, 6, 1, 99, 50 };
+        static const oid root_60[] = { 1, 3, 6, 1, 99, 60 };
         static const oid exp_0[] = { 1, 3, 6, 1, 99, 10, 1, 0 };
         static const oid exp_1[] = { 1, 3, 6, 1, 99, 10, 2, 0 };
         static const oid exp_2[] = { 1, 3, 6, 1, 99, 40, 1, 0 };
         netsnmp_handler_registration *reg10, *reg20, *reg30, *reg40, *reg50;
+        netsnmp_handler_registration *reg60;
         netsnmp_pdu *pdu;
         netsnmp_agent_session *asp;
         int status;
@@ -488,6 +786,11 @@ test_main(void)
                                                   _t124_mib_handler,
                                                   start_r2,
                                                   OID_LENGTH(start_r2),
+                                                  HANDLER_CAN_RONLY);
+        reg60 = netsnmp_create_handler_registration("t124_60",
+                                                  _t124_mib_handler,
+                                                  root_60,
+                                                  OID_LENGTH(root_60),
                                                   HANDLER_CAN_RONLY);
         OK(netsnmp_register_handler(reg10) == MIB_REGISTERED_OK &&
            netsnmp_register_handler(reg20) == MIB_REGISTERED_OK &&
@@ -609,6 +912,94 @@ test_main(void)
             free_agent_snmp_session(asp);
         }
         snmp_free_pdu(pdu);
+
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+        OK(netsnmp_register_handler(reg60) == MIB_REGISTERED_OK,
+           "registered excluded tail subtree .99.60 for reorder tests");
+
+        /*
+         * 2c. _reorder_getbulk() via netsnmp_wrap_up_request(): Cn=2 Cr=2
+         *     where non-repeater 1 traverses excluded .99.60.1.0 before
+         *     hitting endOfMibView and repeater i=0 hits endOfMibView.
+         */
+        {
+            netsnmp_pdu *captured = NULL;
+
+            pdu = _t124_create_restricted_bulk_pdu(2, 2);
+            if (pdu) {
+                snmp_pdu_add_variable(pdu, root_10, OID_LENGTH(root_10),
+                                      ASN_NULL, NULL, 0);
+                snmp_pdu_add_variable(pdu, root_60, OID_LENGTH(root_60),
+                                      ASN_NULL, NULL, 0);
+                snmp_pdu_add_variable(pdu, start_r2, OID_LENGTH(start_r2),
+                                      ASN_NULL, NULL, 0);
+                snmp_pdu_add_variable(pdu, root_10, OID_LENGTH(root_10),
+                                      ASN_NULL, NULL, 0);
+                captured = _t124_run_bulk_wrapup(pdu);
+                snmp_free_pdu(pdu);
+            }
+            OK(captured != NULL && count_varbinds(captured->variables) == 6,
+               "captured reordered Cn=2 Cr=2 response");
+            if (captured && count_varbinds(captured->variables) == 6) {
+                netsnmp_variable_list *v0 = captured->variables;
+                netsnmp_variable_list *v1 = v0->next_variable;
+                netsnmp_variable_list *v2 = v1->next_variable;
+                netsnmp_variable_list *v3 = v2->next_variable;
+                netsnmp_variable_list *v4 = v3->next_variable;
+                netsnmp_variable_list *v5 = v4->next_variable;
+
+                OK(v0->type == ASN_INTEGER &&
+                   snmp_oid_compare(v0->name, v0->name_length,
+                                    exp_0, OID_LENGTH(exp_0)) == 0 &&
+                   v1->type == SNMP_ENDOFMIBVIEW &&
+                   snmp_oid_compare(v1->name, v1->name_length,
+                                    root_60, OID_LENGTH(root_60)) == 0 &&
+                   v2->type == SNMP_ENDOFMIBVIEW &&
+                   snmp_oid_compare(v2->name, v2->name_length,
+                                    start_r2, OID_LENGTH(start_r2)) == 0 &&
+                   v3->type == ASN_INTEGER &&
+                   snmp_oid_compare(v3->name, v3->name_length,
+                                    exp_0, OID_LENGTH(exp_0)) == 0 &&
+                   v4->type == SNMP_ENDOFMIBVIEW &&
+                   snmp_oid_compare(v4->name, v4->name_length,
+                                    start_r2, OID_LENGTH(start_r2)) == 0 &&
+                   v5->type == ASN_INTEGER &&
+                   snmp_oid_compare(v5->name, v5->name_length,
+                                    exp_1, OID_LENGTH(exp_1)) == 0,
+                   "_reorder_getbulk restores Cn=2 non-repeater and i=0 "
+                   "endOfMibView OIDs without truncating row 1");
+            }
+            if (captured)
+                snmp_free_pdu(captured);
+
+            /*
+             * 2d. _reorder_getbulk() with r == 0 (Cn=1, 1 varbind) restores
+             *     the non-repeater orig_pdu OID instead of excluded .99.60.1.0.
+             */
+            captured = NULL;
+            pdu = _t124_create_restricted_bulk_pdu(1, 1);
+            if (pdu) {
+                snmp_pdu_add_variable(pdu, root_60, OID_LENGTH(root_60),
+                                      ASN_NULL, NULL, 0);
+                captured = _t124_run_bulk_wrapup(pdu);
+                snmp_free_pdu(pdu);
+            }
+            OK(captured != NULL && captured->variables &&
+               captured->variables->type == SNMP_ENDOFMIBVIEW &&
+               snmp_oid_compare(captured->variables->name,
+                                captured->variables->name_length,
+                                root_60, OID_LENGTH(root_60)) == 0,
+               "_reorder_getbulk restores non-repeater endOfMibView OID "
+               "when r == 0");
+            if (captured)
+                snmp_free_pdu(captured);
+        }
+
+        unregister_mib(NETSNMP_REMOVE_CONST(oid *, root_60),
+                       OID_LENGTH(root_60));
+#else
+        netsnmp_handler_registration_free(reg60);
+#endif
 
         unregister_mib(NETSNMP_REMOVE_CONST(oid *, root_10),
                        OID_LENGTH(root_10));
