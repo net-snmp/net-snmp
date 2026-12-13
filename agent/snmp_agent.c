@@ -623,18 +623,53 @@ get_set_cache(netsnmp_agent_session *asp)
  *     repeats = Desired # of repetitions (of 'r' varbinds)
  */
 /**
- * Copy prev's OID into curr (falling back to empty local storage on OOM)
- * and mark curr with SNMP_ENDOFMIBVIEW.
+ * Return non-zero when a response varbind still holds an unresolved state
+ * (empty OID, ASN_NULL, ASN_PRIV_RETRY, or SNMP_ENDOFMIBVIEW) other than
+ * ASN_PRIV_STOP.
  */
-NETSNMP_STATIC_INLINE void
+NETSNMP_STATIC_INLINE int
+_is_unresolved_varbind(const netsnmp_variable_list *vb)
+{
+    return vb->type != ASN_PRIV_STOP &&
+        (vb->name_length == 0 || vb->type == ASN_NULL ||
+         vb->type == ASN_PRIV_RETRY || vb->type == SNMP_ENDOFMIBVIEW);
+}
+
+/**
+ * Copy prev's OID into curr (falling back to empty local storage on OOM)
+ * and mark curr with SNMP_ENDOFMIBVIEW. Returns 0 on success or -1 on OOM.
+ */
+NETSNMP_STATIC_INLINE int
 _set_bulk_endofmibview(netsnmp_variable_list *curr,
                        const netsnmp_variable_list *prev)
 {
+    int rc = 0;
+
     if (snmp_set_var_objid(curr, prev->name, prev->name_length)) {
         curr->name = curr->name_loc;
         curr->name_length = 0;
+        rc = -1;
     }
     snmp_set_var_typed_value(curr, SNMP_ENDOFMIBVIEW, NULL, 0);
+    return rc;
+}
+
+NETSNMP_STATIC_INLINE void
+_truncate_bulk_stop(netsnmp_agent_session *asp)
+{
+    netsnmp_variable_list *prev = NULL, *curr;
+
+    for (curr = asp->pdu->variables; curr;
+         prev = curr, curr = curr->next_variable) {
+        if (curr->type == ASN_PRIV_STOP) {
+            if (prev)
+                prev->next_variable = NULL;
+            else
+                asp->pdu->variables = NULL;
+            snmp_free_varbind(curr);
+            break;
+        }
+    }
 }
 
 NETSNMP_STATIC_INLINE void
@@ -667,13 +702,17 @@ _reorder_getbulk(netsnmp_agent_session *asp)
     for (i = 0, curr = asp->pdu->variables, prev = asp->orig_pdu->variables;
          i < n && curr && prev;
          i++, curr = curr->next_variable, prev = prev->next_variable) {
-        if (curr->name_length == 0 || curr->type == SNMP_ENDOFMIBVIEW)
-            _set_bulk_endofmibview(curr, prev);
+        if (_is_unresolved_varbind(curr) &&
+            _set_bulk_endofmibview(curr, prev) != 0 &&
+            asp->status == SNMP_ERR_NOERROR)
+            asp->status = SNMP_ERR_GENERR;
     }
 
     /* we do nothing if there is nothing repeated */
-    if (r == 0 || NULL == asp->bulkcache)
+    if (r == 0 || NULL == asp->bulkcache) {
+        _truncate_bulk_stop(asp);
         return;
+    }
 
     repeats = asp->pdu->errindex;
     /* Fix endOfMibView entries. */
@@ -689,15 +728,16 @@ _reorder_getbulk(netsnmp_agent_session *asp)
              *   sure it has the correct objid (i.e. that of the previous
              *   entry or that of the original request).
              */
-            if (curr->name_length == 0 || curr->type == SNMP_ENDOFMIBVIEW) {
-		if (prev == NULL) {
-		    /* Use objid from original pdu. */
-		    prev = asp->orig_pdu->variables;
+            if (_is_unresolved_varbind(curr)) {
+                if (prev == NULL) {
+                    /* Use objid from original pdu. */
+                    prev = asp->orig_pdu->variables;
                     for (k = n + i; prev && k > 0; k--)
-			prev = prev->next_variable;
-		}
-                if (prev)
-                    _set_bulk_endofmibview(curr, prev);
+                        prev = prev->next_variable;
+                }
+                if (prev && _set_bulk_endofmibview(curr, prev) != 0 &&
+                    asp->status == SNMP_ERR_NOERROR)
+                    asp->status = SNMP_ERR_GENERR;
             }
             prev = curr;
         }
@@ -764,6 +804,8 @@ _reorder_getbulk(netsnmp_agent_session *asp)
             }
         }
     }
+
+    _truncate_bulk_stop(asp);
 }
 
 
@@ -777,13 +819,16 @@ _fix_endofmibview(netsnmp_agent_session *asp)
 {
     netsnmp_variable_list *vb, *ovb;
 
-    if (asp->vbcount == 0)  /* Nothing to do! */
+    if (NULL == asp || NULL == asp->pdu || NULL == asp->orig_pdu ||
+        asp->vbcount == 0)  /* Nothing to do! */
         return;
 
     for (vb = asp->pdu->variables, ovb = asp->orig_pdu->variables;
-	 vb && ovb; vb = vb->next_variable, ovb = ovb->next_variable) {
-	if (vb->type == SNMP_ENDOFMIBVIEW)
-	    snmp_set_var_objid(vb, ovb->name, ovb->name_length);
+         vb && ovb; vb = vb->next_variable, ovb = ovb->next_variable) {
+        if (_is_unresolved_varbind(vb) &&
+            _set_bulk_endofmibview(vb, ovb) != 0 &&
+            asp->status == SNMP_ERR_NOERROR)
+            asp->status = SNMP_ERR_GENERR;
     }
 }
 
@@ -4319,7 +4364,7 @@ int
 handle_getnext_loop(netsnmp_agent_session *asp)
 {
     int             status, prev_status, rough_size, count = 0, total, val_len;
-    netsnmp_variable_list *var_ptr, *last_var = NULL;
+    netsnmp_variable_list *var_ptr;
 
     if (NULL == asp || NULL == asp->pdu)
         return SNMP_ERR_GENERR;
@@ -4366,8 +4411,7 @@ handle_getnext_loop(netsnmp_agent_session *asp)
                     "getnext results, before next pass:\n"));
         for (var_ptr = asp->pdu->variables; var_ptr; 
              var_ptr = var_ptr->next_variable) {
-            if ((var_ptr->type == ASN_NULL && 0 == var_ptr->name_length) ||
-                (var_ptr->type == ASN_PRIV_RETRY)) {
+            if (var_ptr->type == ASN_NULL || var_ptr->type == ASN_PRIV_RETRY) {
                 continue;
             }
             ++count;
@@ -4401,11 +4445,8 @@ handle_getnext_loop(netsnmp_agent_session *asp)
                 asp->pdu->flags |= UCD_MSG_FLAG_BULK_TOOBIG |
                     UCD_MSG_FLAG_FORWARD_ENCODE;
                 var_ptr->type = ASN_PRIV_STOP;
-                if (NULL != last_var)
-                    last_var->next_variable = NULL;
                 break;
             }
-            last_var = var_ptr;
         }
         if (rough_size > asp->pdu->msgMaxSize)
             break;
