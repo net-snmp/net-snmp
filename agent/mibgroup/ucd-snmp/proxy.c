@@ -16,6 +16,7 @@
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-features.h>
 
+#include <limits.h>
 #include <sys/types.h>
 #ifdef HAVE_STRING_H
 #include <string.h>
@@ -591,6 +592,30 @@ proxy_handler(netsnmp_mib_handler *handler,
     return SNMP_ERR_NOERROR;
 }
 
+/**
+ * Mark all requests in the batch not-delegated and assign errstat using
+ * errindex, falling back to all requests when errindex is out of range.
+ */
+static void
+_proxy_set_requests_error(netsnmp_request_info *requests,
+                          long errstat, long errindex)
+{
+    int err;
+
+    if (errstat < 0 || errstat > MAX_SNMP_ERR)
+        err = SNMP_ERR_GENERR;
+    else
+        err = errstat;
+
+    netsnmp_handler_mark_requests_as_delegated(requests,
+                                               REQUEST_IS_NOT_DELEGATED);
+    if (errindex <= 0 || errindex > INT_MAX ||
+        netsnmp_request_set_error_idx(requests, err, errindex) !=
+        SNMPERR_SUCCESS) {
+        netsnmp_request_set_error_all(requests, err);
+    }
+}
+
 int
 proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                    netsnmp_pdu *pdu, void *cb_data)
@@ -673,26 +698,21 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
 		 * https://sourceforge.net/tracker/
 		 *	?func=detail&atid=112694&aid=1554261&group_id=12694
 		 */
-		DEBUGMSGTL(("proxy",
-		    "got SET error %s, index %ld\n",
-		    snmp_errstring(pdu->errstat), pdu->errindex));
-		netsnmp_handler_mark_requests_as_delegated(
-		    requests, REQUEST_IS_NOT_DELEGATED);
-		netsnmp_request_set_error_idx(requests, pdu->errstat,
-                                                        pdu->errindex);
-	    }
+                DEBUGMSGTL(("proxy", "got SET error %s, index %ld\n",
+                            snmp_errstring(pdu->errstat), pdu->errindex));
+                _proxy_set_requests_error(requests, pdu->errstat,
+                                          pdu->errindex);
+            }
 #endif /* !NETSNMP_NO_WRITE_SUPPORT */
             else {
-		netsnmp_handler_mark_requests_as_delegated( requests,
-                                             REQUEST_IS_NOT_DELEGATED);
-		netsnmp_request_set_error_idx(requests, pdu->errstat,
-                                                        pdu->errindex);
+                _proxy_set_requests_error(requests, pdu->errstat,
+                                          pdu->errindex);
             }
 
         /*
          * update the original request varbinds with the results 
          */
-	} else for (var = vars, request = requests;
+        } else for (var = vars, request = requests;
              request && var;
              request = request->next, var = var->next_variable) {
             /*
@@ -751,8 +771,10 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                     if (myname_len > MAX_OID_LEN) {
                         snmp_log(LOG_WARNING,
                                  "proxy OID return length too long.\n");
-                        netsnmp_set_request_error(cache->reqinfo, requests,
-                                                  SNMP_ERR_GENERR);
+                        netsnmp_handler_mark_requests_as_delegated(
+                            requests, REQUEST_IS_NOT_DELEGATED);
+                        netsnmp_request_set_error_all(requests,
+                                                      SNMP_ERR_GENERR);
                         netsnmp_free_delegated_cache(cache);
                         return 1;
                     }
