@@ -40,6 +40,48 @@ netsnmp_get_bulk_to_next_handler(void)
     return handler;
 }
 
+/**
+ * Verify that request->requestvb can advance to the next GETBULK repetition
+ * slot within request->orig_repeat bounds and store the maximum remaining
+ * repetitions in *remaining_max.
+ */
+static int
+_can_advance_bulk_request(const netsnmp_request_info *request,
+                          int *remaining_max)
+{
+    const netsnmp_variable_list *vb;
+    int slot_idx;
+
+    if (NULL == request->requestvb || NULL == request->requestvb->next_variable)
+        return 0;
+
+    if (NULL == request->requestvb_start) {
+        if (request->orig_repeat < 0)
+            return 0;
+        *remaining_max = request->repeat - 1;
+        if (request->orig_repeat > 0 &&
+            *remaining_max > request->orig_repeat - 1)
+            *remaining_max = request->orig_repeat - 1;
+        return 1;
+    }
+
+    if (request->orig_repeat <= 0)
+        return 0;
+
+    vb = request->requestvb_start;
+    slot_idx = 0;
+    while (vb && vb != request->requestvb && slot_idx < request->orig_repeat) {
+        vb = vb->next_variable;
+        slot_idx++;
+    }
+
+    if (vb != request->requestvb || slot_idx >= request->orig_repeat)
+        return 0;
+
+    *remaining_max = request->orig_repeat - (slot_idx + 1);
+    return 1;
+}
+
 /** takes answered requests and decrements the repeat count and
  *  updates the requests to the next to-do varbind in the list */
 void
@@ -51,20 +93,33 @@ netsnmp_bulk_to_next_fix_requests(netsnmp_request_info *requests)
      *    - repeats remain
      *    - last handler provided an answer
      *    - answer didn't exceed range end (ala check_getnext_results)
-     *    - there is a next variable
+     *    - there is a next variable within the repeater's allocated slots
      * then
      * update the varbinds for the next request series 
      */
     for (request = requests; request; request = request->next) {
         if (request->repeat > 0 &&
+            NULL != request->requestvb &&
             request->requestvb->type != ASN_NULL &&
             request->requestvb->type != ASN_PRIV_RETRY &&
+            request->requestvb->type != SNMP_ENDOFMIBVIEW &&
             (snmp_oid_compare(request->requestvb->name,
                               request->requestvb->name_length,
                               request->range_end,
-                              request->range_end_len) < 0) &&
-            request->requestvb->next_variable ) {
+                              request->range_end_len) < 0)) {
+            int remaining_max = 0;
+
+            if (!_can_advance_bulk_request(request, &remaining_max)) {
+                /*
+                 * Do not advance past this repeater's allocated varbinds or
+                 * into a subsequent repeater's varbind list.
+                 */
+                request->repeat = 0;
+                continue;
+            }
             request->repeat--;
+            if (request->repeat > remaining_max)
+                request->repeat = remaining_max;
             snmp_set_var_objid(request->requestvb->next_variable,
                                request->requestvb->name,
                                request->requestvb->name_length);
