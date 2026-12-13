@@ -615,6 +615,17 @@ get_set_cache(netsnmp_agent_session *asp)
  *     repeats = Desired # of repetitions (of 'r' varbinds)
  */
 NETSNMP_STATIC_INLINE void
+_set_bulk_endofmibview(netsnmp_variable_list *curr,
+                       const netsnmp_variable_list *prev)
+{
+    if (snmp_set_var_objid(curr, prev->name, prev->name_length)) {
+        curr->name = curr->name_loc;
+        curr->name_length = 0;
+    }
+    snmp_set_var_typed_value(curr, SNMP_ENDOFMIBVIEW, NULL, 0);
+}
+
+NETSNMP_STATIC_INLINE void
 _reorder_getbulk(netsnmp_agent_session *asp)
 {
     int             i, n = 0, r = 0;
@@ -623,10 +634,13 @@ _reorder_getbulk(netsnmp_agent_session *asp)
     int             all_eoMib;
     netsnmp_variable_list *prev = NULL, *curr;
 
-    if (NULL == asp || NULL == asp->pdu || asp->vbcount == 0)
+    if (NULL == asp || NULL == asp->pdu || NULL == asp->orig_pdu ||
+        asp->vbcount == 0)
         return;
 
-    if (asp->pdu->errstat < asp->vbcount) {
+    if (asp->pdu->errstat <= 0) {
+        n = 0;
+    } else if (asp->pdu->errstat < asp->vbcount) {
         n = asp->pdu->errstat;
     } else {
         n = asp->vbcount;
@@ -637,8 +651,16 @@ _reorder_getbulk(netsnmp_agent_session *asp)
 
     DEBUGMSGTL(("snmp_agent:bulk", "reorder n=%d, r=%d\n", n, r));
 
+    /* Fix endOfMibView entries for non-repeaters before checking r == 0. */
+    for (i = 0, curr = asp->pdu->variables, prev = asp->orig_pdu->variables;
+         i < n && curr && prev;
+         i++, curr = curr->next_variable, prev = prev->next_variable) {
+        if (curr->name_length == 0 || curr->type == SNMP_ENDOFMIBVIEW)
+            _set_bulk_endofmibview(curr, prev);
+    }
+
     /* we do nothing if there is nothing repeated */
-    if (r == 0)
+    if (r == 0 || NULL == asp->bulkcache)
         return;
 
     repeats = asp->pdu->errindex;
@@ -662,10 +684,8 @@ _reorder_getbulk(netsnmp_agent_session *asp)
 		    for (k = n + i; prev && k > 0; k--)
 			prev = prev->next_variable;
 		}
-		if (prev) {
-		    snmp_set_var_objid(curr, prev->name, prev->name_length);
-		    snmp_set_var_typed_value(curr, SNMP_ENDOFMIBVIEW, NULL, 0);
-		}
+		if (prev)
+		    _set_bulk_endofmibview(curr, prev);
             }
             prev = curr;
         }
