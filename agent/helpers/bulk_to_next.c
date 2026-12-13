@@ -134,11 +134,12 @@ netsnmp_bulk_to_next_fix_requests(netsnmp_request_info *requests)
             request->requestvb = request->requestvb->next_variable;
             request->requestvb->type = ASN_PRIV_RETRY;
             /*
-             * if inclusive == 2, it was set in check_getnext_results for
-             * the previous requestvb. Now that we've moved on, clear it.
+             * Clear any inclusive flag carried from the previous slot (e.g.,
+             * inclusive == 1 from SNMP_ENDOFMIBVIEW/ASN_PRIV_INCL_RANGE or
+             * inclusive == 2 from out-of-range check_getnext_results()) so
+             * the next repetition searches strictly after this OID.
              */
-            if (2 == request->inclusive)
-                request->inclusive = 0;
+            request->inclusive = 0;
         }
     }
 }
