@@ -2906,13 +2906,16 @@ netsnmp_create_subtree_cache(netsnmp_agent_session *asp)
                             asp->pdu->errindex));
             }
 
-            asp->bulkcache =
-                (netsnmp_variable_list **) malloc(
-                    (n + asp->pdu->errindex * r) * sizeof(struct varbind_list *));
-
-            if (!asp->bulkcache) {
-                DEBUGMSGTL(("snmp_agent:bulk", "Bulkcache malloc failed\n"));
-                return SNMP_ERR_GENERR;
+            if (n + asp->pdu->errindex * r == 0) {
+                asp->bulkcache = NULL;
+            } else {
+                asp->bulkcache = calloc(n + asp->pdu->errindex * r,
+                                        sizeof(*asp->bulkcache));
+                if (!asp->bulkcache) {
+                    DEBUGMSGTL(("snmp_agent:bulk",
+                                "Bulkcache malloc failed\n"));
+                    return SNMP_ERR_GENERR;
+                }
             }
         }
         DEBUGMSGTL(("snmp_agent:bulk", "GETBULK N = %d, M = %ld, R = %d\n",
@@ -2954,10 +2957,10 @@ netsnmp_create_subtree_cache(netsnmp_agent_session *asp)
                          * overwritten anyway 
                          */
                         if (!vbptr->next_variable) {
-                            /*
-                             * XXXWWW: ack!!! 
-                             */
                             DEBUGMSGTL(("snmp_agent", "NextVar malloc failed\n"));
+                            vbptr->next_variable = vbsave;
+                            SNMP_FREE(asp->bulkcache);
+                            return SNMP_ERR_GENERR;
                         } else {
                             vbptr = vbptr->next_variable;
                             vbptr->name_length = 0;
