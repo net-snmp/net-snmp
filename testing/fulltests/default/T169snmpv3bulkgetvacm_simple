@@ -1,0 +1,389 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER SNMPv3 GETBULK with restricted VACM views
+
+SKIPIF NETSNMP_DISABLE_APPS
+SKIPIFNOT NETSNMP_SECMOD_USM
+SKIPIFNOT USING_SNMPV3_USMCONF_MODULE
+SKIPIFNOT USING_MIBII_VACM_CONF_MODULE
+SKIPIFNOT USING_MIBII_SYSTEM_MIB_MODULE
+SKIPIFNOT USING_MIBII_SYSORTABLE_MODULE
+[ -x "${builddir}/apps/snmpget" ] || SKIP "snmpget not compiled"
+[ -x "${builddir}/apps/snmpwalk" ] || SKIP "snmpwalk not compiled"
+[ -x "${builddir}/apps/snmpbulkget" ] || SKIP "snmpbulkget not compiled"
+
+case "$SNMP_TRANSPORT_SPEC" in
+    udp|"")
+        SKIPIFNOT NETSNMP_TRANSPORT_UDP_DOMAIN
+        ;;
+    udp6)
+        SKIPIFNOT NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+        ;;
+    tcp)
+        SKIPIFNOT NETSNMP_TRANSPORT_TCP_DOMAIN
+        ;;
+    tcp6)
+        SKIPIFNOT NETSNMP_TRANSPORT_TCPIPV6_DOMAIN
+        ;;
+    unix)
+        SKIPIFNOT NETSNMP_TRANSPORT_UNIX_DOMAIN
+        ;;
+    *)
+        SKIP "Unsupported transport '$SNMP_TRANSPORT_SPEC'"
+        ;;
+esac
+
+#
+# Regression test for GitHub issue #1198 over SNMPv3 USM:
+# Verify that restricted-view multi-repeater GETBULK requests work cleanly over
+# SNMPv3 (independent of SNMPv2c support) without spinning in
+# handle_getnext_loop(), corrupting adjacent repeaters, or leaking excluded
+# OIDs/memory.
+#
+
+[ "x$SNMP_SMUX_SOCKET" = "x" ] && SNMP_SMUX_SOCKET=1.0.0.0
+
+CONFIGAGENT [snmp] persistentdir $SNMP_TMP_PERSISTENTDIR
+CONFIGAGENT smuxsocket $SNMP_SMUX_SOCKET
+
+CONFIGAGENT createUser fulluser
+CONFIGAGENT createUser restruser
+CONFIGAGENT createUser sysgapuser
+CONFIGAGENT createUser systailuser
+if ISDEFINED NETSNMP_ENABLE_SCAPI_AUTHPRIV &&
+   ISDEFINED NETSNMP_USE_OPENSSL &&
+   ISDEFINED HAVE_OPENSSL_AES_H &&
+   ISDEFINED HAVE_AES_CFB128_ENCRYPT &&
+   ISDEFINED HAVE_EVP_AES_128_CFB; then
+    CONFIGAGENT "createUser privsysgap SHA authpass_test AES privpass_test"
+    CONFIGAGENT group privsysgapgrp usm privsysgap
+    CONFIGAGENT "access privsysgapgrp '' any priv exact sysgapview none none"
+fi
+
+CONFIGAGENT group fullgroup    usm fulluser
+CONFIGAGENT group restrgroup   usm restruser
+CONFIGAGENT group sysgapgroup  usm sysgapuser
+CONFIGAGENT group systailgroup usm systailuser
+
+CONFIGAGENT view fullview     included .1
+CONFIGAGENT view systemonly   included .1.3.6.1.2.1.1
+CONFIGAGENT view sysgapview   included .1.3.6.1.2.1.1
+CONFIGAGENT view sysgapview   excluded .1.3.6.1.2.1.1.3
+CONFIGAGENT view systailview  included .1.3.6.1.2.1.1.1
+CONFIGAGENT view systailview  included .1.3.6.1.2.1.1.2
+CONFIGAGENT view systailview  included .1.3.6.1.2.1.1.4
+
+CONFIGAGENT "access fullgroup    '' any noauth exact fullview    none none"
+CONFIGAGENT "access restrgroup   '' any noauth exact systemonly  none none"
+CONFIGAGENT "access sysgapgroup  '' any noauth exact sysgapview  none none"
+CONFIGAGENT "access systailgroup '' any noauth exact systailview none none"
+
+case "$SNMP_TRANSPORT_SPEC" in
+    unix)
+        if [ -z "$SNMP_TEST_DEST" ] ||
+           [ "x$SNMP_TEST_DEST" = "x127.0.0.1:" ]; then
+            SNMP_TEST_DEST="$SNMP_TMPDIR/snmpd.sock"
+        fi
+        SNMP_SNMPD_PORT=""
+        ;;
+    udp6|tcp6)
+        if [ -z "$SNMP_TEST_DEST" ] ||
+           [ "x$SNMP_TEST_DEST" = "x127.0.0.1:" ]; then
+            SNMP_TEST_DEST="[::1]:"
+        fi
+        ;;
+esac
+
+STARTAGENT
+
+AGENT_ADDR="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+COMMON_ARGS="-On -Oe $SNMP_FLAGS -v3 -l noAuthNoPriv -t 2 -r 0"
+
+OR2=.1.3.6.1.2.1.1.9.1.2
+OR3=.1.3.6.1.2.1.1.9.1.3
+OR4=.1.3.6.1.2.1.1.9.1.4
+EMV="No more variables left in this MIB View"
+
+CAPTURE "snmpwalk $COMMON_ARGS -u fulluser $AGENT_ADDR $OR2"
+rc=$?
+last=`sed -n \
+    's/^[.]1[.]3[.]6[.]1[.]2[.]1[.]1[.]9[.]1[.]2[.]\([0-9][0-9]*\) = .*/\1/p' \
+    "$junkoutputfile" | tail -n 1`
+if [ "$rc" -eq 0 ] && { [ -z "$last" ] || [ "$last" -lt 3 ]; }; then
+    SKIP "Need at least 3 sysORTable entries (got '$last')"
+fi
+CHECKVALUEIS "$rc" 0 "Walk of sysORID succeeds"
+if [ "$rc" -ne 0 ]; then
+    STOPAGENT
+    FINISHED
+fi
+p1=`expr "$last" - 1`
+p2=`expr "$last" - 2`
+
+# 1. Unrestricted multi-repeater GETBULK across the sysORTable boundary.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr5 -u fulluser $AGENT_ADDR" \
+    "$OR2.$p2 $OR3.$p2 $OR4.$p2"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 full-view GETBULK succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.2\.${p1} = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.2\.${last} = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.3\.1 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.1 = Timeticks:"
+
+# 2. Restricted view (#1198 reproducer): system-only multi-repeater GETBULK.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr5 -u restruser $AGENT_ADDR" \
+    "$OR2.$p2 $OR3.$p2 $OR4.$p2"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "SNMPv3 restricted-view GETBULK completes without spin or error"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.2\.${p1} = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.2\.${last} = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.3\.1 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.1 = Timeticks:"
+CHECKCOUNT 3 \
+    "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.${last} = $EMV"
+
+# 3. Excluded mid-chain scalar (.1.3.0) in last slot of repeater 1 (Cr=3).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -u sysgapuser $AGENT_ADDR" \
+    ".1.3.6.1.2.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 GETBULK Cr=3 with excluded sysUpTime succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 4. Excluded gap + tail ending in all-endOfMibView truncation (Cr=3).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -u systailuser $AGENT_ADDR" \
+    ".1.3.6.1.2.1.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 GETBULK Cr=3 with excluded tail succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.1\.[356789]\."
+CHECKCOUNT 1 \
+    "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = No more variables left in this MIB View"
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 5. Restricted multi-repeater GETBULK with Cr=1 (orig_repeat == 0).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr1 -u sysgapuser $AGENT_ADDR" \
+    ".1.3.6.1.2.1.1.2.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 GETBULK Cr=1 with excluded sysUpTime succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 6. Mixed non-repeater (Cn=1) + leading endOfMibView + active repeater.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn1 -Cr2 -u sysgapuser $AGENT_ADDR" \
+    ".1.3.6.1.2.1.1.2.0 .1.3.6.1.6.3 .1.3.6.1.2.1.1.0"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "SNMPv3 GETBULK Cn=1 Cr=2 with leading endOfMibView succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 2 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# Excluded non-repeater (Cn=1 Cr=2) retains original request OID.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn1 -Cr2 -u restruser $AGENT_ADDR" \
+    ".1.3.6.1.2.1.4 .1.3.6.1.2.1.1.0"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "SNMPv3 GETBULK Cn=1 Cr=2 preserves excluded non-repeater OID"
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.2\.1\.4 = No more variables left in this MIB View"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+
+# 7. SNMPv3 GETBULK with client msgMaxSize=600 (484 < msgMaxSize < 1472)
+# triggering rough_size ASN_PRIV_STOP and _build_initial_pdu_packet() trimming.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr40 -u fulluser" \
+    "$AGENT_ADDR .1.3.6.1.2.1.1"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 GETBULK uncapped baseline succeeds"
+full_cnt=`grep -c ' = ' "$junkoutputfile"`
+CAPTURE "snmpbulkget -Y sendMessageMaxSize=600 $COMMON_ARGS -Cn0 -Cr40" \
+    "-u fulluser $AGENT_ADDR .1.3.6.1.2.1.1"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "SNMPv3 GETBULK msgMaxSize=600 truncates cleanly without overflow"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+cnt=`grep -c ' = ' "$junkoutputfile"`
+truncated=0
+if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$full_cnt" ]; then
+    truncated=1
+fi
+CHECKVALUEIS "$truncated" 1 \
+    "SNMPv3 GETBULK msgMaxSize=600 returned truncated count ($cnt < $full_cnt)"
+
+# Short-varbind multi-repeater query where rough_size under-estimates wire size
+# so _build_initial_pdu_packet() performs wire-size binary-search trimming.
+rep_or4=""
+for _i in 1 2 3 4 5 6 7 8 9 10; do
+    rep_or4="$rep_or4 $OR4"
+done
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr10 -u fulluser $AGENT_ADDR $rep_or4"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 short-varbind GETBULK uncapped baseline succeeds"
+full_cnt=`grep -c ' = ' "$junkoutputfile"`
+CAPTURE "snmpbulkget -Y sendMessageMaxSize=600 $COMMON_ARGS -Cn0 -Cr10" \
+    "-u fulluser $AGENT_ADDR $rep_or4"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 short-varbind GETBULK msgMaxSize=600 trims cleanly"
+CHECKCOUNT 10 "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.1 = Timeticks:"
+cnt=`grep -c ' = ' "$junkoutputfile"`
+truncated=0
+if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$full_cnt" ]; then
+    truncated=1
+fi
+CHECKVALUEIS "$truncated" 1 \
+    "SNMPv3 short GETBULK msgMaxSize=600 truncated ($cnt < $full_cnt)"
+
+if ISDEFINED NETSNMP_ENABLE_SCAPI_AUTHPRIV &&
+   ISDEFINED NETSNMP_USE_OPENSSL &&
+   ISDEFINED HAVE_OPENSSL_AES_H &&
+   ISDEFINED HAVE_AES_CFB128_ENCRYPT &&
+   ISDEFINED HAVE_EVP_AES_128_CFB; then
+    PRIV_ARGS="-On -Oe $SNMP_FLAGS -v3 -l authPriv -u privsysgap -a SHA"
+    PRIV_ARGS="$PRIV_ARGS -A authpass_test -x AES -X privpass_test -t 2 -r 0"
+
+    CAPTURE "snmpbulkget $PRIV_ARGS -Cn0 -Cr3 $AGENT_ADDR" \
+        ".1.3.6.1.2.1.1.0 .1.3.6.1.6.3"
+    rc=$?
+    CHECKVALUEIS "$rc" 0 \
+        "SNMPv3 authPriv GETBULK Cr=3 with excluded sysUpTime succeeds"
+    CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+    CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+    CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+    CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+    CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+    CAPTURE "snmpbulkget $PRIV_ARGS -Cn0 -Cr40 $AGENT_ADDR .1.3.6.1.2.1.1"
+    rc=$?
+    CHECKVALUEIS "$rc" 0 "SNMPv3 authPriv GETBULK uncapped baseline succeeds"
+    full_cnt=`grep -c ' = ' "$junkoutputfile"`
+    CAPTURE "snmpbulkget -Y sendMessageMaxSize=600 $PRIV_ARGS -Cn0 -Cr40" \
+        "$AGENT_ADDR .1.3.6.1.2.1.1"
+    rc=$?
+    CHECKVALUEIS "$rc" 0 \
+        "SNMPv3 authPriv GETBULK msgMaxSize=600 truncates cleanly"
+    CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+    CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+    CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+    cnt=`grep -c ' = ' "$junkoutputfile"`
+    truncated=0
+    if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$full_cnt" ]; then
+        truncated=1
+    fi
+    CHECKVALUEIS "$truncated" 1 \
+        "SNMPv3 authPriv GETBULK msgMaxSize=600 truncated ($cnt < $full_cnt)"
+
+    CAPTURE "snmpbulkget $PRIV_ARGS -Cn0 -Cr10 $AGENT_ADDR $rep_or4"
+    rc=$?
+    CHECKVALUEIS "$rc" 0 \
+        "SNMPv3 authPriv short-varbind GETBULK uncapped baseline succeeds"
+    full_cnt=`grep -c ' = ' "$junkoutputfile"`
+    CAPTURE "snmpbulkget -Y sendMessageMaxSize=600 $PRIV_ARGS -Cn0 -Cr10" \
+        "$AGENT_ADDR $rep_or4"
+    rc=$?
+    CHECKVALUEIS "$rc" 0 \
+        "SNMPv3 authPriv short-varbind GETBULK msgMaxSize=600 trims cleanly"
+    CHECKCOUNT 10 "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.1 = Timeticks:"
+    cnt=`grep -c ' = ' "$junkoutputfile"`
+    truncated=0
+    if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$full_cnt" ]; then
+        truncated=1
+    fi
+    CHECKVALUEIS "$truncated" 1 \
+        "SNMPv3 authPriv short msgMaxSize=600 trimmed ($cnt < $full_cnt)"
+fi
+
+# Verify agent remains responsive.
+CAPTURE "snmpget $COMMON_ARGS -u fulluser $AGENT_ADDR .1.3.6.1.2.1.1.3.0"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 follow-up GET succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.3\.0 = Timeticks:"
+
+STOPAGENT
+
+CHECKANDDIE "AddressSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "LeakSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "runtime error" "$SNMP_SNMPD_LOG_FILE.stdout"
+
+# 8. Forward encoding (reverseEncodeBER false) SNMPv3 GETBULK (>1472B and
+# msgMaxSize=600).
+CONFIGAGENT [snmp] reverseEncodeBER false
+SNMP_SNMPD_LOG_FILE="${SNMP_SNMPD_LOG_FILE}.fwd"
+if [ "x$SNMP_TRANSPORT_SPEC" = "xunix" ]; then
+    SNMP_TEST_DEST="$SNMP_TMPDIR/snmpd_fwd.sock"
+    SNMP_SNMPD_PORT=""
+else
+    SNMP_SNMPD_PORT=0
+fi
+STARTAGENT
+
+AGENT_ADDR="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr40 -u fulluser" \
+    "$AGENT_ADDR .1.3.6.1.2.1.1"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 forward GETBULK uncapped baseline succeeds"
+full_cnt=`grep -c ' = ' "$junkoutputfile"`
+CAPTURE "snmpbulkget -Y sendMessageMaxSize=600 $COMMON_ARGS -Cn0 -Cr40" \
+    "-u fulluser $AGENT_ADDR .1.3.6.1.2.1.1"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "SNMPv3 forward GETBULK msgMaxSize=600 truncates cleanly"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+cnt=`grep -c ' = ' "$junkoutputfile"`
+truncated=0
+if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$full_cnt" ]; then
+    truncated=1
+fi
+CHECKVALUEIS "$truncated" 1 \
+    "SNMPv3 forward GETBULK msgMaxSize=600 truncated ($cnt < $full_cnt)"
+
+if ISDEFINED NETSNMP_ENABLE_SCAPI_AUTHPRIV &&
+   ISDEFINED NETSNMP_USE_OPENSSL &&
+   ISDEFINED HAVE_OPENSSL_AES_H &&
+   ISDEFINED HAVE_AES_CFB128_ENCRYPT &&
+   ISDEFINED HAVE_EVP_AES_128_CFB; then
+    CAPTURE "snmpbulkget $PRIV_ARGS -Cn0 -Cr40 $AGENT_ADDR .1.3.6.1.2.1.1"
+    rc=$?
+    CHECKVALUEIS "$rc" 0 \
+        "SNMPv3 forward authPriv GETBULK uncapped baseline succeeds"
+    full_cnt=`grep -c ' = ' "$junkoutputfile"`
+    CAPTURE "snmpbulkget -Y sendMessageMaxSize=600 $PRIV_ARGS -Cn0 -Cr40" \
+        "$AGENT_ADDR .1.3.6.1.2.1.1"
+    rc=$?
+    CHECKVALUEIS "$rc" 0 \
+        "SNMPv3 forward authPriv GETBULK msgMaxSize=600 truncates cleanly"
+    CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+    CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+    cnt=`grep -c ' = ' "$junkoutputfile"`
+    truncated=0
+    if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$full_cnt" ]; then
+        truncated=1
+    fi
+    CHECKVALUEIS "$truncated" 1 \
+        "SNMPv3 forward authPriv msgMaxSize=600 truncated ($cnt < $full_cnt)"
+
+    CAPTURE "snmpbulkget -Y sendMessageMaxSize=600 $PRIV_ARGS -Cn0 -Cr10" \
+        "$AGENT_ADDR $rep_or4"
+    rc=$?
+    CHECKVALUEIS "$rc" 0 \
+        "SNMPv3 forward authPriv short GETBULK msgMaxSize=600 trims cleanly"
+    CHECKCOUNT 10 "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.1 = Timeticks:"
+fi
+
+STOPAGENT
+
+CHECKANDDIE "AddressSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "LeakSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "runtime error" "$SNMP_SNMPD_LOG_FILE.stdout"
+
+FINISHED
