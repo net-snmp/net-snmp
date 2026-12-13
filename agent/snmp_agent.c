@@ -2571,6 +2571,20 @@ netsnmp_add_varbind_to_cache(netsnmp_agent_session *asp, int vbcount,
     return request;
 }
 
+/**
+ * Return non-zero if vb holds a non-placeholder response type that must
+ * undergo VACM inspection (including noSuchObject and noSuchInstance, while
+ * skipping ASN_NULL, ASN_PRIV_RETRY, and SNMP_ENDOFMIBVIEW).
+ */
+static int
+_varbind_has_acm_value(const netsnmp_variable_list *vb)
+{
+    return NULL != vb &&
+        vb->type != ASN_NULL &&
+        vb->type != ASN_PRIV_RETRY &&
+        vb->type != SNMP_ENDOFMIBVIEW;
+}
+
 /*
  * check the ACM(s) for the results on each of the varbinds.
  * If ACM disallows it, replace the value with type
@@ -2597,8 +2611,7 @@ check_acm(netsnmp_agent_session *asp, u_char type)
             for(j = request->repeat, vb = request->requestvb_start;
                 vb && j > -1;
                 j--, vb = vb->next_variable) {
-                if (vb->type != ASN_NULL &&
-                    vb->type != ASN_PRIV_RETRY) { /* not yet processed */
+                if (_varbind_has_acm_value(vb)) { /* not yet processed */
                     view =
                         in_a_view(vb->name, &vb->name_length,
                                   asp->pdu, vb->type);
@@ -2620,9 +2633,8 @@ check_acm(netsnmp_agent_session *asp, u_char type)
                                move the contents up the chain and fill
                                in at the end else we won't end up
                                lexographically sorted properly */
-                            if (j > -1 && vb->next_variable &&
-                                vb->next_variable->type != ASN_NULL &&
-                                vb->next_variable->type != ASN_PRIV_RETRY) {
+                            if (j > -1 &&
+                                _varbind_has_acm_value(vb->next_variable)) {
                                 for(k = j, vbc = vb, vb2 = vb->next_variable;
                                     k > -2 && vbc && vb2;
                                     k--, vbc = vb2, vb2 = vb2->next_variable) {
