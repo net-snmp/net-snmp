@@ -1,0 +1,188 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER AgentX SNMPv2c GETBULK with restricted VACM views
+
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIFNOT USING_AGENTX_MASTER_MODULE
+SKIPIFNOT USING_AGENTX_SUBAGENT_MODULE
+SKIPIFNOT USING_MIBII_VACM_CONF_MODULE
+SKIPIFNOT USING_MIBII_SYSTEM_MIB_MODULE
+
+#
+# Regression test for GitHub issue #1198 over AgentX:
+# Master-enforced VACM exclusions on multi-repeater GETBULK requests routed
+# through agentx/master.c must not spin in handle_getnext_loop(), leak, or
+# corrupt adjacent repeaters.
+#
+
+[ "x$SNMP_SMUX_SOCKET" = "x" ] && SNMP_SMUX_SOCKET=1.0.0.0
+
+if [ "x$SNMP_TRANSPORT_SPEC" = "xunix" ] && [ -z "$SNMP_TEST_DEST" ]; then
+    SNMP_TEST_DEST="$SNMP_TMPDIR/snmpd.sock"
+    SNMP_SNMPD_PORT=""
+fi
+
+CONFIGAGENT [snmp] persistentdir $SNMP_TMP_PERSISTENTDIR
+CONFIGAGENT smuxsocket $SNMP_SMUX_SOCKET
+
+CONFIGAGENT com2sec fullsec     default fullcommunity
+CONFIGAGENT com2sec restrsec    default restrcommunity
+CONFIGAGENT com2sec sysgapsec   default sysgapcommunity
+CONFIGAGENT com2sec sysexclsec  default sysexclcommunity
+
+case "$SNMP_TRANSPORT_SPEC" in
+    udp6|tcp6)
+        CONFIGAGENT com2sec6 fullsec     default fullcommunity
+        CONFIGAGENT com2sec6 restrsec    default restrcommunity
+        CONFIGAGENT com2sec6 sysgapsec   default sysgapcommunity
+        CONFIGAGENT com2sec6 sysexclsec  default sysexclcommunity
+        ;;
+    unix)
+        CONFIGAGENT com2secunix fullsec     default fullcommunity
+        CONFIGAGENT com2secunix restrsec    default restrcommunity
+        CONFIGAGENT com2secunix sysgapsec   default sysgapcommunity
+        CONFIGAGENT com2secunix sysexclsec  default sysexclcommunity
+        ;;
+esac
+
+CONFIGAGENT group fullgroup     v2c fullsec
+CONFIGAGENT group restrgroup    v2c restrsec
+CONFIGAGENT group sysgapgroup   v2c sysgapsec
+CONFIGAGENT group sysexclgroup  v2c sysexclsec
+
+CONFIGAGENT view fullview     included .1
+CONFIGAGENT view systemonly   included .1.3.6.1.2.1.1
+CONFIGAGENT view systemonly   included .1.3.6.1.2.1.25.1
+CONFIGAGENT view sysgapview   included .1.3.6.1.2.1.1
+CONFIGAGENT view sysgapview   excluded .1.3.6.1.2.1.1.3
+CONFIGAGENT view sysexclview  included .1.3.6.1.2.1.1.1
+CONFIGAGENT view sysexclview  included .1.3.6.1.2.1.1.2
+CONFIGAGENT view sysexclview  included .1.3.6.1.2.1.1.4
+CONFIGAGENT view sysexclview  included .1.3.6.1.2.1.25.1
+
+CONFIGAGENT "access fullgroup    '' any noauth exact fullview    none none"
+CONFIGAGENT "access restrgroup   '' any noauth exact systemonly  none none"
+CONFIGAGENT "access sysgapgroup  '' any noauth exact sysgapview  none none"
+CONFIGAGENT "access sysexclgroup '' any noauth exact sysexclview none none"
+
+SAVE_AGENT_FLAGS="$AGENT_FLAGS"
+case "$SNMP_TRANSPORT_SPEC" in
+    unix)
+        AGENTX_FLAGS="-x $SNMP_TMPDIR/agentx_socket"
+        ;;
+    udp6|tcp6)
+        AGENTX_FLAGS="-x tcp6:${SNMP_TEST_DEST}${SNMP_AGENTX_PORT}"
+        ;;
+    *)
+        AGENTX_FLAGS="-x tcp:${SNMP_TEST_DEST}${SNMP_AGENTX_PORT}"
+        ;;
+esac
+AGENT_FLAGS="$SAVE_AGENT_FLAGS $AGENTX_FLAGS -I -system_mib,winExtDLL"
+STARTAGENT
+
+AGENT_ADDR="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+COMMON_ARGS="-On -Oe $SNMP_FLAGS -v2c -t 2 -r 0"
+
+# Verify master does not serve system_mib locally.
+CAPTURE "snmpget $COMMON_ARGS -c fullcommunity $AGENT_ADDR .1.3.6.1.2.1.1.3.0"
+CHECKORDIE "No Such Object"
+
+# Start the AgentX subagent providing system_mib.
+SNMP_SNMPD_PID_FILE_ORIG=$SNMP_SNMPD_PID_FILE
+SNMP_SNMPD_LOG_FILE_ORIG=$SNMP_SNMPD_LOG_FILE
+SNMP_CONFIG_FILE_ORIG=$SNMP_CONFIG_FILE
+SNMP_SNMPD_PID_FILE=$SNMP_SNMPD_PID_FILE.num2
+SNMP_SNMPD_LOG_FILE=$SNMP_SNMPD_LOG_FILE.num2
+case "$SNMP_TRANSPORT_SPEC" in
+    unix)
+        ;;
+    udp6|tcp6)
+        ALLOCATED_AGENTX_PORT=`SNMP_AGENTX_PORT_FROM_LOG_FILE "$SNMP_SNMPD_LOG_FILE_ORIG"`
+        AGENTX_FLAGS="-x tcp6:${SNMP_TEST_DEST}${ALLOCATED_AGENTX_PORT}"
+        ;;
+    *)
+        ALLOCATED_AGENTX_PORT=`SNMP_AGENTX_PORT_FROM_LOG_FILE "$SNMP_SNMPD_LOG_FILE_ORIG"`
+        AGENTX_FLAGS="-x tcp:${SNMP_TEST_DEST}${ALLOCATED_AGENTX_PORT}"
+        ;;
+esac
+AGENT_FLAGS="$SAVE_AGENT_FLAGS $AGENTX_FLAGS -X -I system_mib"
+SNMP_CONFIG_FILE="$SNMP_TMPDIR/subagent.conf"
+STARTAGENT
+
+# Wait/verify subagent registered system_mib with the master.
+CAPTURE "snmpget $COMMON_ARGS -t 3 -c fullcommunity $AGENT_ADDR .1.3.6.1.2.1.1.3.0"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.3\.0 = Timeticks:"
+
+# 1. Full-view GETBULK Cr=3 across AgentX scalars.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -c fullcommunity $AGENT_ADDR .1.3.6.1.2.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "AgentX full-view GETBULK Cr=3 succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.3\.0 = Timeticks:"
+
+# 2. Excluded AgentX scalar (.1.3.0) in the last slot of repeater 1 (Cr=3).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -c sysgapcommunity $AGENT_ADDR .1.3.6.1.2.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "AgentX GETBULK Cr=3 with excluded sysUpTime in last slot succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 3. Excluded AgentX tail (.1.5..1.8) + excluded master subtrees in last slot (Cr=3, Cr=2).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -c sysexclcommunity $AGENT_ADDR .1.3.6.1.2.1.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "AgentX GETBULK Cr=3 transitioning out of subagent view succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.1\.[35678]\."
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.[4567]\."
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.25\.1\.2\.0"
+
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr2 -c sysexclcommunity $AGENT_ADDR .1.3.6.1.2.1.1.2.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "AgentX GETBULK Cr=2 with excluded tail in slot 1 succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.1\.[35678]\."
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.[4567]\."
+CHECKCOUNT 2 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.25\.1\.2\.0"
+
+# 4. Mixed non-repeater (Cn=1) + AgentX repeaters + endOfMibView repeater.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn1 -Cr3 -c sysgapcommunity $AGENT_ADDR .1.3.6.1.2.1.1.2.0 .1.3.6.1.2.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "AgentX GETBULK Cn=1 Cr=3 succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKCOUNT 2 "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# Verify master and subagent remain responsive.
+CAPTURE "snmpget $COMMON_ARGS -c fullcommunity $AGENT_ADDR .1.3.6.1.2.1.1.3.0"
+rc=$?
+CHECKVALUEIS "$rc" 0 "AgentX follow-up GET succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.3\.0 = Timeticks:"
+
+# Stop subagent first, then master agent.
+STOPAGENT
+SNMP_SNMPD_LOG_FILE_SUB=$SNMP_SNMPD_LOG_FILE
+
+SNMP_SNMPD_PID_FILE=$SNMP_SNMPD_PID_FILE_ORIG
+SNMP_SNMPD_LOG_FILE=$SNMP_SNMPD_LOG_FILE_ORIG
+SNMP_CONFIG_FILE=$SNMP_CONFIG_FILE_ORIG
+STOPAGENT
+
+CHECKANDDIE "AddressSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "LeakSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "runtime error" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "AddressSanitizer" "$SNMP_SNMPD_LOG_FILE_SUB.stdout"
+CHECKANDDIE "LeakSanitizer" "$SNMP_SNMPD_LOG_FILE_SUB.stdout"
+CHECKANDDIE "runtime error" "$SNMP_SNMPD_LOG_FILE_SUB.stdout"
+
+FINISHED
