@@ -659,7 +659,7 @@ _reorder_getbulk(netsnmp_agent_session *asp)
 		if (prev == NULL) {
 		    /* Use objid from original pdu. */
 		    prev = asp->orig_pdu->variables;
-		    for (k = i; prev && k > 0; k--)
+		    for (k = n + i; prev && k > 0; k--)
 			prev = prev->next_variable;
 		}
 		if (prev) {
