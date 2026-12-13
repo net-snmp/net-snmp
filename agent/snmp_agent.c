@@ -713,9 +713,9 @@ _reorder_getbulk(netsnmp_agent_session *asp)
     for (i = 0; i < repeats; i++) {
         if (asp->bulkcache[i]->type == SNMP_ENDOFMIBVIEW) {
             all_eoMib = 1;
-            for (j = 1, prev=asp->bulkcache[i];
-                 j < r;
-                 j++, prev=prev->next_variable) {
+            prev = asp->bulkcache[i];
+            for (j = 1; j < r && prev->next_variable; j++) {
+                prev = prev->next_variable;
                 if (prev->type != SNMP_ENDOFMIBVIEW) {
                     all_eoMib = 0;
                     break;	/* Found a real value */
