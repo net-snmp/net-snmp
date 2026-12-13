@@ -469,7 +469,8 @@ agentx_got_response(int operation,
                     int reqid, netsnmp_pdu *pdu, void *magic)
 {
     netsnmp_refcnt_void *cache_box = magic;
-    netsnmp_delegated_cache *cache = cache_box ? cache_box->val : NULL;
+    netsnmp_delegated_cache *raw_cache = cache_box ? cache_box->val : NULL;
+    netsnmp_delegated_cache *cache;
     int             i, ret;
     netsnmp_request_info *requests, *request;
     netsnmp_variable_list *var;
@@ -480,15 +481,15 @@ agentx_got_response(int operation,
         return 0;
     }
 
-    cache = netsnmp_handler_check_cache(cache);
+    cache = netsnmp_handler_check_cache(raw_cache);
     if (!cache) {
         DEBUGMSGTL(("agentx/master", "response too late on session %8p\n",
                     session));
         /* response is too late, free the cache */
-        if (magic) {
-            netsnmp_free_delegated_cache(cache);
+        if (raw_cache)
+            netsnmp_free_delegated_cache(raw_cache);
+        if (magic)
             netsnmp_delete_delegated_box(cache_box);
-	}
         return 1;
     }
     requests = cache->requests;
