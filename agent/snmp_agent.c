@@ -2637,12 +2637,9 @@ netsnmp_wrap_up_request(netsnmp_agent_session *asp, int status)
                 ++i;
             }
         }
-        
-        else
-        {
-          status = asp->status ;
-        }
 #endif /* snmpv1 support */
+
+        status = asp->status;
 
         /** so far so good? try and build packet */
         if (status == SNMP_ERR_NOERROR) {
@@ -4141,20 +4138,29 @@ check_delayed_request(netsnmp_agent_session *asp)
     case SNMP_MSG_GETBULK:
     case SNMP_MSG_GETNEXT:
         netsnmp_check_all_requests_status(asp, 0);
+        if (asp->status != SNMP_ERR_NOERROR) {
+            status = asp->status;
+            break;
+        }
         if (asp->flags & SNMP_AGENT_FLAGS_CANCEL_IN_PROGRESS) {
             DEBUGMSGTL(("snmp_agent","canceling next walk for asp %p\n", asp));
             break;
         }
-        handle_getnext_loop(asp);
-        if (netsnmp_check_for_delegated(asp) &&
-            netsnmp_check_transaction_id(asp->pdu->transid) !=
-            SNMPERR_SUCCESS) {
-            /*
-             * add to delegated request chain 
-             */
-            if (!netsnmp_check_delegated_chain_for(asp)) {
-                asp->next = agent_delegated_list;
-                agent_delegated_list = asp;
+        status = handle_getnext_loop(asp);
+        if (netsnmp_check_for_delegated(asp)) {
+            if (status != SNMP_ERR_NOERROR &&
+                asp->status == SNMP_ERR_NOERROR) {
+                asp->status = status;
+            }
+            if (netsnmp_check_transaction_id(asp->pdu->transid) !=
+                SNMPERR_SUCCESS) {
+                /*
+                 * add to delegated request chain
+                 */
+                if (!netsnmp_check_delegated_chain_for(asp)) {
+                    asp->next = agent_delegated_list;
+                    agent_delegated_list = asp;
+                }
             }
         }
         break;
@@ -4504,7 +4510,7 @@ handle_getnext_loop(netsnmp_agent_session *asp)
          */
         prev_status = asp->status;
         check_acm(asp, ASN_PRIV_RETRY);
-        if (asp->status != prev_status)
+        if (asp->status != prev_status || asp->status != SNMP_ERR_NOERROR)
             return asp->status;
 
         /*
