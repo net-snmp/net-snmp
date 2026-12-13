@@ -1,0 +1,190 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER Proxy SNMPv2c GETBULK with restricted VACM views
+
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIFNOT USING_UCD_SNMP_PROXY_MODULE
+SKIPIFNOT USING_MIBII_VACM_CONF_MODULE
+SKIPIFNOT USING_MIBII_SYSTEM_MIB_MODULE
+
+# XXX: ucd-snmp/proxy doesn't properly support TCP -- remove this once it does
+case "$SNMP_TRANSPORT_SPEC" in
+    tcp|tcp6)
+        SKIP Test does not support TCP
+        ;;
+esac
+
+#
+# Regression test for GitHub issue #1198 over ucd-snmp/proxy:
+# Verify that VACM exclusions on multi-repeater GETBULK requests proxied via
+# proxy_got_response() (including SNMP_ENDOFMIBVIEW from the backend agent)
+# do not advance into adjacent repeaters, spin in handle_getnext_loop(), or leak.
+#
+
+[ "x$SNMP_SMUX_SOCKET" = "x" ] && SNMP_SMUX_SOCKET=1.0.0.0
+
+SNMP_SNMPD_PID_FILE_ORIG=$SNMP_SNMPD_PID_FILE
+SNMP_SNMPD_LOG_FILE_ORIG=$SNMP_SNMPD_LOG_FILE
+SNMP_CONFIG_FILE_ORIG=$SNMP_CONFIG_FILE
+ORIG_AGENT_FLAGS="$AGENT_FLAGS"
+ORIG_SNMP_SNMPD_PORT=$SNMP_SNMPD_PORT
+ORIG_SNMP_TEST_DEST=$SNMP_TEST_DEST
+
+# Start backend agent serving only system_mib.
+SNMP_SNMPD_PID_FILE=$SNMP_SNMPD_PID_FILE.num2
+SNMP_SNMPD_LOG_FILE=$SNMP_SNMPD_LOG_FILE.num2
+SNMP_CONFIG_FILE="$SNMP_TMPDIR/proxy_backend.conf"
+echo "[snmp] persistentdir ${SNMP_TMP_PERSISTENTDIR}_backend" >> "$SNMP_CONFIG_FILE"
+case "$SNMP_TRANSPORT_SPEC" in
+    unix)
+        echo "com2secunix testsec default testcommunity" >> "$SNMP_CONFIG_FILE"
+        echo "group testgrp v2c testsec" >> "$SNMP_CONFIG_FILE"
+        echo "view allview included .1" >> "$SNMP_CONFIG_FILE"
+        echo "access testgrp '' any noauth exact allview none none" >> "$SNMP_CONFIG_FILE"
+        [ -z "$ORIG_SNMP_TEST_DEST" ] && ORIG_SNMP_TEST_DEST="$SNMP_TMPDIR/proxy_frontend.sock"
+        ORIG_SNMP_SNMPD_PORT=""
+        SNMP_TEST_DEST="$SNMP_TMPDIR/proxy_backend.sock"
+        SNMP_SNMPD_PORT=""
+        BACKEND_TARGET="unix:$SNMP_TEST_DEST"
+        ;;
+    udp6)
+        echo "rocommunity testcommunity" >> "$SNMP_CONFIG_FILE"
+        echo "rocommunity6 testcommunity" >> "$SNMP_CONFIG_FILE"
+        SNMP_SNMPD_PORT=0
+        ;;
+    *)
+        echo "rocommunity testcommunity" >> "$SNMP_CONFIG_FILE"
+        SNMP_SNMPD_PORT=0
+        ;;
+esac
+AGENT_FLAGS="$ORIG_AGENT_FLAGS -I system_mib,vacm_conf"
+STARTAGENT
+if [ "x$SNMP_TRANSPORT_SPEC" != "xunix" ]; then
+    BACKEND_TARGET="$SNMP_TRANSPORT_SPEC:${SNMP_TEST_DEST}${SNMP_SNMPD_PORT}"
+fi
+
+# Restore frontend agent configuration paths and port.
+SNMP_SNMPD_PID_FILE=$SNMP_SNMPD_PID_FILE_ORIG
+SNMP_SNMPD_LOG_FILE=$SNMP_SNMPD_LOG_FILE_ORIG
+SNMP_CONFIG_FILE=$SNMP_CONFIG_FILE_ORIG
+SNMP_SNMPD_PORT=$ORIG_SNMP_SNMPD_PORT
+SNMP_TEST_DEST=$ORIG_SNMP_TEST_DEST
+
+CONFIGAGENT [snmp] persistentdir $SNMP_TMP_PERSISTENTDIR
+CONFIGAGENT smuxsocket $SNMP_SMUX_SOCKET
+
+CONFIGAGENT com2sec fullsec     default fullcommunity
+CONFIGAGENT com2sec sysgapsec   default sysgapcommunity
+CONFIGAGENT com2sec sysexclsec  default sysexclcommunity
+
+case "$SNMP_TRANSPORT_SPEC" in
+    udp6)
+        CONFIGAGENT com2sec6 fullsec     default fullcommunity
+        CONFIGAGENT com2sec6 sysgapsec   default sysgapcommunity
+        CONFIGAGENT com2sec6 sysexclsec  default sysexclcommunity
+        ;;
+    unix)
+        CONFIGAGENT com2secunix fullsec     default fullcommunity
+        CONFIGAGENT com2secunix sysgapsec   default sysgapcommunity
+        CONFIGAGENT com2secunix sysexclsec  default sysexclcommunity
+        ;;
+esac
+
+CONFIGAGENT group fullgroup     v2c fullsec
+CONFIGAGENT group sysgapgroup   v2c sysgapsec
+CONFIGAGENT group sysexclgroup  v2c sysexclsec
+
+CONFIGAGENT view fullview     included .1
+CONFIGAGENT view sysgapview   included .1.3.6.1.2.1.1
+CONFIGAGENT view sysgapview   excluded .1.3.6.1.2.1.1.3
+CONFIGAGENT view sysexclview  included .1.3.6.1.2.1.1.1
+CONFIGAGENT view sysexclview  included .1.3.6.1.2.1.1.2
+CONFIGAGENT view sysexclview  included .1.3.6.1.2.1.1.4
+CONFIGAGENT view sysexclview  included .1.3.6.1.2.1.25.1
+
+CONFIGAGENT "access fullgroup    '' any noauth exact fullview    none none"
+CONFIGAGENT "access sysgapgroup  '' any noauth exact sysgapview  none none"
+CONFIGAGENT "access sysexclgroup '' any noauth exact sysexclview none none"
+
+CONFIGAGENT proxy -t 2 -r 1 -v 2c -c testcommunity $BACKEND_TARGET .1.3.6.1.2.1.1
+
+AGENT_FLAGS="$ORIG_AGENT_FLAGS -I -system_mib,winExtDLL -Dproxy"
+STARTAGENT
+
+AGENT_ADDR="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+COMMON_ARGS="-On -Oe $SNMP_FLAGS -v2c -t 5 -r 0"
+
+# 1. Full-view GETBULK Cr=3 through proxy.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -c fullcommunity $AGENT_ADDR .1.3.6.1.2.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Proxy full-view GETBULK Cr=3 succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.3\.0 = Timeticks:"
+
+# 2. Excluded proxied scalar (.1.3.0) in the last slot of repeater 1 (Cr=3).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -c sysgapcommunity $AGENT_ADDR .1.3.6.1.2.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Proxy GETBULK Cr=3 with excluded sysUpTime in last slot succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 3. Proxied SNMP_ENDOFMIBVIEW + excluded frontend subtrees in last slot (Cr=3, Cr=2).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -c sysexclcommunity $AGENT_ADDR .1.3.6.1.2.1.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Proxy GETBULK Cr=3 transitioning out of proxied subtree succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.1\.[35678]\."
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.[4567]\."
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.25\.1\.2\.0"
+
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr2 -c sysexclcommunity $AGENT_ADDR .1.3.6.1.2.1.1.2.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Proxy GETBULK Cr=2 with excluded tail in slot 1 succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.1\.[35678]\."
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.[4567]\."
+CHECKCOUNT 2 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.25\.1\.2\.0"
+
+# 4. Mixed non-repeater (Cn=1) + proxied repeaters + endOfMibView repeater.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn1 -Cr3 -c sysgapcommunity $AGENT_ADDR .1.3.6.1.2.1.1.2.0 .1.3.6.1.2.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Proxy GETBULK Cn=1 Cr=3 succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKCOUNT 2 "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# Verify frontend/backend remain responsive.
+CAPTURE "snmpget $COMMON_ARGS -c fullcommunity $AGENT_ADDR .1.3.6.1.2.1.1.3.0"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Proxy follow-up GET succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.3\.0 = Timeticks:"
+
+# Stop frontend proxy agent first, then backend agent.
+STOPAGENT
+SNMP_SNMPD_LOG_FILE_FRONT=$SNMP_SNMPD_LOG_FILE
+
+SNMP_SNMPD_PID_FILE=$SNMP_SNMPD_PID_FILE_ORIG.num2
+SNMP_SNMPD_LOG_FILE=$SNMP_SNMPD_LOG_FILE_ORIG.num2
+STOPAGENT
+SNMP_SNMPD_PID_FILE=$SNMP_SNMPD_PID_FILE_ORIG
+SNMP_SNMPD_LOG_FILE=$SNMP_SNMPD_LOG_FILE_ORIG
+
+CHECKANDDIE "AddressSanitizer" "$SNMP_SNMPD_LOG_FILE_FRONT.stdout"
+CHECKANDDIE "LeakSanitizer" "$SNMP_SNMPD_LOG_FILE_FRONT.stdout"
+CHECKANDDIE "runtime error" "$SNMP_SNMPD_LOG_FILE_FRONT.stdout"
+CHECKANDDIE "AddressSanitizer" "${SNMP_SNMPD_LOG_FILE_ORIG}.num2.stdout"
+CHECKANDDIE "LeakSanitizer" "${SNMP_SNMPD_LOG_FILE_ORIG}.num2.stdout"
+CHECKANDDIE "runtime error" "${SNMP_SNMPD_LOG_FILE_ORIG}.num2.stdout"
+
+FINISHED
