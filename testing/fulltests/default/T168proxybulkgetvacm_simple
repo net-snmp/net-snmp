@@ -108,6 +108,22 @@ CONFIGAGENT "access fullgroup    '' any noauth exact fullview    none none"
 CONFIGAGENT "access sysgapgroup  '' any noauth exact sysgapview  none none"
 CONFIGAGENT "access sysexclgroup '' any noauth exact sysexclview none none"
 
+if ISDEFINED USING_MIBII_SNMP_MIB_MODULE; then
+    CONFIGAGENT com2sec proxyscalarsec default proxyscalarcommunity
+    case "$SNMP_TRANSPORT_SPEC" in
+        udp6)
+            CONFIGAGENT com2sec6 proxyscalarsec default proxyscalarcommunity
+            ;;
+        unix)
+            CONFIGAGENT com2secunix proxyscalarsec default proxyscalarcommunity
+            ;;
+    esac
+    CONFIGAGENT group proxyscalargroup v2c proxyscalarsec
+    CONFIGAGENT view proxyscalarview included .1.3.6.1.2.1.11.30
+    CONFIGAGENT "access proxyscalargroup '' any noauth exact proxyscalarview none none"
+    CONFIGAGENT proxy -t 2 -r 1 -v 2c -c testcommunity $BACKEND_TARGET .1.3.6.1.2.1.11.29
+fi
+
 CONFIGAGENT proxy -t 2 -r 1 -v 2c -c testcommunity $BACKEND_TARGET .1.3.6.1.2.1.1
 
 AGENT_FLAGS="$ORIG_AGENT_FLAGS -I -system_mib,winExtDLL -Dproxy"
@@ -163,6 +179,34 @@ CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
 CHECKCOUNT 2 "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
 CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
 CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 5. Restricted multi-repeater GETBULK with Cr=1 (orig_repeat == 0).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr1 -c sysgapcommunity $AGENT_ADDR .1.3.6.1.2.1.1.2.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Proxy GETBULK Cr=1 with excluded sysUpTime succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 6. Cn=1 Cr=2 with endOfMibView in first repeater and valid second repeater.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn1 -Cr2 -c sysgapcommunity $AGENT_ADDR .1.3.6.1.2.1.1.2.0 .1.3.6.1.6.3 .1.3.6.1.2.1.1.0"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Proxy GETBULK Cn=1 Cr=2 with leading endOfMibView repeater succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 2 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+if ISDEFINED USING_MIBII_SNMP_MIB_MODULE; then
+    # 7. Cross from proxied SNMP_ENDOFMIBVIEW into an instance scalar (inclusive must clear).
+    CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -c proxyscalarcommunity $AGENT_ADDR .1.3.6.1.2.1.11.29.0 .1.3.6.1.6.3"
+    rc=$?
+    CHECKVALUEIS "$rc" 0 "Proxy GETBULK Cr=3 crossing into instance scalar succeeds"
+    CHECKCOUNT 1 "^\.1\.3\.6\.1\.2\.1\.11\.30\.0 = INTEGER:"
+    CHECKCOUNT 1 "^\.1\.3\.6\.1\.2\.1\.11\.30\.0 = No more variables left in this MIB View"
+    CHECKCOUNT 2 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+fi
 
 # Verify frontend/backend remain responsive.
 CAPTURE "snmpget $COMMON_ARGS -c fullcommunity $AGENT_ADDR .1.3.6.1.2.1.1.3.0"

@@ -163,6 +163,24 @@ CHECKCOUNT 2 "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
 CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
 CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
 
+# 5. Restricted multi-repeater GETBULK with Cr=1 (orig_repeat == 0).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr1 -c sysgapcommunity $AGENT_ADDR .1.3.6.1.2.1.1.2.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "AgentX GETBULK Cr=1 with excluded sysUpTime succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 6. Cn=1 Cr=2 with endOfMibView in first repeater and valid second repeater.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn1 -Cr2 -c sysgapcommunity $AGENT_ADDR .1.3.6.1.2.1.1.2.0 .1.3.6.1.6.3 .1.3.6.1.2.1.1.0"
+rc=$?
+CHECKVALUEIS "$rc" 0 "AgentX GETBULK Cn=1 Cr=2 with leading endOfMibView repeater succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 2 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
 # Verify master and subagent remain responsive.
 CAPTURE "snmpget $COMMON_ARGS -c fullcommunity $AGENT_ADDR .1.3.6.1.2.1.1.3.0"
 rc=$?
