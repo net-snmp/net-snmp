@@ -1,0 +1,130 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER SNMPv3 GETBULK with restricted VACM views
+
+SKIPIFNOT NETSNMP_SECMOD_USM
+SKIPIFNOT USING_MIBII_VACM_CONF_MODULE
+SKIPIFNOT USING_MIBII_SYSTEM_MIB_MODULE
+SKIPIFNOT USING_MIBII_SYSORTABLE_MODULE
+
+#
+# Regression test for GitHub issue #1198 over SNMPv3 USM:
+# Verify that restricted-view multi-repeater GETBULK requests work cleanly over
+# SNMPv3 (independent of SNMPv2c support) without spinning in handle_getnext_loop(),
+# corrupting adjacent repeaters, or leaking excluded OIDs/memory.
+#
+
+[ "x$SNMP_SMUX_SOCKET" = "x" ] && SNMP_SMUX_SOCKET=1.0.0.0
+
+CONFIGAGENT [snmp] persistentdir $SNMP_TMP_PERSISTENTDIR
+CONFIGAGENT smuxsocket $SNMP_SMUX_SOCKET
+
+CONFIGAGENT createUser fulluser
+CONFIGAGENT createUser restruser
+CONFIGAGENT createUser sysgapuser
+CONFIGAGENT createUser systailuser
+
+CONFIGAGENT group fullgroup    usm fulluser
+CONFIGAGENT group restrgroup   usm restruser
+CONFIGAGENT group sysgapgroup  usm sysgapuser
+CONFIGAGENT group systailgroup usm systailuser
+
+CONFIGAGENT view fullview     included .1
+CONFIGAGENT view systemonly   included .1.3.6.1.2.1.1
+CONFIGAGENT view sysgapview   included .1.3.6.1.2.1.1
+CONFIGAGENT view sysgapview   excluded .1.3.6.1.2.1.1.3
+CONFIGAGENT view systailview  included .1.3.6.1.2.1.1.1
+CONFIGAGENT view systailview  included .1.3.6.1.2.1.1.2
+CONFIGAGENT view systailview  included .1.3.6.1.2.1.1.4
+
+CONFIGAGENT "access fullgroup    '' any noauth exact fullview    none none"
+CONFIGAGENT "access restrgroup   '' any noauth exact systemonly  none none"
+CONFIGAGENT "access sysgapgroup  '' any noauth exact sysgapview  none none"
+CONFIGAGENT "access systailgroup '' any noauth exact systailview none none"
+
+if [ "x$SNMP_TRANSPORT_SPEC" = "xunix" ] && [ -z "$SNMP_TEST_DEST" ]; then
+    SNMP_TEST_DEST="$SNMP_TMPDIR/snmpd.sock"
+    SNMP_SNMPD_PORT=""
+fi
+
+STARTAGENT
+
+AGENT_ADDR="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+COMMON_ARGS="-On -Oe $SNMP_FLAGS -v3 -l noAuthNoPriv -t 2 -r 0"
+
+walk_out=`snmpwalk $COMMON_ARGS -u fulluser "$AGENT_ADDR" .1.3.6.1.2.1.1.9.1.2 2>/dev/null`
+last=`printf '%s\n' "$walk_out" | sed -n 's/^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.2\.\([0-9][0-9]*\) = .*/\1/p' | tail -n 1`
+if [ -z "$last" ] || [ "$last" -lt 3 ]; then
+    STOPAGENT
+    SKIP Need at least 3 sysORTable entries
+fi
+p1=`expr "$last" - 1`
+p2=`expr "$last" - 2`
+
+# 1. Unrestricted multi-repeater GETBULK across the sysORTable boundary.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr5 -u fulluser $AGENT_ADDR .1.3.6.1.2.1.1.9.1.2.$p2 .1.3.6.1.2.1.1.9.1.3.$p2 .1.3.6.1.2.1.1.9.1.4.$p2"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 full-view GETBULK succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.2\.${p1} = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.2\.${last} = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.3\.1 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.1 = Timeticks:"
+
+# 2. Restricted view (#1198 reproducer): system-only multi-repeater GETBULK.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr5 -u restruser $AGENT_ADDR .1.3.6.1.2.1.1.9.1.2.$p2 .1.3.6.1.2.1.1.9.1.3.$p2 .1.3.6.1.2.1.1.9.1.4.$p2"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 restricted-view GETBULK completes without spin or error"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.2\.${p1} = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.2\.${last} = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.3\.1 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.1 = Timeticks:"
+CHECKCOUNT 3 " = No more variables left in this MIB View"
+
+# 3. Excluded mid-chain scalar (.1.3.0) in the last slot of repeater 1 (Cr=3).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -u sysgapuser $AGENT_ADDR .1.3.6.1.2.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 GETBULK Cr=3 with excluded sysUpTime succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 4. Excluded gap + tail ending in all-endOfMibView truncation (Cr=3).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -u systailuser $AGENT_ADDR .1.3.6.1.2.1.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 GETBULK Cr=3 with excluded tail succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.1\.[356789]\."
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = No more variables left in this MIB View"
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 5. Restricted multi-repeater GETBULK with Cr=1 (orig_repeat == 0).
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr1 -u sysgapuser $AGENT_ADDR .1.3.6.1.2.1.1.2.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 GETBULK Cr=1 with excluded sysUpTime succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 6. Mixed non-repeater (Cn=1) + leading endOfMibView + active repeater.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn1 -Cr2 -u sysgapuser $AGENT_ADDR .1.3.6.1.2.1.1.2.0 .1.3.6.1.6.3 .1.3.6.1.2.1.1.0"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 GETBULK Cn=1 Cr=2 with leading endOfMibView succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 2 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# Verify agent remains responsive.
+CAPTURE "snmpget $COMMON_ARGS -u fulluser $AGENT_ADDR .1.3.6.1.2.1.1.3.0"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv3 follow-up GET succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.3\.0 = Timeticks:"
+
+STOPAGENT
+FINISHED
