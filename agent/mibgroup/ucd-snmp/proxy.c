@@ -760,13 +760,13 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
              */
             snmp_log(LOG_ERR,
                      "response to proxy request illegal.  We're screwed.\n");
-            netsnmp_set_request_error(cache->reqinfo, requests,
-                                      SNMP_ERR_GENERR);
-        }
-
-        /* fix bulk_to_next operations */
-        if (cache->reqinfo->mode == MODE_GETBULK)
+            netsnmp_handler_mark_requests_as_delegated(
+                requests, REQUEST_IS_NOT_DELEGATED);
+            netsnmp_request_set_error_all(requests, SNMP_ERR_GENERR);
+        } else if (cache->reqinfo->mode == MODE_GETBULK) {
+            /* fix bulk_to_next operations */
             netsnmp_bulk_to_next_fix_requests(requests);
+        }
         
 	break;
 
