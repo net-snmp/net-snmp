@@ -418,6 +418,24 @@ shutdown_proxy(void)
     proxy_free_config();
 }
 
+static int
+_proxy_is_inclusive_pass1(const netsnmp_agent_request_info *reqinfo)
+{
+    return reqinfo && reqinfo->mode == MODE_GET && reqinfo->asp &&
+        (reqinfo->asp->oldmode == SNMP_MSG_GETNEXT ||
+         reqinfo->asp->oldmode == SNMP_MSG_GETBULK);
+}
+
+static int
+_proxy_is_getnext_or_getbulk(const netsnmp_agent_request_info *reqinfo)
+{
+    if (!reqinfo)
+        return 0;
+
+    return reqinfo->mode == MODE_GETNEXT || reqinfo->mode == MODE_GETBULK ||
+        _proxy_is_inclusive_pass1(reqinfo);
+}
+
 int
 proxy_handler(netsnmp_mib_handler *handler,
               netsnmp_handler_registration *reginfo,
@@ -612,7 +630,7 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
 
         netsnmp_handler_mark_requests_as_delegated(requests,
                                                    REQUEST_IS_NOT_DELEGATED);
-        if(cache->reqinfo->mode != MODE_GETNEXT) {
+        if (!_proxy_is_getnext_or_getbulk(cache->reqinfo)) {
             DEBUGMSGTL(("proxy", "  ignoring timeout\n"));
             netsnmp_set_request_error(cache->reqinfo, requests, /* XXXWWW: should be index = 0 */
                                       SNMP_ERR_GENERR);
@@ -640,8 +658,8 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
              * as an exercise to the reader...
              */
             DEBUGMSGTL(("proxy", "got error response (%ld)\n", pdu->errstat));
-            if((cache->reqinfo->mode == MODE_GETNEXT) &&
-               (SNMP_ERR_NOSUCHNAME == pdu->errstat)) {
+            if (_proxy_is_getnext_or_getbulk(cache->reqinfo) &&
+                (SNMP_ERR_NOSUCHNAME == pdu->errstat)) {
                 DEBUGMSGTL(("proxy", "  ignoring error response\n"));
                 netsnmp_handler_mark_requests_as_delegated(requests,
                                                            REQUEST_IS_NOT_DELEGATED);
