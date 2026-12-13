@@ -2566,7 +2566,9 @@ netsnmp_add_varbind_to_cache(netsnmp_agent_session *asp, int vbcount,
          * add the given request to the list of requests they need
          * to handle results for 
          */
-        request->requestvb = request->requestvb_start = varbind_ptr;
+        request->requestvb = varbind_ptr;
+        if (NULL == request->requestvb_start)
+            request->requestvb_start = varbind_ptr;
     }
     return request;
 }
@@ -2585,6 +2587,177 @@ _varbind_has_acm_value(const netsnmp_variable_list *vb)
         vb->type != SNMP_ENDOFMIBVIEW;
 }
 
+/**
+ * Reset internal buffer pointers on vb to inline storage without freeing any
+ * previously referenced heap memory.
+ */
+static void
+_detach_varbind_buffers(netsnmp_variable_list *vb)
+{
+    vb->name = vb->name_loc;
+    vb->name_length = 0;
+    vb->val.string = vb->buf;
+    vb->val_len = 0;
+    vb->data = NULL;
+    vb->dataFreeHook = NULL;
+}
+
+/**
+ * Free any handler-private data attached to vb via dataFreeHook or free() and
+ * clear data/dataFreeHook.
+ */
+static void
+_clear_varbind_data(netsnmp_variable_list *vb)
+{
+    if (vb->data) {
+        if (vb->dataFreeHook)
+            vb->dataFreeHook(vb->data);
+        else
+            free(vb->data);
+        vb->data = NULL;
+    }
+    vb->dataFreeHook = NULL;
+}
+
+/**
+ * Free all owned internals of a cleared GETBULK repetition slot and reset it
+ * to an empty ASN_NULL varbind using local storage.
+ */
+static void
+_reset_bulk_varbind(netsnmp_variable_list *vb)
+{
+    snmp_free_var_internals(vb);
+    _detach_varbind_buffers(vb);
+    vb->type = ASN_NULL;
+    vb->buf[0] = 0;
+}
+
+/**
+ * Deep-copy OID and value from src into dst while preserving dst's list
+ * linkage (next_variable) and request varbind index.
+ */
+static int
+_copy_varbind_contents(netsnmp_variable_list *src,
+                       netsnmp_variable_list *dst)
+{
+    netsnmp_variable_list *next_vb;
+    int vb_index;
+    int rc;
+
+    if (src == dst)
+        return 0;
+
+    next_vb = dst->next_variable;
+    vb_index = dst->index;
+    snmp_free_var_internals(dst);
+    /*
+     * Reset internal pointers before cloning so any partial allocation failure
+     * leaves dst in a consistent empty state.
+     */
+    _detach_varbind_buffers(dst);
+
+    rc = snmp_clone_var(src, dst);
+    if (rc)
+        _reset_bulk_varbind(dst);
+
+    dst->next_variable = next_vb;
+    dst->index = vb_index;
+    return rc;
+}
+
+/**
+ * Enforce VACM access control for a single request across its single varbind
+ * (or GETBULK slots 0..orig_repeat from requestvb_start), compacting allowed
+ * GETBULK slots and scheduling retries after excluded entries.
+ */
+static int
+_check_request_acm(netsnmp_agent_session *asp,
+                   netsnmp_request_info *request, u_char type)
+{
+    netsnmp_variable_list *vb, *write_vb, *resume_vb = NULL;
+    int view, k, write_idx = 0, denied = 0;
+
+    if (request->orig_repeat <= 0 || NULL == request->requestvb_start) {
+        vb = request->requestvb;
+        if (!_varbind_has_acm_value(vb))
+            return 0;
+
+        view = in_a_view(vb->name, &vb->name_length, asp->pdu, vb->type);
+        if (view != VACM_SUCCESS) {
+            _clear_varbind_data(vb);
+            snmp_set_var_typed_value(vb, type, NULL, 0);
+            if (ASN_PRIV_RETRY == type)
+                request->inclusive = 0;
+            return 1;
+        }
+        return 0;
+    }
+
+    write_vb = request->requestvb_start;
+    for (k = 0, vb = request->requestvb_start;
+         vb && k <= request->orig_repeat;
+         k++, vb = vb->next_variable) {
+        if (!_varbind_has_acm_value(vb))
+            break;
+
+        view = in_a_view(vb->name, &vb->name_length, asp->pdu, vb->type);
+        if (view != VACM_SUCCESS) {
+            resume_vb = vb;
+            denied++;
+            continue;
+        }
+
+        if (write_vb != vb && _copy_varbind_contents(vb, write_vb))
+            goto fail_oom;
+        resume_vb = write_vb;
+        write_vb = write_vb->next_variable;
+        write_idx++;
+    }
+
+    if (0 == denied || NULL == resume_vb)
+        return 0;
+
+    /*
+     * Preserve the furthest denied or compacted OID in write_vb so the next
+     * pass resumes lexicographically after the last processed result, and
+     * clear any trailing repetition slots after compacted entries.
+     */
+    if (write_vb != resume_vb &&
+        snmp_set_var_objid(write_vb, resume_vb->name, resume_vb->name_length))
+        goto fail_oom;
+    _clear_varbind_data(write_vb);
+    snmp_set_var_typed_value(write_vb, type, NULL, 0);
+
+    request->requestvb = write_vb;
+    request->repeat = request->orig_repeat - write_idx;
+    if (ASN_PRIV_RETRY == type)
+        request->inclusive = 0;
+    goto clear_tail;
+
+fail_oom:
+    _reset_bulk_varbind(write_vb);
+    write_vb->type = ASN_PRIV_STOP;
+    request->requestvb = write_vb;
+    request->repeat = 0;
+    if (ASN_PRIV_RETRY == type)
+        request->inclusive = 0;
+    if (SNMP_ERR_NOERROR == asp->status) {
+        asp->status = SNMP_ERR_GENERR;
+        asp->index = request->index;
+    }
+    if (0 == denied)
+        denied = 1;
+
+clear_tail:
+    for (k = write_idx + 1, vb = write_vb->next_variable;
+         vb && k <= request->orig_repeat;
+         k++, vb = vb->next_variable) {
+        _reset_bulk_varbind(vb);
+    }
+
+    return denied;
+}
+
 /*
  * check the ACM(s) for the results on each of the varbinds.
  * If ACM disallows it, replace the value with type
@@ -2594,12 +2767,9 @@ _varbind_has_acm_value(const netsnmp_variable_list *vb)
 int
 check_acm(netsnmp_agent_session *asp, u_char type)
 {
-    int             view;
-    int             i, j, k;
+    int             i;
     netsnmp_request_info *request;
     int             ret = 0;
-    netsnmp_variable_list *vb, *vb2, *vbc;
-    int             earliest = 0;
 
     for (i = 0; i <= asp->treecache_num; i++) {
         for (request = asp->treecache[i].requests_begin;
@@ -2607,49 +2777,7 @@ check_acm(netsnmp_agent_session *asp, u_char type)
             /*
              * for each request, run it through in_a_view() 
              */
-            earliest = 0;
-            for(j = request->repeat, vb = request->requestvb_start;
-                vb && j > -1;
-                j--, vb = vb->next_variable) {
-                if (_varbind_has_acm_value(vb)) { /* not yet processed */
-                    view =
-                        in_a_view(vb->name, &vb->name_length,
-                                  asp->pdu, vb->type);
-
-                    /*
-                     * if a ACM error occurs, mark it as type passed in 
-                     */
-                    if (view != VACM_SUCCESS) {
-                        ret++;
-                        if (request->repeat < request->orig_repeat) {
-                            /* basically this means a GETBULK */
-                            request->repeat++;
-                            if (!earliest) {
-                                request->requestvb = vb;
-                                earliest = 1;
-                            }
-
-                            /* ugh.  if a whole now exists, we need to
-                               move the contents up the chain and fill
-                               in at the end else we won't end up
-                               lexographically sorted properly */
-                            if (j > -1 &&
-                                _varbind_has_acm_value(vb->next_variable)) {
-                                for(k = j, vbc = vb, vb2 = vb->next_variable;
-                                    k > -2 && vbc && vb2;
-                                    k--, vbc = vb2, vb2 = vb2->next_variable) {
-                                    /* clone next into the current */
-                                    snmp_clone_var(vb2, vbc);
-                                    vbc->next_variable = vb2;
-                                }
-                            }
-                        }
-                        snmp_set_var_typed_value(vb, type, NULL, 0);
-                        if (ASN_PRIV_RETRY == type)
-                            request->inclusive = 0;
-                    }
-                }
-            }
+            ret += _check_request_acm(asp, request, type);
         }
     }
     return ret;
@@ -2876,6 +3004,7 @@ netsnmp_create_subtree_cache(netsnmp_agent_session *asp)
 						   tp);
             if (request && asp->pdu->command == SNMP_MSG_GETBULK) {
                 request->repeat = request->orig_repeat = bulkrep;
+                request->requestvb_start = varbind_ptr;
             }
         }
 
@@ -3491,7 +3620,7 @@ check_getnext_results(netsnmp_agent_session *asp)
 int
 handle_getnext_loop(netsnmp_agent_session *asp)
 {
-    int             status, rough_size, count = 0, total, val_len;
+    int             status, prev_status, rough_size, count = 0, total, val_len;
     netsnmp_variable_list *var_ptr, *last_var = NULL;
 
     if (NULL == asp || NULL == asp->pdu)
@@ -3514,7 +3643,10 @@ handle_getnext_loop(netsnmp_agent_session *asp)
         /*
          * check vacm against results 
          */
+        prev_status = asp->status;
         check_acm(asp, ASN_PRIV_RETRY);
+        if (asp->status != prev_status)
+            return asp->status;
 
         /*
          * need to keep going we're not done yet. 
