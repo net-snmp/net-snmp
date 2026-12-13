@@ -117,12 +117,20 @@ netsnmp_bulk_to_next_fix_requests(netsnmp_request_info *requests)
                 request->repeat = 0;
                 continue;
             }
+            if (snmp_set_var_objid(request->requestvb->next_variable,
+                                   request->requestvb->name,
+                                   request->requestvb->name_length)) {
+                request->requestvb->next_variable->name =
+                    request->requestvb->next_variable->name_loc;
+                request->requestvb->next_variable->name_length = 0;
+                request->repeat = 0;
+                if (request->agent_req_info)
+                    netsnmp_request_set_error(request, SNMP_ERR_GENERR);
+                continue;
+            }
             request->repeat--;
             if (request->repeat > remaining_max)
                 request->repeat = remaining_max;
-            snmp_set_var_objid(request->requestvb->next_variable,
-                               request->requestvb->name,
-                               request->requestvb->name_length);
             request->requestvb = request->requestvb->next_variable;
             request->requestvb->type = ASN_PRIV_RETRY;
             /*
