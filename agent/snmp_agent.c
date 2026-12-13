@@ -3451,6 +3451,12 @@ check_delayed_request(netsnmp_agent_session *asp)
                 asp));
 
     switch (asp->mode) {
+    case SNMP_MSG_GET:
+        if (asp->oldmode != SNMP_MSG_GETBULK &&
+            asp->oldmode != SNMP_MSG_GETNEXT) {
+            break;
+        }
+        NETSNMP_FALLTHROUGH;
     case SNMP_MSG_GETBULK:
     case SNMP_MSG_GETNEXT:
         netsnmp_check_all_requests_status(asp, 0);
@@ -3544,6 +3550,9 @@ check_getnext_results(netsnmp_agent_session *asp)
         DEBUGMSGTL(("snmp_agent",
                     "asp->mode == SNMP_MSG_GET in ch_getnext\n"));
         asp->mode = asp->oldmode;
+        if (asp->reqinfo)
+            asp->reqinfo->mode = asp->oldmode;
+        asp->oldmode = 0;
         special = 1;
     }
 
@@ -3638,6 +3647,22 @@ check_getnext_results(netsnmp_agent_session *asp)
                  */
                 request->requestvb->type = ASN_NULL;
                 request->inclusive = 1;
+            }
+
+            if (special && asp->mode == SNMP_MSG_GETBULK &&
+                request->repeat > 0 && request->requestvb &&
+                request->requestvb->type != ASN_NULL &&
+                request->requestvb->type != ASN_PRIV_RETRY) {
+                netsnmp_request_info *next_req = request->next;
+
+                request->next = NULL;
+                netsnmp_bulk_to_next_fix_requests(request);
+                request->next = next_req;
+                if (request->status != SNMP_ERR_NOERROR &&
+                    SNMP_ERR_NOERROR == asp->status) {
+                    asp->status = request->status;
+                    asp->index = request->index;
+                }
             }
 
             if (request->requestvb->type == ASN_NULL ||
