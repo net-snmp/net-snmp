@@ -476,9 +476,22 @@ snmpd_parse_options(struct netsnmp_options *opts, int argc, char *argv[])
         case 'g':
             if (optarg != NULL) {
                 char           *ecp;
+                unsigned long   id;
                 int             gid;
 
-                gid = strtoul(optarg, &ecp, 10);
+                /*
+                 * Read a number only if it starts with a digit: strtoul()
+                 * skips white space and takes a sign, so that it would read
+                 * "-18446744073709551615" as 1 where long has 64 bits. A
+                 * number above INT_MAX is not a group id.
+                 */
+                if (optarg[0] >= '0' && optarg[0] <= '9') {
+                    id = strtoul(optarg, &ecp, 10);
+                    gid = id > INT_MAX ? -1 : (int)id;
+                } else {
+                    ecp = optarg;
+                    gid = -1;
+                }
 #if defined(HAVE_GETGRNAM) && defined(HAVE_PWD_H)
                 if (*ecp) {
                     struct group  *info;
@@ -490,6 +503,10 @@ snmpd_parse_options(struct netsnmp_options *opts, int argc, char *argv[])
                         gid = -1;
                     endgrent();
                 }
+#else
+                /* No group names to look up: only a number is a group id */
+                if (*ecp)
+                    gid = -1;
 #endif
                 if (gid < 0) {
                     fprintf(stderr, "Bad group id: %s\n", optarg);
@@ -657,9 +674,22 @@ snmpd_parse_options(struct netsnmp_options *opts, int argc, char *argv[])
         case 'u':
             if (optarg != NULL) {
                 char           *ecp;
+                unsigned long   id;
                 int             uid;
 
-                uid = strtoul(optarg, &ecp, 10);
+                /*
+                 * Read a number only if it starts with a digit: strtoul()
+                 * skips white space and takes a sign, so that it would read
+                 * "-18446744073709551615" as 1 where long has 64 bits. A
+                 * number above INT_MAX is not a user id.
+                 */
+                if (optarg[0] >= '0' && optarg[0] <= '9') {
+                    id = strtoul(optarg, &ecp, 10);
+                    uid = id > INT_MAX ? -1 : (int)id;
+                } else {
+                    ecp = optarg;
+                    uid = -1;
+                }
 #if defined(HAVE_GETPWNAM) && defined(HAVE_PWD_H)
                 if (*ecp) {
                     struct passwd  *info;
@@ -671,6 +701,10 @@ snmpd_parse_options(struct netsnmp_options *opts, int argc, char *argv[])
                         uid = -1;
                     endpwent();
                 }
+#else
+                /* No user names to look up: only a number is a user id */
+                if (*ecp)
+                    uid = -1;
 #endif
                 if (uid < 0) {
                     fprintf(stderr, "Bad user id: %s\n", optarg);
