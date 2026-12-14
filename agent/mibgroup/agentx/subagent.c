@@ -96,11 +96,33 @@ static struct agent_netsnmp_set_info *Sets = NULL;
 
 netsnmp_session *agentx_callback_sess = NULL;
 
+/* The alarm that calls agentx_reopen_session(), or 0 if there is none. */
+static unsigned int reopen_alarm = 0;
+
+static void
+agentx_register_reopen_alarm(int period)
+{
+    if (reopen_alarm == 0)
+        reopen_alarm = snmp_alarm_register(period, SA_REPEAT,
+                                           agentx_reopen_session, NULL);
+}
+
+static void
+agentx_unregister_reopen_alarm(void)
+{
+    if (reopen_alarm != 0) {
+        snmp_alarm_unregister(reopen_alarm);
+        reopen_alarm = 0;
+    }
+}
+
 int
 subagent_startup(int majorID, int minorID,
                              void *serverarg, void *clientarg)
 {
     DEBUGMSGTL(("agentx/subagent", "connecting to master...\n"));
+    /* snmp_shutdown() may have removed the alarm without telling us. */
+    agentx_unregister_reopen_alarm();
     /*
      * if a valid ping interval has been defined, call agentx_reopen_session
      * to try to connect to master or setup a ping alarm if it couldn't
@@ -431,11 +453,11 @@ handle_agentx_packet(int operation, netsnmp_session * session, int reqid,
         if (period != 0) {
             /*
              * Pings are enabled, so periodically attempt to re-establish contact 
-             * with the master agent.  Don't worry about the handle,
-             * agentx_reopen_session unregisters itself if it succeeds in talking 
-             * to the master agent.  
+             * with the master agent.  agentx_reopen_session unregisters the
+             * alarm if it succeeds in talking to the master agent.  An alarm
+             * that is already registered is kept.
              */
-            snmp_alarm_register(period, SA_REPEAT, agentx_reopen_session, NULL);
+            agentx_register_reopen_alarm(period);
             snmp_log(LOG_INFO, "AgentX master disconnected us, reconnecting in %d\n", period);
         } else {
             snmp_log(LOG_INFO, "AgentX master disconnected us, not reconnecting\n");
@@ -1102,6 +1124,9 @@ subagent_open_master_session(void)
 
     snmp_call_callbacks(SNMP_CALLBACK_APPLICATION,
                         SNMPD_CALLBACK_INDEX_START, (void *) main_session);
+    /* The master agent disconnected us while indexes were allocated. */
+    if (main_session == NULL)
+        return -1;
 
     snmp_log(LOG_INFO, "NET-SNMP version %s AgentX subagent connected\n",
              netsnmp_get_version());
@@ -1115,7 +1140,10 @@ static void
 agentx_reopen_sysORTable(const struct sysORTable* data, void* v)
 {
     netsnmp_session *agentx_ss = (netsnmp_session *) v;
-  
+
+    /* The master agent disconnected us during an earlier entry. */
+    if (main_session == NULL)
+        return;
     agentx_add_agentcaps(agentx_ss, data->OR_oid, data->OR_oidlen,
                          data->OR_descr);
 }
@@ -1137,9 +1165,7 @@ agentx_reopen_session(unsigned int clientreg, void *clientarg)
         /*
          * Successful.  Delete the alarm handle if one exists.  
          */
-        if (clientreg != 0) {
-            snmp_alarm_unregister(clientreg);
-        }
+        agentx_unregister_reopen_alarm();
 
         /*
          * Reregister all our nodes.  
@@ -1221,8 +1247,7 @@ subagent_register_ping_alarm(int majorID, int minorID,
          */
         DEBUGMSGTL(("agentx/subagent",
                     "subagent not properly attached, postponing registration till later....\n"));
-        snmp_alarm_register(ping_interval, SA_REPEAT,
-                            agentx_reopen_session, NULL);
+        agentx_register_reopen_alarm(ping_interval);
     }
     return 0;
 }
