@@ -1,0 +1,65 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER snmpd and snmptrapd refuse a malformed user or group id
+
+SKIPIFNOT HAVE_UNISTD_H
+SKIPIF NETSNMP_DISABLE_AGENT
+SKIPIF NETSNMP_DISABLE_APPS
+
+#
+# -u and -g are read with the other options, before -v prints the version
+# and ends the program; a user or group id that is refused ends it with an
+# error first.
+#
+# An id used to be read with strtoul() and cut to an int. An empty id was
+# taken as 0, so the daemon kept running as root, 4294967296 was taken as 0
+# and 4294967297 as 1. strtoul() also skips white space and takes a sign:
+# -18446744073709551615 is 1 where long has 64 bits, and -4294967295 is 1
+# where it has 32. Only a number from 0 to INT_MAX that starts with a digit
+# is an id now; anything else is looked up as a user or group name.
+#
+
+# REFUSED <program> <option> <user|group> <id>
+# An id that is empty or has a space in it does not go through CAPTURE.
+REFUSED() {
+  NEWOUTPUTFILE
+  echo "RUNNING: $1 $2 '$4' -v" > "$junkoutputfile"
+  $DYNAMIC_ANALYZER "$1" "$2" "$4" -v >> "$junkoutputfile" 2>&1
+  CHECKVALUEIS "$?" "1" "$1 $2 '$4' is refused"
+  CHECK "^Bad $3 id: $4\$"
+}
+
+for prog in snmpd snmptrapd; do
+  for opt in -u -g; do
+    if [ "$opt" = "-u" ]; then
+      what="user"
+    else
+      what="group"
+    fi
+
+    # no number at all
+    REFUSED "$prog" "$opt" "$what" ""
+    REFUSED "$prog" "$opt" "$what" "   "
+    # white space or a sign before the number
+    for id in " 1" "+1" "-0" "-4294967295" "-18446744073709551615"; do
+      REFUSED "$prog" "$opt" "$what" "$id"
+    done
+    # text after the number
+    REFUSED "$prog" "$opt" "$what" "1abc"
+    # above INT_MAX, and the last one more than an unsigned long can hold
+    for id in 2147483648 4294967296 4294967297 18446744073709551616; do
+      REFUSED "$prog" "$opt" "$what" "$id"
+    done
+  done
+
+  # 0 leaves the user or group as it is, and 2147483647 is INT_MAX
+  for id in 0 1 2147483647; do
+    CAPTURE "$prog -u $id -g $id -v"
+    CHECKVALUEIS "$?" "0" "$prog -u $id -g $id is accepted"
+    CHECK "NET-SNMP [Vv]ersion:"
+  done
+done
+
+FINISHED
