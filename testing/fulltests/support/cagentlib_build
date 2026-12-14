@@ -28,6 +28,10 @@ cat >>"$2.c" <<EOF
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
 #endif
+#include <signal.h>
+#ifdef HAVE_SYS_WAIT_H
+#include <sys/wait.h>
+#endif
 
 int
 main(int argc, char *argv[]) {
