@@ -1501,8 +1501,10 @@ netsnmp_set_row_column(netsnmp_table_row *row, unsigned int column,
 
     /* Return now if neither the type nor the data itself has been modified. */
     if (data->type == type && data->data_len == value_len
-        && (value == NULL || memcmp(&data->data.string, value, value_len) == 0))
-            return SNMPERR_SUCCESS;
+        && (value == NULL || value_len == 0
+            || (data->data.voidp != NULL
+                && memcmp(data->data.voidp, value, value_len) == 0)))
+        return SNMPERR_SUCCESS;
 
     /* Reallocate memory and store the new value. */
     data->data.voidp = realloc(data->data.voidp, value ? value_len : 0);

@@ -260,6 +260,75 @@ for (i = 1; i <= 2; i++) {
 }
 #endif /* !NETSNMP_FEATURE_REMOVE_TABLE_DATA_CLONE_ROW */
 
+{
+    /*
+     * Verify netsnmp_set_row_column() on equal-length updates (> remaining
+     * struct bytes and <= sizeof(void *)) and zero-length / NULL values.
+     */
+    const oid                       oid_a[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2, 3 };
+    const oid                       oid_b[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2, 4 };
+    netsnmp_table_row              *test_row;
+    netsnmp_table_data_set_storage *col;
+    void                           *prev_ptr;
+    enum { COL_OID = 10, COL_STR = 11 };
+
+    test_row = netsnmp_create_table_data_row();
+    OK(test_row != NULL, "created row for netsnmp_set_row_column tests");
+
+    OK(netsnmp_set_row_column(test_row, COL_OID, ASN_OBJECT_ID, oid_a,
+                              sizeof(oid_a)) == SNMPERR_SUCCESS,
+       "set initial 10-subid OID column");
+    col = netsnmp_table_data_set_find_column(
+        (netsnmp_table_data_set_storage *) test_row->data, COL_OID);
+    OK(col != NULL && col->type == ASN_OBJECT_ID &&
+       col->data_len == sizeof(oid_a) && col->data.objid != NULL &&
+       memcmp(col->data.objid, oid_a, sizeof(oid_a)) == 0,
+       "initial OID column stored correctly");
+    prev_ptr = col ? col->data.voidp : NULL;
+
+    OK(netsnmp_set_row_column(test_row, COL_OID, ASN_OBJECT_ID, oid_a,
+                              sizeof(oid_a)) == SNMPERR_SUCCESS,
+       "set identical equal-length OID column");
+    OK(col != NULL && col->data_len == sizeof(oid_a) &&
+       col->data.voidp == prev_ptr &&
+       memcmp(col->data.objid, oid_a, sizeof(oid_a)) == 0,
+       "identical equal-length OID column unchanged and buffer reused");
+
+    OK(netsnmp_set_row_column(test_row, COL_OID, ASN_OBJECT_ID, oid_b,
+                              sizeof(oid_b)) == SNMPERR_SUCCESS,
+       "overwrite with different equal-length OID column");
+    OK(col != NULL && col->data_len == sizeof(oid_b) &&
+       col->data.voidp == prev_ptr &&
+       memcmp(col->data.objid, oid_b, sizeof(oid_b)) == 0,
+       "equal-length OID column updated in place to new value");
+
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "", 0)
+       == SNMPERR_SUCCESS, "set zero-length non-NULL OCTET_STR");
+    col = netsnmp_table_data_set_find_column(
+        (netsnmp_table_data_set_storage *) test_row->data, COL_STR);
+    OK(col != NULL && col->data_len == 0 && col->data.voidp == NULL,
+       "zero-length OCTET_STR has NULL buffer and length 0");
+
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "", 0)
+       == SNMPERR_SUCCESS, "re-set zero-length non-NULL OCTET_STR");
+    OK(col != NULL && col->data_len == 0 && col->data.voidp == NULL,
+       "re-set zero-length non-NULL OCTET_STR keeps NULL buffer");
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, NULL, 0)
+       == SNMPERR_SUCCESS, "re-set zero-length NULL OCTET_STR");
+    OK(col != NULL && col->data_len == 0 && col->data.voidp == NULL,
+       "re-set zero-length NULL OCTET_STR keeps NULL buffer");
+
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "ab", 2)
+       == SNMPERR_SUCCESS, "set short 2-byte OCTET_STR");
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "cd", 2)
+       == SNMPERR_SUCCESS, "overwrite short 2-byte OCTET_STR");
+    OK(col != NULL && col->data_len == 2 && col->data.string != NULL &&
+       memcmp(col->data.string, "cd", 2) == 0,
+       "short equal-length OCTET_STR updated properly");
+
+    netsnmp_table_dataset_delete_row(test_row);
+}
+
 netsnmp_delete_table_data_set(tds);
 
 snmp_shutdown("snmpd");
