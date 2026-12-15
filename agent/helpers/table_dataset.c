@@ -1472,6 +1472,7 @@ netsnmp_set_row_column(netsnmp_table_row *row, unsigned int column,
                        int type, const void *value, size_t value_len)
 {
     netsnmp_table_data_set_storage *data;
+    void           *new_data = NULL;
 
     if (!row)
         return SNMPERR_GENERR;
@@ -1486,12 +1487,47 @@ netsnmp_set_row_column(netsnmp_table_row *row, unsigned int column,
     data = (netsnmp_table_data_set_storage *) row->data;
     data = netsnmp_table_data_set_find_column(data, column);
 
+    if (data) {
+        /*
+         * Transitions from / to SNMP_NOSUCHINSTANCE are allowed, but no
+         * other transitions.
+         */
+        if (data->type != type && data->type != SNMP_NOSUCHINSTANCE
+            && type != SNMP_NOSUCHINSTANCE)
+            return SNMPERR_GENERR;
+
+        /*
+         * Return now if neither the type nor the data itself has been
+         * modified.
+         */
+        if (data->type == type && data->data_len == value_len
+            && ((value_len == 0 && data->data.voidp == NULL)
+                || (value_len > 0 && data->data.voidp != NULL
+                    && memcmp(data->data.voidp, value, value_len) == 0)))
+            return SNMPERR_SUCCESS;
+    }
+
+    /*
+     * Allocate the new value buffer before mutating existing data or linking
+     * a newly created column so OOM leaves the row intact and pointer
+     * aliasing with data->data.voidp is handled safely.
+     */
+    if (value_len > 0 && (!data || data->data_len != value_len
+                          || !data->data.voidp)) {
+        new_data = netsnmp_memdup(value, value_len);
+        if (!new_data) {
+            snmp_log(LOG_CRIT, "no memory in netsnmp_set_row_column");
+            return SNMPERR_MALLOC;
+        }
+    }
+
     if (!data) {
         /*
-         * create it 
+         * create it
          */
         data = SNMP_MALLOC_TYPEDEF(netsnmp_table_data_set_storage);
         if (!data) {
+            free(new_data);
             snmp_log(LOG_CRIT, "no memory in netsnmp_set_row_column");
             return SNMPERR_MALLOC;
         }
@@ -1502,28 +1538,14 @@ netsnmp_set_row_column(netsnmp_table_row *row, unsigned int column,
         row->data = data;
     }
 
-    /* Transitions from / to SNMP_NOSUCHINSTANCE are allowed, but no other transitions. */
-    if (data->type != type && data->type != SNMP_NOSUCHINSTANCE
-        && type != SNMP_NOSUCHINSTANCE)
-        return SNMPERR_GENERR;
-
-    /* Return now if neither the type nor the data itself has been modified. */
-    if (data->type == type && data->data_len == value_len
-        && (value_len == 0
-            || (data->data.voidp != NULL
-                && memcmp(data->data.voidp, value, value_len) == 0)))
-        return SNMPERR_SUCCESS;
-
-    /* Reallocate memory and store the new value. */
-    data->data.voidp = realloc(data->data.voidp, value ? value_len : 0);
-    if (value && value_len && !data->data.voidp) {
-        data->data_len = 0;
-        data->type = SNMP_NOSUCHINSTANCE;
-        snmp_log(LOG_CRIT, "no memory in netsnmp_set_row_column");
-        return SNMPERR_MALLOC;
+    if (new_data) {
+        free(data->data.voidp);
+        data->data.voidp = new_data;
+    } else if (value_len > 0) {
+        memmove(data->data.voidp, value, value_len);
+    } else {
+        SNMP_FREE(data->data.voidp);
     }
-    if (value && value_len)
-        memcpy(data->data.string, value, value_len);
     data->type = type;
     data->data_len = value_len;
     return SNMPERR_SUCCESS;

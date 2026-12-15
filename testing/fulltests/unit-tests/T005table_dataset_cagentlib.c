@@ -263,7 +263,9 @@ for (i = 1; i <= 2; i++) {
 {
     /*
      * Verify netsnmp_set_row_column() on equal-length updates (> remaining
-     * struct bytes and <= sizeof(void *)) and zero-length / NULL values.
+     * struct bytes and <= sizeof(void *)), non-zero grow/shrink, pointer
+     * aliasing, zero-length / NULL values, SNMP_NOSUCHINSTANCE transitions,
+     * MODE_GET handling, and invalid inputs.
      */
     const oid                       oid_a[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2, 3 };
     const oid                       oid_b[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2, 4 };
@@ -279,7 +281,7 @@ for (i = 1; i <= 2; i++) {
     oid                             get_oid[] = { 1, 3, 6, 1, 3, 277, 1, 11, 1, 1 };
     enum {
         COL_OID = 10, COL_STR = 11, COL_BAD = 12,
-        COL_NSI = 14
+        COL_NULL0 = 13, COL_NSI = 14
     };
 
     OK(netsnmp_set_row_column(NULL, COL_OID, ASN_OBJECT_ID, oid_a,
@@ -332,6 +334,24 @@ for (i = 1; i <= 2; i++) {
     OK(col != NULL && col->data_len == 0 && col->data.voidp == NULL,
        "re-set zero-length NULL OCTET_STR keeps NULL buffer");
 
+    /* Stale 1-byte buffer with data_len == 0 must be freed on zero-length set */
+    if (col != NULL) {
+        col->data.string = (u_char *) strdup("");
+        OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "", 0)
+           == SNMPERR_SUCCESS && col->data_len == 0 && col->data.voidp == NULL,
+           "zero-length set frees stale non-NULL buffer");
+    }
+
+    OK(netsnmp_set_row_column(test_row, COL_NULL0, ASN_OCTET_STR, NULL, 0)
+       == SNMPERR_SUCCESS, "create new column via (NULL, 0)");
+    col = netsnmp_table_data_set_find_column(
+        (netsnmp_table_data_set_storage *) test_row->data, COL_NULL0);
+    OK(col != NULL && col->type == ASN_OCTET_STR && col->data_len == 0 &&
+       col->data.voidp == NULL,
+       "new (NULL, 0) column has NULL buffer and length 0");
+
+    col = netsnmp_table_data_set_find_column(
+        (netsnmp_table_data_set_storage *) test_row->data, COL_STR);
     OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "ab", 2)
        == SNMPERR_SUCCESS, "set short 2-byte OCTET_STR");
     OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "cd", 2)
@@ -340,24 +360,83 @@ for (i = 1; i <= 2; i++) {
        memcmp(col->data.string, "cd", 2) == 0,
        "short equal-length OCTET_STR updated properly");
 
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "0123456789ab",
+                              12) == SNMPERR_SUCCESS,
+       "grow non-empty OCTET_STR from 2 to 12 bytes");
+    OK(col != NULL && col->data_len == 12 && col->data.string != NULL &&
+       memcmp(col->data.string, "0123456789ab", 12) == 0,
+       "grown 12-byte OCTET_STR stored correctly");
+
+    /* Interior subslice aliasing with length change */
+    if (col != NULL && col->data.string != NULL) {
+        OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR,
+                                  col->data.string + 2, 5) == SNMPERR_SUCCESS,
+           "shrink OCTET_STR using interior aliased subslice");
+        OK(col->data_len == 5 && col->data.string != NULL &&
+           memcmp(col->data.string, "23456", 5) == 0,
+           "interior aliased subslice copied safely");
+
+        OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR,
+                                  col->data.string, 3) == SNMPERR_SUCCESS,
+           "shrink OCTET_STR using prefix alias");
+        OK(col->data_len == 3 && col->data.string != NULL &&
+           memcmp(col->data.string, "234", 3) == 0,
+           "prefix aliased shrink copied safely");
+    }
+
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "", 0)
+       == SNMPERR_SUCCESS, "shrink OCTET_STR to zero length via (\"\", 0)");
+    OK(col != NULL && col->data_len == 0 && col->data.voidp == NULL,
+       "shrunk OCTET_STR frees buffer and sets length 0");
+
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "hello", 5)
+       == SNMPERR_SUCCESS, "grow zero-length OCTET_STR to 5 bytes");
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, NULL, 0)
+       == SNMPERR_SUCCESS, "shrink populated OCTET_STR via (NULL, 0)");
+    OK(col != NULL && col->data_len == 0 && col->data.voidp == NULL,
+       "shrunk via (NULL, 0) frees buffer and sets length 0");
+
     OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "world", 5)
        == SNMPERR_SUCCESS, "set OCTET_STR before SNMP_NOSUCHINSTANCE");
     OK(netsnmp_set_row_column(test_row, COL_STR, SNMP_NOSUCHINSTANCE,
                               "ignored", 7) == SNMPERR_SUCCESS,
        "transition column to SNMP_NOSUCHINSTANCE ignoring value/value_len");
-    OK(col != NULL && col->type == SNMP_NOSUCHINSTANCE && col->data_len == 0,
-       "SNMP_NOSUCHINSTANCE clears stored length");
+    OK(col != NULL && col->type == SNMP_NOSUCHINSTANCE &&
+       col->data_len == 0 && col->data.voidp == NULL,
+       "SNMP_NOSUCHINSTANCE clears stored data and length");
 
     OK(netsnmp_set_row_column(test_row, COL_NSI, SNMP_NOSUCHINSTANCE,
                               "ignored", 7) == SNMPERR_SUCCESS,
        "create new column directly as SNMP_NOSUCHINSTANCE");
     col = netsnmp_table_data_set_find_column(
         (netsnmp_table_data_set_storage *) test_row->data, COL_NSI);
-    OK(col != NULL && col->type == SNMP_NOSUCHINSTANCE && col->data_len == 0,
+    OK(col != NULL && col->type == SNMP_NOSUCHINSTANCE &&
+       col->data_len == 0 && col->data.voidp == NULL,
        "new SNMP_NOSUCHINSTANCE column ignores value/value_len");
 
-    /* Verify MODE_GET on SNMP_NOSUCHINSTANCE (COL_NSI) */
+    /* Verify MODE_GET on zero-length (COL_NULL0) and SNMP_NOSUCHINSTANCE (COL_NSI) */
     tds_h = netsnmp_get_table_data_set_handler(tds);
+    memset(&reqinfo, 0, sizeof(reqinfo));
+    memset(&request, 0, sizeof(request));
+    memset(&tbl_req, 0, sizeof(tbl_req));
+    memset(&vb, 0, sizeof(vb));
+    reqinfo.mode = MODE_GET;
+    vb.name = get_oid;
+    vb.name_length = OID_LENGTH(get_oid);
+    vb.type = ASN_NULL;
+    request.requestvb = &vb;
+    tbl_req.colnum = COL_NULL0;
+    netsnmp_request_add_list_data(
+        &request, netsnmp_create_data_list(TABLE_HANDLER_NAME, &tbl_req, NULL));
+    netsnmp_request_add_list_data(
+        &request, netsnmp_create_data_list(TABLE_DATA_NAME, test_row, NULL));
+    netsnmp_table_data_set_helper_handler(tds_h, th, &reqinfo, &request);
+    OK(request.status == SNMP_ERR_NOERROR && vb.type == ASN_OCTET_STR &&
+       vb.val_len == 0,
+       "MODE_GET on zero-length (NULL buffer) column succeeds with len 0");
+    netsnmp_free_request_data_sets(&request);
+    netsnmp_free_agent_data_sets(&reqinfo);
+
     memset(&reqinfo, 0, sizeof(reqinfo));
     memset(&request, 0, sizeof(request));
     memset(&tbl_req, 0, sizeof(tbl_req));
