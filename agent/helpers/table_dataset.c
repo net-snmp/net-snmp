@@ -250,6 +250,7 @@ netsnmp_table_data_set_clone_row(netsnmp_table_row *row)
     if (!newrow)
         return NULL;
 
+    newrow->data = NULL;
     data = (netsnmp_table_data_set_storage *) row->data;
 
     if (data) {
@@ -257,14 +258,16 @@ netsnmp_table_data_set_clone_row(netsnmp_table_row *row)
              (netsnmp_table_data_set_storage **) &(newrow->data); data;
              newrowdata = &((*newrowdata)->next), data = data->next) {
 
-            *newrowdata = netsnmp_memdup(data,
-                sizeof(netsnmp_table_data_set_storage));
+            *newrowdata = (netsnmp_table_data_set_storage *)
+                netsnmp_memdup(data, sizeof(netsnmp_table_data_set_storage));
             if (!*newrowdata) {
                 netsnmp_table_dataset_delete_row(newrow);
                 return NULL;
             }
+            (*newrowdata)->next = NULL;
+            (*newrowdata)->data.voidp = NULL;
 
-            if (data->data.voidp) {
+            if (data->data.voidp && data->data_len > 0) {
                 (*newrowdata)->data.voidp =
                     netsnmp_memdup(data->data.voidp, data->data_len);
                 if (!(*newrowdata)->data.voidp) {

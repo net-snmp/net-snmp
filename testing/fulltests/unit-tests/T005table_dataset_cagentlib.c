@@ -490,6 +490,63 @@ for (i = 1; i <= 2; i++) {
     netsnmp_table_dataset_delete_row(test_row);
 }
 
+{
+    /*
+     * Verify netsnmp_table_data_set_clone_row() deep-copies populated,
+     * zero-length (NULL and non-NULL 1-byte), and SNMP_NOSUCHINSTANCE
+     * columns cleanly without sharing storage pointers or calling malloc(0).
+     */
+    netsnmp_table_row              *orig, *cloned;
+    netsnmp_table_data_set_storage *col, *ccol;
+    int32_t                         idx = 7;
+
+    orig = netsnmp_create_table_data_row();
+    OK(orig != NULL, "created dataset row to clone");
+    netsnmp_table_row_add_index(orig, ASN_INTEGER, &idx, sizeof(idx));
+    netsnmp_set_row_column(orig, 1, ASN_OCTET_STR, "value", 5);
+    netsnmp_set_row_column(orig, 2, ASN_OCTET_STR, NULL, 0);
+    netsnmp_set_row_column(orig, 3, ASN_OCTET_STR, "", 0);
+    netsnmp_set_row_column(orig, 4, SNMP_NOSUCHINSTANCE, NULL, 0);
+    /* Simulate a 1-byte NUL buffer with data_len == 0 (from MODE_SET_RESERVE2) */
+    col = netsnmp_table_data_set_find_column(
+        (netsnmp_table_data_set_storage *) orig->data, 3);
+    if (col != NULL)
+        col->data.string = (u_char *) strdup("");
+
+    cloned = netsnmp_table_data_set_clone_row(orig);
+    OK(cloned != NULL && cloned != orig,
+       "netsnmp_table_data_set_clone_row succeeded");
+    if (cloned != NULL) {
+        col = netsnmp_table_data_set_find_column(
+            (netsnmp_table_data_set_storage *) orig->data, 1);
+        ccol = netsnmp_table_data_set_find_column(
+            (netsnmp_table_data_set_storage *) cloned->data, 1);
+        OK(col != NULL && ccol != NULL && ccol != col &&
+           ccol->data.voidp != col->data.voidp && ccol->data_len == 5 &&
+           memcmp(ccol->data.string, "value", 5) == 0,
+           "cloned populated column has independent copy");
+
+        ccol = netsnmp_table_data_set_find_column(
+            (netsnmp_table_data_set_storage *) cloned->data, 2);
+        OK(ccol != NULL && ccol->data_len == 0 && ccol->data.voidp == NULL,
+           "cloned zero-length NULL column keeps NULL buffer");
+
+        ccol = netsnmp_table_data_set_find_column(
+            (netsnmp_table_data_set_storage *) cloned->data, 3);
+        OK(ccol != NULL && ccol->data_len == 0 && ccol->data.voidp == NULL,
+           "cloned zero-length non-NULL column does not share or malloc(0)");
+
+        ccol = netsnmp_table_data_set_find_column(
+            (netsnmp_table_data_set_storage *) cloned->data, 4);
+        OK(ccol != NULL && ccol->type == SNMP_NOSUCHINSTANCE &&
+           ccol->data_len == 0 && ccol->data.voidp == NULL,
+           "cloned SNMP_NOSUCHINSTANCE column preserved");
+
+        netsnmp_table_dataset_delete_row(cloned);
+    }
+    netsnmp_table_dataset_delete_row(orig);
+}
+
 netsnmp_delete_table_data_set(tds);
 
 snmp_shutdown("snmpd");
