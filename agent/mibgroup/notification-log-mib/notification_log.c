@@ -594,7 +594,7 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
     int             col;
     netsnmp_pdu    *orig_pdu = pdu;
 
-    if (!nlmLogVarTable
+    if (!nlmLogTable || !nlmLogVarTable
         || netsnmp_ds_get_boolean(NETSNMP_DS_APPLICATION_ID,
                                   NETSNMP_DS_APP_DONT_LOG)) {
         return;
@@ -608,6 +608,11 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
 
     DEBUGMSGTL(("notification_log", "logging something\n"));
     row = netsnmp_create_table_data_row();
+    if (!row) {
+        if (pdu != orig_pdu)
+            snmp_free_pdu(pdu);
+        return;
+    }
 
     ++num_received;
     default_num++;
