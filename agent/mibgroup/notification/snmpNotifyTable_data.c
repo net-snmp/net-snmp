@@ -123,13 +123,9 @@ _checkFilter(const char* paramName, netsnmp_pdu *pdu)
    variable-bindings of the notification are specifically excluded by
    the matching entries.
      */
-    if (NULL != pdu->variables) {
-        trap_var = find_varbind_in_list( pdu->variables,
-                                         snmptrap_oid, snmptrap_oid_len);
-    }
 #if !defined(NETSNMP_DISABLE_SNMPV1)
-    else {
-        /** snmpv1 pdus have no varbinds. build trapoid */
+    if (pdu->command == SNMP_MSG_TRAP) {
+        /** snmpv1 pdus may carry payload varbinds. build trapoid from header */
         oid                    enterprise[MAX_OID_LEN];
         size_t                 enterprise_len;
         enterprise_len = OID_LENGTH(enterprise);
@@ -143,8 +139,12 @@ _checkFilter(const char* paramName, netsnmp_pdu *pdu)
                      "checkFilter: failed to build snmpTrapOID varbind\n");
         } else
             free_trapvar = 1;
-    }
+    } else
 #endif /* NETSNMP_DISABLE_SNMPV1 */
+    {
+        trap_var = find_varbind_in_list( pdu->variables,
+                                         snmptrap_oid, snmptrap_oid_len);
+    }
 
     if (NULL != trap_var) {
         /*
