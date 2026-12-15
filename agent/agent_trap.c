@@ -916,7 +916,7 @@ netsnmp_send_traps(int trap, int specific,
          * If it's a 'standard' trap, then we need to append an
          *   snmpEnterprise varbind (if there isn't already one).
          */
-        if (!trap_vb ||
+        if (!trap_vb || trap_vb->type != ASN_OBJECT_ID || !trap_vb->val.objid ||
             snmp_oid_compare(trap_vb->name, trap_vb->name_length,
                              snmptrap_oid,  snmptrap_oid_len)) {
             snmp_log(LOG_WARNING,
@@ -924,8 +924,7 @@ netsnmp_send_traps(int trap, int specific,
             snmp_free_pdu(template_v2pdu);
             return -1;
         }
-        if (trap_vb->type == ASN_OBJECT_ID && trap_vb->val.objid &&
-            trap_vb->val_len == (OID_LENGTH(trap_prefix) + 1) * sizeof(oid) &&
+        if (trap_vb->val_len == (OID_LENGTH(trap_prefix) + 1) * sizeof(oid) &&
             snmp_oid_ncompare(trap_vb->val.objid, OID_LENGTH(trap_prefix) + 1,
                               trap_prefix, OID_LENGTH(trap_prefix),
                               OID_LENGTH(trap_prefix)) == 0 &&
