@@ -152,6 +152,15 @@ _checkFilter(const char* paramName, netsnmp_pdu *pdu)
    then the notification name is considered excluded, and the
    notification should not be sent to this management target.
          */
+        if (trap_var->type != ASN_OBJECT_ID || trap_var->val.objid == NULL) {
+            DEBUGMSGTL(("send_notifications",
+                        "  filtered (invalid snmpTrapOID.0 type %d)\n",
+                        trap_var->type));
+            free(head);
+            if (free_trapvar)
+                snmp_free_varbind(trap_var);
+            return 1;
+        }
         vp = netsnmp_view_get(head, profileName, trap_var->val.objid,
                               trap_var->val_len / sizeof(oid), VACM_MODE_FIND);
         if ((NULL == vp) || (SNMP_VIEW_INCLUDED != vp->viewType)) {
