@@ -603,6 +603,99 @@ for (i = 1; i <= 2; i++) {
        "column value stored and writable flag preserved");
     netsnmp_table_dataset_delete_row(wrow);
 }
+
+{
+    /*
+     * Verify MODE_SET_RESERVE2 preserves existing column data when
+     * netsnmp_strdup_and_null() fails (e.g. NULL value with non-zero length)
+     * and handles (NULL, 0) without memcpy(ret, NULL, 0) UB.
+     */
+    netsnmp_agent_request_info      reqinfo;
+    netsnmp_request_info            request;
+    netsnmp_table_request_info      tbl_req;
+    netsnmp_variable_list           vb;
+    netsnmp_table_row              *orig_row, *cloned_row;
+    netsnmp_table_data_set_storage *col;
+    netsnmp_mib_handler            *tds_h;
+    oid                             req_oid[] = { 1, 3, 6, 1, 3, 277, 1, COL5, 1, 1 };
+    oid                             suffix[] = { 1, 1 };
+
+    orig_row = netsnmp_table_data_get_from_oid(tds->table, suffix,
+                                               OID_LENGTH(suffix));
+    OK(orig_row != NULL, "found row (1,1) for RESERVE2 tests");
+    if (orig_row != NULL) {
+        netsnmp_mark_row_column_writable(orig_row, COL5, 1);
+        tds_h = netsnmp_get_table_data_set_handler(tds);
+
+        memset(&reqinfo, 0, sizeof(reqinfo));
+        memset(&request, 0, sizeof(request));
+        memset(&tbl_req, 0, sizeof(tbl_req));
+        memset(&vb, 0, sizeof(vb));
+        reqinfo.mode = MODE_SET_RESERVE2;
+        vb.name = req_oid;
+        vb.name_length = OID_LENGTH(req_oid);
+        vb.type = ASN_OCTET_STR;
+        vb.val.string = NULL;
+        vb.val_len = 5;
+        request.requestvb = &vb;
+        tbl_req.colnum = COL5;
+        memcpy(tbl_req.index_oid, suffix, sizeof(suffix));
+        tbl_req.index_oid_len = OID_LENGTH(suffix);
+        netsnmp_request_add_list_data(
+            &request,
+            netsnmp_create_data_list(TABLE_HANDLER_NAME, &tbl_req, NULL));
+        netsnmp_request_add_list_data(
+            &request,
+            netsnmp_create_data_list(TABLE_DATA_NAME, orig_row, NULL));
+
+        netsnmp_table_data_set_helper_handler(tds_h, th, &reqinfo, &request);
+        cloned_row = netsnmp_table_dataset_get_newrow(&request, &reqinfo,
+                                                      th->rootoid_len, tds,
+                                                      &tbl_req);
+        col = cloned_row ? netsnmp_table_data_set_find_column(
+            (netsnmp_table_data_set_storage *) cloned_row->data, COL5) : NULL;
+        OK(request.status == SNMP_ERR_RESOURCEUNAVAILABLE && col != NULL &&
+           col->data.string != NULL && col->data_len == 4 &&
+           memcmp(col->data.string, "test", 4) == 0,
+           "RESERVE2 failure preserves existing column buffer and length");
+
+        reqinfo.mode = MODE_SET_FREE;
+        request.processed = 0;
+        netsnmp_table_data_set_helper_handler(tds_h, th, &reqinfo, &request);
+        netsnmp_free_request_data_sets(&request);
+        netsnmp_free_agent_data_sets(&reqinfo);
+
+        /* Zero-length SET with NULL val.string */
+        memset(&reqinfo, 0, sizeof(reqinfo));
+        memset(&request, 0, sizeof(request));
+        reqinfo.mode = MODE_SET_RESERVE2;
+        vb.val.string = NULL;
+        vb.val_len = 0;
+        request.requestvb = &vb;
+        netsnmp_request_add_list_data(
+            &request,
+            netsnmp_create_data_list(TABLE_HANDLER_NAME, &tbl_req, NULL));
+        netsnmp_request_add_list_data(
+            &request,
+            netsnmp_create_data_list(TABLE_DATA_NAME, orig_row, NULL));
+        netsnmp_table_data_set_helper_handler(tds_h, th, &reqinfo, &request);
+        cloned_row = netsnmp_table_dataset_get_newrow(&request, &reqinfo,
+                                                      th->rootoid_len, tds,
+                                                      &tbl_req);
+        col = cloned_row ? netsnmp_table_data_set_find_column(
+            (netsnmp_table_data_set_storage *) cloned_row->data, COL5) : NULL;
+        OK(request.status == SNMP_ERR_NOERROR && col != NULL &&
+           col->data.string != NULL && col->data_len == 0,
+           "RESERVE2 handles (NULL, 0) SET without UB");
+
+        reqinfo.mode = MODE_SET_FREE;
+        request.processed = 0;
+        netsnmp_table_data_set_helper_handler(tds_h, th, &reqinfo, &request);
+        netsnmp_free_request_data_sets(&request);
+        netsnmp_free_agent_data_sets(&reqinfo);
+        netsnmp_handler_free(tds_h);
+    }
+}
 #endif /* !NETSNMP_NO_WRITE_SUPPORT */
 
 {

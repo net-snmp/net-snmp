@@ -841,18 +841,22 @@ netsnmp_table_data_set_helper_handler(netsnmp_mib_handler *handler,
             }
 
             /*
-             * modify row and set new value 
+             * modify row and set new value
              */
-            SNMP_FREE(data->data.string);
-            data->data.string = (u_char *)
-                netsnmp_strdup_and_null(request->requestvb->val.string,
-                                        request->requestvb->val_len);
-            if (!data->data.string) {
-                netsnmp_set_request_error(reqinfo, request,
-                                          SNMP_ERR_RESOURCEUNAVAILABLE);
-                continue;
+            {
+                u_char *new_str = (u_char *)
+                    netsnmp_strdup_and_null(request->requestvb->val.string,
+                                            request->requestvb->val_len);
+
+                if (!new_str) {
+                    netsnmp_set_request_error(reqinfo, request,
+                                              SNMP_ERR_RESOURCEUNAVAILABLE);
+                    continue;
+                }
+                SNMP_FREE(data->data.string);
+                data->data.string = new_str;
+                data->data_len = request->requestvb->val_len;
             }
-            data->data_len = request->requestvb->val_len;
 
             if (datatable->rowstatus_column == table_info->colnum) {
                 switch (*(request->requestvb->val.integer)) {
