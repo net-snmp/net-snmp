@@ -690,25 +690,6 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
                                    vptr->val_len);
         } else {
             netsnmp_table_row *myrow;
-            myrow = netsnmp_create_table_data_row();
-
-            /*
-             * indexes to the table 
-             */
-            netsnmp_table_row_add_index(myrow, ASN_OCTET_STR, "default",
-                                        strlen("default"));
-            netsnmp_table_row_add_index(myrow, ASN_UNSIGNED, &default_num,
-                                        sizeof(default_num));
-            vbcount++;
-            netsnmp_table_row_add_index(myrow, ASN_UNSIGNED, &vbcount,
-                                        sizeof(vbcount));
-
-            /*
-             * OID 
-             */
-            netsnmp_set_row_column(myrow, COLUMN_NLMLOGVARIABLEID,
-                                   ASN_OBJECT_ID, vptr->name,
-                                   vptr->name_length * sizeof(oid));
 
             /*
              * value 
@@ -765,14 +746,41 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
                  */
                 DEBUGMSGTL(("notification_log",
                             "skipping type %d\n", vptr->type));
-                (void)netsnmp_table_dataset_delete_row(myrow);
                 continue;
             }
-            netsnmp_set_row_column(myrow, COLUMN_NLMLOGVARIABLEVALUETYPE,
-                                   ASN_INTEGER, & tmpul,
-                                   sizeof(tmpul));
-            netsnmp_set_row_column(myrow, col, vptr->type,
-                                   vptr->val.string, vptr->val_len);
+
+            myrow = netsnmp_create_table_data_row();
+            if (!myrow)
+                continue;
+
+            /*
+             * OID and value
+             */
+            if (netsnmp_set_row_column(myrow, COLUMN_NLMLOGVARIABLEID,
+                                       ASN_OBJECT_ID, vptr->name,
+                                       vptr->name_length * sizeof(oid))
+                    != SNMPERR_SUCCESS ||
+                netsnmp_set_row_column(myrow, COLUMN_NLMLOGVARIABLEVALUETYPE,
+                                       ASN_INTEGER, &tmpul,
+                                       sizeof(tmpul)) != SNMPERR_SUCCESS ||
+                netsnmp_set_row_column(myrow, col, vptr->type,
+                                       vptr->val.string, vptr->val_len)
+                    != SNMPERR_SUCCESS) {
+                netsnmp_table_dataset_delete_row(myrow);
+                continue;
+            }
+
+            /*
+             * indexes to the table
+             */
+            netsnmp_table_row_add_index(myrow, ASN_OCTET_STR, "default",
+                                        strlen("default"));
+            netsnmp_table_row_add_index(myrow, ASN_UNSIGNED, &default_num,
+                                        sizeof(default_num));
+            vbcount++;
+            netsnmp_table_row_add_index(myrow, ASN_UNSIGNED, &vbcount,
+                                        sizeof(vbcount));
+
             DEBUGMSGTL(("notification_log",
                         "adding a row to the variables table\n"));
             netsnmp_table_dataset_add_row(nlmLogVarTable, myrow);

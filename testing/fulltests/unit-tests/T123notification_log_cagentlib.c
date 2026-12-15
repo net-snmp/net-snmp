@@ -17,6 +17,7 @@ extern int      handle_pdu(netsnmp_agent_session *asp);
     static const oid sys_uptime_oid[] = { 1, 3, 6, 1, 2, 1, 1, 3, 0 };
     static const oid oid_a[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2, 3 };
     static const oid oid_b[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2, 4 };
+    static const oid payload_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 99, 1, 0 };
     static const oid v1_ent[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2 };
     static const oid v1_expected[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2, 0, 42 };
     static const oid log_notif_prefix[] = {
@@ -231,6 +232,84 @@ extern int      handle_pdu(netsnmp_agent_session *asp);
        vb->val.objid != NULL &&
        memcmp(vb->val.objid, oid_a, sizeof(oid_a)) == 0,
        "spoofed snmpTrapOID.0 in SNMPv1 trap logged in nlmLogVariableTable");
+    END_QUERY();
+
+    /*
+     * 6. Unsupported non-OID snmpTrapOID.0 (ASN_NULL) at varbind #1 must not
+     *    create a gap in nlmLogVariableIndex before payload_oid.
+     */
+    trap = snmp_pdu_create(SNMP_MSG_TRAP2);
+    snmp_pdu_add_variable(trap, snmp_trap_oid, OID_LENGTH(snmp_trap_oid),
+                          ASN_NULL, NULL, 0);
+    snmp_pdu_add_variable(trap, snmp_trap_oid, OID_LENGTH(snmp_trap_oid),
+                          ASN_OBJECT_ID, oid_b, sizeof(oid_b));
+    snmp_pdu_add_variable(trap, payload_oid, OID_LENGTH(payload_oid),
+                          ASN_OCTET_STR, "ok", 2);
+    log_notification(trap, NULL);
+    snmp_free_pdu(trap);
+
+    QUERY_LOG_NOTIF(6);
+    OK(status == SNMP_ERR_NOERROR && vb != NULL &&
+       vb->type == ASN_OBJECT_ID && vb->val_len == sizeof(oid_b) &&
+       vb->val.objid != NULL &&
+       memcmp(vb->val.objid, oid_b, sizeof(oid_b)) == 0,
+       "ASN_NULL snmpTrapOID.0 skipped for nlmLogNotificationID");
+    END_QUERY();
+
+    QUERY_LOG_VAR(2, 6, 1);
+    OK(status == SNMP_ERR_NOERROR && vb != NULL &&
+       vb->type == ASN_OBJECT_ID && vb->val_len == sizeof(payload_oid) &&
+       vb->val.objid != NULL &&
+       memcmp(vb->val.objid, payload_oid, sizeof(payload_oid)) == 0,
+       "skipped ASN_NULL varbind leaves no gap in nlmLogVariableIndex");
+    END_QUERY();
+
+    QUERY_LOG_VAR(2, 6, 2);
+    OK(status == SNMP_ERR_NOERROR && vb != NULL &&
+       vb->type == SNMP_NOSUCHINSTANCE,
+       "no extra nlmLogVariableTable row after skipped ASN_NULL varbind");
+    END_QUERY();
+
+    /*
+     * 7. Malformed ASN_OBJECT_ID snmpTrapOID.0 with val.objid == NULL and
+     *    val_len > 0 at varbind #2 must be skipped in favor of varbind #3,
+     *    and must not insert an incomplete row or index gap in
+     *    nlmLogVariableTable.
+     */
+    trap = snmp_pdu_create(SNMP_MSG_TRAP2);
+    snmp_pdu_add_variable(trap, sys_uptime_oid, OID_LENGTH(sys_uptime_oid),
+                          ASN_TIMETICKS, &uptime, sizeof(uptime));
+    vb = snmp_pdu_add_variable(trap, snmp_trap_oid, OID_LENGTH(snmp_trap_oid),
+                               ASN_OBJECT_ID, NULL, 0);
+    vb->val.objid = NULL;
+    vb->val_len = sizeof(oid_a);
+    snmp_pdu_add_variable(trap, snmp_trap_oid, OID_LENGTH(snmp_trap_oid),
+                          ASN_OBJECT_ID, oid_b, sizeof(oid_b));
+    snmp_pdu_add_variable(trap, payload_oid, OID_LENGTH(payload_oid),
+                          ASN_OCTET_STR, "after", 5);
+    log_notification(trap, NULL);
+    snmp_free_pdu(trap);
+
+    QUERY_LOG_NOTIF(7);
+    OK(status == SNMP_ERR_NOERROR && vb != NULL &&
+       vb->type == ASN_OBJECT_ID && vb->val_len == sizeof(oid_b) &&
+       vb->val.objid != NULL &&
+       memcmp(vb->val.objid, oid_b, sizeof(oid_b)) == 0,
+       "NULL val.objid snmpTrapOID.0 skipped in favor of valid vb3");
+    END_QUERY();
+
+    QUERY_LOG_VAR(2, 7, 2);
+    OK(status == SNMP_ERR_NOERROR && vb != NULL &&
+       vb->type == ASN_OBJECT_ID && vb->val_len == sizeof(payload_oid) &&
+       vb->val.objid != NULL &&
+       memcmp(vb->val.objid, payload_oid, sizeof(payload_oid)) == 0,
+       "rejected (NULL, >0) varbind leaves no incomplete row or index gap");
+    END_QUERY();
+
+    QUERY_LOG_VAR(2, 7, 3);
+    OK(status == SNMP_ERR_NOERROR && vb != NULL &&
+       vb->type == SNMP_NOSUCHINSTANCE,
+       "no third nlmLogVariableTable row for log 7");
     END_QUERY();
 
 #undef QUERY_LOG_NOTIF
