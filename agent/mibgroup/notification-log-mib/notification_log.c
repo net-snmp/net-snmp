@@ -64,6 +64,20 @@ static u_long   max_age = 1440; /* 1440 = 24 hours, which is the mib default */
 
 static netsnmp_table_data_set *nlmLogTable;
 static netsnmp_table_data_set *nlmLogVarTable;
+static netsnmp_handler_registration *nlmLogTable_reg;
+static netsnmp_handler_registration *nlmLogVarTable_reg;
+static unsigned int nlm_log_alarm_id;
+static char    *nlm_context;
+static int      nlm_scalars_registered;
+
+static oid      my_nlmStatsGlobalNotificationsLogged_oid[] =
+    { 1, 3, 6, 1, 2, 1, 92, 1, 2, 1, 0 };
+static oid      my_nlmStatsGlobalNotificationsBumped_oid[] =
+    { 1, 3, 6, 1, 2, 1, 92, 1, 2, 2, 0 };
+static oid      my_nlmConfigGlobalEntryLimit_oid[] =
+    { 1, 3, 6, 1, 2, 1, 92, 1, 1, 1, 0 };
+static oid      my_nlmConfigGlobalAgeOut_oid[] =
+    { 1, 3, 6, 1, 2, 1, 92, 1, 1, 2, 0 };
 
 static oid nlm_module_oid[] = { SNMP_OID_MIB2, 92 }; /* NOTIFICATION-LOG-MIB::notificationLogMIB */
 
@@ -337,9 +351,13 @@ initialize_table_nlmLogVariableTable(const char * context)
                                              nlmLogVariableTable_oid,
                                              nlmLogVariableTable_oid_len,
                                              HANDLER_CAN_RWRITE);
-    if (NULL != context)
-        reginfo->contextName = strdup(context);
-    netsnmp_register_table_data_set(reginfo, table_set, NULL);
+    if (reginfo) {
+        if (NULL != context)
+            reginfo->contextName = strdup(context);
+        if (netsnmp_register_table_data_set(reginfo, table_set, NULL)
+            == MIB_REGISTERED_OK)
+            nlmLogVarTable_reg = reginfo;
+    }
 }
 
 /** Initialize the nlmLogTable table by defining its contents and how it's structured */
@@ -452,15 +470,20 @@ initialize_table_nlmLogTable(const char * context)
                                             nlmLogTable_oid,
                                             nlmLogTable_oid_len,
                                             HANDLER_CAN_RWRITE);
-    if (NULL != context)
-        reginfo->contextName = strdup(context);
-    netsnmp_register_table_data_set(reginfo, nlmLogTable, NULL);
+    if (reginfo) {
+        if (NULL != context)
+            reginfo->contextName = strdup(context);
+        if (netsnmp_register_table_data_set(reginfo, nlmLogTable, NULL)
+            == MIB_REGISTERED_OK)
+            nlmLogTable_reg = reginfo;
+    }
 
     /*
      * hmm...  5 minutes seems like a reasonable time to check for out
      * dated notification logs right? 
      */
-    snmp_alarm_register(300, SA_REPEAT, check_log_size, NULL);
+    nlm_log_alarm_id = snmp_alarm_register(300, SA_REPEAT,
+                                           check_log_size, NULL);
 }
 
 static int
@@ -484,19 +507,14 @@ notification_log_config_handler(netsnmp_mib_handler *handler,
 void
 init_notification_log(void)
 {
-    static oid      my_nlmStatsGlobalNotificationsLogged_oid[] =
-        { 1, 3, 6, 1, 2, 1, 92, 1, 2, 1, 0 };
-    static oid      my_nlmStatsGlobalNotificationsBumped_oid[] =
-        { 1, 3, 6, 1, 2, 1, 92, 1, 2, 2, 0 };
-    static oid      my_nlmConfigGlobalEntryLimit_oid[] =
-        { 1, 3, 6, 1, 2, 1, 92, 1, 1, 1, 0 };
-    static oid      my_nlmConfigGlobalAgeOut_oid[] =
-        { 1, 3, 6, 1, 2, 1, 92, 1, 1, 2, 0 };
     char * context;
     char * apptype;
 
     context = netsnmp_ds_get_string(NETSNMP_DS_APPLICATION_ID, 
                                     NETSNMP_DS_NOTIF_LOG_CTX);
+    SNMP_FREE(nlm_context);
+    if (context)
+        nlm_context = strdup(context);
 
     DEBUGMSGTL(("notification_log", "registering with '%s' context\n",
                    SNMP_STRORNULL(context)));
@@ -531,6 +549,7 @@ init_notification_log(void)
                                             &max_age,
                                             notification_log_config_handler,
                                             context);
+    nlm_scalars_registered = 1;
 
     /*
      * tables 
@@ -566,10 +585,45 @@ init_notification_log(void)
 void
 shutdown_notification_log(void)
 {
+    u_long saved_max_logged;
+
+    if (nlm_log_alarm_id) {
+        snmp_alarm_unregister(nlm_log_alarm_id);
+        nlm_log_alarm_id = 0;
+    }
+    if (nlmLogTable_reg) {
+        netsnmp_unregister_handler(nlmLogTable_reg);
+        nlmLogTable_reg = NULL;
+    }
+    if (nlmLogVarTable_reg) {
+        netsnmp_unregister_handler(nlmLogVarTable_reg);
+        nlmLogVarTable_reg = NULL;
+    }
+    if (nlm_scalars_registered) {
+        unregister_mib_context(my_nlmStatsGlobalNotificationsLogged_oid,
+                               OID_LENGTH(my_nlmStatsGlobalNotificationsLogged_oid),
+                               DEFAULT_MIB_PRIORITY, 0, 0, nlm_context);
+        unregister_mib_context(my_nlmStatsGlobalNotificationsBumped_oid,
+                               OID_LENGTH(my_nlmStatsGlobalNotificationsBumped_oid),
+                               DEFAULT_MIB_PRIORITY, 0, 0, nlm_context);
+        unregister_mib_context(my_nlmConfigGlobalEntryLimit_oid,
+                               OID_LENGTH(my_nlmConfigGlobalEntryLimit_oid),
+                               DEFAULT_MIB_PRIORITY, 0, 0, nlm_context);
+        unregister_mib_context(my_nlmConfigGlobalAgeOut_oid,
+                               OID_LENGTH(my_nlmConfigGlobalAgeOut_oid),
+                               DEFAULT_MIB_PRIORITY, 0, 0, nlm_context);
+        nlm_scalars_registered = 0;
+    }
+    SNMP_FREE(nlm_context);
+
+    saved_max_logged = max_logged;
     max_logged = 0;
     check_log_size(0, NULL);
+    max_logged = saved_max_logged;
     netsnmp_delete_table_data_set(nlmLogTable);
     nlmLogTable = NULL;
+    netsnmp_delete_table_data_set(nlmLogVarTable);
+    nlmLogVarTable = NULL;
 
     UNREGISTER_SYSOR_ENTRY(nlm_module_oid);
 }

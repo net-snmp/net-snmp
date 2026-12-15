@@ -312,6 +312,43 @@ extern int      handle_pdu(netsnmp_agent_session *asp);
        "no third nlmLogVariableTable row for log 7");
     END_QUERY();
 
+    /*
+     * 8. Verify shutdown_notification_log() unregisters handlers cleanly so
+     *    subsequent log_notification() and MIB queries do not use freed
+     *    datasets, and re-initialization works without leaks.
+     */
+    shutdown_notification_log();
+
+    trap = snmp_pdu_create(SNMP_MSG_TRAP2);
+    snmp_pdu_add_variable(trap, sys_uptime_oid, OID_LENGTH(sys_uptime_oid),
+                          ASN_TIMETICKS, &uptime, sizeof(uptime));
+    snmp_pdu_add_variable(trap, snmp_trap_oid, OID_LENGTH(snmp_trap_oid),
+                          ASN_OBJECT_ID, oid_a, sizeof(oid_a));
+    log_notification(trap, NULL);
+    snmp_free_pdu(trap);
+
+    QUERY_LOG_NOTIF(8);
+    OK(status == SNMP_ERR_NOERROR && vb != NULL && vb->type == SNMP_NOSUCHOBJECT,
+       "post-shutdown MIB query returns SNMP_NOSUCHOBJECT cleanly");
+    END_QUERY();
+
+    init_notification_log();
+    trap = snmp_pdu_create(SNMP_MSG_TRAP2);
+    snmp_pdu_add_variable(trap, sys_uptime_oid, OID_LENGTH(sys_uptime_oid),
+                          ASN_TIMETICKS, &uptime, sizeof(uptime));
+    snmp_pdu_add_variable(trap, snmp_trap_oid, OID_LENGTH(snmp_trap_oid),
+                          ASN_OBJECT_ID, oid_b, sizeof(oid_b));
+    log_notification(trap, NULL);
+    snmp_free_pdu(trap);
+
+    QUERY_LOG_NOTIF(8);
+    OK(status == SNMP_ERR_NOERROR && vb != NULL &&
+       vb->type == ASN_OBJECT_ID && vb->val_len == sizeof(oid_b) &&
+       vb->val.objid != NULL &&
+       memcmp(vb->val.objid, oid_b, sizeof(oid_b)) == 0,
+       "re-initialized notification_log logs notifications properly");
+    END_QUERY();
+
 #undef QUERY_LOG_NOTIF
 #undef QUERY_LOG_VAR
 #undef END_QUERY
