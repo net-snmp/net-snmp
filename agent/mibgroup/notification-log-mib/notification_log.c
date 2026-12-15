@@ -584,7 +584,7 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
 
     static oid      snmptrapoid[] = { 1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0 };
     size_t          snmptrapoid_len = OID_LENGTH(snmptrapoid);
-    netsnmp_variable_list *vptr;
+    netsnmp_variable_list *vptr, *trap_vb;
     u_char         *logdate;
     size_t          logdate_size;
     time_t          timetnow;
@@ -664,11 +664,29 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
     netsnmp_set_row_column(row, COLUMN_NLMLOGCONTEXTNAME, ASN_OCTET_STR,
                            pdu->contextName, pdu->contextNameLen);
 
+    /*
+     * RFC 3416 places snmpTrapOID.0 in the second varbind; check that
+     * position first to match snmp_input(), then fall back to scanning
+     * from the start for the first OID-typed snmpTrapOID.0 with a
+     * non-NULL value.
+     */
+    trap_vb = pdu->variables ? pdu->variables->next_variable : NULL;
+    if (!trap_vb || trap_vb->type != ASN_OBJECT_ID || !trap_vb->val.objid ||
+        snmp_oid_compare(snmptrapoid, snmptrapoid_len,
+                         trap_vb->name, trap_vb->name_length) != 0) {
+        for (trap_vb = pdu->variables; trap_vb;
+             trap_vb = trap_vb->next_variable) {
+            if (trap_vb->type == ASN_OBJECT_ID && trap_vb->val.objid &&
+                snmp_oid_compare(snmptrapoid, snmptrapoid_len,
+                                 trap_vb->name, trap_vb->name_length) == 0)
+                break;
+        }
+    }
+
     for (vptr = pdu->variables; vptr; vptr = vptr->next_variable) {
-        if (snmp_oid_compare(snmptrapoid, snmptrapoid_len,
-                             vptr->name, vptr->name_length) == 0) {
+        if (vptr == trap_vb) {
             netsnmp_set_row_column(row, COLUMN_NLMLOGNOTIFICATIONID,
-                                   ASN_OBJECT_ID, vptr->val.string,
+                                   ASN_OBJECT_ID, vptr->val.objid,
                                    vptr->val_len);
         } else {
             netsnmp_table_row *myrow;
