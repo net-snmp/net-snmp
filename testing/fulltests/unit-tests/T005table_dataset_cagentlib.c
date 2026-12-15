@@ -740,6 +740,50 @@ for (i = 1; i <= 2; i++) {
     }
 }
 
+#if !defined(NETSNMP_FEATURE_REMOVE_TABLE_DATASET_UNREGISTER_AUTO_DATA_TABLE) \
+    && !defined(NETSNMP_FEATURE_REMOVE_DELETE_TABLE_DATA_SET)
+{
+    /*
+     * Verify netsnmp_config_parse_add_row() cleans up partial and duplicate
+     * rows without leaking indexes or column storage.
+     */
+    netsnmp_table_data_set *add_tds;
+    char                    line_miss_idx[] = "add_row_test 1";
+    char                    line_miss_col[] = "add_row_test 1 2 10.0.0.1";
+    char                    line_ok[] = "add_row_test 1 2 10.0.0.1 hi";
+    char                    line_dup[] = "add_row_test 1 2 10.0.0.1 hi";
+
+    add_tds = netsnmp_create_table_data_set("add_row_test");
+    OK(add_tds != NULL, "created table_data_set for add_row tests");
+    if (add_tds != NULL) {
+        netsnmp_table_dataset_add_index(add_tds, ASN_INTEGER);
+        netsnmp_table_dataset_add_index(add_tds, ASN_INTEGER);
+        netsnmp_table_set_add_default_row(add_tds, 3, ASN_IPADDRESS, 0, NULL, 0);
+        netsnmp_table_set_add_default_row(add_tds, 4, ASN_OCTET_STR, 0, NULL, 0);
+        netsnmp_register_auto_data_table(add_tds, NULL);
+
+        netsnmp_config_parse_add_row("add_row", line_miss_idx);
+        OK(netsnmp_table_set_num_rows(add_tds) == 0,
+           "missing index rejects row without leaking");
+
+        netsnmp_config_parse_add_row("add_row", line_miss_col);
+        OK(netsnmp_table_set_num_rows(add_tds) == 0,
+           "missing column rejects row without leaking");
+
+        netsnmp_config_parse_add_row("add_row", line_ok);
+        OK(netsnmp_table_set_num_rows(add_tds) == 1,
+           "valid add_row adds one row");
+
+        netsnmp_config_parse_add_row("add_row", line_dup);
+        OK(netsnmp_table_set_num_rows(add_tds) == 1,
+           "duplicate add_row rejected and freed without leaking");
+
+        netsnmp_unregister_auto_data_table(add_tds, NULL);
+        netsnmp_delete_table_data_set(add_tds);
+    }
+}
+#endif
+
 netsnmp_delete_table_data_set(tds);
 
 snmp_shutdown("snmpd");

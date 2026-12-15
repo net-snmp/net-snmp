@@ -1270,12 +1270,14 @@ netsnmp_config_parse_add_row(const char *token, char *line)
      * do the indexes first 
      */
     row = netsnmp_create_table_data_row();
+    if (!row)
+        return;
 
     for (vb = tables->table_set->table->indexes_template; vb;
          vb = vb->next_variable) {
         if (!line) {
             config_pwarn("missing an index value");
-            SNMP_FREE (row);
+            netsnmp_table_dataset_delete_row(row);
             return;
         }
 
@@ -1295,7 +1297,7 @@ netsnmp_config_parse_add_row(const char *token, char *line)
                          "All columns must be specified.");
             snmp_log(LOG_WARNING,"  can't find value for column %d\n",
                      dr->column - 1);
-            SNMP_FREE (row);
+            netsnmp_table_dataset_delete_row(row);
             return;
         }
 
@@ -1313,6 +1315,7 @@ netsnmp_config_parse_add_row(const char *token, char *line)
     rc = netsnmp_table_data_add_row(tables->table_set->table, row);
     if (SNMPERR_SUCCESS != rc) {
         config_pwarn("error adding table row");
+        netsnmp_table_dataset_delete_row(row);
     }
     if (NULL != line) {
         config_pwarn("extra data value. Too many columns specified.");
