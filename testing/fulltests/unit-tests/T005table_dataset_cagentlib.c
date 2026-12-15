@@ -270,7 +270,21 @@ for (i = 1; i <= 2; i++) {
     netsnmp_table_row              *test_row;
     netsnmp_table_data_set_storage *col;
     void                           *prev_ptr;
-    enum { COL_OID = 10, COL_STR = 11 };
+    long                            lval = 42;
+    netsnmp_agent_request_info      reqinfo;
+    netsnmp_request_info            request;
+    netsnmp_table_request_info      tbl_req;
+    netsnmp_variable_list           vb;
+    netsnmp_mib_handler            *tds_h;
+    oid                             get_oid[] = { 1, 3, 6, 1, 3, 277, 1, 11, 1, 1 };
+    enum {
+        COL_OID = 10, COL_STR = 11, COL_BAD = 12,
+        COL_NSI = 14
+    };
+
+    OK(netsnmp_set_row_column(NULL, COL_OID, ASN_OBJECT_ID, oid_a,
+                              sizeof(oid_a)) == SNMPERR_GENERR,
+       "reject NULL row in netsnmp_set_row_column");
 
     test_row = netsnmp_create_table_data_row();
     OK(test_row != NULL, "created row for netsnmp_set_row_column tests");
@@ -325,6 +339,74 @@ for (i = 1; i <= 2; i++) {
     OK(col != NULL && col->data_len == 2 && col->data.string != NULL &&
        memcmp(col->data.string, "cd", 2) == 0,
        "short equal-length OCTET_STR updated properly");
+
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "world", 5)
+       == SNMPERR_SUCCESS, "set OCTET_STR before SNMP_NOSUCHINSTANCE");
+    OK(netsnmp_set_row_column(test_row, COL_STR, SNMP_NOSUCHINSTANCE,
+                              "ignored", 7) == SNMPERR_SUCCESS,
+       "transition column to SNMP_NOSUCHINSTANCE ignoring value/value_len");
+    OK(col != NULL && col->type == SNMP_NOSUCHINSTANCE && col->data_len == 0,
+       "SNMP_NOSUCHINSTANCE clears stored length");
+
+    OK(netsnmp_set_row_column(test_row, COL_NSI, SNMP_NOSUCHINSTANCE,
+                              "ignored", 7) == SNMPERR_SUCCESS,
+       "create new column directly as SNMP_NOSUCHINSTANCE");
+    col = netsnmp_table_data_set_find_column(
+        (netsnmp_table_data_set_storage *) test_row->data, COL_NSI);
+    OK(col != NULL && col->type == SNMP_NOSUCHINSTANCE && col->data_len == 0,
+       "new SNMP_NOSUCHINSTANCE column ignores value/value_len");
+
+    /* Verify MODE_GET on SNMP_NOSUCHINSTANCE (COL_NSI) */
+    tds_h = netsnmp_get_table_data_set_handler(tds);
+    memset(&reqinfo, 0, sizeof(reqinfo));
+    memset(&request, 0, sizeof(request));
+    memset(&tbl_req, 0, sizeof(tbl_req));
+    memset(&vb, 0, sizeof(vb));
+    reqinfo.mode = MODE_GET;
+    vb.name = get_oid;
+    vb.name_length = OID_LENGTH(get_oid);
+    vb.type = ASN_NULL;
+    request.requestvb = &vb;
+    tbl_req.colnum = COL_NSI;
+    netsnmp_request_add_list_data(
+        &request, netsnmp_create_data_list(TABLE_HANDLER_NAME, &tbl_req, NULL));
+    netsnmp_request_add_list_data(
+        &request, netsnmp_create_data_list(TABLE_DATA_NAME, test_row, NULL));
+    netsnmp_table_data_set_helper_handler(tds_h, th, &reqinfo, &request);
+    OK(vb.type == SNMP_NOSUCHINSTANCE,
+       "MODE_GET on SNMP_NOSUCHINSTANCE column sets SNMP_NOSUCHINSTANCE");
+    netsnmp_free_request_data_sets(&request);
+    netsnmp_free_agent_data_sets(&reqinfo);
+    netsnmp_handler_free(tds_h);
+
+    col = netsnmp_table_data_set_find_column(
+        (netsnmp_table_data_set_storage *) test_row->data, COL_STR);
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, "again", 5)
+       == SNMPERR_SUCCESS, "transition column from SNMP_NOSUCHINSTANCE");
+    OK(col != NULL && col->type == ASN_OCTET_STR && col->data_len == 5 &&
+       col->data.string != NULL &&
+       memcmp(col->data.string, "again", 5) == 0,
+       "column restored from SNMP_NOSUCHINSTANCE");
+
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_INTEGER, &lval,
+                              sizeof(lval)) == SNMPERR_GENERR,
+       "reject mismatched type on existing column");
+    OK(col != NULL && col->type == ASN_OCTET_STR && col->data_len == 5 &&
+       col->data.string != NULL &&
+       memcmp(col->data.string, "again", 5) == 0,
+       "rejected type mismatch leaves existing value intact");
+
+    OK(netsnmp_set_row_column(test_row, COL_STR, ASN_OCTET_STR, NULL, 5)
+       == SNMPERR_GENERR, "reject NULL value with non-zero length");
+    OK(col != NULL && col->data_len == 5 && col->data.string != NULL &&
+       memcmp(col->data.string, "again", 5) == 0,
+       "rejected (NULL, >0) call leaves existing value intact");
+
+    OK(netsnmp_set_row_column(test_row, COL_BAD, ASN_OCTET_STR, NULL, 5)
+       == SNMPERR_GENERR, "reject (NULL, >0) on nonexistent column");
+    OK(netsnmp_table_data_set_find_column(
+           (netsnmp_table_data_set_storage *) test_row->data, COL_BAD) == NULL,
+       "rejected (NULL, >0) does not create column");
 
     netsnmp_table_dataset_delete_row(test_row);
 }

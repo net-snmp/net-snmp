@@ -1462,8 +1462,9 @@ netsnmp_mark_row_column_writable(netsnmp_table_row *row, int column,
  *   occupied by *value. Ignored when type == SNMP_NOSUCHINSTANCE.
  *
  * @return SNMPERR_SUCCESS upon success; SNMPERR_MALLOC when out of memory;
- *   or SNMPERR_GENERR when row == 0 or when type does not match the datatype
- *   of the data stored in *row. 
+ *   or SNMPERR_GENERR when row == 0, when type != SNMP_NOSUCHINSTANCE and
+ *   value == NULL with value_len > 0, or when type does not match the
+ *   datatype of the data stored in *row.
  *
  */
 int
@@ -1474,6 +1475,13 @@ netsnmp_set_row_column(netsnmp_table_row *row, unsigned int column,
 
     if (!row)
         return SNMPERR_GENERR;
+
+    if (type == SNMP_NOSUCHINSTANCE) {
+        value = NULL;
+        value_len = 0;
+    } else if (!value && value_len > 0) {
+        return SNMPERR_GENERR;
+    }
 
     data = (netsnmp_table_data_set_storage *) row->data;
     data = netsnmp_table_data_set_find_column(data, column);
@@ -1501,7 +1509,7 @@ netsnmp_set_row_column(netsnmp_table_row *row, unsigned int column,
 
     /* Return now if neither the type nor the data itself has been modified. */
     if (data->type == type && data->data_len == value_len
-        && (value == NULL || value_len == 0
+        && (value_len == 0
             || (data->data.voidp != NULL
                 && memcmp(data->data.voidp, value, value_len) == 0)))
         return SNMPERR_SUCCESS;
