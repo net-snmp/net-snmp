@@ -112,16 +112,25 @@ netsnmp_trapd_auth(netsnmp_pdu           *pdu,
         return NETSNMPTRAPD_HANDLER_FINISH;
     }
 
-    /* loop through each variable and find the snmpTrapOID.0 var
-       indicating what the trap is we're staring at. */
-    for (var = newpdu->variables; var != NULL; var = var->next_variable) {
-        if (netsnmp_oid_equals(var->name, var->name_length,
-                               snmptrapoid, snmptrapoid_len) == 0)
-            break;
+    /*
+     * Match snmp_input()'s snmpTrapOID.0 selection order: check the second
+     * varbind first (RFC 3416), then fall back to scanning from the start for
+     * the first ASN_OBJECT_ID snmpTrapOID.0 varbind.
+     */
+    var = newpdu->variables ? newpdu->variables->next_variable : NULL;
+    if (!var || var->type != ASN_OBJECT_ID ||
+        netsnmp_oid_equals(var->name, var->name_length,
+                           snmptrapoid, snmptrapoid_len) != 0) {
+        for (var = newpdu->variables; var != NULL; var = var->next_variable) {
+            if (var->type == ASN_OBJECT_ID &&
+                netsnmp_oid_equals(var->name, var->name_length,
+                                   snmptrapoid, snmptrapoid_len) == 0)
+                break;
+        }
     }
 
     /* make sure we can continue: we found the snmpTrapOID.0 and its an oid */
-    if (!var || var->type != ASN_OBJECT_ID) {
+    if (!var || var->type != ASN_OBJECT_ID || !var->val.objid) {
         snmp_log(LOG_ERR, "Can't determine trap identifier; refusing to authorize it\n");
 #ifndef NETSNMP_DISABLE_SNMPV1
         if (newpdu != pdu)
