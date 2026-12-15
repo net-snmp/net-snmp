@@ -24,6 +24,8 @@
 #include <strings.h>
 #endif
 
+#include <ctype.h>
+
 netsnmp_feature_child_of(table_dataset_all, mib_helpers);
 netsnmp_feature_child_of(table_dataset, table_dataset_all);
 netsnmp_feature_child_of(table_dataset_remove_row, table_dataset_all);
@@ -1244,12 +1246,36 @@ netsnmp_config_parse_table_set(const char *token, char *line)
 }
 #endif /* NETSNMP_DISABLE_MIB_LOADING */
 
+static int
+_add_row_parse_failed(int type, const char *tok, const char *next,
+                      size_t buf_size, size_t max_size)
+{
+    if (!next && buf_size == max_size)
+        return 1;
+    if ((type == ASN_OBJECT_ID || type == ASN_PRIV_IMPLIED_OBJECT_ID)
+        && buf_size == 0 && strncmp(tok, "NULL", 4) != 0)
+        return 1;
+    if ((type == ASN_OCTET_STR || type == ASN_BIT_STR
+         || type == ASN_PRIV_IMPLIED_OCTET_STR)
+        && buf_size == 0 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')
+        && tok[2] != '\0' && !isspace((unsigned char)tok[2]))
+        return 1;
+    return 0;
+}
+
 /** @internal */
 void
 netsnmp_config_parse_add_row(const char *token, char *line)
 {
-    char            buf[SNMP_MAXBUF_MEDIUM];
+    union {
+        char             chars[SNMP_MAXBUF_MEDIUM + 1];
+        int              i;
+        unsigned int     ui;
+        oid              oid_val;
+        struct counter64 c64;
+    } buf;
     char            tname[SNMP_MAXBUF_MEDIUM];
+    const char     *tok;
     size_t          buf_size;
     int             rc;
 
@@ -1275,7 +1301,7 @@ netsnmp_config_parse_add_row(const char *token, char *line)
 
     for (vb = tables->table_set->table->indexes_template; vb;
          vb = vb->next_variable) {
-        if (!line) {
+        if (!line || !(tok = skip_white_const(line))) {
             config_pwarn("missing an index value");
             netsnmp_table_dataset_delete_row(row);
             return;
@@ -1283,16 +1309,22 @@ netsnmp_config_parse_add_row(const char *token, char *line)
 
         DEBUGMSGTL(("table_set_add_row", "adding index of type %d\n",
                     vb->type));
-        buf_size = sizeof(buf);
-        line = read_config_read_memory(vb->type, line, buf, &buf_size);
-        netsnmp_table_row_add_index(row, vb->type, buf, buf_size);
+        buf_size = sizeof(buf.chars);
+        line = read_config_read_memory(vb->type, line, buf.chars, &buf_size);
+        if (_add_row_parse_failed(vb->type, tok, line, buf_size,
+                                  sizeof(buf.chars))) {
+            config_pwarn("invalid index value");
+            netsnmp_table_dataset_delete_row(row);
+            return;
+        }
+        netsnmp_table_row_add_index(row, vb->type, buf.chars, buf_size);
     }
 
     /*
      * then do the data 
      */
     for (dr = tables->table_set->default_row; dr; dr = dr->next) {
-        if (!line) {
+        if (!line || !(tok = skip_white_const(line))) {
             config_pwarn("missing a data value. "
                          "All columns must be specified.");
             snmp_log(LOG_WARNING,"  can't find value for column %d\n",
@@ -1301,12 +1333,18 @@ netsnmp_config_parse_add_row(const char *token, char *line)
             return;
         }
 
-        buf_size = sizeof(buf);
-        line = read_config_read_memory(dr->type, line, buf, &buf_size);
+        buf_size = sizeof(buf.chars);
+        line = read_config_read_memory(dr->type, line, buf.chars, &buf_size);
+        if (_add_row_parse_failed(dr->type, tok, line, buf_size,
+                                  sizeof(buf.chars))) {
+            config_pwarn("invalid data value");
+            netsnmp_table_dataset_delete_row(row);
+            return;
+        }
         DEBUGMSGTL(("table_set_add_row",
                     "adding data at column %d of type %d\n", dr->column,
                     dr->type));
-        netsnmp_set_row_column(row, dr->column, dr->type, buf, buf_size);
+        netsnmp_set_row_column(row, dr->column, dr->type, buf.chars, buf_size);
 #ifndef NETSNMP_NO_WRITE_SUPPORT
         if (dr->writable)
             netsnmp_mark_row_column_writable(row, dr->column, 1);       /* make writable */

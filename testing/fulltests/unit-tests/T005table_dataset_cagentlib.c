@@ -744,14 +744,25 @@ for (i = 1; i <= 2; i++) {
     && !defined(NETSNMP_FEATURE_REMOVE_DELETE_TABLE_DATA_SET)
 {
     /*
-     * Verify netsnmp_config_parse_add_row() cleans up partial and duplicate
-     * rows without leaking indexes or column storage.
+     * Verify netsnmp_config_parse_add_row() cleans up partial rows without
+     * leaking indexes/columns and rejects failed read_config_read_memory()
+     * parses (e.g. invalid ASN_IPADDRESS) instead of storing uninitialized
+     * stack memory.
      */
-    netsnmp_table_data_set *add_tds;
+    netsnmp_table_data_set *add_tds, *oid_tds;
     char                    line_miss_idx[] = "add_row_test 1";
     char                    line_miss_col[] = "add_row_test 1 2 10.0.0.1";
+    char                    line_bad_ip[] = "add_row_test 1 2 not-an-ip hi";
+    char                    line_odd_hex[] = "add_row_test 1 2 10.0.0.1 0x123";
+    char                    line_bad_hex[] = "add_row_test 1 2 10.0.0.1 0xzz";
+    char                    line_big_hex[32 + SNMP_MAXBUF_MEDIUM * 2 + 16];
+    char                    line_mid_big_hex[32 + SNMP_MAXBUF_MEDIUM * 2 + 16];
+    char                    line_bad_oid[] = "add_row_oid x 0x1234 not.an.oid";
+    char                    line_idx_hex[] = "add_row_oid 0x123 0x .1.3.6.1";
+    char                    line_empty_ok[] = "add_row_oid x 0x NULL";
     char                    line_ok[] = "add_row_test 1 2 10.0.0.1 hi";
     char                    line_dup[] = "add_row_test 1 2 10.0.0.1 hi";
+    size_t                  prefix_len;
 
     add_tds = netsnmp_create_table_data_set("add_row_test");
     OK(add_tds != NULL, "created table_data_set for add_row tests");
@@ -770,6 +781,27 @@ for (i = 1; i <= 2; i++) {
         OK(netsnmp_table_set_num_rows(add_tds) == 0,
            "missing column rejects row without leaking");
 
+        netsnmp_config_parse_add_row("add_row", line_bad_ip);
+        OK(netsnmp_table_set_num_rows(add_tds) == 0,
+           "invalid ASN_IPADDRESS rejects row without storing stack garbage");
+
+        netsnmp_config_parse_add_row("add_row", line_odd_hex);
+        OK(netsnmp_table_set_num_rows(add_tds) == 0,
+           "odd-length hex string rejects row");
+
+        netsnmp_config_parse_add_row("add_row", line_bad_hex);
+        OK(netsnmp_table_set_num_rows(add_tds) == 0,
+           "invalid hex characters reject row");
+
+        snprintf(line_big_hex, sizeof(line_big_hex),
+                 "add_row_test 1 2 10.0.0.1 0x");
+        prefix_len = strlen(line_big_hex);
+        memset(line_big_hex + prefix_len, 'a', (SNMP_MAXBUF_MEDIUM + 1) * 2);
+        line_big_hex[prefix_len + (SNMP_MAXBUF_MEDIUM + 1) * 2] = '\0';
+        netsnmp_config_parse_add_row("add_row", line_big_hex);
+        OK(netsnmp_table_set_num_rows(add_tds) == 0,
+           "oversized hex string in last column rejects row");
+
         netsnmp_config_parse_add_row("add_row", line_ok);
         OK(netsnmp_table_set_num_rows(add_tds) == 1,
            "valid add_row adds one row");
@@ -780,6 +812,41 @@ for (i = 1; i <= 2; i++) {
 
         netsnmp_unregister_auto_data_table(add_tds, NULL);
         netsnmp_delete_table_data_set(add_tds);
+    }
+
+    oid_tds = netsnmp_create_table_data_set("add_row_oid");
+    OK(oid_tds != NULL, "created table_data_set for OID/hex add_row tests");
+    if (oid_tds != NULL) {
+        netsnmp_table_dataset_add_index(oid_tds, ASN_OCTET_STR);
+        netsnmp_table_set_add_default_row(oid_tds, 2, ASN_OCTET_STR, 0, NULL, 0);
+        netsnmp_table_set_add_default_row(oid_tds, 3, ASN_OBJECT_ID, 0, NULL, 0);
+        netsnmp_register_auto_data_table(oid_tds, NULL);
+
+        netsnmp_config_parse_add_row("add_row", line_bad_oid);
+        OK(netsnmp_table_set_num_rows(oid_tds) == 0,
+           "invalid ASN_OBJECT_ID in last column rejects row");
+
+        netsnmp_config_parse_add_row("add_row", line_idx_hex);
+        OK(netsnmp_table_set_num_rows(oid_tds) == 0,
+           "invalid hex index rejects row");
+
+        snprintf(line_mid_big_hex, sizeof(line_mid_big_hex),
+                 "add_row_oid x 0x");
+        prefix_len = strlen(line_mid_big_hex);
+        memset(line_mid_big_hex + prefix_len, 'b',
+               (SNMP_MAXBUF_MEDIUM + 1) * 2);
+        strcpy(line_mid_big_hex + prefix_len + (SNMP_MAXBUF_MEDIUM + 1) * 2,
+               " NULL");
+        netsnmp_config_parse_add_row("add_row", line_mid_big_hex);
+        OK(netsnmp_table_set_num_rows(oid_tds) == 0,
+           "oversized hex string in middle column rejects row");
+
+        netsnmp_config_parse_add_row("add_row", line_empty_ok);
+        OK(netsnmp_table_set_num_rows(oid_tds) == 1,
+           "valid empty 0x hex string and NULL OID still accepted");
+
+        netsnmp_unregister_auto_data_table(oid_tds, NULL);
+        netsnmp_delete_table_data_set(oid_tds);
     }
 }
 #endif
