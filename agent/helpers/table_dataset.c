@@ -324,7 +324,7 @@ netsnmp_table_set_add_default_row(netsnmp_table_data_set *table_set,
 {
     netsnmp_table_data_set_storage *new_col, *ptr, *pptr;
 
-    if (!table_set)
+    if (!table_set || (!default_value && default_value_len > 0))
         return SNMPERR_GENERR;
 
     /*
@@ -333,7 +333,12 @@ netsnmp_table_set_add_default_row(netsnmp_table_data_set *table_set,
     new_col =
         netsnmp_table_data_set_find_column(table_set->default_row, column);
     if (new_col != NULL) {
-        if (new_col->type == type && new_col->writable == writable)
+        if (new_col->type == type && new_col->writable == writable
+            && new_col->data_len == default_value_len
+            && (default_value_len == 0
+                || (new_col->data.voidp != NULL
+                    && memcmp(new_col->data.voidp, default_value,
+                              default_value_len) == 0)))
             return SNMPERR_SUCCESS;
         return SNMPERR_GENERR;
     }
@@ -344,8 +349,12 @@ netsnmp_table_set_add_default_row(netsnmp_table_data_set *table_set,
     new_col->type = type;
     new_col->writable = writable;
     new_col->column = column;
-    if (default_value) {
+    if (default_value && default_value_len > 0) {
         new_col->data.voidp = netsnmp_memdup(default_value, default_value_len);
+        if (new_col->data.voidp == NULL) {
+            free(new_col);
+            return SNMPERR_MALLOC;
+        }
         new_col->data_len = default_value_len;
     }
     if (table_set->default_row == NULL)

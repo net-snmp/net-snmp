@@ -605,6 +605,48 @@ for (i = 1; i <= 2; i++) {
 }
 #endif /* !NETSNMP_NO_WRITE_SUPPORT */
 
+{
+    /*
+     * Verify netsnmp_table_set_add_default_row() rejects (NULL, >0) and
+     * handles zero-length non-NULL default values without malloc(0).
+     */
+    netsnmp_table_data_set         *tmp_tds;
+    netsnmp_table_data_set_storage *col;
+    char                            empty_str[] = "";
+
+    tmp_tds = netsnmp_create_table_data_set("default-row-test");
+    OK(tmp_tds != NULL, "created temp table_data_set");
+    if (tmp_tds != NULL) {
+        OK(netsnmp_table_set_add_default_row(tmp_tds, 1, ASN_OCTET_STR, 0,
+                                             NULL, 5) == SNMPERR_GENERR,
+           "reject (NULL, >0) default row value");
+        OK(netsnmp_table_data_set_find_column(tmp_tds->default_row, 1) == NULL,
+           "rejected default row not linked");
+
+        OK(netsnmp_table_set_add_default_row(tmp_tds, 2, ASN_OCTET_STR, 0,
+                                             empty_str, 0) == SNMPERR_SUCCESS,
+           "accept zero-length non-NULL default row value");
+        col = netsnmp_table_data_set_find_column(tmp_tds->default_row, 2);
+        OK(col != NULL && col->data_len == 0 && col->data.voidp == NULL,
+           "zero-length default row avoids malloc(0) and stores NULL");
+
+        OK(netsnmp_table_set_add_default_row(tmp_tds, 3, ASN_OCTET_STR, 0,
+                                             "abc", 3) == SNMPERR_SUCCESS,
+           "add non-empty default row column");
+        OK(netsnmp_table_set_add_default_row(tmp_tds, 3, ASN_OCTET_STR, 0,
+                                             "abc", 3) == SNMPERR_SUCCESS,
+           "duplicate add_default_row with matching value succeeds");
+        OK(netsnmp_table_set_add_default_row(tmp_tds, 3, ASN_OCTET_STR, 0,
+                                             "abd", 3) == SNMPERR_GENERR,
+           "duplicate add_default_row with different bytes fails");
+        OK(netsnmp_table_set_add_default_row(tmp_tds, 3, ASN_OCTET_STR, 0,
+                                             "ab", 2) == SNMPERR_GENERR,
+           "duplicate add_default_row with different length fails");
+
+        netsnmp_delete_table_data_set(tmp_tds);
+    }
+}
+
 netsnmp_delete_table_data_set(tds);
 
 snmp_shutdown("snmpd");
