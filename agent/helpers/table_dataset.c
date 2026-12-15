@@ -1435,10 +1435,11 @@ netsnmp_mark_row_column_writable(netsnmp_table_row *row, int column,
          */
         data = SNMP_MALLOC_TYPEDEF(netsnmp_table_data_set_storage);
         if (!data) {
-            snmp_log(LOG_CRIT, "no memory in netsnmp_set_row_column");
+            snmp_log(LOG_CRIT, "no memory in netsnmp_mark_row_column_writable");
             return SNMPERR_MALLOC;
         }
         data->column = column;
+        data->type = SNMP_NOSUCHINSTANCE;
         data->writable = writable;
         data->next = (struct netsnmp_table_data_set_storage_s*)row->data;
         row->data = data;

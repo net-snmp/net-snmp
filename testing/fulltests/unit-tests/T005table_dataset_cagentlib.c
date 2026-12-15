@@ -547,6 +547,64 @@ for (i = 1; i <= 2; i++) {
     netsnmp_table_dataset_delete_row(orig);
 }
 
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+{
+    /*
+     * Verify calling netsnmp_mark_row_column_writable() before
+     * netsnmp_set_row_column() initializes type to SNMP_NOSUCHINSTANCE so
+     * MODE_GET returns SNMP_NOSUCHINSTANCE and a subsequent
+     * netsnmp_set_row_column() succeeds while preserving writable == 1.
+     */
+    netsnmp_table_row              *wrow;
+    netsnmp_table_data_set_storage *col;
+    netsnmp_agent_request_info      reqinfo;
+    netsnmp_request_info            request;
+    netsnmp_table_request_info      tbl_req;
+    netsnmp_variable_list           vb;
+    netsnmp_mib_handler            *tds_h;
+    oid                             get_oid[] = { 1, 3, 6, 1, 3, 277, 1, 20, 1, 1 };
+
+    wrow = netsnmp_create_table_data_row();
+    OK(wrow != NULL, "created row for mark_row_column_writable test");
+    OK(netsnmp_mark_row_column_writable(wrow, 20, 1) == SNMPERR_SUCCESS,
+       "mark new column writable before setting value");
+    col = netsnmp_table_data_set_find_column(
+        (netsnmp_table_data_set_storage *) wrow->data, 20);
+    OK(col != NULL && col->type == SNMP_NOSUCHINSTANCE && col->writable == 1,
+       "new writable column initialized with SNMP_NOSUCHINSTANCE");
+
+    tds_h = netsnmp_get_table_data_set_handler(tds);
+    memset(&reqinfo, 0, sizeof(reqinfo));
+    memset(&request, 0, sizeof(request));
+    memset(&tbl_req, 0, sizeof(tbl_req));
+    memset(&vb, 0, sizeof(vb));
+    reqinfo.mode = MODE_GET;
+    vb.name = get_oid;
+    vb.name_length = OID_LENGTH(get_oid);
+    vb.type = ASN_NULL;
+    request.requestvb = &vb;
+    tbl_req.colnum = 20;
+    netsnmp_request_add_list_data(
+        &request, netsnmp_create_data_list(TABLE_HANDLER_NAME, &tbl_req, NULL));
+    netsnmp_request_add_list_data(
+        &request, netsnmp_create_data_list(TABLE_DATA_NAME, wrow, NULL));
+    netsnmp_table_data_set_helper_handler(tds_h, th, &reqinfo, &request);
+    OK(vb.type == SNMP_NOSUCHINSTANCE,
+       "MODE_GET on writable unset column returns SNMP_NOSUCHINSTANCE");
+    netsnmp_free_request_data_sets(&request);
+    netsnmp_free_agent_data_sets(&reqinfo);
+    netsnmp_handler_free(tds_h);
+
+    OK(netsnmp_set_row_column(wrow, 20, ASN_OCTET_STR, "ok", 2)
+       == SNMPERR_SUCCESS,
+       "netsnmp_set_row_column succeeds after netsnmp_mark_row_column_writable");
+    OK(col != NULL && col->type == ASN_OCTET_STR && col->writable == 1 &&
+       col->data_len == 2 && memcmp(col->data.string, "ok", 2) == 0,
+       "column value stored and writable flag preserved");
+    netsnmp_table_dataset_delete_row(wrow);
+}
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
+
 netsnmp_delete_table_data_set(tds);
 
 snmp_shutdown("snmpd");
