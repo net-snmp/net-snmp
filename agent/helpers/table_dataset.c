@@ -220,20 +220,21 @@ netsnmp_create_table_data_set(const char *table_name)
 #ifndef NETSNMP_FEATURE_REMOVE_DELETE_TABLE_DATA_SET
 void netsnmp_delete_table_data_set(netsnmp_table_data_set *table_set)
 {
-    netsnmp_table_data_set_storage *ptr, *next;
     netsnmp_table_row *prow, *pnextrow;
 
-    for (ptr = table_set->default_row; ptr; ptr = next) {
-        next = ptr->next;
-        free(ptr);
-    }
+    if (!table_set)
+        return;
+
+    netsnmp_table_dataset_delete_all_data(table_set->default_row);
     table_set->default_row = NULL;
-    for (prow = table_set->table->first_row; prow; prow = pnextrow) {
-        pnextrow = prow->next;
-        netsnmp_table_dataset_remove_and_delete_row(table_set, prow);
+    if (table_set->table) {
+        for (prow = table_set->table->first_row; prow; prow = pnextrow) {
+            pnextrow = prow->next;
+            netsnmp_table_dataset_remove_and_delete_row(table_set, prow);
+        }
+        table_set->table->first_row = NULL;
+        netsnmp_table_data_delete_table(table_set->table);
     }
-    table_set->table->first_row = NULL;
-    netsnmp_table_data_delete_table(table_set->table);
     free(table_set);
 }
 #endif /* NETSNMP_FEATURE_REMOVE_DELETE_TABLE_DATA_SET */

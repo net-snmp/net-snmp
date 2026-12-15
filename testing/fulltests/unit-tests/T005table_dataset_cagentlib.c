@@ -15,6 +15,7 @@ netsnmp_handler_registration* th;
 netsnmp_table_row* row;
 int32_t ival;
 int32_t i, j;
+char defval[] = "defval";
 
 SOCK_STARTUP;
 
@@ -28,7 +29,8 @@ netsnmp_table_dataset_add_index(tds, ASN_INTEGER);
 netsnmp_table_dataset_add_index(tds, ASN_INTEGER);
 netsnmp_table_set_add_default_row(tds, COL3, ASN_INTEGER,   FALSE, NULL, 0);
 netsnmp_table_set_add_default_row(tds, COL4, ASN_COUNTER,   FALSE, NULL, 0);
-netsnmp_table_set_add_default_row(tds, COL5, ASN_OCTET_STR, FALSE, NULL, 0);
+netsnmp_table_set_add_default_row(tds, COL5, ASN_OCTET_STR, FALSE,
+                                  defval, sizeof(defval) - 1);
 
 th = netsnmp_create_handler_registration("unit-test handler", NULL, Oid,
                                          OID_LENGTH(Oid), HANDLER_CAN_RWRITE);
@@ -852,6 +854,26 @@ for (i = 1; i <= 2; i++) {
 #endif
 
 netsnmp_delete_table_data_set(tds);
+
+#ifndef NETSNMP_FEATURE_REMOVE_DELETE_TABLE_DATA_SET
+{
+    netsnmp_table_data_set *partial_tds;
+
+    netsnmp_delete_table_data_set(NULL);
+    OK(TRUE, "netsnmp_delete_table_data_set(NULL) does not crash");
+
+    partial_tds = netsnmp_create_table_data_set("partial-delete-test");
+    OK(partial_tds != NULL, "created partial table_data_set");
+    if (partial_tds != NULL) {
+        netsnmp_table_set_add_default_row(partial_tds, 1, ASN_OCTET_STR, 0,
+                                          defval, sizeof(defval) - 1);
+        netsnmp_table_data_delete_table(partial_tds->table);
+        partial_tds->table = NULL;
+        netsnmp_delete_table_data_set(partial_tds);
+        OK(TRUE, "netsnmp_delete_table_data_set handles NULL table pointer");
+    }
+}
+#endif /* !NETSNMP_FEATURE_REMOVE_DELETE_TABLE_DATA_SET */
 
 snmp_shutdown("snmpd");
 shutdown_agent();
