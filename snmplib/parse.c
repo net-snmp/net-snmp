@@ -518,6 +518,13 @@ static struct module_compatability module_map[] = {
  */
 #define MODULE_LOAD_FAILED	MODULE_NOT_FOUND
 #define MODULE_SYNTAX_ERROR     4
+#define MODULE_DEPTH_EXCEEDED   5
+
+/*
+ * Maximum nested read_from_file() / module replacement depth to prevent
+ * unbounded C call stack recursion on deep MIB dependency chains.
+ */
+#define MAX_MODULE_LOAD_DEPTH   64
 
 int gMibError = 0,gLoop = 0;
 static char *gpMibErrorString;
@@ -546,6 +553,13 @@ static int      current_module = 0;
 static int      max_module = 0;
 static int      first_err_module = 1;
 static char    *last_err_module = NULL; /* no repeats on "Cannot find module..." */
+struct module_load_frame {
+    const char     *name;
+    const struct module_compatability *mcp;
+};
+
+static struct module_load_frame module_load_stack[MAX_MODULE_LOAD_DEPTH];
+static int      module_load_depth = 0;
 
 static void     tree_from_node(struct tree *tp, struct node *np);
 static void     do_subtree(struct tree *, struct node **);
@@ -588,9 +602,10 @@ static void     parse_imports(FILE *);
 static struct node *parse(FILE *);
 
 static int     read_module_internal(const char *);
-static int     read_module_replacements(const char *);
+static int     read_module_status(const char *);
+static int     read_module_replacements(const char *, int);
 static int     read_import_replacements(const char *,
-                                         struct module_import *);
+                                        struct module_import *, int);
 
 static struct node *merge_parse_objectid(struct node *, FILE *, char *);
 static struct index_list *getIndexes(FILE * fp, struct index_list **);
@@ -3660,6 +3675,8 @@ parse_compliance(FILE * fp, char *name)
         if (type == LABEL
             && strcmp(token, module_name(current_module, modname))) {
             modid = read_module_internal(token);
+            if (modid == MODULE_DEPTH_EXCEEDED)
+                goto skip;
             if (modid != MODULE_LOADED_OK
                 && modid != MODULE_ALREADY_LOADED) {
                 print_error("Unknown module", token, type);
@@ -3819,6 +3836,8 @@ parse_capabilities(FILE * fp, char *name)
             goto skip;
         }
         modid = read_module_internal(token);
+        if (modid == MODULE_DEPTH_EXCEEDED)
+            goto skip;
         if (modid != MODULE_LOADED_OK && modid != MODULE_ALREADY_LOADED) {
             print_error("Module not found", token, type);
             goto skip;
@@ -4179,12 +4198,23 @@ parse_imports(FILE * fp)
              * Recursively read any pre-requisite modules
              */
             if (read_module_internal(token) == MODULE_NOT_FOUND) {
-		int found = 0;
+                int found = 0;
+                int allow_load = 1;
+
                 for (; old_i < import_count; ++old_i) {
-                    found += read_import_replacements(token, &import_list[old_i]);
+                    int rc = read_import_replacements(token,
+                                                      &import_list[old_i],
+                                                      allow_load);
+
+                    if (rc < 0) {
+                        found = 1;
+                        allow_load = 0;
+                    } else {
+                        found += rc;
+                    }
                 }
-		if (!found)
-		    print_module_not_found(token);
+                if (!found)
+                    print_module_not_found(token);
             }
         }
         type = get_token(fp, token, MAXTOKEN);
@@ -4327,29 +4357,165 @@ add_module_replacement(const char *old_module,
 }
 #endif /* NETSNMP_FEATURE_REMOVE_PARSE_ADD_MODULE_REPLACEMENT */
 
+/*
+ * Return 1 if @name is already being loaded as a file on the active module
+ * load stack.
+ */
 static int
-read_module_replacements(const char *name)
+module_load_active(const char *name)
+{
+    int             i;
+
+    for (i = 0; i < module_load_depth; i++) {
+        if (module_load_stack[i].name &&
+            !label_compare(module_load_stack[i].name, name))
+            return 1;
+    }
+    return 0;
+}
+
+/*
+ * Return 1 if the replacement transition @mcp (or an identical old->new
+ * edge) is already active on the module load stack.
+ */
+static int
+module_load_repl_active(const struct module_compatability *mcp)
+{
+    int             i;
+
+    for (i = 0; i < module_load_depth; i++) {
+        const struct module_compatability *active = module_load_stack[i].mcp;
+
+        if (active && (active == mcp ||
+                       (!label_compare(active->old_module, mcp->old_module) &&
+                        !label_compare(active->new_module, mcp->new_module))))
+            return 1;
+    }
+    return 0;
+}
+
+/*
+ * Push an active file load (@mcp == NULL) or replacement transition (@mcp !=
+ * NULL) onto module_load_stack, failing if depth reaches
+ * MAX_MODULE_LOAD_DEPTH. Caller must keep pointers valid until
+ * module_load_pop().
+ */
+static int
+module_load_push(const char *log_name, const struct module_compatability *mcp)
+{
+    if (module_load_depth >= MAX_MODULE_LOAD_DEPTH) {
+        snmp_log(LOG_ERR,
+                 "Cannot load module %s: maximum module load depth (%d) exceeded at line %d in %s\n",
+                 log_name, MAX_MODULE_LOAD_DEPTH, mibLine, File);
+        erroneousMibs++;
+        return 0;
+    }
+    module_load_stack[module_load_depth].name = mcp ? NULL : log_name;
+    module_load_stack[module_load_depth].mcp = mcp;
+    module_load_depth++;
+    return 1;
+}
+
+/*
+ * Pop the most recently pushed module from the active module load stack.
+ */
+static void
+module_load_pop(void)
+{
+    netsnmp_assert(module_load_depth > 0);
+    if (module_load_depth > 0)
+        module_load_depth--;
+}
+
+/*
+ * Return the module list entry for @name, or NULL if not registered.
+ */
+static struct module *
+find_module_by_name(const char *name)
+{
+    struct module  *mp;
+
+    for (mp = module_head; mp; mp = mp->next) {
+        if (!label_compare(mp->name, name))
+            return mp;
+    }
+    return NULL;
+}
+
+/*
+ * Log a module-replacement warning when MIB warnings are enabled.
+ */
+static void
+log_replacement_warning(const struct module_compatability *mcp,
+                        const struct module_import *identifier)
+{
+    if (!netsnmp_ds_get_int(NETSNMP_DS_LIBRARY_ID,
+                            NETSNMP_DS_LIB_MIB_WARNINGS))
+        return;
+    if (identifier) {
+        snmp_log(LOG_WARNING,
+                 "Importing %s from replacement module %s instead of %s (%s)\n",
+                 identifier->label, mcp->new_module, mcp->old_module, File);
+    } else {
+        snmp_log(LOG_WARNING,
+                 "Loading replacement module %s for %s (%s)\n",
+                 mcp->new_module, mcp->old_module, File);
+    }
+}
+
+/*
+ * Load the replacement module @mcp->new_module unless it is already loaded
+ * (no_imports != -1), would close a cycle, exceeds MAX_MODULE_LOAD_DEPTH, or
+ * @allow_load is zero. Updates @identifier->modid when @mcp->new_module is
+ * known. Returns 1 if handled (or cycle broken), or -1 on depth overflow.
+ */
+static int
+read_replacement_module(const struct module_compatability *mcp,
+                        struct module_import *identifier, int allow_load)
+{
+    struct module  *mp;
+    int             status;
+
+    mp = find_module_by_name(mcp->new_module);
+    if (mp && mp->no_imports != -1) {
+        log_replacement_warning(mcp, identifier);
+        if (identifier)
+            identifier->modid = mp->modid;
+        return 1;
+    }
+    if (module_load_repl_active(mcp) || module_load_active(mcp->new_module)) {
+        if (identifier)
+            identifier->modid = mp ? mp->modid : -1;
+        return 1;
+    }
+    if (!allow_load || !module_load_push(mcp->new_module, mcp)) {
+        if (identifier)
+            identifier->modid = mp ? mp->modid : -1;
+        return allow_load ? -1 : 1;
+    }
+    log_replacement_warning(mcp, identifier);
+    status = read_module_status(mcp->new_module);
+    if (identifier)
+        identifier->modid = which_module(mcp->new_module);
+    module_load_pop();
+    return status == MODULE_DEPTH_EXCEEDED ? -1 : 1;
+}
+
+static int
+read_module_replacements(const char *name, int allow_load)
 {
     struct module_compatability *mcp;
 
     for (mcp = module_map_head; mcp; mcp = mcp->next) {
-        if (!label_compare(mcp->old_module, name)) {
-            if (netsnmp_ds_get_int(NETSNMP_DS_LIBRARY_ID, 
-				   NETSNMP_DS_LIB_MIB_WARNINGS)) {
-                snmp_log(LOG_WARNING,
-                         "Loading replacement module %s for %s (%s)\n",
-                         mcp->new_module, name, File);
-	    }
-            (void) netsnmp_read_module(mcp->new_module);
-            return 1;
-        }
+        if (!label_compare(mcp->old_module, name))
+            return read_replacement_module(mcp, NULL, allow_load);
     }
     return 0;
 }
 
 static int
 read_import_replacements(const char *old_module_name,
-                         struct module_import *identifier)
+                         struct module_import *identifier, int allow_load)
 {
     struct module_compatability *mcp;
 
@@ -4368,26 +4534,15 @@ read_import_replacements(const char *old_module_name,
                     */
                    (mcp->tag_len != 0 &&
                     !strncmp(mcp->tag, identifier->label, mcp->tag_len))
-                ) {
-
-                if (netsnmp_ds_get_int(NETSNMP_DS_LIBRARY_ID, 
-				       NETSNMP_DS_LIB_MIB_WARNINGS)) {
-                    snmp_log(LOG_WARNING,
-                             "Importing %s from replacement module %s instead of %s (%s)\n",
-                             identifier->label, mcp->new_module,
-                             old_module_name, File);
-		}
-                (void) netsnmp_read_module(mcp->new_module);
-                identifier->modid = which_module(mcp->new_module);
-                return 1;         /* finished! */
-            }
+                )
+                return read_replacement_module(mcp, identifier, allow_load);
         }
     }
 
     /*
      * If no exact match, load everything relevant
      */
-    return read_module_replacements(old_module_name);
+    return read_module_replacements(old_module_name, allow_load);
 }
 
 static int
@@ -4405,6 +4560,13 @@ read_from_file(struct module *mp, const char *name)
                     name));
         return MODULE_ALREADY_LOADED;
     }
+    if (module_load_active(mp->name)) {
+        DEBUGMSGTL(("parse-mibs", "Module %s load already in progress\n",
+                    name));
+        return MODULE_ALREADY_LOADED;
+    }
+    if (!module_load_push(mp->name, NULL))
+        return MODULE_DEPTH_EXCEEDED;
     if ((fp = fopen(mp->file, "r")) == NULL) {
         int rval;
         if (errno == ENOTDIR || errno == ENOENT)
@@ -4412,6 +4574,7 @@ read_from_file(struct module *mp, const char *name)
         else
             rval = MODULE_LOAD_FAILED;
         snmp_log_perror(mp->file);
+        module_load_pop();
         return rval;
     }
 #ifdef HAVE_FLOCKFILE
@@ -4429,6 +4592,7 @@ read_from_file(struct module *mp, const char *name)
     funlockfile(fp);
 #endif
     fclose(fp);
+    module_load_pop();
     File = oldFile;
     mibLine = oldLine;
     current_module = oldModule;
@@ -4454,9 +4618,9 @@ read_module_internal(const char *name)
 
     netsnmp_init_mib_internals();
 
-    for (mp = module_head; mp; mp = mp->next)
-        if (!label_compare(mp->name, name))
-            return read_from_file(mp, name);
+    mp = find_module_by_name(name);
+    if (mp)
+        return read_from_file(mp, name);
 
     return MODULE_NOT_FOUND;
 }
@@ -4539,14 +4703,26 @@ read_module(const char *name)
 }
 #endif
 
-struct tree    *
-netsnmp_read_module(const char *name)
+/*
+ * Load module @name or its registered replacement module and return the
+ * resulting MODULE_* status code.
+ */
+static int
+read_module_status(const char *name)
 {
-    int status = 0;
+    int             status = 0;
+
+    if (module_load_active(name))
+        return MODULE_ALREADY_LOADED;
+
     status = read_module_internal(name);
 
     if (status == MODULE_NOT_FOUND) {
-        if (!read_module_replacements(name))
+        int rc = read_module_replacements(name, 1);
+
+        if (rc < 0)
+            return MODULE_DEPTH_EXCEEDED;
+        if (!rc)
             print_module_not_found(name);
     } else if (status == MODULE_SYNTAX_ERROR) {
         gMibError = 0;
@@ -4556,6 +4732,13 @@ netsnmp_read_module(const char *name)
         strncat(gMibNames, name, sizeof(gMibNames) - strlen(gMibNames) - 1);
     }
 
+    return status;
+}
+
+struct tree    *
+netsnmp_read_module(const char *name)
+{
+    (void) read_module_status(name);
     return tree_head;
 }
 
@@ -4758,6 +4941,8 @@ unload_all_mibs(void)
     }
     erroneousMibs = 0;
     first_err_module = 1;
+    netsnmp_assert(module_load_depth == 0);
+    module_load_depth = 0;
 }
 
 static void
