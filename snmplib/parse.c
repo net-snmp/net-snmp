@@ -2721,7 +2721,6 @@ parse_asntype(FILE * fp, char *name, int *ntype, char *ntoken)
 {
     int             type, i;
     char            token[MAXTOKEN];
-    char            quoted_string_buffer[MAXQUOTESTR];
     char           *hint = NULL;
     char           *descr = NULL;
     struct tc      *tcp;
@@ -2811,6 +2810,11 @@ parse_asntype(FILE * fp, char *name, int *ntype, char *ntoken)
         return NULL;
     } else {
         if (type == CONVENTION) {
+            char           *quoted_string_buffer;
+
+            quoted_string_buffer = malloc(MAXQUOTESTR);
+            if (quoted_string_buffer == NULL)
+                goto err;
             while (type != SYNTAX && type != ENDOFFILE) {
                 if (type == DISPLAYHINT) {
                     type = get_token(fp, token, MAXTOKEN);
@@ -2836,6 +2840,7 @@ parse_asntype(FILE * fp, char *name, int *ntype, char *ntoken)
                     type =
                         get_token(fp, quoted_string_buffer, MAXQUOTESTR);
             }
+            free(quoted_string_buffer);
             type = get_token(fp, token, MAXTOKEN);
             if (type == OBJECT) {
                 type = get_token(fp, token, MAXTOKEN);
@@ -3600,12 +3605,17 @@ parse_compliance(FILE * fp, char *name)
 {
     int             type;
     char            token[MAXTOKEN];
-    char            quoted_string_buffer[MAXQUOTESTR];
+    char           *quoted_string_buffer;
     struct node    *np;
 
     np = alloc_node(current_module);
     if (np == NULL)
         return (NULL);
+    quoted_string_buffer = malloc(MAXQUOTESTR);
+    if (quoted_string_buffer == NULL) {
+        free_node(np);
+        return (NULL);
+    }
     type = get_token(fp, token, MAXTOKEN);
     if (type != STATUS) {
         print_error("Expected STATUS", token, type);
@@ -3631,8 +3641,7 @@ parse_compliance(FILE * fp, char *name)
         np->description = strdup(quoted_string_buffer);
     type = get_token(fp, token, MAXTOKEN);
     if (type == REFERENCE) {
-        type = get_token(fp, quoted_string_buffer,
-                         sizeof(quoted_string_buffer));
+        type = get_token(fp, quoted_string_buffer, MAXQUOTESTR);
         if (type != QUOTESTRING) {
             print_error("Bad REFERENCE", quoted_string_buffer, type);
             goto skip;
@@ -3730,6 +3739,7 @@ parse_compliance(FILE * fp, char *name)
   skip:
     while (type != EQUALS && type != ENDOFFILE)
         type = get_token(fp, quoted_string_buffer, MAXQUOTESTR);
+    free(quoted_string_buffer);
 
     return merge_parse_objectid(np, fp, name);
 }
@@ -3744,12 +3754,17 @@ parse_capabilities(FILE * fp, char *name)
 {
     int             type;
     char            token[MAXTOKEN];
-    char            quoted_string_buffer[MAXQUOTESTR];
+    char           *quoted_string_buffer;
     struct node    *np;
 
     np = alloc_node(current_module);
     if (np == NULL)
         return (NULL);
+    quoted_string_buffer = malloc(MAXQUOTESTR);
+    if (quoted_string_buffer == NULL) {
+        free_node(np);
+        return (NULL);
+    }
     type = get_token(fp, token, MAXTOKEN);
     if (type != PRODREL) {
         print_error("Expected PRODUCT-RELEASE", token, type);
@@ -3775,7 +3790,7 @@ parse_capabilities(FILE * fp, char *name)
         print_error("Expected DESCRIPTION", token, type);
         goto skip;
     }
-    type = get_token(fp, quoted_string_buffer, sizeof(quoted_string_buffer));
+    type = get_token(fp, quoted_string_buffer, MAXQUOTESTR);
     if (type != QUOTESTRING) {
         print_error("Bad DESCRIPTION", quoted_string_buffer, type);
         goto skip;
@@ -3786,8 +3801,7 @@ parse_capabilities(FILE * fp, char *name)
     }
     type = get_token(fp, token, MAXTOKEN);
     if (type == REFERENCE) {
-        type = get_token(fp, quoted_string_buffer,
-                         sizeof(quoted_string_buffer));
+        type = get_token(fp, quoted_string_buffer, MAXQUOTESTR);
         if (type != QUOTESTRING) {
             print_error("Bad REFERENCE", quoted_string_buffer, type);
             goto skip;
@@ -3909,8 +3923,7 @@ parse_capabilities(FILE * fp, char *name)
                 print_error("Expected DESCRIPTION", token, type);
                 goto skip;
             }
-            type = get_token(fp, quoted_string_buffer,
-                             sizeof(quoted_string_buffer));
+            type = get_token(fp, quoted_string_buffer, MAXQUOTESTR);
             if (type != QUOTESTRING) {
                 print_error("Bad DESCRIPTION", quoted_string_buffer, type);
                 goto skip;
@@ -3924,6 +3937,7 @@ parse_capabilities(FILE * fp, char *name)
     while (type != EQUALS && type != ENDOFFILE) {
         type = get_token(fp, quoted_string_buffer, MAXQUOTESTR);
     }
+    free(quoted_string_buffer);
     return merge_parse_objectid(np, fp, name);
 }
 
@@ -3976,12 +3990,17 @@ parse_moduleIdentity(FILE * fp, char *name)
 {
     register int    type;
     char            token[MAXTOKEN];
-    char            quoted_string_buffer[MAXQUOTESTR];
+    char           *quoted_string_buffer;
     register struct node *np;
 
     np = alloc_node(current_module);
     if (np == NULL)
         return (NULL);
+    quoted_string_buffer = malloc(MAXQUOTESTR);
+    if (quoted_string_buffer == NULL) {
+        free_node(np);
+        return (NULL);
+    }
     type = get_token(fp, token, MAXTOKEN);
     if (type != LASTUPDATED) {
         print_error("Expected LAST-UPDATED", token, type);
@@ -4053,6 +4072,7 @@ parse_moduleIdentity(FILE * fp, char *name)
     while (type != EQUALS && type != ENDOFFILE) {
         type = get_token(fp, quoted_string_buffer, MAXQUOTESTR);
     }
+    free(quoted_string_buffer);
     return merge_parse_objectid(np, fp, name);
 }
 
