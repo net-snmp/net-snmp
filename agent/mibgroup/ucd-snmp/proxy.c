@@ -370,14 +370,21 @@ proxy_fill_in_session(netsnmp_mib_handler *handler,
             }
 
             *configured = strdup("-c");
+            if (*configured == NULL)
+                return 0;
             DEBUGMSGTL(("proxy", "pdu has community string\n"));
             free(session->community);
             session->community = NULL;
-            session->community_len = reqinfo->asp->pdu->community_len;
             if (asprintf((char **)&session->community, "%.*s",
-                         (int)session->community_len,
-                         (const char *)reqinfo->asp->pdu->community) < 0)
+                         (int)reqinfo->asp->pdu->community_len,
+                         (const char *)reqinfo->asp->pdu->community) < 0) {
+                free(*configured);
+                *configured = NULL;
                 session->community = NULL;
+                session->community_len = 0;
+                return 0;
+            }
+            session->community_len = reqinfo->asp->pdu->community_len;
         }
     }
 #endif
