@@ -64,22 +64,38 @@ netsnmp_feature_require(free_agent_snmp_session_by_session);
 struct agentx_master_session_el {
     netsnmp_session *session;
     struct agentx_master_session_el *next;
+    unsigned int alarm_id;
 };
 static struct agentx_master_session_el *master_sessions = NULL;
+static netsnmp_session *active_send_session = NULL;
+
+static struct agentx_master_session_el *
+_agentx_find_master_session(const netsnmp_session *session)
+{
+    struct agentx_master_session_el *el = master_sessions;
+
+    while (el) {
+        if (el->session == session)
+            return el;
+        el = el->next;
+    }
+    return NULL;
+}
 
 void agentx_register_session(netsnmp_session *session)
 {
-    struct agentx_master_session_el *el = master_sessions;
-    while (el) {
-        if (el->session == session)
-            return;
-        el = el->next;
-    }
-    el = malloc(sizeof(*el));
+    struct agentx_master_session_el *el;
+
+    if (_agentx_find_master_session(session))
+        return;
+    el = calloc(1, sizeof(*el));
     if (el) {
         el->session = session;
         el->next = master_sessions;
         master_sessions = el;
+    } else {
+        snmp_log(LOG_ERR, "agentx/master: failed to register session\n");
+        snmp_close(session);
     }
 }
 
@@ -92,6 +108,8 @@ void agentx_unregister_session(netsnmp_session *session)
                 prev->next = el->next;
             else
                 master_sessions = el->next;
+            if (el->alarm_id != 0)
+                snmp_alarm_unregister(el->alarm_id);
             free(el);
             return;
         }
@@ -109,11 +127,43 @@ shutdown_master_callback(int majorID, int minorID, void *serve, void *client)
         netsnmp_session *session = el->session;
 
         master_sessions = el->next;
+        if (el->alarm_id != 0)
+            snmp_alarm_unregister(el->alarm_id);
         free(el);
         close_agentx_session(session, -1);
         snmp_close(session);
     }
     return SNMPERR_SUCCESS;
+}
+
+static void
+_agentx_deferred_close_cb(unsigned int clientreg, void *clientarg)
+{
+    netsnmp_session *session = clientarg;
+    struct agentx_master_session_el *el;
+
+    (void)clientreg;
+    el = _agentx_find_master_session(session);
+    if (!el)
+        return;
+    el->alarm_id = 0;
+    agentx_unregister_session(session);
+    close_agentx_session(session, -1);
+    snmp_close(session);
+}
+
+static void
+_agentx_schedule_close_master_session(netsnmp_session *session)
+{
+    struct agentx_master_session_el *el =
+        _agentx_find_master_session(session);
+
+    if (!el || el->alarm_id != 0)
+        return;
+    el->alarm_id = snmp_alarm_register(0, 0, _agentx_deferred_close_cb,
+                                       session);
+    if (el->alarm_id == 0)
+        snmp_log(LOG_ERR, "agentx/master: failed to schedule session close\n");
 }
 
 static void
@@ -513,7 +563,8 @@ agentx_got_response(int operation,
          * wedged, but the others are alright).  OTOH the overwhelming
          * probability is that the whole agent has died somehow.
          */
-        _agentx_close_master_session(session, 1, 0);
+        if (session != active_send_session)
+            _agentx_close_master_session(session, 1, 0);
         netsnmp_free_delegated_cache(cache);
         netsnmp_delete_delegated_box(cache_box);
         return 0;
@@ -533,8 +584,9 @@ agentx_got_response(int operation,
         netsnmp_set_request_error(cache->reqinfo, requests,     /* XXXWWW: should be index=0 */
                                   _agentx_error_for_mode(
                                       cache->reqinfo->mode));
-        _agentx_close_master_session(
-            session, operation == NETSNMP_CALLBACK_OP_SEND_FAILED, 1);
+        if (session != active_send_session)
+            _agentx_close_master_session(
+                session, operation == NETSNMP_CALLBACK_OP_SEND_FAILED, 1);
         netsnmp_free_delegated_cache(cache);
         netsnmp_delete_delegated_box(cache_box);
         return 0;
@@ -774,6 +826,7 @@ agentx_master_handler(netsnmp_mib_handler *handler,
                       netsnmp_request_info *requests)
 {
     netsnmp_session *ax_session = (netsnmp_session *) handler->myvoid;
+    netsnmp_session *prev_send_session;
     netsnmp_request_info *request = requests;
     netsnmp_pdu    *pdu;
     void           *cb_data;
@@ -962,9 +1015,15 @@ agentx_master_handler(netsnmp_mib_handler *handler,
      */
     DEBUGMSGTL(("agentx/master", "sending pdu (req=0x%x,trans=0x%x,sess=0x%x)\n",
                 (unsigned)pdu->reqid, (unsigned)pdu->transid, (unsigned)pdu->sessid));
+    prev_send_session = active_send_session;
+    active_send_session = ax_session;
+    ax_session->s_snmp_errno = 0;
     result = snmp_async_send_cp(ax_session, pdu, callback, cb_data_box,
                                 cb_data_box ? 1 : 0);
+    active_send_session = prev_send_session;
     if (result == 0) {
+        int send_err = ax_session->s_snmp_errno;
+
         snmp_free_pdu(pdu);
         if (cb_data_box) {
             _agentx_clear_inclusive(reqinfo, requests);
@@ -980,6 +1039,16 @@ agentx_master_handler(netsnmp_mib_handler *handler,
         } else {
             _agentx_set_mode_error(reqinfo, requests, 1);
         }
+        /*
+         * Only close the AgentX master session when the transport or session
+         * itself failed, not on per-PDU build failures (such as unsupported
+         * ASN_BIT_STR/ASN_NSAP SET varbinds, SNMPERR_TOO_LONG, or local OOM).
+         */
+        if (send_err == SNMPERR_BAD_SENDTO ||
+            send_err == SNMPERR_BAD_SESSION ||
+            send_err == 0 ||
+            snmp_sess_pointer(ax_session) == NULL)
+            _agentx_schedule_close_master_session(ax_session);
     } else if (cb_data_box) {
         netsnmp_release_delegated_box(cb_data_box);
     }
