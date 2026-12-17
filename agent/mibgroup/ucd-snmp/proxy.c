@@ -371,6 +371,8 @@ proxy_fill_in_session(netsnmp_mib_handler *handler,
 
             *configured = strdup("-c");
             DEBUGMSGTL(("proxy", "pdu has community string\n"));
+            free(session->community);
+            session->community = NULL;
             session->community_len = reqinfo->asp->pdu->community_len;
             if (asprintf((char **)&session->community, "%.*s",
                          (int)session->community_len,
