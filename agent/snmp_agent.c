@@ -1907,6 +1907,7 @@ netsnmp_remove_delegated_requests_for_session(netsnmp_session *sess)
          */
         int i;
         int count = 0;
+        const int err = _agent_error_for_mode(asp->mode);
         netsnmp_request_info *request;
         for (i = 0; i <= asp->treecache_num; i++) {
             for (request = asp->treecache[i].requests_begin; request;
@@ -1915,18 +1916,20 @@ netsnmp_remove_delegated_requests_for_session(netsnmp_session *sess)
                  * check session
                  */
                 if (NULL == request->subtree ||
-                    request->subtree->session != sess)
+                    request->subtree->session != sess ||
+                    !request->delegated)
                     continue;
 
                 /*
                  * matched! mark request as done
                  */
-                _request_set_mode_error(request, SNMP_ERR_GENERR);
+                _request_set_mode_error(request, err);
                 ++count;
             }
         }
         if (count) {
-            asp->flags |= SNMP_AGENT_FLAGS_CANCEL_IN_PROGRESS;
+            if (!_agent_is_set_mode(asp->mode))
+                asp->flags |= SNMP_AGENT_FLAGS_CANCEL_IN_PROGRESS;
             total_count += count;
         }
     }
