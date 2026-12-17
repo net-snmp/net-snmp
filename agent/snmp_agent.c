@@ -3609,9 +3609,21 @@ check_getnext_results(netsnmp_agent_session *asp)
                 /*
                  * XXX: should set this to the original OID? 
                  */
-                snmp_set_var_objid(request->requestvb,
-                                   request->range_end,
-                                   request->range_end_len);
+                if (snmp_set_var_objid(request->requestvb,
+                                       request->range_end,
+                                       request->range_end_len)) {
+                    request->requestvb->name = request->requestvb->name_loc;
+                    request->requestvb->name_length = 0;
+                    snmp_set_var_typed_value(request->requestvb, ASN_NULL,
+                                             NULL, 0);
+                    request->inclusive = 0;
+                    netsnmp_request_set_error(request, SNMP_ERR_GENERR);
+                    if (SNMP_ERR_NOERROR == asp->status) {
+                        asp->status = SNMP_ERR_GENERR;
+                        asp->index = request->index;
+                    }
+                    continue;
+                }
                 snmp_set_var_typed_value(request->requestvb, ASN_NULL,
                                          NULL, 0);
             }
@@ -3675,7 +3687,10 @@ handle_getnext_loop(netsnmp_agent_session *asp)
         /*
          * need to keep going we're not done yet. 
          */
-        if (!check_getnext_results(asp))
+        count = check_getnext_results(asp);
+        if (asp->status != SNMP_ERR_NOERROR)
+            return asp->status;
+        if (!count)
             /*
              * nothing left, quit now 
              */
