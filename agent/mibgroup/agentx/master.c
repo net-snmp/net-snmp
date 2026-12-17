@@ -474,6 +474,12 @@ agentx_got_response(int operation,
     netsnmp_request_info *requests, *request;
     netsnmp_variable_list *var;
 
+    if (operation == NETSNMP_CALLBACK_OP_RESEND) {
+        DEBUGMSGTL(("agentx/master", "resend on session %8p req=0x%x\n",
+                    session, (unsigned)reqid));
+        return 0;
+    }
+
     cache = netsnmp_handler_check_cache(cache);
     if (!cache) {
         DEBUGMSGTL(("agentx/master", "response too late on session %8p\n",
@@ -530,11 +536,6 @@ agentx_got_response(int operation,
             session, operation == NETSNMP_CALLBACK_OP_SEND_FAILED, 1);
         netsnmp_free_delegated_cache(cache);
         netsnmp_delete_delegated_box(cache_box);
-        return 0;
-
-    case NETSNMP_CALLBACK_OP_RESEND:
-        DEBUGMSGTL(("agentx/master", "resend on session %8p req=0x%x\n",
-                    session, (unsigned)reqid));
         return 0;
 
     case NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE:
