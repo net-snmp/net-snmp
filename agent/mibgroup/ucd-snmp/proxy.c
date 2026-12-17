@@ -734,6 +734,34 @@ _proxy_set_requests_error(netsnmp_request_info *requests,
     }
 }
 
+static int
+_proxy_valid_response_varbind(int mode, const netsnmp_variable_list *var)
+{
+    switch (var->type) {
+    case ASN_NULL:
+#ifdef NETSNMP_WITH_OPAQUE_SPECIAL_TYPES
+    case ASN_APP_UNION:
+#endif
+    case ASN_PRIV_INCL_RANGE:
+    case ASN_PRIV_EXCL_RANGE:
+    case ASN_PRIV_DELEGATED:
+    case ASN_PRIV_IMPLIED_OCTET_STR:
+    case ASN_PRIV_IMPLIED_OBJECT_ID:
+    case ASN_PRIV_RETRY:
+    case ASN_PRIV_STOP:
+        return 0;
+    case ASN_IPADDRESS:
+        return var->val_len == 4;
+    case SNMP_NOSUCHOBJECT:
+    case SNMP_NOSUCHINSTANCE:
+        return mode == MODE_GET;
+    case SNMP_ENDOFMIBVIEW:
+        return mode == MODE_GETNEXT || mode == MODE_GETBULK;
+    default:
+        return 1;
+    }
+}
+
 int
 proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                    netsnmp_pdu *pdu, void *cb_data)
@@ -837,6 +865,13 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
         } else for (var = vars, request = requests;
              request && var;
              request = request->next, var = var->next_variable) {
+            if (!_proxy_valid_response_varbind(cache->reqinfo->mode, var)) {
+                DEBUGMSGTL(("proxy",
+                            "invalid response varbind type 0x%02x (len=%d)\n",
+                            var->type, (int)var->val_len));
+                snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
+                goto fail_response;
+            }
             if (snmp_set_var_typed_value(request->requestvb, var->type,
                                          var->val.string, var->val_len)) {
                 snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
