@@ -6,9 +6,20 @@
 
 int test_main(void);
 
+#include <limits.h>
+#ifdef HAVE_NETINET_IN_H
+#include <netinet/in.h>
+#endif
+#ifdef HAVE_SYS_SOCKET_H
+#include <sys/socket.h>
+#endif
 #include <net-snmp/agent/agent_callbacks.h>
 #ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
 #include <net-snmp/library/snmpCallbackDomain.h>
+#endif
+#ifdef USING_UCD_SNMP_PROXY_MODULE
+#include "ucd-snmp/proxy.h"
+extern void     proxy_free_config(void);
 #endif
 extern netsnmp_agent_session *agent_delegated_list;
 
@@ -18,6 +29,8 @@ extern int      handle_var_requests(netsnmp_agent_session *asp);
 extern int      handle_getnext_loop(netsnmp_agent_session *asp);
 extern int      check_delayed_request(netsnmp_agent_session *asp);
 extern int      handle_pdu(netsnmp_agent_session *asp);
+extern int      check_getnext_results(netsnmp_agent_session *asp);
+extern int      netsnmp_remove_from_delegated(netsnmp_agent_session *asp);
 extern int      netsnmp_wrap_up_request(netsnmp_agent_session *asp, int status);
 
 static int _t128_data_free_count = 0;
@@ -66,6 +79,68 @@ _t128_capture_cb(int op, netsnmp_session *sess, int reqid,
         *out = snmp_clone_pdu(pdu);
     return 1;
 }
+
+#if defined(USING_UCD_SNMP_PROXY_MODULE) && defined(NETSNMP_SECMOD_USM)
+static int
+_t128_drop_cb(int op, netsnmp_session *sess, int reqid,
+              netsnmp_pdu *pdu, void *magic)
+{
+    (void)op;
+    (void)sess;
+    (void)reqid;
+    (void)pdu;
+    (void)magic;
+    return 1;
+}
+#endif
+#ifdef USING_UCD_SNMP_PROXY_MODULE
+static int
+_t128_fail_send(netsnmp_transport *t, const void *buf, int size,
+                void **opaque, int *olength)
+{
+    (void)t;
+    (void)buf;
+    (void)size;
+    (void)opaque;
+    (void)olength;
+    return -1;
+}
+
+static int
+_t128_fail_close(netsnmp_transport *t)
+{
+    (void)t;
+    return 0;
+}
+
+static int
+_t128_proxy_split_dummy_handler(netsnmp_mib_handler *handler,
+                                netsnmp_handler_registration *reginfo,
+                                netsnmp_agent_request_info *reqinfo,
+                                netsnmp_request_info *requests)
+{
+    static const oid oor_oid[] = { 1, 3, 6, 1, 99, 86, 10 };
+
+    (void)handler;
+    (void)reginfo;
+    (void)reqinfo;
+
+    /*
+     * When registered under .1.3.6.1.99.86.5, emit an out-of-range OID at
+     * .86.10 so check_getnext_results() clamps with inclusive == 2 onto
+     * the following proxy subtree; otherwise leave ASN_NULL.
+     */
+    if (requests && requests->requestvb &&
+        requests->requestvb->name_length >= 7 &&
+        requests->requestvb->name[5] == 86 &&
+        requests->requestvb->name[6] == 5) {
+        snmp_set_var_objid(requests->requestvb, oor_oid, OID_LENGTH(oor_oid));
+        snmp_set_var_typed_value(requests->requestvb, ASN_INTEGER,
+                                 &requests->index, sizeof(requests->index));
+    }
+    return SNMP_ERR_NOERROR;
+}
+#endif
 
 static void
 _t128_configure_loopback_session(netsnmp_session *sess, const netsnmp_pdu *pdu)
@@ -307,6 +382,61 @@ _t128_acm_callback(int majorID, int minorID, void *serverarg, void *clientarg)
 
     return 0;
 }
+
+#if defined(USING_UCD_SNMP_PROXY_MODULE) && \
+    defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    (!defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM))
+static int
+_t128_acm_initial_callback(int majorID, int minorID, void *serverarg,
+                           void *clientarg)
+{
+    struct view_parameters *vp = serverarg;
+
+    (void)majorID;
+    (void)minorID;
+    (void)clientarg;
+
+    if (!vp || !vp->pdu)
+        return 0;
+
+    if (vp->pdu->version == SNMP_VERSION_3) {
+        if (!vp->pdu->securityName || vp->pdu->securityNameLen != 10 ||
+            memcmp(vp->pdu->securityName, "restricted", 10) != 0)
+            return 0;
+#ifndef NETSNMP_DISABLE_SNMPV2C
+    } else if (vp->pdu->version == SNMP_VERSION_2c) {
+        if (!vp->pdu->community || vp->pdu->community_len != 10 ||
+            memcmp(vp->pdu->community, "restricted", 10) != 0)
+            return 0;
+#endif
+    } else {
+        return 0;
+    }
+
+    vp->errorcode = VACM_SUCCESS;
+    return 0;
+}
+
+static void
+_t128_pump_agent(netsnmp_pdu **cap)
+{
+    int step;
+
+    for (step = 0; step < 8 && !*cap; step++) {
+        fd_set fdset;
+        struct timeval tv;
+        int numfds = 0, block = 1;
+
+        FD_ZERO(&fdset);
+        snmp_select_info(&numfds, &fdset, &tv, &block);
+        tv.tv_sec = 0;
+        tv.tv_usec = 50000;
+        if (select(numfds, &fdset, NULL, NULL, &tv) > 0)
+            snmp_read(&fdset);
+        netsnmp_check_outstanding_agent_requests();
+    }
+}
+#endif
 
 static netsnmp_pdu *
 _t128_create_restricted_pdu(int command, int non_repeaters, int max_repetitions)
@@ -602,6 +732,93 @@ _fill_long_oid(oid *dst, size_t *len_out, oid group_subid)
         dst[i] = (oid)(i + 100);
     *len_out = MAX_OID_LEN + 6;
 }
+
+
+#ifdef USING_UCD_SNMP_PROXY_MODULE
+static const oid _t128_batch_range_end[] = { 1, 3, 6, 1, 99, 99 };
+
+static netsnmp_agent_session *
+_t128_init_delegated_batch(const oid *o1, size_t l1,
+                           const oid *o2, size_t l2,
+                           int mode, long transid)
+{
+    netsnmp_pdu *pdu;
+    netsnmp_agent_session *asp;
+    int msg_type = (mode == MODE_GETBULK) ? SNMP_MSG_GETBULK : SNMP_MSG_GET;
+
+    pdu = snmp_pdu_create(msg_type);
+    if (!pdu)
+        return NULL;
+#ifdef NETSNMP_DISABLE_SNMPV2C
+    pdu->version = SNMP_VERSION_3;
+#else
+    pdu->version = SNMP_VERSION_2c;
+#endif
+    snmp_pdu_add_variable(pdu, o1, l1, ASN_NULL, NULL, 0);
+    if (mode == MODE_GETBULK) {
+        pdu->non_repeaters = 0;
+        pdu->max_repetitions = 2;
+        snmp_pdu_add_variable(pdu, NULL, 0, ASN_NULL, NULL, 0);
+    }
+    if (o2) {
+        snmp_pdu_add_variable(pdu, o2, l2, ASN_NULL, NULL, 0);
+        if (mode == MODE_GETBULK)
+            snmp_pdu_add_variable(pdu, NULL, 0, ASN_NULL, NULL, 0);
+    }
+
+    asp = init_agent_snmp_session(NULL, pdu);
+    snmp_free_pdu(pdu);
+    if (!asp)
+        return NULL;
+
+    asp->pdu->transid = transid;
+    asp->reqinfo->asp = asp;
+    asp->reqinfo->mode = mode;
+    asp->vbcount = o2 ? 2 : 1;
+    asp->requests = calloc(asp->vbcount, sizeof(netsnmp_request_info));
+    if (!asp->requests) {
+        free_agent_snmp_session(asp);
+        return NULL;
+    }
+
+    asp->requests[0].index = 1;
+    asp->requests[0].requestvb = asp->pdu->variables;
+    asp->requests[0].requestvb_start = asp->pdu->variables;
+    asp->requests[0].agent_req_info = asp->reqinfo;
+    asp->requests[0].delegated = REQUEST_IS_DELEGATED;
+    asp->requests[0].range_end =
+        NETSNMP_REMOVE_CONST(oid *, _t128_batch_range_end);
+    asp->requests[0].range_end_len = OID_LENGTH(_t128_batch_range_end);
+    if (mode == MODE_GETBULK) {
+        asp->requests[0].orig_repeat = 1;
+        asp->requests[0].repeat = 1;
+    }
+    if (asp->vbcount > 1) {
+        netsnmp_variable_list *vb2 = (mode == MODE_GETBULK) ?
+            asp->pdu->variables->next_variable->next_variable :
+            asp->pdu->variables->next_variable;
+
+        asp->requests[0].next = &asp->requests[1];
+        asp->requests[1].prev = &asp->requests[0];
+        asp->requests[1].index = 2;
+        asp->requests[1].requestvb = vb2;
+        asp->requests[1].requestvb_start = vb2;
+        asp->requests[1].agent_req_info = asp->reqinfo;
+        asp->requests[1].delegated = REQUEST_IS_DELEGATED;
+        asp->requests[1].range_end =
+            NETSNMP_REMOVE_CONST(oid *, _t128_batch_range_end);
+        asp->requests[1].range_end_len = OID_LENGTH(_t128_batch_range_end);
+        if (mode == MODE_GETBULK) {
+            asp->requests[1].orig_repeat = 1;
+            asp->requests[1].repeat = 1;
+        }
+    }
+
+    asp->next = agent_delegated_list;
+    agent_delegated_list = asp;
+    return asp;
+}
+#endif
 
 int
 test_main(void)
@@ -2497,6 +2714,4955 @@ test_main(void)
         unregister_mib(NETSNMP_REMOVE_CONST(oid *, start_r2),
                        OID_LENGTH(start_r2));
     }
+
+
+#ifdef USING_UCD_SNMP_PROXY_MODULE
+    /*
+     * 3. Batched proxy_got_response() and agentx_got_response() error-index,
+     *    varbind-count mismatch, and OID-length overflow delegated cleanup.
+     */
+    {
+        static const oid p_oid1[] = { 1, 3, 6, 1, 99, 90, 1, 0 };
+        static const oid p_oid2[] = { 1, 3, 6, 1, 99, 90, 2, 0 };
+        netsnmp_session d_sess;
+        netsnmp_agent_session *asp;
+        netsnmp_delegated_cache *cache;
+        netsnmp_pdu *resp_pdu;
+        long v = 1;
+
+        memset(&d_sess, 0, sizeof(d_sess));
+
+        {
+            static const oid p_base[] = { 1, 3, 6, 1, 99, 90 };
+            static const oid r_base[] = { 1, 3, 6, 1, 99, 91 };
+            static const oid r_resp[] = { 1, 3, 6, 1, 99, 91, 1, 2, 3, 4 };
+            struct simple_proxy sp;
+            size_t i;
+
+            memset(&sp, 0, sizeof(sp));
+            memcpy(sp.name, p_base, sizeof(p_base));
+            sp.name_len = OID_LENGTH(p_base);
+            memcpy(sp.base, p_base, sizeof(p_base));
+            sp.base_len = OID_LENGTH(p_base);
+            sp.sess = &d_sess;
+
+            /* 3a. Proxy out-of-bounds errindex clears all delegated flags. */
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GET, 9001);
+            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+            if (asp && resp_pdu) {
+                resp_pdu->errstat = SNMP_ERR_GENERR;
+                resp_pdu->errindex = 99;
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], &sp);
+                if (cache) {
+                    proxy_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                       &d_sess, 1, resp_pdu, cache);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_GENERR &&
+                   asp->requests[1].status == SNMP_ERR_GENERR,
+                   "proxy_got_response clears all delegated on bad errindex");
+            } else {
+                OK(0, "setup failed");
+            }
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+            free_agent_snmp_session(asp);
+
+            /*
+             * 3b. Proxy mismatched varbind count (1 vb vs 2 requests, GETBULK).
+             */
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GETBULK, 9002);
+            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+            if (asp && resp_pdu) {
+                static const oid p_oid1_next[] = { 1, 3, 6, 1, 99, 90, 1, 1 };
+
+                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                resp_pdu->errindex = 0;
+                snmp_pdu_add_variable(resp_pdu, p_oid1_next,
+                                      OID_LENGTH(p_oid1_next),
+                                      ASN_INTEGER, &v, sizeof(v));
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], &sp);
+                if (cache) {
+                    proxy_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                       &d_sess, 2, resp_pdu, cache);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_GENERR &&
+                   asp->requests[1].status == SNMP_ERR_GENERR &&
+                   asp->requests[0].requestvb->next_variable->type ==
+                   ASN_NULL &&
+                   asp->requests[1].requestvb->next_variable->type ==
+                   ASN_NULL,
+                   "proxy_got_response clears all delegated on vb mismatch");
+            } else {
+                OK(0, "setup failed");
+            }
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+            free_agent_snmp_session(asp);
+
+            /*
+             * 3c. Proxy remapped OID length overflow in 2-req batch fails
+             *     cleanly across all requests.
+             */
+            memset(&sp, 0, sizeof(sp));
+            for (i = 0; i < MAX_OID_LEN - 2; i++)
+                sp.name[i] = (i < 4) ? r_base[i] : (oid)(i + 1);
+            sp.name_len = MAX_OID_LEN - 2;
+            memcpy(sp.base, r_base, sizeof(r_base));
+            sp.base_len = OID_LENGTH(r_base);
+            sp.sess = &d_sess;
+
+            asp = _t128_init_delegated_batch(r_base, OID_LENGTH(r_base),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GETBULK, 9003);
+            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+            if (asp && resp_pdu) {
+                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                resp_pdu->errindex = 0;
+                snmp_pdu_add_variable(resp_pdu, r_resp, OID_LENGTH(r_resp),
+                                      ASN_INTEGER, &v, sizeof(v));
+                snmp_pdu_add_variable(resp_pdu, r_resp, OID_LENGTH(r_resp),
+                                      ASN_INTEGER, &v, sizeof(v));
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], &sp);
+                if (cache) {
+                    proxy_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                       &d_sess, 3, resp_pdu, cache);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_GENERR &&
+                   asp->requests[1].status == SNMP_ERR_GENERR &&
+                   asp->requests[0].requestvb->next_variable->type == ASN_NULL,
+                   "proxy_got_response fails safely on myname_len overflow");
+            } else {
+                OK(0, "setup failed");
+            }
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+            free_agent_snmp_session(asp);
+
+            /*
+             * 3f. Proxy MODE_GETBULK timeout & SNMPv1 NOSUCHNAME advance
+             *     cleanly.
+             */
+            memset(&sp, 0, sizeof(sp));
+            memcpy(sp.name, p_base, sizeof(p_base));
+            sp.name_len = OID_LENGTH(p_base);
+            memcpy(sp.base, p_base, sizeof(p_base));
+            sp.base_len = OID_LENGTH(p_base);
+            sp.sess = &d_sess;
+
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GETBULK, 9006);
+            if (asp) {
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], &sp);
+                if (cache) {
+                    proxy_got_response(NETSNMP_CALLBACK_OP_TIMED_OUT,
+                                       &d_sess, 6, NULL, cache);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_NOERROR &&
+                   asp->requests[1].status == SNMP_ERR_NOERROR,
+                   "proxy_got_response clears delegated on GETBULK timeout");
+            } else {
+                OK(0, "setup failed");
+            }
+            free_agent_snmp_session(asp);
+
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GETBULK, 9007);
+            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+            if (asp && resp_pdu) {
+                resp_pdu->errstat = SNMP_ERR_NOSUCHNAME;
+                resp_pdu->errindex = 1;
+                snmp_pdu_add_variable(resp_pdu, p_oid1, OID_LENGTH(p_oid1),
+                                      ASN_NULL, NULL, 0);
+                snmp_pdu_add_variable(resp_pdu, p_oid2, OID_LENGTH(p_oid2),
+                                      ASN_NULL, NULL, 0);
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], &sp);
+                if (cache) {
+                    proxy_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                       &d_sess, 7, resp_pdu, cache);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_NOERROR &&
+                   asp->requests[1].status == SNMP_ERR_NOERROR,
+                   "proxy_got_response ignores NOSUCHNAME in MODE_GETBULK");
+            } else {
+                OK(0, "setup failed");
+            }
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+            free_agent_snmp_session(asp);
+
+            /*
+             * 3g. Proxy SEND_FAILED / DISCONNECT / SEC_ERROR clear delegated.
+             */
+            {
+                static const int fail_ops[] = {
+                    NETSNMP_CALLBACK_OP_SEND_FAILED,
+                    NETSNMP_CALLBACK_OP_DISCONNECT,
+                    NETSNMP_CALLBACK_OP_SEC_ERROR,
+                    999
+                };
+                size_t oi;
+
+                for (oi = 0; oi < sizeof(fail_ops) / sizeof(fail_ops[0]);
+                     oi++) {
+                    asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                                     p_oid2, OID_LENGTH(p_oid2),
+                                                     MODE_GET, 9008 + (long)oi);
+                    if (asp) {
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache) {
+                            proxy_got_response(fail_ops[oi], &d_sess,
+                                               8 + (int)oi, NULL, cache);
+                        }
+                        OKF(asp->requests[0].delegated ==
+                            REQUEST_IS_NOT_DELEGATED &&
+                            asp->requests[1].delegated ==
+                            REQUEST_IS_NOT_DELEGATED &&
+                            asp->requests[0].status == SNMP_ERR_GENERR &&
+                            asp->requests[1].status == SNMP_ERR_GENERR,
+                            ("proxy_got_response clears delegated on op=%d",
+                             fail_ops[oi]));
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    free_agent_snmp_session(asp);
+                }
+            }
+
+            /* 3h. Proxy invalid value length & MODE_GET OID mismatch fail. */
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GET, 9012);
+            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+            if (asp && resp_pdu) {
+                static const u_char bad_int[7] = { 1, 2, 3, 4, 5, 6, 7 };
+
+                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                snmp_pdu_add_variable(resp_pdu, p_oid1, OID_LENGTH(p_oid1),
+                                      ASN_INTEGER, bad_int, sizeof(bad_int));
+                snmp_pdu_add_variable(resp_pdu, p_oid2, OID_LENGTH(p_oid2),
+                                      ASN_INTEGER, &v, sizeof(v));
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], &sp);
+                if (cache) {
+                    proxy_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                       &d_sess, 12, resp_pdu, cache);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_GENERR &&
+                   asp->requests[1].status == SNMP_ERR_GENERR &&
+                   asp->requests[0].requestvb->type == ASN_NULL,
+                   "proxy_got_response fails safely on bad int val_len");
+            } else {
+                OK(0, "setup failed");
+            }
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+            free_agent_snmp_session(asp);
+
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GET, 9013);
+            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+            if (asp && resp_pdu) {
+                static const oid p_wrong[] = { 1, 3, 6, 1, 99, 90, 9, 0 };
+
+                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                snmp_pdu_add_variable(resp_pdu, p_wrong, OID_LENGTH(p_wrong),
+                                      ASN_INTEGER, &v, sizeof(v));
+                snmp_pdu_add_variable(resp_pdu, p_oid2, OID_LENGTH(p_oid2),
+                                      ASN_INTEGER, &v, sizeof(v));
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], &sp);
+                if (cache) {
+                    proxy_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                       &d_sess, 13, resp_pdu, cache);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_GENERR &&
+                   asp->requests[1].status == SNMP_ERR_GENERR &&
+                   snmp_oid_compare(asp->requests[0].requestvb->name,
+                                    asp->requests[0].requestvb->name_length,
+                                    p_oid1, OID_LENGTH(p_oid1)) == 0,
+                   "proxy_got_response rejects MODE_GET OID mismatch");
+            } else {
+                OK(0, "setup failed");
+            }
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+            free_agent_snmp_session(asp);
+
+            /* 3i. proxy_handler() batch OID overflow & send failure cleanup. */
+            {
+                static const oid long_req_oid[] = {
+                    1, 3, 6, 1, 99, 90, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+                };
+                netsnmp_mib_handler h;
+                netsnmp_handler_registration rinfo;
+
+                memset(&sp, 0, sizeof(sp));
+                for (i = 0; i < MAX_OID_LEN - 2; i++)
+                    sp.base[i] = (i < 4) ? p_base[i] : (oid)(i + 1);
+                sp.base_len = MAX_OID_LEN - 2;
+                memcpy(sp.name, p_base, sizeof(p_base));
+                sp.name_len = OID_LENGTH(p_base);
+                sp.sess = &d_sess;
+                d_sess.version = SNMP_DEFAULT_VERSION;
+                memset(&h, 0, sizeof(h));
+                memset(&rinfo, 0, sizeof(rinfo));
+                h.myvoid = &sp;
+
+                asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                                 long_req_oid,
+                                                 OID_LENGTH(long_req_oid),
+                                                 MODE_GET, 9014);
+                if (asp) {
+                    asp->requests[0].delegated = REQUEST_IS_NOT_DELEGATED;
+                    asp->requests[1].delegated = REQUEST_IS_NOT_DELEGATED;
+                    proxy_handler(&h, &rinfo, asp->reqinfo, asp->requests);
+                    OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                       asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                       asp->requests[0].status == SNMP_ERR_GENERR &&
+                       asp->requests[1].status == SNMP_ERR_GENERR,
+                       "proxy_handler fails cleanly on batch vb 2 overflow");
+                } else {
+                    OK(0, "setup failed");
+                }
+                free_agent_snmp_session(asp);
+
+                memset(&sp, 0, sizeof(sp));
+                memcpy(sp.name, p_base, sizeof(p_base));
+                sp.name_len = OID_LENGTH(p_base);
+                memcpy(sp.base, p_base, sizeof(p_base));
+                sp.base_len = OID_LENGTH(p_base);
+                sp.sess = &d_sess;
+                asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                                 p_oid2, OID_LENGTH(p_oid2),
+                                                 MODE_GET, 9015);
+                if (asp) {
+                    asp->requests[0].delegated = REQUEST_IS_NOT_DELEGATED;
+                    asp->requests[1].delegated = REQUEST_IS_NOT_DELEGATED;
+                    proxy_handler(&h, &rinfo, asp->reqinfo, asp->requests);
+                    OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                       asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                       asp->requests[0].status == SNMP_ERR_GENERR &&
+                       asp->requests[1].status == SNMP_ERR_GENERR,
+                       "proxy_handler cleans up on snmp_async_send_cp failure");
+                } else {
+                    OK(0, "setup failed");
+                }
+                free_agent_snmp_session(asp);
+
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    (!defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM))
+                /*
+                 * 3i-bis. proxy_handler() synchronous send failure callback,
+                 *         OP_RESEND with expired cache -> late response, and
+                 *         SNMP_MSG_REPORT double callback lifecycle.
+                 */
+                {
+                    netsnmp_session *srv_ss, *cli_ss, *to_cli_ss;
+                    netsnmp_pdu *cap = NULL, *orig_cap = NULL, *resp_pdu;
+                    struct timeval tv;
+
+                    srv_ss = netsnmp_callback_open(0, _t128_capture_cb, NULL,
+                                                   NULL);
+                    if (srv_ss)
+                        srv_ss->callback_magic = &cap;
+                    cli_ss = netsnmp_callback_open(
+                        srv_ss ? srv_ss->local_port : 1, NULL, NULL, NULL);
+                    to_cli_ss = netsnmp_callback_open(
+                        cli_ss ? cli_ss->local_port : 2, NULL, NULL, NULL);
+                    if (srv_ss && cli_ss && to_cli_ss) {
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                        cli_ss->version = SNMP_VERSION_2c;
+                        free(cli_ss->community);
+                        cli_ss->community = (u_char *)strdup("restricted");
+                        cli_ss->community_len = cli_ss->community ? 10 : 0;
+                        to_cli_ss->version = SNMP_VERSION_2c;
+                        free(to_cli_ss->community);
+                        to_cli_ss->community = (u_char *)strdup("restricted");
+                        to_cli_ss->community_len =
+                            to_cli_ss->community ? 10 : 0;
+#else
+                        cli_ss->version = SNMP_VERSION_3;
+                        cli_ss->flags |= SNMP_FLAGS_DONT_PROBE;
+                        free(cli_ss->securityName);
+                        cli_ss->securityName = strdup("restricted");
+                        cli_ss->securityNameLen =
+                            cli_ss->securityName ? 10 : 0;
+                        cli_ss->securityModel = SNMP_SEC_MODEL_USM;
+                        cli_ss->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                        to_cli_ss->version = SNMP_VERSION_3;
+                        to_cli_ss->flags |= SNMP_FLAGS_DONT_PROBE;
+                        free(to_cli_ss->securityName);
+                        to_cli_ss->securityName = strdup("restricted");
+                        to_cli_ss->securityNameLen =
+                            to_cli_ss->securityName ? 10 : 0;
+                        to_cli_ss->securityModel = SNMP_SEC_MODEL_USM;
+                        to_cli_ss->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+#endif
+                        /* Synchronous send failure inside _sess_async_send. */
+                        {
+                            netsnmp_session *gone_srv, *bad_cli;
+
+                            gone_srv = netsnmp_callback_open(0, NULL, NULL,
+                                                             NULL);
+                            bad_cli = gone_srv ?
+                                netsnmp_callback_open(gone_srv->local_port,
+                                                      NULL, NULL, NULL) : NULL;
+                            if (gone_srv)
+                                snmp_close(gone_srv);
+                            if (bad_cli) {
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                                bad_cli->version = SNMP_VERSION_2c;
+                                free(bad_cli->community);
+                                bad_cli->community =
+                                    (u_char *)strdup("restricted");
+                                bad_cli->community_len =
+                                    bad_cli->community ? 10 : 0;
+#else
+                                bad_cli->version = SNMP_VERSION_3;
+                                bad_cli->flags |= SNMP_FLAGS_DONT_PROBE;
+                                free(bad_cli->securityName);
+                                bad_cli->securityName = strdup("restricted");
+                                bad_cli->securityNameLen =
+                                    bad_cli->securityName ? 10 : 0;
+                                bad_cli->securityModel = SNMP_SEC_MODEL_USM;
+                                bad_cli->securityLevel =
+                                    SNMP_SEC_LEVEL_NOAUTH;
+#endif
+                                sp.sess = bad_cli;
+                                asp = _t128_init_delegated_batch(
+                                    p_oid1, OID_LENGTH(p_oid1),
+                                    p_oid2, OID_LENGTH(p_oid2), MODE_GET,
+                                    9022);
+                                if (asp) {
+                                    asp->requests[0].delegated =
+                                        REQUEST_IS_NOT_DELEGATED;
+                                    asp->requests[1].delegated =
+                                        REQUEST_IS_NOT_DELEGATED;
+                                    proxy_handler(&h, &rinfo, asp->reqinfo,
+                                                  asp->requests);
+                                    OK(asp->requests[0].delegated ==
+                                           REQUEST_IS_NOT_DELEGATED &&
+                                       asp->requests[1].delegated ==
+                                           REQUEST_IS_NOT_DELEGATED &&
+                                       asp->requests[0].status ==
+                                           SNMP_ERR_GENERR &&
+                                       asp->requests[1].status ==
+                                           SNMP_ERR_GENERR,
+                                       "proxy_handler cleans up on sync "
+                                       "send failure");
+                                } else {
+                                    OK(0, "setup failed");
+                                }
+                                free_agent_snmp_session(asp);
+                                snmp_close(bad_cli);
+                            } else {
+                                OK(0, "setup failed");
+                            }
+                        }
+
+                        /* OP_RESEND when cache expired, then late response. */
+                        sp.sess = cli_ss;
+                        cli_ss->retries = 1;
+                        cli_ss->timeout = 1;
+                        asp = _t128_init_delegated_batch(
+                            p_oid1, OID_LENGTH(p_oid1),
+                            p_oid2, OID_LENGTH(p_oid2), MODE_GET, 9023);
+                        if (asp) {
+                            asp->requests[0].delegated =
+                                REQUEST_IS_NOT_DELEGATED;
+                            asp->requests[1].delegated =
+                                REQUEST_IS_NOT_DELEGATED;
+                            proxy_handler(&h, &rinfo, asp->reqinfo,
+                                          asp->requests);
+                            for (i = 0; i < 4 && !cap; i++) {
+                                fd_set fdset;
+                                int numfds = 0, block = 1;
+
+                                FD_ZERO(&fdset);
+                                snmp_select_info(&numfds, &fdset, &tv, &block);
+                                tv.tv_sec = 0;
+                                tv.tv_usec = 100000;
+                                if (select(numfds, &fdset, NULL, NULL,
+                                           &tv) > 0)
+                                    snmp_read(&fdset);
+                            }
+                        }
+                        orig_cap = cap;
+                        cap = NULL;
+                        free_agent_snmp_session(asp);
+                        asp = NULL;
+#ifdef WIN32
+                        Sleep(20);
+#else
+                        tv.tv_sec = 0;
+                        tv.tv_usec = 2000;
+                        select(0, NULL, NULL, NULL, &tv);
+#endif
+                        snmp_timeout();
+                        for (i = 0; i < 4 && !cap; i++) {
+                            fd_set fdset;
+                            int numfds = 0, block = 1;
+
+                            FD_ZERO(&fdset);
+                            snmp_select_info(&numfds, &fdset, &tv, &block);
+                            tv.tv_sec = 0;
+                            tv.tv_usec = 50000;
+                            if (select(numfds, &fdset, NULL, NULL, &tv) > 0)
+                                snmp_read(&fdset);
+                        }
+                        OK(orig_cap != NULL && cap != NULL &&
+                           cap->reqid == orig_cap->reqid,
+                           "proxy handles OP_RESEND after cache expiry and "
+                           "late reply");
+                        resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                        if (cap && resp_pdu) {
+                            resp_pdu->reqid = cap->reqid;
+                            resp_pdu->msgid = cap->msgid;
+                            snmp_pdu_add_variable(resp_pdu, p_oid1,
+                                                  OID_LENGTH(p_oid1),
+                                                  ASN_INTEGER, &v, sizeof(v));
+                            snmp_pdu_add_variable(resp_pdu, p_oid2,
+                                                  OID_LENGTH(p_oid2),
+                                                  ASN_INTEGER, &v, sizeof(v));
+                            if (snmp_send(to_cli_ss, resp_pdu)) {
+                                int j;
+
+                                resp_pdu = NULL;
+                                for (j = 0; j < 4; j++) {
+                                    fd_set fdset;
+                                    int numfds = 0, block = 1;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &tv,
+                                                     &block);
+                                    tv.tv_sec = 0;
+                                    tv.tv_usec = 50000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &tv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                            }
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        if (orig_cap) {
+                            snmp_free_pdu(orig_cap);
+                            orig_cap = NULL;
+                        }
+                        if (cap) {
+                            snmp_free_pdu(cap);
+                            cap = NULL;
+                        }
+
+                        /* SNMP_MSG_REPORT double callback cleanup. */
+                        cli_ss->retries = 0;
+                        cli_ss->timeout = 1000000;
+                        asp = _t128_init_delegated_batch(
+                            p_oid1, OID_LENGTH(p_oid1),
+                            p_oid2, OID_LENGTH(p_oid2), MODE_GET, 9024);
+                        if (asp) {
+                            asp->requests[0].delegated =
+                                REQUEST_IS_NOT_DELEGATED;
+                            asp->requests[1].delegated =
+                                REQUEST_IS_NOT_DELEGATED;
+                            proxy_handler(&h, &rinfo, asp->reqinfo,
+                                          asp->requests);
+                            for (i = 0; i < 4 && !cap; i++) {
+                                fd_set fdset;
+                                int numfds = 0, block = 1;
+
+                                FD_ZERO(&fdset);
+                                snmp_select_info(&numfds, &fdset, &tv, &block);
+                                tv.tv_sec = 0;
+                                tv.tv_usec = 100000;
+                                if (select(numfds, &fdset, NULL, NULL,
+                                           &tv) > 0)
+                                    snmp_read(&fdset);
+                            }
+                        }
+                        resp_pdu = snmp_pdu_create(SNMP_MSG_REPORT);
+                        if (asp && cap && resp_pdu) {
+                            static const oid rep_oid[] = {
+                                1, 3, 6, 1, 6, 3, 15, 1, 1, 3, 0
+                            };
+                            u_long cnt = 1;
+
+                            resp_pdu->reqid = cap->reqid;
+                            resp_pdu->msgid = cap->msgid;
+                            snmp_pdu_add_variable(resp_pdu, rep_oid,
+                                                  OID_LENGTH(rep_oid),
+                                                  ASN_COUNTER, &cnt,
+                                                  sizeof(cnt));
+                            if (snmp_send(to_cli_ss, resp_pdu)) {
+                                int j;
+
+                                resp_pdu = NULL;
+                                for (j = 0; j < 4 &&
+                                         asp->requests[0].delegated;
+                                     j++) {
+                                    fd_set fdset;
+                                    int numfds = 0, block = 1;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &tv,
+                                                     &block);
+                                    tv.tv_sec = 0;
+                                    tv.tv_usec = 50000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &tv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                            }
+                        }
+                        OK(asp && cap &&
+                           asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR,
+                           "proxy handles SNMP_MSG_REPORT double callback "
+                           "safely");
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        if (cap)
+                            snmp_free_pdu(cap);
+                        free_agent_snmp_session(asp);
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (to_cli_ss)
+                        snmp_close(to_cli_ss);
+                    if (cli_ss)
+                        snmp_close(cli_ss);
+                    if (srv_ss)
+                        snmp_close(srv_ss);
+                }
+#endif /* NETSNMP_TRANSPORT_CALLBACK_DOMAIN && (!DISABLE_SNMPV2C || USM) */
+
+                /*
+                 * 3m. Proxy GETNEXT/GETBULK bounds, progress, and
+                 *     SNMP_ENDOFMIBVIEW OID preservation.
+                 */
+                {
+                    static const oid p_pre[] = { 1, 3, 6, 1, 99 };
+                    static const oid o_low[] = { 1, 3, 6, 1, 99, 89, 1, 0 };
+                    static const oid o_eom[] = { 1, 3, 6, 1, 99, 90, 0, 0 };
+                    static const oid p2_next[] = { 1, 3, 6, 1, 99, 90, 2, 1 };
+                    netsnmp_subtree sub;
+
+                    memset(&sp, 0, sizeof(sp));
+                    memcpy(sp.name, p_pre, sizeof(p_pre));
+                    sp.name_len = OID_LENGTH(p_pre);
+                    memcpy(sp.base, p_pre, sizeof(p_pre));
+                    sp.base_len = OID_LENGTH(p_pre);
+                    sp.sess = &d_sess;
+                    d_sess.version = SNMP_DEFAULT_VERSION;
+
+                    memset(&sub, 0, sizeof(sub));
+                    sub.start_a = NETSNMP_REMOVE_CONST(oid *, p_base);
+                    sub.start_len = OID_LENGTH(p_base);
+
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GETBULK, 9030);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        asp->requests[0].subtree = &sub;
+                        asp->requests[1].subtree = &sub;
+                        snmp_pdu_add_variable(resp_pdu, o_low,
+                                              OID_LENGTH(o_low),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, p2_next,
+                                              OID_LENGTH(p2_next),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE, &d_sess,
+                                30, resp_pdu, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR &&
+                           asp->requests[0].requestvb->type == ASN_NULL,
+                           "proxy rejects GETBULK OID below subtree->start_a");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    memset(&sp, 0, sizeof(sp));
+                    memcpy(sp.name, p_base, sizeof(p_base));
+                    sp.name_len = OID_LENGTH(p_base);
+                    memcpy(sp.base, p_base, sizeof(p_base));
+                    sp.base_len = OID_LENGTH(p_base);
+                    sp.sess = &d_sess;
+
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GETNEXT, 9031);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        snmp_pdu_add_variable(resp_pdu, p_oid1,
+                                              OID_LENGTH(p_oid1), ASN_INTEGER,
+                                              &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, p2_next,
+                                              OID_LENGTH(p2_next),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE, &d_sess,
+                                31, resp_pdu, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR &&
+                           asp->requests[0].requestvb->type == ASN_NULL,
+                           "proxy rejects non-progressing GETNEXT OID");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GETBULK, 9032);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        snmp_pdu_add_variable(resp_pdu, o_eom,
+                                              OID_LENGTH(o_eom),
+                                              SNMP_ENDOFMIBVIEW, NULL, 0);
+                        snmp_pdu_add_variable(resp_pdu, p2_next,
+                                              OID_LENGTH(p2_next),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE, &d_sess,
+                                32, resp_pdu, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_NOERROR &&
+                           asp->requests[1].status == SNMP_ERR_NOERROR &&
+                           asp->requests[0].requestvb->type ==
+                               SNMP_ENDOFMIBVIEW &&
+                           snmp_oid_compare(
+                               asp->requests[0].requestvb->name,
+                               asp->requests[0].requestvb->name_length,
+                               p_oid1, OID_LENGTH(p_oid1)) == 0 &&
+                           asp->requests[0].repeat == 1 &&
+                           asp->requests[1].repeat == 0,
+                           "proxy preserves request OID on SNMP_ENDOFMIBVIEW");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+                }
+
+                /*
+                 * 3n. Proxy _proxy_set_requests_error() errindex <= 0 and
+                 *     errstat validation.
+                 */
+                {
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_SET_ACTION, 9033);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_READONLY;
+                        resp_pdu->errindex = 0;
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE, &d_sess,
+                                33, resp_pdu, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_READONLY &&
+                           asp->requests[1].status == SNMP_ERR_READONLY,
+                           "proxy SET applies errindex==0 error to all "
+                           "requests");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    /* Negative errindex applies error to all requests. */
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_SET_ACTION, 90330);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_WRONGVALUE;
+                        resp_pdu->errindex = -1;
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE, &d_sess,
+                                330, resp_pdu, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_WRONGVALUE &&
+                           asp->requests[1].status == SNMP_ERR_WRONGVALUE,
+                           "proxy SET applies negative errindex error to all "
+                           "requests");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+#endif /* NETSNMP_NO_WRITE_SUPPORT */
+
+                    /* Overlong response (3 varbinds for 2 requests). */
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GET, 90331);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        snmp_pdu_add_variable(resp_pdu, p_oid1,
+                                              OID_LENGTH(p_oid1),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, p_oid2,
+                                              OID_LENGTH(p_oid2),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, p_oid2,
+                                              OID_LENGTH(p_oid2),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE, &d_sess,
+                                331, resp_pdu, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR,
+                           "proxy rejects overlong response varbind list");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GET, 9034);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ENDOFMIBVIEW;
+                        resp_pdu->errindex = 2;
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE, &d_sess,
+                                34, resp_pdu, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].requestvb->type == ASN_NULL,
+                           "proxy maps errstat 130 (ENDOFMIBVIEW) to GENERR");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GET, 9035);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+#if LONG_MAX > INT_MAX
+                        resp_pdu->errstat = (long)INT_MAX + 5;
+#else
+                        resp_pdu->errstat = -1;
+#endif
+                        resp_pdu->errindex = 1;
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE, &d_sess,
+                                35, resp_pdu, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_GENERR,
+                           "proxy maps out-of-int-range errstat to GENERR");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_SET_ACTION, 9049);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        snmp_pdu_add_variable(resp_pdu, p_oid1,
+                                              OID_LENGTH(p_oid1), ASN_INTEGER,
+                                              &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, p_oid2,
+                                              OID_LENGTH(p_oid2), ASN_INTEGER,
+                                              &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE, &d_sess,
+                                49, resp_pdu, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_NOERROR &&
+                           asp->requests[1].status == SNMP_ERR_NOERROR,
+                           "proxy accepts matching OID on MODE_SET_ACTION "
+                           "response");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+#endif /* NETSNMP_NO_WRITE_SUPPORT */
+                }
+
+                /*
+                 * 3o. Proxy rejects out-of-range MODE_GET response OIDs.
+                 */
+                {
+                    static const oid o_out[] = { 1, 3, 6, 1, 99, 88, 1, 0 };
+
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GET, 9036);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        snmp_pdu_add_variable(resp_pdu, o_out,
+                                              OID_LENGTH(o_out),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, p_oid2,
+                                              OID_LENGTH(p_oid2), ASN_INTEGER,
+                                              &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE, &d_sess,
+                                36, resp_pdu, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR &&
+                           asp->requests[0].requestvb->type == ASN_NULL,
+                           "proxy rejects out-of-range MODE_GET OID with "
+                           "GENERR");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    sp.base_len = 0;
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GET, 9039);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        snmp_pdu_add_variable(resp_pdu, o_out,
+                                              OID_LENGTH(o_out),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, p_oid2,
+                                              OID_LENGTH(p_oid2), ASN_INTEGER,
+                                              &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE, &d_sess,
+                                39, resp_pdu, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR &&
+                           asp->requests[0].requestvb->type == ASN_NULL,
+                           "proxy rejects out-of-range unremapped MODE_GET "
+                           "OID");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    sp.base_len = OID_LENGTH(p_base);
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    {
+                        static const oid o_above[] = {
+                            1, 3, 6, 1, 99, 91, 1, 0
+                        };
+                        static const int above_modes[] = {
+                            MODE_GET
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                            , MODE_SET_ACTION
+#endif
+                        };
+                        size_t mi, ri;
+                        static const int rx_op =
+                            NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE;
+
+                        for (mi = 0;
+                             mi < sizeof(above_modes) / sizeof(above_modes[0]);
+                             mi++) {
+                            for (ri = 0; ri < 2; ri++) {
+                                sp.base_len = ri ? OID_LENGTH(p_base) : 0;
+                                asp = _t128_init_delegated_batch(
+                                    p_oid1, OID_LENGTH(p_oid1),
+                                    p_oid2, OID_LENGTH(p_oid2),
+                                    above_modes[mi],
+                                    (long)(9260 + mi * 2 + ri));
+                                resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                                if (asp && resp_pdu) {
+                                    resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                    resp_pdu->errindex = 0;
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, o_above, OID_LENGTH(o_above),
+                                        ASN_INTEGER, &v, sizeof(v));
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, p_oid2, OID_LENGTH(p_oid2),
+                                        ASN_INTEGER, &v, sizeof(v));
+                                    cache = netsnmp_create_delegated_cache(
+                                        NULL, NULL, asp->reqinfo,
+                                        &asp->requests[0], &sp);
+                                    if (cache)
+                                        proxy_got_response(
+                                            rx_op, &d_sess,
+                                            (int)(260 + mi * 2 + ri),
+                                            resp_pdu, cache);
+                                    OKF(asp->requests[0].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED &&
+                                        asp->requests[1].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED &&
+                                        asp->requests[0].status ==
+                                            SNMP_ERR_GENERR &&
+                                        asp->requests[1].status ==
+                                            SNMP_ERR_GENERR &&
+                                        asp->requests[0].requestvb->type ==
+                                            ASN_NULL,
+                                        ("proxy rejects > prefix OID "
+                                         "(mode=%d remap=%lu)",
+                                         above_modes[mi], (unsigned long)ri));
+                                } else {
+                                    OK(0, "setup proxy > prefix exact test");
+                                }
+                                if (resp_pdu)
+                                    snmp_free_pdu(resp_pdu);
+                                free_agent_snmp_session(asp);
+                            }
+                        }
+                        sp.base_len = OID_LENGTH(p_base);
+                    }
+                }
+
+                /*
+                 * 3p. Proxy ignores timeout & NOSUCHNAME on inclusive Pass-1
+                 *     GETNEXT/GETBULK (asp->oldmode).
+                 */
+                asp = _t128_init_delegated_batch(
+                    p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                    MODE_GET, 9037);
+                if (asp) {
+                    asp->oldmode = SNMP_MSG_GETBULK;
+                    cache = netsnmp_create_delegated_cache(
+                        NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                    if (cache)
+                        proxy_got_response(NETSNMP_CALLBACK_OP_TIMED_OUT,
+                                           &d_sess, 37, NULL, cache);
+                    OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                       asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                       asp->requests[0].status == SNMP_ERR_NOERROR &&
+                       asp->requests[1].status == SNMP_ERR_NOERROR,
+                       "proxy ignores timeout on inclusive Pass-1 GETBULK");
+                } else {
+                    OK(0, "setup failed");
+                }
+                free_agent_snmp_session(asp);
+
+                asp = _t128_init_delegated_batch(
+                    p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                    MODE_GET, 9038);
+                resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (asp && resp_pdu) {
+                    asp->oldmode = SNMP_MSG_GETNEXT;
+                    resp_pdu->errstat = SNMP_ERR_NOSUCHNAME;
+                    resp_pdu->errindex = 1;
+                    snmp_pdu_add_variable(resp_pdu, p_oid1, OID_LENGTH(p_oid1),
+                                          ASN_NULL, NULL, 0);
+                    snmp_pdu_add_variable(resp_pdu, p_oid2, OID_LENGTH(p_oid2),
+                                          ASN_NULL, NULL, 0);
+                    cache = netsnmp_create_delegated_cache(
+                        NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                    if (cache)
+                        proxy_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                           &d_sess, 38, resp_pdu, cache);
+                    OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                       asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                       asp->requests[0].status == SNMP_ERR_NOERROR &&
+                       asp->requests[1].status == SNMP_ERR_NOERROR,
+                       "proxy ignores NOSUCHNAME on inclusive Pass-1 GETNEXT");
+                } else {
+                    OK(0, "setup failed");
+                }
+                if (resp_pdu)
+                    snmp_free_pdu(resp_pdu);
+                free_agent_snmp_session(asp);
+
+                /*
+                 * 3q. Proxy rejects bad varbind types and IpAddress length.
+                 */
+                {
+                    static const oid p1_next[] = { 1, 3, 6, 1, 99, 90, 1, 1 };
+                    static const oid p2_next[] = { 1, 3, 6, 1, 99, 90, 2, 1 };
+                    static const u_char bad_ip[2] = { 127, 1 };
+                    static const u_char bad_int5[5] = { 1, 2, 3, 4, 5 };
+                    static const struct {
+                        int         mode;
+                        u_char      type;
+                        const char *label;
+                    } bad_cases[] = {
+                        { MODE_GET, ASN_IPADDRESS, "bad IpAddress len" },
+                        { MODE_GET, ASN_INTEGER, "bad int val_len" },
+                        { MODE_GET, ASN_NULL, "ASN_NULL on success" },
+                        { MODE_GET, ASN_PRIV_INCL_RANGE,
+                          "ASN_PRIV_INCL_RANGE" },
+                        { MODE_GET, SNMP_ENDOFMIBVIEW, "ENDOFMIBVIEW on GET" },
+                        { MODE_GETBULK, SNMP_NOSUCHOBJECT,
+                          "NOSUCHOBJECT on GETBULK" },
+                        { MODE_GETNEXT, SNMP_NOSUCHINSTANCE,
+                          "NOSUCHINSTANCE on GETNEXT" }
+                    };
+                    size_t ci;
+
+                    for (ci = 0; ci < sizeof(bad_cases) / sizeof(bad_cases[0]);
+                         ci++) {
+                        asp = _t128_init_delegated_batch(
+                            p_oid1, OID_LENGTH(p_oid1),
+                            p_oid2, OID_LENGTH(p_oid2),
+                            bad_cases[ci].mode, (int)(9040 + ci));
+                        resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                        if (asp && resp_pdu) {
+                            const oid *o0 =
+                                (bad_cases[ci].mode == MODE_GET) ? p_oid1 :
+                                                                   p1_next;
+                            const oid *o1 =
+                                (bad_cases[ci].mode == MODE_GET) ? p_oid2 :
+                                                                   p2_next;
+
+                            if (bad_cases[ci].type == ASN_IPADDRESS) {
+                                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(resp_pdu, o0, 8,
+                                                      ASN_OCTET_STR, bad_ip,
+                                                      sizeof(bad_ip));
+                                resp_pdu->variables->type = ASN_IPADDRESS;
+                            } else if (bad_cases[ci].type == ASN_INTEGER) {
+                                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(resp_pdu, o0, 8,
+                                                      ASN_OCTET_STR, bad_int5,
+                                                      sizeof(bad_int5));
+                                resp_pdu->variables->type = ASN_INTEGER;
+                            } else if (bad_cases[ci].type ==
+                                       ASN_PRIV_INCL_RANGE) {
+                                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(resp_pdu, o0, 8,
+                                                      ASN_PRIV_INCL_RANGE,
+                                                      NULL, 0);
+                            } else {
+                                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(resp_pdu, o0, 8,
+                                                      bad_cases[ci].type,
+                                                      NULL, 0);
+                            }
+                            snmp_pdu_add_variable(resp_pdu, o1, 8, ASN_INTEGER,
+                                                  &v, sizeof(v));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo,
+                                &asp->requests[0], &sp);
+                            if (cache)
+                                proxy_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, (int)(40 + ci), resp_pdu, cache);
+                            OKF(asp->requests[0].delegated ==
+                                    REQUEST_IS_NOT_DELEGATED &&
+                                asp->requests[1].delegated ==
+                                    REQUEST_IS_NOT_DELEGATED &&
+                                asp->requests[0].status == SNMP_ERR_GENERR &&
+                                asp->requests[1].status == SNMP_ERR_GENERR &&
+                                asp->requests[0].requestvb->type == ASN_NULL,
+                                ("proxy rejects invalid response (%s)",
+                                 bad_cases[ci].label));
+                        } else {
+                            OK(0, "setup failed");
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+
+                    {
+                        static const u_char good_ip[4] = { 127, 0, 0, 1 };
+                        static const oid g_oid[] = {
+                            1, 3, 6, 1, 99, 89, MAX_SUBID, 1
+                        };
+                        static const struct {
+                            u_char      type;
+                            const char *label;
+                        } get_ok[] = {
+                            { ASN_IPADDRESS, "4-byte IpAddress" },
+                            { SNMP_NOSUCHOBJECT, "NOSUCHOBJECT on GET" },
+                            { SNMP_NOSUCHINSTANCE, "NOSUCHINSTANCE on GET" }
+                        };
+                        size_t gi2;
+
+                        for (gi2 = 0; gi2 < sizeof(get_ok) / sizeof(get_ok[0]);
+                             gi2++) {
+                            asp = _t128_init_delegated_batch(
+                                p_oid1, OID_LENGTH(p_oid1), NULL, 0, MODE_GET,
+                                (long)(9270 + gi2));
+                            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                if (get_ok[gi2].type == ASN_IPADDRESS)
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, p_oid1, OID_LENGTH(p_oid1),
+                                        ASN_IPADDRESS, good_ip,
+                                        sizeof(good_ip));
+                                else
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, p_oid1, OID_LENGTH(p_oid1),
+                                        get_ok[gi2].type, NULL, 0);
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                    &sp);
+                                if (cache)
+                                    proxy_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, (int)(270 + gi2), resp_pdu,
+                                        cache);
+                                OKF(asp->requests[0].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[0].status ==
+                                        SNMP_ERR_NOERROR &&
+                                    asp->requests[0].requestvb->type ==
+                                        get_ok[gi2].type &&
+                                    (get_ok[gi2].type != ASN_IPADDRESS ||
+                                     (asp->requests[0].requestvb->val_len ==
+                                          4 &&
+                                      asp->requests[0].requestvb->val.string &&
+                                      memcmp(asp->requests[0].
+                                                 requestvb->val.string,
+                                             good_ip, 4) == 0)),
+                                    ("proxy accepts valid %s",
+                                     get_ok[gi2].label));
+                            } else {
+                                OK(0, "setup proxy positive GET type test");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+                        }
+
+                        /* Positive MODE_GETNEXT SNMP_ENDOFMIBVIEW clears inc */
+                        sp.base_len = OID_LENGTH(p_base);
+                        asp = _t128_init_delegated_batch(
+                            p_base, OID_LENGTH(p_base), NULL, 0, MODE_GETNEXT,
+                            9274);
+                        resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                        if (asp && resp_pdu) {
+                            asp->requests[0].inclusive = 1;
+                            resp_pdu->errstat = SNMP_ERR_NOERROR;
+                            resp_pdu->errindex = 0;
+                            snmp_pdu_add_variable(resp_pdu, g_oid,
+                                                  OID_LENGTH(g_oid),
+                                                  ASN_INTEGER, &v, sizeof(v));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                &sp);
+                            if (cache)
+                                proxy_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, 274, resp_pdu, cache);
+                            snmp_free_pdu(resp_pdu);
+                            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                            if (resp_pdu) {
+                                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_DELEGATED;
+                                snmp_pdu_add_variable(resp_pdu, p1_next,
+                                                      OID_LENGTH(p1_next),
+                                                      SNMP_ENDOFMIBVIEW,
+                                                      NULL, 0);
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo,
+                                    &asp->requests[0], &sp);
+                                if (cache)
+                                    proxy_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, 275, resp_pdu, cache);
+                            }
+                            OK(asp->requests[0].delegated ==
+                                   REQUEST_IS_NOT_DELEGATED &&
+                               asp->requests[0].status == SNMP_ERR_NOERROR &&
+                               asp->requests[0].inclusive == 0 &&
+                               asp->requests[0].requestvb->type ==
+                                   SNMP_ENDOFMIBVIEW,
+                               "proxy accepts ENDOFMIBVIEW on MODE_GETNEXT");
+                        } else {
+                            OK(0, "setup proxy GETNEXT ENDOFMIBVIEW test");
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+                }
+
+                /*
+                 * 3r. Proxy rejects errstat > MAX_SNMP_ERR (19, 127) and
+                 *     maps them to SNMP_ERR_GENERR.
+                 */
+                {
+                    static const long bad_proxy_errs[] = { 19, 127 };
+                    size_t ei;
+
+                    for (ei = 0;
+                         ei < sizeof(bad_proxy_errs) /
+                                  sizeof(bad_proxy_errs[0]);
+                         ei++) {
+                        asp = _t128_init_delegated_batch(
+                            p_oid1, OID_LENGTH(p_oid1),
+                            p_oid2, OID_LENGTH(p_oid2), MODE_GET,
+                            (int)(9110 + ei));
+                        resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                        if (asp && resp_pdu) {
+                            resp_pdu->errstat = bad_proxy_errs[ei];
+                            resp_pdu->errindex = 1;
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                &sp);
+                            if (cache)
+                                proxy_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, (int)(110 + ei), resp_pdu, cache);
+                            OK(asp->requests[0].status == SNMP_ERR_GENERR &&
+                               asp->requests[1].status == SNMP_ERR_NOERROR &&
+                               asp->requests[0].delegated ==
+                                   REQUEST_IS_NOT_DELEGATED &&
+                               asp->requests[1].delegated ==
+                                   REQUEST_IS_NOT_DELEGATED,
+                               "proxy maps invalid errstat > MAX_SNMP_ERR to "
+                               "GENERR");
+                        } else {
+                            OK(0, "setup failed");
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+                }
+
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    (!defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM))
+                /*
+                 * 3r-2. proxy_handler() predecessor OID calculation (.1,
+                 *       ...1, ...0, unremapped < sp->name) and inclusive
+                 *       GETNEXT boundary handling.
+                 */
+                {
+                    static const oid b_one[] = { 1 };
+                    static const oid b_two[] = { 2 };
+                    static const oid b_one_zero[] = { 1, 0 };
+                    static const oid b_two_zero[] = { 2, 0 };
+                    static const oid exp_b_one[] = { 0, 39, MAX_SUBID };
+                    static const oid exp_b_two[] = { 1, 39, MAX_SUBID };
+                    static const oid b_end1[] = { 1, 3, 6, 1, 99, 1 };
+                    static const oid exp_end1[] = {
+                        1, 3, 6, 1, 99, 0, MAX_SUBID
+                    };
+                    static const oid b_end0[] = { 1, 3, 6, 1, 99, 0 };
+                    static const oid exp_end0[] = { 1, 3, 6, 1, 99 };
+                    static const oid u_name[] = { 1, 3, 6, 1, 99, 90, 1 };
+                    static const oid exp_uname[] = {
+                        1, 3, 6, 1, 99, 90, 0, MAX_SUBID
+                    };
+                    static const oid req_low[] = { 1, 3, 6, 1, 99, 89 };
+                    static const oid req_sub0[] = { 0, 5 };
+                    static const oid req_sub1[] = { 1, 5 };
+                    static const oid u_one_zero_rep[] = { 1, 0, 1 };
+                    static const oid u_two_zero_rep[] = { 2, 0, 1 };
+                    static const oid inc_name[] = { 1, 3, 6, 1, 99, 90, 1, 0 };
+                    static const oid inc_base[] = { 1, 3, 6, 1, 99, 2, 0 };
+                    static const oid exp_inc_base[] = { 1, 3, 6, 1, 99, 2 };
+                    static const oid exp_inc_unremap[] = {
+                        1, 3, 6, 1, 99, 90, 1
+                    };
+                    oid b_max[MAX_OID_LEN], exp_b_max[MAX_OID_LEN];
+                    size_t mi;
+                    netsnmp_session *srv_ss, *cli_ss, *to_cli_ss;
+                    netsnmp_pdu *cap = NULL;
+
+                    for (mi = 0; mi < MAX_OID_LEN - 1; mi++) {
+                        b_max[mi] = (mi == 0) ? 1 : ((mi == 1) ? 3 : 1);
+                        exp_b_max[mi] = b_max[mi];
+                    }
+                    b_max[MAX_OID_LEN - 1] = 2;
+                    exp_b_max[MAX_OID_LEN - 1] = 1;
+
+                    srv_ss = netsnmp_callback_open(0, _t128_capture_cb, NULL,
+                                                   NULL);
+                    if (srv_ss)
+                        srv_ss->callback_magic = &cap;
+                    cli_ss = netsnmp_callback_open(
+                        srv_ss ? srv_ss->local_port : 1, NULL, NULL, NULL);
+                    to_cli_ss = netsnmp_callback_open(
+                        cli_ss ? cli_ss->local_port : 2, NULL, NULL, NULL);
+                    if (srv_ss && cli_ss && to_cli_ss) {
+                        netsnmp_mib_handler p_h;
+                        netsnmp_handler_registration p_r;
+                        struct timeval tv;
+                        static const struct {
+                            const oid  *name;
+                            size_t      name_len;
+                            const oid  *base;
+                            size_t      base_len;
+                            const oid  *req;
+                            size_t      req_len;
+                            int         inclusive;
+                            const oid  *exp_wire;
+                            size_t      exp_wire_len;
+                            const oid  *reply_oid;
+                            size_t      reply_len;
+                            const char *label;
+                        } p_cases[] = {
+                            { p_base, OID_LENGTH(p_base), b_one,
+                              OID_LENGTH(b_one), req_low, OID_LENGTH(req_low),
+                              0, exp_b_one, OID_LENGTH(exp_b_one), p_oid1,
+                              OID_LENGTH(p_oid1), "sp->base = .1 predecessor" },
+                            { p_base, OID_LENGTH(p_base), b_two,
+                              OID_LENGTH(b_two), req_low, OID_LENGTH(req_low),
+                              0, exp_b_two, OID_LENGTH(exp_b_two), p_oid1,
+                              OID_LENGTH(p_oid1), "sp->base = .2 predecessor" },
+                            { p_base, OID_LENGTH(p_base), b_one_zero,
+                              OID_LENGTH(b_one_zero), req_low,
+                              OID_LENGTH(req_low), 0, exp_b_one,
+                              OID_LENGTH(exp_b_one), p_oid1,
+                              OID_LENGTH(p_oid1),
+                              "sp->base = .1.0 predecessor" },
+                            { p_base, OID_LENGTH(p_base), b_two_zero,
+                              OID_LENGTH(b_two_zero), req_low,
+                              OID_LENGTH(req_low), 0, exp_b_two,
+                              OID_LENGTH(exp_b_two), p_oid1,
+                              OID_LENGTH(p_oid1),
+                              "sp->base = .2.0 predecessor" },
+                            { b_one_zero, OID_LENGTH(b_one_zero), NULL, 0,
+                              req_sub0, OID_LENGTH(req_sub0), 0, exp_b_one,
+                              OID_LENGTH(exp_b_one), u_one_zero_rep,
+                              OID_LENGTH(u_one_zero_rep),
+                              "unremapped .1.0 predecessor" },
+                            { b_two_zero, OID_LENGTH(b_two_zero), NULL, 0,
+                              req_sub1, OID_LENGTH(req_sub1), 0, exp_b_two,
+                              OID_LENGTH(exp_b_two), u_two_zero_rep,
+                              OID_LENGTH(u_two_zero_rep),
+                              "unremapped .2.0 predecessor" },
+                            { p_base, OID_LENGTH(p_base), b_end1,
+                              OID_LENGTH(b_end1), req_low, OID_LENGTH(req_low),
+                              0, exp_end1, OID_LENGTH(exp_end1), p_oid1,
+                              OID_LENGTH(p_oid1),
+                              "sp->base ending in 1 predecessor" },
+                            { p_base, OID_LENGTH(p_base), b_end0,
+                              OID_LENGTH(b_end0), req_low, OID_LENGTH(req_low),
+                              0, exp_end0, OID_LENGTH(exp_end0), p_oid1,
+                              OID_LENGTH(p_oid1),
+                              "sp->base ending in 0 predecessor" },
+                            { u_name, OID_LENGTH(u_name), NULL, 0, req_low,
+                              OID_LENGTH(req_low), 0, exp_uname,
+                              OID_LENGTH(exp_uname), p_oid1, OID_LENGTH(p_oid1),
+                              "unremapped ourname < sp->name predecessor" },
+                            { inc_name, OID_LENGTH(inc_name), inc_base,
+                              OID_LENGTH(inc_base), inc_name,
+                              OID_LENGTH(inc_name), 2, exp_inc_base,
+                              OID_LENGTH(exp_inc_base), inc_base,
+                              OID_LENGTH(inc_base),
+                              "remapped inclusive=2 boundary GETNEXT" },
+                            { inc_name, OID_LENGTH(inc_name), NULL, 0, inc_name,
+                              OID_LENGTH(inc_name), 2, exp_inc_unremap,
+                              OID_LENGTH(exp_inc_unremap), inc_name,
+                              OID_LENGTH(inc_name),
+                              "unremapped inclusive=2 boundary GETNEXT" }
+                        };
+                        size_t pi;
+
+                        memset(&p_h, 0, sizeof(p_h));
+                        memset(&p_r, 0, sizeof(p_r));
+                        p_h.myvoid = &sp;
+                        cli_ss->retries = 0;
+                        cli_ss->timeout = 1000000;
+                        {
+                            netsnmp_pdu *dummy_pdu =
+                                _t128_create_restricted_bulk_pdu(0, 1);
+                            if (dummy_pdu) {
+                                _t128_configure_loopback_session(cli_ss,
+                                                                 dummy_pdu);
+                                _t128_configure_loopback_session(to_cli_ss,
+                                                                 dummy_pdu);
+                                snmp_free_pdu(dummy_pdu);
+                            }
+                        }
+
+                        for (pi = 0;
+                             pi <= sizeof(p_cases) / sizeof(p_cases[0]); pi++) {
+                            const oid *c_name, *c_base, *c_req, *c_exp, *c_rep;
+                            size_t c_name_len, c_base_len, c_req_len;
+                            size_t c_exp_len, c_rep_len;
+                            int c_incl;
+                            const char *c_label;
+                            int step;
+                            int ber_ok = 0;
+
+                            if (pi < sizeof(p_cases) / sizeof(p_cases[0])) {
+                                c_name = p_cases[pi].name;
+                                c_name_len = p_cases[pi].name_len;
+                                c_base = p_cases[pi].base;
+                                c_base_len = p_cases[pi].base_len;
+                                c_req = p_cases[pi].req;
+                                c_req_len = p_cases[pi].req_len;
+                                c_incl = p_cases[pi].inclusive;
+                                c_exp = p_cases[pi].exp_wire;
+                                c_exp_len = p_cases[pi].exp_wire_len;
+                                c_rep = p_cases[pi].reply_oid;
+                                c_rep_len = p_cases[pi].reply_len;
+                                c_label = p_cases[pi].label;
+                            } else {
+                                c_name = p_base;
+                                c_name_len = OID_LENGTH(p_base);
+                                c_base = b_max;
+                                c_base_len = MAX_OID_LEN;
+                                c_req = req_low;
+                                c_req_len = OID_LENGTH(req_low);
+                                c_incl = 0;
+                                c_exp = exp_b_max;
+                                c_exp_len = MAX_OID_LEN;
+                                c_rep = p_oid1;
+                                c_rep_len = OID_LENGTH(p_oid1);
+                                c_label = "sp->base MAX_OID_LEN predecessor";
+                            }
+
+                            memset(&sp, 0, sizeof(sp));
+                            memcpy(sp.name, c_name, c_name_len * sizeof(oid));
+                            sp.name_len = c_name_len;
+                            if (c_base_len > 0) {
+                                memcpy(sp.base, c_base,
+                                       c_base_len * sizeof(oid));
+                                sp.base_len = c_base_len;
+                                if (sp.base_len < MAX_OID_LEN)
+                                    sp.base[sp.base_len] = 0xdead;
+                            }
+                            sp.sess = cli_ss;
+
+                            cap = NULL;
+                            asp = _t128_init_delegated_batch(
+                                c_req, c_req_len, NULL, 0, MODE_GETNEXT,
+                                (long)(9120 + pi));
+                            if (asp) {
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                asp->requests[0].inclusive = c_incl;
+                                proxy_handler(&p_h, &p_r, asp->reqinfo,
+                                              asp->requests);
+                                for (step = 0; step < 4 && !cap; step++) {
+                                    fd_set fdset;
+                                    int numfds = 0, block = 1;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &tv,
+                                                     &block);
+                                    tv.tv_sec = 0;
+                                    tv.tv_usec = 100000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &tv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                                if (cap && cap->variables) {
+                                    u_char ber_buf[1024];
+                                    size_t ber_len = sizeof(ber_buf);
+                                    u_char *bp;
+
+                                    bp = asn_build_objid(
+                                        ber_buf, &ber_len, ASN_OBJECT_ID,
+                                        cap->variables->name,
+                                        cap->variables->name_length);
+                                    if (bp) {
+                                        oid dec[MAX_OID_LEN];
+                                        size_t dec_len = MAX_OID_LEN;
+                                        size_t parse_len =
+                                            (size_t)(bp - ber_buf);
+                                        u_char obj_type = 0;
+
+                                        if (asn_parse_objid(ber_buf, &parse_len,
+                                                            &obj_type, dec,
+                                                            &dec_len) &&
+                                            dec_len == c_exp_len &&
+                                            snmp_oid_compare(dec, dec_len,
+                                                             c_exp,
+                                                             c_exp_len) == 0)
+                                            ber_ok = 1;
+                                    }
+                                }
+                                OKF(cap != NULL && cap->variables && ber_ok &&
+                                    cap->variables->name_length == c_exp_len &&
+                                    snmp_oid_compare(
+                                        cap->variables->name,
+                                        cap->variables->name_length, c_exp,
+                                        c_exp_len) == 0 &&
+                                    (sp.base_len == 0 ||
+                                     sp.base_len >= MAX_OID_LEN ||
+                                     sp.base[sp.base_len] == 0xdead),
+                                    ("proxy_handler: %s", c_label));
+
+                                resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                                if (cap && resp_pdu) {
+                                    resp_pdu->reqid = cap->reqid;
+                                    resp_pdu->msgid = cap->msgid;
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, c_rep, c_rep_len,
+                                        ASN_INTEGER, &v, sizeof(v));
+                                    if (snmp_send(to_cli_ss, resp_pdu)) {
+                                        resp_pdu = NULL;
+                                        for (step = 0;
+                                             step < 4 &&
+                                                 asp->requests[0].delegated;
+                                             step++) {
+                                            fd_set fdset;
+                                            int numfds = 0, block = 1;
+
+                                            FD_ZERO(&fdset);
+                                            snmp_select_info(&numfds, &fdset,
+                                                             &tv, &block);
+                                            tv.tv_sec = 0;
+                                            tv.tv_usec = 50000;
+                                            if (select(numfds, &fdset, NULL,
+                                                       NULL, &tv) > 0)
+                                                snmp_read(&fdset);
+                                        }
+                                    }
+                                }
+                                if (c_incl) {
+                                    OKF(asp->requests[0].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED &&
+                                        asp->requests[0].status ==
+                                            SNMP_ERR_NOERROR &&
+                                        asp->requests[0].inclusive == 0 &&
+                                        snmp_oid_compare(
+                                            asp->requests[0].requestvb->name,
+                                            asp->requests[0].requestvb->
+                                                name_length,
+                                            c_req, c_req_len) == 0,
+                                        ("proxy_got_response: %s", c_label));
+                                }
+                                if (resp_pdu)
+                                    snmp_free_pdu(resp_pdu);
+                                if (cap) {
+                                    snmp_free_pdu(cap);
+                                    cap = NULL;
+                                }
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup failed");
+                            }
+                        }
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (to_cli_ss)
+                        snmp_close(to_cli_ss);
+                    if (cli_ss)
+                        snmp_close(cli_ss);
+                    if (srv_ss)
+                        snmp_close(srv_ss);
+                }
+#endif /* NETSNMP_TRANSPORT_CALLBACK_DOMAIN && (!DISABLE_SNMPV2C || USM) */
+
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                /*
+                 * 3c-2. Proxy MODE_SET_ACTION must reject out-of-range and
+                 *       mismatched response OIDs instead of leaving ASN_NULL
+                 *       or mutating requestvb->name.
+                 */
+                {
+                    static const oid ps_req1[] = { 1, 3, 6, 1, 99, 90, 1, 0 };
+                    static const oid ps_req2[] = { 1, 3, 6, 1, 99, 90, 2, 0 };
+                    static const oid ps_out[] = { 1, 3, 6, 1, 99, 88, 1, 0 };
+                    static const oid ps_mis[] = { 1, 3, 6, 1, 99, 90, 9, 0 };
+                    struct simple_proxy set_sp;
+
+                    memset(&set_sp, 0, sizeof(set_sp));
+                    memcpy(set_sp.name, ps_req1, 6 * sizeof(oid));
+                    set_sp.name_len = 6;
+
+                    asp = _t128_init_delegated_batch(
+                        ps_req1, OID_LENGTH(ps_req1),
+                        ps_req2, OID_LENGTH(ps_req2), MODE_SET_ACTION, 9095);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        snmp_pdu_add_variable(resp_pdu, ps_out,
+                                              OID_LENGTH(ps_out),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, ps_req2,
+                                              OID_LENGTH(ps_req2),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0],
+                            &set_sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                &d_sess, 95, resp_pdu, cache);
+                        OK(asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR &&
+                           asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED,
+                           "proxy rejects out-of-range SET_ACTION OID");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    asp = _t128_init_delegated_batch(
+                        ps_req1, OID_LENGTH(ps_req1),
+                        ps_req2, OID_LENGTH(ps_req2), MODE_SET_ACTION, 9096);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        snmp_pdu_add_variable(resp_pdu, ps_mis,
+                                              OID_LENGTH(ps_mis),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, ps_req2,
+                                              OID_LENGTH(ps_req2),
+                                              ASN_INTEGER, &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0],
+                            &set_sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                &d_sess, 96, resp_pdu, cache);
+                        OK(asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR &&
+                           snmp_oid_compare(asp->requests[0].requestvb->name,
+                                            asp->requests[0].requestvb->
+                                                name_length,
+                                            ps_mis, OID_LENGTH(ps_mis)) != 0,
+                           "proxy rejects mismatched SET_ACTION OID");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    /* Remapped (base_len > 0) MODE_SET_ACTION validation. */
+                    {
+                        static const oid ps_base[] = { 1, 3, 6, 1, 99, 70 };
+                        static const oid ps_rem1[] = {
+                            1, 3, 6, 1, 99, 70, 1, 0
+                        };
+                        static const oid ps_rem2[] = {
+                            1, 3, 6, 1, 99, 70, 2, 0
+                        };
+                        static const oid ps_rem_bad[] = {
+                            1, 3, 6, 1, 99, 70, 9, 0
+                        };
+
+                        memcpy(set_sp.base, ps_base, sizeof(ps_base));
+                        set_sp.base_len = OID_LENGTH(ps_base);
+                        asp = _t128_init_delegated_batch(
+                            ps_req1, OID_LENGTH(ps_req1),
+                            ps_req2, OID_LENGTH(ps_req2),
+                            MODE_SET_ACTION, 90961);
+                        resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                        if (asp && resp_pdu) {
+                            resp_pdu->errstat = SNMP_ERR_NOERROR;
+                            resp_pdu->errindex = 0;
+                            snmp_pdu_add_variable(resp_pdu, ps_rem_bad,
+                                                  OID_LENGTH(ps_rem_bad),
+                                                  ASN_INTEGER, &v, sizeof(v));
+                            snmp_pdu_add_variable(resp_pdu, ps_rem2,
+                                                  OID_LENGTH(ps_rem2),
+                                                  ASN_INTEGER, &v, sizeof(v));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                &set_sp);
+                            if (cache)
+                                proxy_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, 961, resp_pdu, cache);
+                            OK(asp->requests[0].status == SNMP_ERR_GENERR &&
+                               asp->requests[1].status == SNMP_ERR_GENERR,
+                               "proxy rejects mismatched remapped SET_ACTION "
+                               "OID");
+                        } else {
+                            OK(0, "setup failed");
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+
+                        asp = _t128_init_delegated_batch(
+                            ps_req1, OID_LENGTH(ps_req1),
+                            ps_req2, OID_LENGTH(ps_req2),
+                            MODE_SET_ACTION, 90962);
+                        resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                        if (asp && resp_pdu) {
+                            resp_pdu->errstat = SNMP_ERR_NOERROR;
+                            resp_pdu->errindex = 0;
+                            snmp_pdu_add_variable(resp_pdu, ps_rem1,
+                                                  OID_LENGTH(ps_rem1),
+                                                  ASN_INTEGER, &v, sizeof(v));
+                            snmp_pdu_add_variable(resp_pdu, ps_rem2,
+                                                  OID_LENGTH(ps_rem2),
+                                                  ASN_INTEGER, &v, sizeof(v));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                &set_sp);
+                            if (cache)
+                                proxy_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, 962, resp_pdu, cache);
+                            OK(asp->requests[0].status == SNMP_ERR_NOERROR &&
+                               asp->requests[1].status == SNMP_ERR_NOERROR &&
+                               snmp_oid_compare(
+                                   asp->requests[0].requestvb->name,
+                                   asp->requests[0].requestvb->name_length,
+                                   ps_req1, OID_LENGTH(ps_req1)) == 0,
+                               "proxy accepts matching remapped SET_ACTION "
+                               "OIDs");
+                        } else {
+                            OK(0, "setup failed");
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+                }
+
+                /*
+                 * 3c-3. Batched proxy MODE_SET_ACTION failure on vb 2 must not
+                 *       be overwritten by SNMP_ERR_UNDOFAILED in MODE_SET_UNDO;
+                 *       MODE_SET_UNDO only reports UNDOFAILED if all succeeded.
+                 */
+                {
+                    static const oid ps_b1[] = { 1, 3, 6, 1, 99, 90, 3, 0 };
+                    static const oid ps_b2[] = { 1, 3, 6, 1, 99, 90, 4, 0 };
+                    netsnmp_mib_handler p_hnd;
+                    netsnmp_handler_registration p_reg;
+                    int undo_rc;
+
+                    memset(&p_hnd, 0, sizeof(p_hnd));
+                    memset(&p_reg, 0, sizeof(p_reg));
+
+                    asp = _t128_init_delegated_batch(
+                        ps_b1, OID_LENGTH(ps_b1), ps_b2, OID_LENGTH(ps_b2),
+                        MODE_SET_ACTION, 9097);
+                    resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = SNMP_ERR_WRONGVALUE;
+                        resp_pdu->errindex = 2;
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                &d_sess, 97, resp_pdu, cache);
+                        asp->mode = MODE_SET_UNDO;
+                        asp->reqinfo->mode = MODE_SET_UNDO;
+                        undo_rc = proxy_handler(&p_hnd, &p_reg, asp->reqinfo,
+                                                asp->requests);
+                        OK(undo_rc == SNMP_ERR_NOERROR &&
+                           asp->requests[0].status == SNMP_ERR_NOERROR &&
+                           asp->requests[1].status == SNMP_ERR_WRONGVALUE,
+                           "proxy UNDO preserves vb2 WRONGVALUE in batch");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    asp = _t128_init_delegated_batch(
+                        ps_b1, OID_LENGTH(ps_b1), ps_b2, OID_LENGTH(ps_b2),
+                        MODE_SET_UNDO, 9098);
+                    if (asp) {
+                        undo_rc = proxy_handler(&p_hnd, &p_reg, asp->reqinfo,
+                                                asp->requests);
+                        OK(undo_rc == SNMP_ERR_UNDOFAILED &&
+                           asp->requests[0].status == SNMP_ERR_UNDOFAILED,
+                           "proxy UNDO returns UNDOFAILED when all succeeded");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    free_agent_snmp_session(asp);
+
+                    asp = _t128_init_delegated_batch(
+                        ps_b1, OID_LENGTH(ps_b1), ps_b2, OID_LENGTH(ps_b2),
+                        MODE_SET_ACTION, 9099);
+                    if (asp) {
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], &sp);
+                        if (cache)
+                            proxy_got_response(
+                                NETSNMP_CALLBACK_OP_TIMED_OUT,
+                                &d_sess, 99, NULL, cache);
+                        OK(asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR &&
+                           asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED,
+                           "proxy OP_TIMED_OUT fails all SET_ACTION requests");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    free_agent_snmp_session(asp);
+
+                    asp = _t128_init_delegated_batch(
+                        ps_b1, OID_LENGTH(ps_b1), ps_b2, OID_LENGTH(ps_b2),
+                        MODE_SET_ACTION, 9100);
+                    if (asp) {
+                        proxy_handler(&p_hnd, &p_reg, asp->reqinfo,
+                                      asp->requests);
+                        OK(asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR,
+                           "proxy_handler !sp fails all SET_ACTION requests");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    free_agent_snmp_session(asp);
+                }
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
+
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    (!defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM))
+                /*
+                 * 3c-4. proxy_handler() split-subtree start_a lower-bound
+                 *       clamping and proxy_fill_in_session() community
+                 *       copy/cleanup.
+                 */
+                {
+                    static const oid ps_root[] = { 1, 3, 6, 1, 99, 90 };
+                    static const oid ps_start[] = { 1, 3, 6, 1, 99, 90, 5 };
+                    static const oid ps_req[] = { 1, 3, 6, 1, 99, 90, 2 };
+                    static const oid ps_u_wire[] = {
+                        1, 3, 6, 1, 99, 90, 4, MAX_SUBID
+                    };
+                    static const oid ps_u_rep[] = {
+                        1, 3, 6, 1, 99, 90, 5, 0
+                    };
+                    static const oid ps_base[] = { 1, 3, 6, 1, 99, 200 };
+                    static const oid ps_r_wire[] = {
+                        1, 3, 6, 1, 99, 200, 4, MAX_SUBID
+                    };
+                    static const oid ps_r_rep[] = {
+                        1, 3, 6, 1, 99, 200, 5, 0
+                    };
+                    static const struct {
+                        const oid  *base;
+                        size_t      base_len;
+                        const oid  *exp_wire;
+                        size_t      exp_wire_len;
+                        const oid  *rep_oid;
+                        size_t      rep_len;
+                        const char *label;
+                    } split_cases[] = {
+                        { NULL, 0, ps_u_wire, OID_LENGTH(ps_u_wire),
+                          ps_u_rep, OID_LENGTH(ps_u_rep),
+                          "unremapped split subtree start_a clamp" },
+                        { ps_base, OID_LENGTH(ps_base), ps_r_wire,
+                          OID_LENGTH(ps_r_wire), ps_r_rep, OID_LENGTH(ps_r_rep),
+                          "remapped split subtree start_a clamp" }
+                    };
+                    netsnmp_session *srv_ss, *cli_ss, *to_cli_ss;
+                    netsnmp_pdu *cap = NULL;
+
+                    srv_ss = netsnmp_callback_open(0, _t128_capture_cb, NULL,
+                                                   NULL);
+                    if (srv_ss)
+                        srv_ss->callback_magic = &cap;
+                    cli_ss = netsnmp_callback_open(
+                        srv_ss ? srv_ss->local_port : 1, NULL, NULL, NULL);
+                    to_cli_ss = netsnmp_callback_open(
+                        cli_ss ? cli_ss->local_port : 2, NULL, NULL, NULL);
+                    if (srv_ss && cli_ss && to_cli_ss) {
+                        netsnmp_mib_handler p_h;
+                        netsnmp_handler_registration p_r;
+                        netsnmp_subtree split_sub;
+                        struct timeval tv;
+                        size_t si;
+
+                        memset(&p_h, 0, sizeof(p_h));
+                        memset(&p_r, 0, sizeof(p_r));
+                        memset(&split_sub, 0, sizeof(split_sub));
+                        split_sub.start_a = NETSNMP_REMOVE_CONST(oid *,
+                                                                 ps_start);
+                        split_sub.start_len = OID_LENGTH(ps_start);
+                        p_h.myvoid = &sp;
+                        cli_ss->retries = 0;
+                        cli_ss->timeout = 1000000;
+                        {
+                            netsnmp_pdu *dummy_pdu =
+                                _t128_create_restricted_bulk_pdu(0, 1);
+                            if (dummy_pdu) {
+                                _t128_configure_loopback_session(cli_ss,
+                                                                 dummy_pdu);
+                                _t128_configure_loopback_session(to_cli_ss,
+                                                                 dummy_pdu);
+                                snmp_free_pdu(dummy_pdu);
+                            }
+                        }
+
+                        for (si = 0;
+                             si < sizeof(split_cases) / sizeof(split_cases[0]);
+                             si++) {
+                            int step;
+
+                            memset(&sp, 0, sizeof(sp));
+                            memcpy(sp.name, ps_root, sizeof(ps_root));
+                            sp.name_len = OID_LENGTH(ps_root);
+                            if (split_cases[si].base_len > 0) {
+                                memcpy(sp.base, split_cases[si].base,
+                                       split_cases[si].base_len * sizeof(oid));
+                                sp.base_len = split_cases[si].base_len;
+                            }
+                            sp.sess = cli_ss;
+                            cap = NULL;
+
+                            asp = _t128_init_delegated_batch(
+                                ps_req, OID_LENGTH(ps_req), NULL, 0,
+                                MODE_GETNEXT, (long)(9130 + si));
+                            if (asp) {
+                                asp->requests[0].subtree = &split_sub;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                proxy_handler(&p_h, &p_r, asp->reqinfo,
+                                              asp->requests);
+                                for (step = 0; step < 4 && !cap; step++) {
+                                    fd_set fdset;
+                                    int numfds = 0, block = 1;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &tv,
+                                                     &block);
+                                    tv.tv_sec = 0;
+                                    tv.tv_usec = 100000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &tv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                                OKF(cap != NULL && cap->variables &&
+                                    cap->variables->name_length ==
+                                        split_cases[si].exp_wire_len &&
+                                    snmp_oid_compare(
+                                        cap->variables->name,
+                                        cap->variables->name_length,
+                                        split_cases[si].exp_wire,
+                                        split_cases[si].exp_wire_len) == 0,
+                                    ("proxy_handler: %s",
+                                     split_cases[si].label));
+
+                                resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                                if (cap && resp_pdu) {
+                                    resp_pdu->reqid = cap->reqid;
+                                    resp_pdu->msgid = cap->msgid;
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, split_cases[si].rep_oid,
+                                        split_cases[si].rep_len, ASN_INTEGER,
+                                        &v, sizeof(v));
+                                    if (snmp_send(to_cli_ss, resp_pdu)) {
+                                        resp_pdu = NULL;
+                                        for (step = 0;
+                                             step < 4 &&
+                                                 asp->requests[0].delegated;
+                                             step++) {
+                                            fd_set fdset;
+                                            int numfds = 0, block = 1;
+
+                                            FD_ZERO(&fdset);
+                                            snmp_select_info(&numfds, &fdset,
+                                                             &tv, &block);
+                                            tv.tv_sec = 0;
+                                            tv.tv_usec = 50000;
+                                            if (select(numfds, &fdset, NULL,
+                                                       NULL, &tv) > 0)
+                                                snmp_read(&fdset);
+                                        }
+                                    }
+                                }
+                                OKF(asp->requests[0].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[0].status ==
+                                        SNMP_ERR_NOERROR &&
+                                    snmp_oid_compare(
+                                        asp->requests[0].requestvb->name,
+                                        asp->requests[0].requestvb->name_length,
+                                        ps_u_rep, OID_LENGTH(ps_u_rep)) == 0,
+                                    ("proxy_got_response: %s",
+                                     split_cases[si].label));
+                                if (resp_pdu)
+                                    snmp_free_pdu(resp_pdu);
+                                if (cap) {
+                                    snmp_free_pdu(cap);
+                                    cap = NULL;
+                                }
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup failed");
+                            }
+                        }
+
+#if !defined(NETSNMP_DISABLE_SNMPV2C) || !defined(NETSNMP_DISABLE_SNMPV1)
+                        {
+                            int c_ver =
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                                SNMP_VERSION_2c;
+#else
+                                SNMP_VERSION_1;
+#endif
+                            int ci;
+
+                            cli_ss->version = c_ver;
+                            to_cli_ss->version = c_ver;
+                            free(to_cli_ss->community);
+                            to_cli_ss->community = (u_char *)strdup("proxycom");
+                            to_cli_ss->community_len =
+                                to_cli_ss->community ? 8 : 0;
+
+                            memset(&sp, 0, sizeof(sp));
+                            memcpy(sp.name, ps_root, sizeof(ps_root));
+                            sp.name_len = OID_LENGTH(ps_root);
+                            sp.sess = cli_ss;
+
+                            /* Case 0: empty PDU community fails cleanly. */
+                            free(cli_ss->community);
+                            cli_ss->community = NULL;
+                            cli_ss->community_len = 0;
+                            cap = NULL;
+                            asp = _t128_init_delegated_batch(
+                                ps_u_rep, OID_LENGTH(ps_u_rep), NULL, 0,
+                                MODE_GET, 9135);
+                            if (asp) {
+                                asp->pdu->version = c_ver;
+                                free(asp->pdu->community);
+                                asp->pdu->community = NULL;
+                                asp->pdu->community_len = 0;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                proxy_handler(&p_h, &p_r, asp->reqinfo,
+                                              asp->requests);
+                                OK(cap == NULL &&
+                                   asp->requests[0].delegated ==
+                                       REQUEST_IS_NOT_DELEGATED &&
+                                   asp->requests[0].status == SNMP_ERR_GENERR &&
+                                   cli_ss->community == NULL &&
+                                   cli_ss->community_len == 0,
+                                   "proxy_fill_in_session fails when PDU "
+                                   "lacks community");
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup failed");
+                            }
+
+                            /*
+                             * Cases 1-2: NULL community and -Cc strdup("")
+                             * community copy PDU community without leaking.
+                             */
+                            for (ci = 0; ci < 2; ci++) {
+                                int step;
+
+                                free(cli_ss->community);
+                                cli_ss->community =
+                                    ci ? (u_char *)strdup("") : NULL;
+                                cli_ss->community_len = 0;
+                                cap = NULL;
+                                asp = _t128_init_delegated_batch(
+                                    ps_u_rep, OID_LENGTH(ps_u_rep), NULL, 0,
+                                    MODE_GET, (long)(9136 + ci));
+                                if (asp) {
+                                    asp->pdu->version = c_ver;
+                                    free(asp->pdu->community);
+                                    asp->pdu->community =
+                                        (u_char *)strdup("proxycom");
+                                    asp->pdu->community_len =
+                                        asp->pdu->community ? 8 : 0;
+                                    asp->requests[0].delegated =
+                                        REQUEST_IS_NOT_DELEGATED;
+                                    proxy_handler(&p_h, &p_r, asp->reqinfo,
+                                                  asp->requests);
+                                    for (step = 0; step < 4 && !cap; step++) {
+                                        fd_set fdset;
+                                        int numfds = 0, block = 1;
+
+                                        FD_ZERO(&fdset);
+                                        snmp_select_info(&numfds, &fdset, &tv,
+                                                         &block);
+                                        tv.tv_sec = 0;
+                                        tv.tv_usec = 100000;
+                                        if (select(numfds, &fdset, NULL, NULL,
+                                                   &tv) > 0)
+                                            snmp_read(&fdset);
+                                    }
+                                    OKF(cap != NULL &&
+                                        cap->community_len == 8 &&
+                                        memcmp(cap->community, "proxycom",
+                                               8) == 0 &&
+                                        cli_ss->community == NULL &&
+                                        cli_ss->community_len == 0,
+                                        ("proxy_fill_in_session copies PDU "
+                                         "community (%s)",
+                                         ci ? "-Cc empty string" : "NULL"));
+                                    resp_pdu = snmp_pdu_create(
+                                        SNMP_MSG_RESPONSE);
+                                    if (cap && resp_pdu) {
+                                        resp_pdu->reqid = cap->reqid;
+                                        resp_pdu->msgid = cap->msgid;
+                                        snmp_pdu_add_variable(
+                                            resp_pdu, ps_u_rep,
+                                            OID_LENGTH(ps_u_rep), ASN_INTEGER,
+                                            &v, sizeof(v));
+                                        if (snmp_send(to_cli_ss, resp_pdu)) {
+                                            resp_pdu = NULL;
+                                            for (step = 0;
+                                                 step < 4 &&
+                                                     asp->requests[0].delegated;
+                                                 step++) {
+                                                fd_set fdset;
+                                                int numfds = 0, block = 1;
+
+                                                FD_ZERO(&fdset);
+                                                snmp_select_info(&numfds,
+                                                                 &fdset, &tv,
+                                                                 &block);
+                                                tv.tv_sec = 0;
+                                                tv.tv_usec = 50000;
+                                                if (select(numfds, &fdset, NULL,
+                                                           NULL, &tv) > 0)
+                                                    snmp_read(&fdset);
+                                            }
+                                        }
+                                    }
+                                    OKF(asp->requests[0].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED &&
+                                        asp->requests[0].status ==
+                                            SNMP_ERR_NOERROR,
+                                        ("proxy_fill_in_session response "
+                                         "completed (%s)",
+                                         ci ? "-Cc empty string" : "NULL"));
+                                    if (resp_pdu)
+                                        snmp_free_pdu(resp_pdu);
+                                    if (cap) {
+                                        snmp_free_pdu(cap);
+                                        cap = NULL;
+                                    }
+                                    free_agent_snmp_session(asp);
+                                } else {
+                                    OK(0, "setup failed");
+                                }
+                            }
+                        }
+#endif /* !NETSNMP_DISABLE_SNMPV2C || !NETSNMP_DISABLE_SNMPV1 */
+
+                        /*
+                         * 3c-5. Pass-1 inclusive MODE_GET with requestvb->name
+                         *       below lower_oid must skip backend send, set
+                         *       SNMP_NOSUCHOBJECT, and align mixed batches.
+                         */
+                        {
+                            static const oid lo_short[] = { 1, 3, 6, 0 };
+                            static const oid lo_in_range[] = {
+                                1, 3, 6, 1, 99, 90, 2, 0
+                            };
+                            netsnmp_pdu tmp_pdu;
+                            size_t pass_i;
+
+                            memset(&tmp_pdu, 0, sizeof(tmp_pdu));
+                            cli_ss->version =
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                                SNMP_VERSION_2c;
+#else
+                                SNMP_VERSION_3;
+#endif
+                            to_cli_ss->version = cli_ss->version;
+                            tmp_pdu.version = cli_ss->version;
+                            _t128_configure_loopback_session(cli_ss, &tmp_pdu);
+                            _t128_configure_loopback_session(to_cli_ss,
+                                                             &tmp_pdu);
+
+                            for (pass_i = 0; pass_i < 2; pass_i++) {
+                                memset(&sp, 0, sizeof(sp));
+                                memcpy(sp.name, ps_root, sizeof(ps_root));
+                                sp.name_len = OID_LENGTH(ps_root);
+                                if (pass_i == 1) {
+                                    memcpy(sp.base, p_base, sizeof(p_base));
+                                    sp.base_len = OID_LENGTH(p_base);
+                                }
+                                sp.sess = cli_ss;
+                                cap = NULL;
+                                asp = _t128_init_delegated_batch(
+                                    lo_short, OID_LENGTH(lo_short), NULL, 0,
+                                    MODE_GET, (long)(9140 + pass_i));
+                                if (asp) {
+                                    asp->oldmode = SNMP_MSG_GETNEXT;
+                                    asp->requests[0].inclusive = 1;
+                                    asp->requests[0].delegated =
+                                        REQUEST_IS_NOT_DELEGATED;
+                                    proxy_handler(&p_h, &p_r, asp->reqinfo,
+                                                  asp->requests);
+                                    OKF(cap == NULL &&
+                                        asp->requests[0].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED &&
+                                        asp->requests[0].status ==
+                                            SNMP_ERR_NOERROR &&
+                                        asp->requests[0].inclusive == 1 &&
+                                        asp->requests[0].requestvb->type ==
+                                            SNMP_NOSUCHOBJECT,
+                                        ("proxy Pass-1 MODE_GET < lower_oid "
+                                         "returns NOSUCHOBJECT (%s)",
+                                         pass_i ? "remapped short" :
+                                                  "unremapped"));
+                                    free_agent_snmp_session(asp);
+                                } else {
+                                    OK(0, "setup failed");
+                                }
+                            }
+
+                            /* Mixed batch: vb0 < lower_oid, vb1 >= lower_oid */
+                            for (pass_i = 0; pass_i < 2; pass_i++) {
+                                int step;
+
+                                memset(&sp, 0, sizeof(sp));
+                                memcpy(sp.name, ps_root, sizeof(ps_root));
+                                sp.name_len = OID_LENGTH(ps_root);
+                                sp.sess = cli_ss;
+                                cap = NULL;
+                                asp = _t128_init_delegated_batch(
+                                    lo_short, OID_LENGTH(lo_short),
+                                    lo_in_range, OID_LENGTH(lo_in_range),
+                                    MODE_GET, (long)(9142 + pass_i));
+                                if (asp) {
+                                    asp->oldmode = SNMP_MSG_GETNEXT;
+                                    asp->requests[0].inclusive = 1;
+                                    asp->requests[1].inclusive = 1;
+                                    asp->requests[0].delegated =
+                                        REQUEST_IS_NOT_DELEGATED;
+                                    asp->requests[1].delegated =
+                                        REQUEST_IS_NOT_DELEGATED;
+                                    proxy_handler(&p_h, &p_r, asp->reqinfo,
+                                                  asp->requests);
+                                    for (step = 0; step < 4 && !cap; step++) {
+                                        fd_set fdset;
+                                        int numfds = 0, block = 1;
+
+                                        FD_ZERO(&fdset);
+                                        snmp_select_info(&numfds, &fdset, &tv,
+                                                         &block);
+                                        tv.tv_sec = 0;
+                                        tv.tv_usec = 100000;
+                                        if (select(numfds, &fdset, NULL, NULL,
+                                                   &tv) > 0)
+                                            snmp_read(&fdset);
+                                    }
+                                    resp_pdu =
+                                        snmp_pdu_create(SNMP_MSG_RESPONSE);
+                                    if (cap && resp_pdu) {
+                                        resp_pdu->reqid = cap->reqid;
+                                        resp_pdu->msgid = cap->msgid;
+                                        if (pass_i == 0) {
+                                            snmp_pdu_add_variable(
+                                                resp_pdu, lo_in_range,
+                                                OID_LENGTH(lo_in_range),
+                                                ASN_INTEGER, &v, sizeof(v));
+                                        } else {
+                                            resp_pdu->errstat = SNMP_ERR_GENERR;
+                                            resp_pdu->errindex = 1;
+                                            snmp_pdu_add_variable(
+                                                resp_pdu, lo_in_range,
+                                                OID_LENGTH(lo_in_range),
+                                                ASN_NULL, NULL, 0);
+                                        }
+                                        if (snmp_send(to_cli_ss, resp_pdu)) {
+                                            resp_pdu = NULL;
+                                            for (step = 0;
+                                                 step < 4 &&
+                                                     asp->requests[1].delegated;
+                                                 step++) {
+                                                fd_set fdset;
+                                                int numfds = 0, block = 1;
+
+                                                FD_ZERO(&fdset);
+                                                snmp_select_info(&numfds,
+                                                                 &fdset, &tv,
+                                                                 &block);
+                                                tv.tv_sec = 0;
+                                                tv.tv_usec = 50000;
+                                                if (select(numfds, &fdset, NULL,
+                                                           NULL, &tv) > 0)
+                                                    snmp_read(&fdset);
+                                            }
+                                        }
+                                    }
+                                    OKF(cap != NULL && cap->variables &&
+                                        cap->variables->next_variable == NULL &&
+                                        asp->requests[0].requestvb->type ==
+                                            SNMP_NOSUCHOBJECT &&
+                                        asp->requests[0].status ==
+                                            SNMP_ERR_NOERROR &&
+                                        asp->requests[1].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED &&
+                                        asp->requests[1].status ==
+                                            (pass_i ? SNMP_ERR_GENERR :
+                                                      SNMP_ERR_NOERROR),
+                                        ("proxy Pass-1 mixed batch < lower_oid "
+                                         "(%s)", pass_i ? "errindex=1" :
+                                                          "reply"));
+                                    if (resp_pdu)
+                                        snmp_free_pdu(resp_pdu);
+                                    if (cap) {
+                                        snmp_free_pdu(cap);
+                                        cap = NULL;
+                                    }
+                                    free_agent_snmp_session(asp);
+                                } else {
+                                    OK(0, "setup failed");
+                                }
+                            }
+
+                            /* Mixed batch vb mismatch preserves unsent vb0 */
+                            memset(&sp, 0, sizeof(sp));
+                            memcpy(sp.name, ps_root, sizeof(ps_root));
+                            sp.name_len = OID_LENGTH(ps_root);
+                            sp.sess = cli_ss;
+                            asp = _t128_init_delegated_batch(
+                                lo_short, OID_LENGTH(lo_short),
+                                lo_in_range, OID_LENGTH(lo_in_range),
+                                MODE_GET, 9144);
+                            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                netsnmp_delegated_cache *pcache;
+
+                                asp->oldmode = SNMP_MSG_GETNEXT;
+                                asp->requests[0].inclusive = 1;
+                                asp->requests[1].inclusive = 1;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                asp->requests[1].delegated =
+                                    REQUEST_IS_DELEGATED;
+                                snmp_set_var_typed_value(
+                                    asp->requests[0].requestvb,
+                                    SNMP_NOSUCHOBJECT, NULL, 0);
+                                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(
+                                    resp_pdu, lo_in_range,
+                                    OID_LENGTH(lo_in_range),
+                                    ASN_INTEGER, &v, sizeof(v));
+                                snmp_pdu_add_variable(
+                                    resp_pdu, lo_in_range,
+                                    OID_LENGTH(lo_in_range),
+                                    ASN_INTEGER, &v, sizeof(v));
+                                pcache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo,
+                                    &asp->requests[0], &sp);
+                                if (pcache)
+                                    proxy_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        cli_ss, 9144, resp_pdu, pcache);
+                                OKF(asp->requests[0].requestvb->type ==
+                                        SNMP_NOSUCHOBJECT &&
+                                    asp->requests[0].status ==
+                                        SNMP_ERR_NOERROR &&
+                                    asp->requests[0].inclusive == 1 &&
+                                    asp->requests[1].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[1].status == SNMP_ERR_GENERR,
+                                    ("proxy_got_response vb mismatch skips "
+                                     "unsent Pass-1 MODE_GET OID "
+                                     "(t0=%u s0=%d s1=%d)",
+                                     (unsigned)asp->requests[0].requestvb->type,
+                                     asp->requests[0].status,
+                                     asp->requests[1].status));
+                            } else {
+                                OK(0, "allocated proxy Pass-1 mismatch test");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+                        }
+
+#ifdef NETSNMP_SECMOD_USM
+                        /*
+                         * 3c-6. Synchronous SNMPv3 probe OP_TIMED_OUT inside
+                         *       snmp_async_send_cp() returning 0 preserves
+                         *       SNMP_ERR_NOERROR on walks (both off and on
+                         *       agent_delegated_list) and errors on MODE_GET.
+                         */
+                        {
+                            netsnmp_session *v3_srv, *v3_cli;
+
+                            v3_srv = netsnmp_callback_open(0, _t128_drop_cb,
+                                                           NULL, NULL);
+                            v3_cli = v3_srv ?
+                                netsnmp_callback_open(v3_srv->local_port, NULL,
+                                                      NULL, NULL) : NULL;
+                            if (v3_srv && v3_cli) {
+                                int m_i;
+                                static const int tm_modes[3] = {
+                                    MODE_GETNEXT, MODE_GETNEXT, MODE_GET
+                                };
+
+                                memset(&sp, 0, sizeof(sp));
+                                memcpy(sp.name, ps_root, sizeof(ps_root));
+                                sp.name_len = OID_LENGTH(ps_root);
+                                sp.sess = v3_cli;
+                                v3_cli->version = SNMP_VERSION_3;
+                                v3_cli->retries = 0;
+                                v3_cli->timeout = 1000;
+                                free(v3_cli->securityName);
+                                v3_cli->securityName = strdup("u1");
+                                v3_cli->securityNameLen =
+                                    v3_cli->securityName ? 2 : 0;
+                                v3_cli->securityModel = SNMP_SEC_MODEL_USM;
+                                v3_cli->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+
+                                for (m_i = 0; m_i < 3; m_i++) {
+                                    fd_set fdset;
+                                    int numfds = 0, block = 1;
+                                    struct timeval dtv;
+
+                                    v3_cli->flags &= ~SNMP_FLAGS_DONT_PROBE;
+                                    v3_cli->securityEngineIDLen = 0;
+                                    SNMP_FREE(v3_cli->securityEngineID);
+                                    asp = _t128_init_delegated_batch(
+                                        ps_u_rep, OID_LENGTH(ps_u_rep), NULL, 0,
+                                        tm_modes[m_i], (long)(9145 + m_i));
+                                    if (asp) {
+                                        if (m_i == 0)
+                                            netsnmp_remove_from_delegated(asp);
+                                        asp->requests[0].delegated =
+                                            REQUEST_IS_NOT_DELEGATED;
+                                        proxy_handler(&p_h, &p_r, asp->reqinfo,
+                                                      asp->requests);
+                                        OKF(asp->requests[0].delegated ==
+                                                REQUEST_IS_NOT_DELEGATED &&
+                                            asp->requests[0].status ==
+                                                (tm_modes[m_i] == MODE_GET ?
+                                                 SNMP_ERR_GENERR :
+                                                 SNMP_ERR_NOERROR),
+                                            ("proxy sync v3 OP_TIMED_OUT "
+                                             "case %d", m_i));
+                                        free_agent_snmp_session(asp);
+                                    } else {
+                                        OK(0, "setup failed");
+                                    }
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &dtv,
+                                                     &block);
+                                    dtv.tv_sec = 0;
+                                    dtv.tv_usec = 10000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &dtv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                            } else {
+                                OK(0, "setup failed");
+                            }
+                            if (v3_cli)
+                                snmp_close(v3_cli);
+                            if (v3_srv)
+                                snmp_close(v3_srv);
+                        }
+#endif /* NETSNMP_SECMOD_USM */
+
+                        /*
+                         * 3c-10. proxy_handler() error paths mark all requests
+                         *        even when agent_req_info is NULL, preserve
+                         *        unsent Pass-1 requests, and avoid clamping
+                         *        requests already inside (pred(start_a),
+                         *        start_a) backward.
+                         */
+                        {
+                            static const oid ps_lo_short[] = { 1, 3, 6, 0 };
+                            static const oid ps_lo_in_range[] = {
+                                1, 3, 6, 1, 99, 90, 2, 0
+                            };
+                            static const oid ps_gap_u[] = {
+                                1, 3, 6, 1, 99, 90, 4, MAX_SUBID, 5
+                            };
+                            static const oid ps_gap_r[] = {
+                                1, 3, 6, 1, 99, 200, 4, MAX_SUBID, 5
+                            };
+                            oid long_oid[MAX_OID_LEN];
+                            netsnmp_agent_session d_asp;
+                            netsnmp_pdu d_pdu;
+                            netsnmp_agent_request_info d_ri;
+                            netsnmp_request_info d_reqs[2];
+                            netsnmp_variable_list *d_vb = NULL;
+                            netsnmp_transport *fail_tr;
+                            netsnmp_session fail_tmpl, *fail_ss;
+                            size_t li;
+
+                            for (li = 0; li < MAX_OID_LEN; li++)
+                                long_oid[li] = (li < 6) ? ps_root[li] :
+                                                          (oid)(li + 1);
+
+                            /* Direct caller without request->agent_req_info */
+                            for (si = 0; si < 3; si++) {
+                                fail_tr = NULL;
+                                fail_ss = NULL;
+                                memset(&sp, 0, sizeof(sp));
+                                memcpy(sp.name, ps_root, sizeof(ps_root));
+                                sp.name_len = OID_LENGTH(ps_root);
+                                d_vb = NULL;
+                                memset(&d_ri, 0, sizeof(d_ri));
+                                memset(d_reqs, 0, sizeof(d_reqs));
+                                memset(&d_asp, 0, sizeof(d_asp));
+                                memset(&d_pdu, 0, sizeof(d_pdu));
+                                d_ri.mode = (si == 1) ? MODE_GETNEXT : MODE_GET;
+                                if (si == 0) {
+#if !defined(NETSNMP_DISABLE_SNMPV2C) || !defined(NETSNMP_DISABLE_SNMPV1)
+                                    sp.sess = cli_ss;
+                                    free(cli_ss->community);
+                                    cli_ss->community = NULL;
+                                    cli_ss->community_len = 0;
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                                    cli_ss->version = SNMP_VERSION_2c;
+#else
+                                    cli_ss->version = SNMP_VERSION_1;
+#endif
+                                    snmp_varlist_add_variable(
+                                        &d_vb, ps_u_rep, OID_LENGTH(ps_u_rep),
+                                        ASN_NULL, NULL, 0);
+                                    snmp_varlist_add_variable(
+                                        &d_vb, ps_u_rep, OID_LENGTH(ps_u_rep),
+                                        ASN_NULL, NULL, 0);
+#else
+                                    continue;
+#endif
+                                } else if (si == 1) {
+                                    memcpy(sp.base, ps_base, sizeof(ps_base));
+                                    sp.base_len = OID_LENGTH(ps_base);
+                                    sp.name_len = OID_LENGTH(ps_root) - 2;
+                                    sp.sess = cli_ss;
+                                    snmp_varlist_add_variable(
+                                        &d_vb, long_oid, MAX_OID_LEN - 1,
+                                        ASN_NULL, NULL, 0);
+                                    snmp_varlist_add_variable(
+                                        &d_vb, long_oid, MAX_OID_LEN - 1,
+                                        ASN_NULL, NULL, 0);
+                                } else {
+                                    fail_tr = SNMP_MALLOC_TYPEDEF(
+                                        netsnmp_transport);
+                                    if (fail_tr) {
+                                        fail_tr->sock = NETSNMP_INVALID_SOCKET;
+                                        fail_tr->msgMaxSize = 65507;
+                                        fail_tr->f_send = _t128_fail_send;
+                                        fail_tr->f_close = _t128_fail_close;
+                                    }
+                                    snmp_sess_init(&fail_tmpl);
+                                    fail_tmpl.retries = 0;
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                                    fail_tmpl.version = SNMP_VERSION_2c;
+                                    fail_tmpl.community =
+                                        (u_char *)NETSNMP_REMOVE_CONST(
+                                            char *, "proxycom");
+                                    fail_tmpl.community_len = 8;
+#elif defined(NETSNMP_SECMOD_USM)
+                                    fail_tmpl.version = SNMP_VERSION_3;
+                                    fail_tmpl.securityModel =
+                                        SNMP_SEC_MODEL_USM;
+                                    fail_tmpl.securityLevel =
+                                        SNMP_SEC_LEVEL_NOAUTH;
+                                    fail_tmpl.flags |= SNMP_FLAGS_DONT_PROBE;
+                                    fail_tmpl.securityName =
+                                        NETSNMP_REMOVE_CONST(char *, "u1");
+                                    fail_tmpl.securityNameLen = 2;
+#endif
+                                    fail_ss = fail_tr ?
+                                        snmp_add(&fail_tmpl, fail_tr, NULL,
+                                                 NULL) : NULL;
+                                    sp.sess = fail_ss;
+                                    d_asp.pdu = &d_pdu;
+                                    d_ri.asp = &d_asp;
+                                    snmp_varlist_add_variable(
+                                        &d_vb, ps_u_rep, OID_LENGTH(ps_u_rep),
+                                        ASN_NULL, NULL, 0);
+                                    snmp_varlist_add_variable(
+                                        &d_vb, ps_u_rep, OID_LENGTH(ps_u_rep),
+                                        ASN_NULL, NULL, 0);
+                                }
+                                if (d_vb && d_vb->next_variable && sp.sess) {
+                                    d_reqs[0].requestvb = d_vb;
+                                    d_reqs[0].next = &d_reqs[1];
+                                    d_reqs[1].requestvb = d_vb->next_variable;
+                                    d_reqs[1].prev = &d_reqs[0];
+                                    proxy_handler(&p_h, &p_r, &d_ri, d_reqs);
+                                    OKF(d_reqs[0].status == SNMP_ERR_GENERR &&
+                                        d_reqs[1].status == SNMP_ERR_GENERR &&
+                                        d_reqs[0].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED &&
+                                        d_reqs[1].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED,
+                                        ("proxy_handler direct caller error "
+                                         "marks all requests (case=%lu)",
+                                         (unsigned long)si));
+                                } else {
+                                    OK(0, "setup proxy direct caller test");
+                                }
+                                snmp_free_varbind(d_vb);
+                                if (fail_ss)
+                                    snmp_close(fail_ss);
+                                else if (fail_tr)
+                                    netsnmp_transport_free(fail_tr);
+                            }
+
+                            /* Mixed Pass-1 inclusive batch preserves vb0 */
+                            for (si = 0; si < 2; si++) {
+                                fail_tr = NULL;
+                                fail_ss = NULL;
+                                memset(&sp, 0, sizeof(sp));
+                                memcpy(sp.name, ps_root, sizeof(ps_root));
+                                sp.name_len = OID_LENGTH(ps_root);
+                                if (si == 0) {
+#if !defined(NETSNMP_DISABLE_SNMPV2C) || !defined(NETSNMP_DISABLE_SNMPV1)
+                                    asp = _t128_init_delegated_batch(
+                                        ps_lo_short, OID_LENGTH(ps_lo_short),
+                                        ps_lo_in_range,
+                                        OID_LENGTH(ps_lo_in_range),
+                                        MODE_GET, 9150);
+                                    sp.sess = cli_ss;
+                                    free(cli_ss->community);
+                                    cli_ss->community = NULL;
+                                    cli_ss->community_len = 0;
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                                    cli_ss->version = SNMP_VERSION_2c;
+                                    if (asp)
+                                        asp->pdu->version = SNMP_VERSION_2c;
+#else
+                                    cli_ss->version = SNMP_VERSION_1;
+                                    if (asp)
+                                        asp->pdu->version = SNMP_VERSION_1;
+#endif
+                                    if (asp) {
+                                        free(asp->pdu->community);
+                                        asp->pdu->community = NULL;
+                                        asp->pdu->community_len = 0;
+                                    }
+#else
+                                    continue;
+#endif
+                                } else {
+                                    asp = _t128_init_delegated_batch(
+                                        ps_lo_short, OID_LENGTH(ps_lo_short),
+                                        ps_lo_in_range,
+                                        OID_LENGTH(ps_lo_in_range),
+                                        MODE_GET, 9151);
+                                    fail_tr = SNMP_MALLOC_TYPEDEF(
+                                        netsnmp_transport);
+                                    if (fail_tr) {
+                                        fail_tr->sock = NETSNMP_INVALID_SOCKET;
+                                        fail_tr->msgMaxSize = 65507;
+                                        fail_tr->f_send = _t128_fail_send;
+                                        fail_tr->f_close = _t128_fail_close;
+                                    }
+                                    snmp_sess_init(&fail_tmpl);
+                                    fail_tmpl.retries = 0;
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                                    fail_tmpl.version = SNMP_VERSION_2c;
+                                    fail_tmpl.community =
+                                        (u_char *)NETSNMP_REMOVE_CONST(
+                                            char *, "proxycom");
+                                    fail_tmpl.community_len = 8;
+                                    if (asp) {
+                                        asp->pdu->version = SNMP_VERSION_2c;
+                                        free(asp->pdu->community);
+                                        asp->pdu->community =
+                                            (u_char *)strdup("proxycom");
+                                        asp->pdu->community_len =
+                                            asp->pdu->community ? 8 : 0;
+                                    }
+#elif defined(NETSNMP_SECMOD_USM)
+                                    fail_tmpl.version = SNMP_VERSION_3;
+                                    fail_tmpl.securityModel =
+                                        SNMP_SEC_MODEL_USM;
+                                    fail_tmpl.securityLevel =
+                                        SNMP_SEC_LEVEL_NOAUTH;
+                                    fail_tmpl.flags |= SNMP_FLAGS_DONT_PROBE;
+                                    fail_tmpl.securityName =
+                                        NETSNMP_REMOVE_CONST(char *, "u1");
+                                    fail_tmpl.securityNameLen = 2;
+                                    if (asp) {
+                                        asp->pdu->version = SNMP_VERSION_3;
+                                        asp->pdu->securityModel =
+                                            SNMP_SEC_MODEL_USM;
+                                        asp->pdu->securityLevel =
+                                            SNMP_SEC_LEVEL_NOAUTH;
+                                    }
+#endif
+                                    fail_ss = fail_tr ?
+                                        snmp_add(&fail_tmpl, fail_tr, NULL,
+                                                 NULL) : NULL;
+                                    sp.sess = fail_ss;
+                                }
+                                if (asp && sp.sess) {
+                                    asp->oldmode = SNMP_MSG_GETNEXT;
+                                    asp->requests[0].inclusive = 1;
+                                    asp->requests[1].inclusive = 1;
+                                    asp->requests[0].delegated =
+                                        REQUEST_IS_NOT_DELEGATED;
+                                    asp->requests[1].delegated =
+                                        REQUEST_IS_NOT_DELEGATED;
+                                    proxy_handler(&p_h, &p_r, asp->reqinfo,
+                                                  asp->requests);
+                                    OKF(asp->requests[0].requestvb->type ==
+                                            SNMP_NOSUCHOBJECT &&
+                                        asp->requests[0].status ==
+                                            SNMP_ERR_NOERROR &&
+                                        asp->requests[1].status ==
+                                            SNMP_ERR_GENERR &&
+                                        asp->requests[0].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED &&
+                                        asp->requests[1].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED,
+                                        ("proxy_handler setup/send error skips "
+                                         "unsent Pass-1 vb0 (case=%lu)",
+                                         (unsigned long)si));
+                                } else {
+                                    OK(0, "setup proxy Pass-1 error test");
+                                }
+                                free_agent_snmp_session(asp);
+                                if (fail_ss)
+                                    snmp_close(fail_ss);
+                                else if (fail_tr)
+                                    netsnmp_transport_free(fail_tr);
+                            }
+
+                            /* Request in (pred(start_a), start_a) kept */
+                            {
+                                netsnmp_pdu *dummy_pdu =
+                                    _t128_create_restricted_bulk_pdu(0, 1);
+
+                                if (dummy_pdu) {
+                                    _t128_configure_loopback_session(
+                                        cli_ss, dummy_pdu);
+                                    snmp_free_pdu(dummy_pdu);
+                                }
+                            }
+                            for (si = 0; si < 2; si++) {
+                                const oid *exp_g = si ? ps_gap_r : ps_gap_u;
+                                size_t exp_g_len = si ?
+                                    OID_LENGTH(ps_gap_r) :
+                                    OID_LENGTH(ps_gap_u);
+                                int step;
+
+                                memset(&sp, 0, sizeof(sp));
+                                memcpy(sp.name, ps_root, sizeof(ps_root));
+                                sp.name_len = OID_LENGTH(ps_root);
+                                if (si) {
+                                    memcpy(sp.base, ps_base, sizeof(ps_base));
+                                    sp.base_len = OID_LENGTH(ps_base);
+                                }
+                                sp.sess = cli_ss;
+                                cap = NULL;
+                                asp = _t128_init_delegated_batch(
+                                    ps_gap_u, OID_LENGTH(ps_gap_u), NULL, 0,
+                                    MODE_GETNEXT, (long)(9154 + si));
+                                if (asp) {
+                                    asp->requests[0].subtree = &split_sub;
+                                    asp->requests[0].delegated =
+                                        REQUEST_IS_NOT_DELEGATED;
+                                    proxy_handler(&p_h, &p_r, asp->reqinfo,
+                                                  asp->requests);
+                                    for (step = 0; step < 4 && !cap; step++) {
+                                        fd_set fdset;
+                                        int numfds = 0, block = 1;
+
+                                        FD_ZERO(&fdset);
+                                        snmp_select_info(&numfds, &fdset, &tv,
+                                                         &block);
+                                        tv.tv_sec = 0;
+                                        tv.tv_usec = 100000;
+                                        if (select(numfds, &fdset, NULL, NULL,
+                                                   &tv) > 0)
+                                            snmp_read(&fdset);
+                                    }
+                                    OKF(cap != NULL && cap->variables &&
+                                        cap->variables->name_length ==
+                                            exp_g_len &&
+                                        snmp_oid_compare(
+                                            cap->variables->name,
+                                            cap->variables->name_length,
+                                            exp_g, exp_g_len) == 0,
+                                        ("proxy_handler preserves OID in "
+                                         "(pred(start_a), start_a) (remap=%lu)",
+                                         (unsigned long)si));
+                                    if (cap) {
+                                        snmp_free_pdu(cap);
+                                        cap = NULL;
+                                    }
+                                    free_agent_snmp_session(asp);
+                                } else {
+                                    OK(0, "setup failed");
+                                }
+                            }
+                        }
+                    } else {
+                        OK(0, "opened callback sessions for proxy 3c-4");
+                    }
+                    if (to_cli_ss)
+                        snmp_close(to_cli_ss);
+                    if (cli_ss)
+                        snmp_close(cli_ss);
+                    if (srv_ss)
+                        snmp_close(srv_ss);
+                }
+#endif /* NETSNMP_TRANSPORT_CALLBACK_DOMAIN && (!DISABLE_SNMPV2C || USM) */
+
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT) && \
+    !defined(NETSNMP_DISABLE_SNMPV2C) && !defined(WIN32)
+                /*
+                 * 3c-7. Invalid proxy config closes ss without leaking, and
+                 *       OP_DISCONNECT + proxy_free_config() preserves
+                 *       simple_proxy across pending OP_TIMED_OUT reaping.
+                 */
+                {
+                    static const oid px_oid[] = { 1, 3, 6, 1, 3, 127 };
+                    static const oid px_q[] = { 1, 3, 6, 1, 3, 127, 1, 0 };
+                    netsnmp_transport *listener;
+                    struct sockaddr_in sin;
+                    socklen_t sinlen = sizeof(sin);
+                    char px_line[128];
+
+                    memset(&sin, 0, sizeof(sin));
+                    listener = netsnmp_tdomain_transport("tcp:127.0.0.1:0", 1,
+                                                         "tcp");
+                    if (listener &&
+                        getsockname(listener->sock, (struct sockaddr *)&sin,
+                                    &sinlen) == 0) {
+                        int cfd;
+                        netsnmp_subtree *px_sub;
+                        netsnmp_mib_handler *px_hnd;
+                        struct simple_proxy *px_sp;
+                        char cfg_line[128];
+
+                        snprintf(px_line, sizeof(px_line),
+                                 "-v2c -c public tcp:127.0.0.1:%d "
+                                 ".1.3.bad..oid", ntohs(sin.sin_port));
+                        strcpy(cfg_line, px_line);
+                        proxy_parse_config("proxy", cfg_line);
+                        {
+                            fd_set afd;
+                            struct timeval atv;
+
+                            FD_ZERO(&afd);
+                            FD_SET(listener->sock, &afd);
+                            atv.tv_sec = 0;
+                            atv.tv_usec = 50000;
+                            if (select(listener->sock + 1, &afd, NULL, NULL,
+                                       &atv) > 0) {
+                                int tmp_fd = listener->f_accept(listener);
+                                if (tmp_fd >= 0)
+                                    close(tmp_fd);
+                            }
+                        }
+                        px_sub = netsnmp_subtree_find(px_oid,
+                                                      OID_LENGTH(px_oid), NULL,
+                                                      "");
+                        OK(px_sub == NULL ||
+                           snmp_oid_compare(px_sub->name_a, px_sub->namelen,
+                                            px_oid, OID_LENGTH(px_oid)) != 0,
+                           "proxy_parse_config cleans up ss on bad OID");
+
+                        snprintf(px_line, sizeof(px_line),
+                                 "-v2c -c public tcp:127.0.0.1:%d "
+                                 ".1.3.6.1.3.127 bad..base",
+                                 ntohs(sin.sin_port));
+                        strcpy(cfg_line, px_line);
+                        proxy_parse_config("proxy", cfg_line);
+                        {
+                            fd_set afd;
+                            struct timeval atv;
+
+                            FD_ZERO(&afd);
+                            FD_SET(listener->sock, &afd);
+                            atv.tv_sec = 0;
+                            atv.tv_usec = 50000;
+                            if (select(listener->sock + 1, &afd, NULL, NULL,
+                                       &atv) > 0) {
+                                int tmp_fd = listener->f_accept(listener);
+                                if (tmp_fd >= 0)
+                                    close(tmp_fd);
+                            }
+                        }
+                        px_sub = netsnmp_subtree_find(px_oid,
+                                                      OID_LENGTH(px_oid), NULL,
+                                                      "");
+                        OK(px_sub == NULL ||
+                           snmp_oid_compare(px_sub->name_a, px_sub->namelen,
+                                            px_oid, OID_LENGTH(px_oid)) != 0,
+                           "proxy_parse_config cleans up ss on bad base OID");
+
+                        snprintf(px_line, sizeof(px_line),
+                                 "-v2c -c public tcp:127.0.0.1:%d "
+                                 ".1.3.6.1.3.127",
+                                 ntohs(sin.sin_port));
+                        strcpy(cfg_line, px_line);
+                        proxy_parse_config("proxy", cfg_line);
+                        cfd = listener->f_accept(listener);
+                        px_sub = netsnmp_subtree_find(px_oid,
+                                                      OID_LENGTH(px_oid), NULL,
+                                                      "");
+                        px_hnd = px_sub ?
+                            netsnmp_find_handler_by_name(px_sub->reginfo,
+                                                         "proxy") : NULL;
+                        px_sp = px_hnd ? px_hnd->myvoid : NULL;
+                        if (px_sp) {
+                            struct simple_proxy *px_next = px_sp->next;
+                            netsnmp_subtree *px_sub2;
+                            netsnmp_mib_handler *px_hnd2;
+
+                            strcpy(cfg_line, px_line);
+                            proxy_parse_config("proxy", cfg_line);
+                            {
+                                fd_set afd;
+                                struct timeval atv;
+
+                                FD_ZERO(&afd);
+                                FD_SET(listener->sock, &afd);
+                                atv.tv_sec = 0;
+                                atv.tv_usec = 50000;
+                                if (select(listener->sock + 1, &afd, NULL,
+                                           NULL, &atv) > 0) {
+                                    int tmp_fd = listener->f_accept(listener);
+                                    if (tmp_fd >= 0)
+                                        close(tmp_fd);
+                                }
+                            }
+                            px_sub2 = netsnmp_subtree_find(
+                                px_oid, OID_LENGTH(px_oid), NULL, "");
+                            px_hnd2 = px_sub2 ?
+                                netsnmp_find_handler_by_name(px_sub2->reginfo,
+                                                             "proxy") : NULL;
+                            OK(px_sub2 == px_sub && px_hnd2 == px_hnd &&
+                               px_hnd2->myvoid == px_sp &&
+                               px_sp->next == px_next && px_sp->refcnt == 1,
+                               "proxy_parse_config cleans up duplicate reg");
+                        }
+                        if (cfd >= 0 && px_sp && px_sp->sess) {
+                            int step;
+
+                            asp = _t128_init_delegated_batch(
+                                px_q, OID_LENGTH(px_q), NULL, 0, MODE_GETNEXT,
+                                9149);
+                            if (asp) {
+                                asp->requests[0].subtree = px_sub;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                proxy_handler(px_hnd, px_sub->reginfo,
+                                              asp->reqinfo, asp->requests);
+                                close(cfd);
+                                cfd = -1;
+                                for (step = 0; step < 20 && px_sp->sess;
+                                     step++) {
+                                    fd_set fdset;
+                                    int numfds = 0, block = 1;
+                                    struct timeval ptv;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &ptv,
+                                                     &block);
+                                    ptv.tv_sec = 0;
+                                    ptv.tv_usec = 100000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &ptv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                                OK(px_sp->sess == NULL,
+                                   "OP_DISCONNECT clears proxy sess before "
+                                   "reconfig");
+                                proxy_free_config();
+                                {
+                                    fd_set fdset;
+                                    int numfds = 0, block = 1;
+                                    struct timeval ptv;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &ptv,
+                                                     &block);
+                                }
+                                OK(asp->requests[0].delegated ==
+                                       REQUEST_IS_NOT_DELEGATED &&
+                                   asp->requests[0].subtree == NULL,
+                                   "OP_DISCONNECT + proxy_free_config + "
+                                   "OP_TIMED_OUT finishes safely");
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup failed");
+                            }
+                        } else {
+                            OK(0, "setup TCP proxy OP_DISCONNECT test");
+                        }
+                        if (cfd >= 0)
+                            close(cfd);
+                        proxy_free_config();
+
+                        /* Non-NULL -Cn context registration and teardown. */
+                        {
+                            static const oid p_ctx[] = {
+                                1, 3, 6, 1, 3, 129
+                            };
+                            netsnmp_subtree *c_sub;
+                            netsnmp_mib_handler *c_hnd;
+                            struct simple_proxy *c_sp;
+                            int c_fd = -1;
+
+                            snprintf(px_line, sizeof(px_line),
+                                     "-v2c -c public -Cn t128ctx "
+                                     "tcp:127.0.0.1:%d .1.3.6.1.3.129",
+                                     ntohs(sin.sin_port));
+                            strcpy(cfg_line, px_line);
+                            proxy_parse_config("proxy", cfg_line);
+                            c_fd = listener->f_accept(listener);
+                            c_sub = netsnmp_subtree_find(
+                                p_ctx, OID_LENGTH(p_ctx), NULL, "t128ctx");
+                            c_hnd = c_sub ?
+                                netsnmp_find_handler_by_name(c_sub->reginfo,
+                                                             "proxy") : NULL;
+                            c_sp = c_hnd ? c_hnd->myvoid : NULL;
+                            OK(c_fd >= 0 && c_sub != NULL && c_sp != NULL &&
+                               c_sub->reginfo->contextName &&
+                               strcmp(c_sub->reginfo->contextName,
+                                      "t128ctx") == 0 &&
+                               c_sp->context &&
+                               strcmp(c_sp->context, "t128ctx") == 0,
+                               "proxy_parse_config registers -Cn context");
+                            if (c_fd >= 0)
+                                close(c_fd);
+                            proxy_free_config();
+                            c_sub = netsnmp_subtree_find(
+                                p_ctx, OID_LENGTH(p_ctx), NULL, "t128ctx");
+                            OK(c_sub == NULL ||
+                               snmp_oid_compare(c_sub->name_a, c_sub->namelen,
+                                                p_ctx, OID_LENGTH(p_ctx)) != 0,
+                               "proxy_free_config unregisters -Cn context");
+                        }
+                    } else {
+                        OK(0, "opened TCP listener for proxy 3c-7");
+                    }
+                    if (listener) {
+                        listener->f_close(listener);
+                        netsnmp_transport_free(listener);
+                    }
+                }
+#endif /* TCP_DOMAIN && !NO_LISTEN && !DISABLE_SNMPV2C && !WIN32 */
+
+                /*
+                 * 3c-8. proxy_got_response() rejects < prefix OID regressions
+                 *       on GETNEXT/GETBULK and treats OP_TIMED_OUT with NULL
+                 *       localinfo as SNMP_ERR_GENERR.
+                 */
+                {
+                    static const oid low_oid[] = { 1, 3, 6, 1, 4, 1, 1, 0 };
+                    static const int wmodes[2] = {
+                        MODE_GETNEXT, MODE_GETBULK
+                    };
+                    size_t wi;
+                    long iv = 77;
+
+                    memset(&sp, 0, sizeof(sp));
+                    memcpy(sp.name, p_base, sizeof(p_base));
+                    sp.name_len = OID_LENGTH(p_base);
+                    memcpy(sp.base, p_base, sizeof(p_base));
+                    sp.base_len = OID_LENGTH(p_base);
+                    sp.sess = &d_sess;
+
+                    for (wi = 0; wi < 2; wi++) {
+                        asp = _t128_init_delegated_batch(
+                            p_oid1, OID_LENGTH(p_oid1), NULL, 0,
+                            wmodes[wi], (long)(9170 + wi));
+                        resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                        if (asp && resp_pdu) {
+                            resp_pdu->errstat = SNMP_ERR_NOERROR;
+                            resp_pdu->errindex = 0;
+                            snmp_pdu_add_variable(resp_pdu, low_oid,
+                                                  OID_LENGTH(low_oid),
+                                                  ASN_INTEGER, &iv, sizeof(iv));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                &sp);
+                            if (cache)
+                                proxy_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, (int)(70 + wi), resp_pdu, cache);
+                            OKF(asp->requests[0].delegated ==
+                                    REQUEST_IS_NOT_DELEGATED &&
+                                asp->requests[0].status == SNMP_ERR_GENERR &&
+                                asp->requests[0].requestvb->type == ASN_NULL,
+                                ("proxy_got_response rejects < prefix OID "
+                                 "(mode=%d)", wmodes[wi]));
+                        } else {
+                            OK(0, "allocated proxy < prefix regression test");
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+
+                    /*
+                     * Compliant OID inside (pred(prefix), prefix) is retried
+                     * via ASN_PRIV_RETRY without failing, while <= pred fails.
+                     */
+                    {
+                        static const oid gap_oid[] = {
+                            1, 3, 6, 1, 99, 89, MAX_SUBID, 0
+                        };
+                        static const oid at_pred_oid[] = {
+                            1, 3, 6, 1, 99, 89, MAX_SUBID
+                        };
+
+                        for (wi = 0; wi < 2; wi++) {
+                            asp = _t128_init_delegated_batch(
+                                p_base, OID_LENGTH(p_base), NULL, 0,
+                                wmodes[wi], (long)(9166 + wi));
+                            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                asp->requests[0].inclusive = 1;
+                                snmp_pdu_add_variable(resp_pdu, gap_oid,
+                                                      OID_LENGTH(gap_oid),
+                                                      ASN_INTEGER, &iv,
+                                                      sizeof(iv));
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                    &sp);
+                                if (cache)
+                                    proxy_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, (int)(66 + wi), resp_pdu,
+                                        cache);
+                                OKF(asp->requests[0].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[0].status ==
+                                        SNMP_ERR_NOERROR &&
+                                    asp->requests[0].inclusive == 1 &&
+                                    asp->requests[0].requestvb->type ==
+                                        ASN_PRIV_RETRY &&
+                                    snmp_oid_compare(
+                                        asp->requests[0].requestvb->name,
+                                        asp->requests[0].requestvb->name_length,
+                                        p_base, OID_LENGTH(p_base)) == 0,
+                                    ("proxy_got_response retries compliant OID "
+                                     "in (pred, prefix) gap (mode=%d)",
+                                     wmodes[wi]));
+                            } else {
+                                OK(0, "allocated proxy gap OID test");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+                        }
+
+                        asp = _t128_init_delegated_batch(
+                            p_oid1, OID_LENGTH(p_oid1), NULL, 0, MODE_GETNEXT,
+                            9168);
+                        resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                        if (asp && resp_pdu) {
+                            resp_pdu->errstat = SNMP_ERR_NOERROR;
+                            resp_pdu->errindex = 0;
+                            snmp_pdu_add_variable(resp_pdu, at_pred_oid,
+                                                  OID_LENGTH(at_pred_oid),
+                                                  ASN_INTEGER, &iv,
+                                                  sizeof(iv));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                &sp);
+                            if (cache)
+                                proxy_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, 68, resp_pdu, cache);
+                            OK(asp->requests[0].delegated ==
+                                   REQUEST_IS_NOT_DELEGATED &&
+                               asp->requests[0].status == SNMP_ERR_GENERR &&
+                               asp->requests[0].requestvb->type == ASN_NULL,
+                               "proxy_got_response rejects <= pred(prefix) "
+                               "regression");
+                        } else {
+                            OK(0, "allocated proxy pred boundary test");
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), NULL, 0, MODE_GETNEXT,
+                        9172);
+                    if (asp) {
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], NULL);
+                        if (cache)
+                            proxy_got_response(NETSNMP_CALLBACK_OP_TIMED_OUT,
+                                               &d_sess, 72, NULL, cache);
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_GENERR,
+                           "proxy_got_response fails OP_TIMED_OUT when "
+                           "localinfo is NULL");
+                        free_agent_snmp_session(asp);
+                    } else {
+                        OK(0, "setup failed");
+                    }
+
+                    /*
+                     * 3c-11. Split-subtree (pred(start_a), start_a) gap inside
+                     *        prefix skips compliant OIDs cleanly while
+                     *        rejecting <= pred(start_a).
+                     */
+                    {
+                        static const oid ss_root[] = { 1, 3, 6, 1, 99, 90 };
+                        static const oid ss_start[] = {
+                            1, 3, 6, 1, 99, 90, 5
+                        };
+                        static const oid ss_req[] = { 1, 3, 6, 1, 99, 90, 2 };
+                        static const oid ss_base[] = { 1, 3, 6, 1, 99, 200 };
+                        static const oid ss_u_gap[] = {
+                            1, 3, 6, 1, 99, 90, 4, MAX_SUBID, 1
+                        };
+                        static const oid ss_r_gap[] = {
+                            1, 3, 6, 1, 99, 200, 4, MAX_SUBID, 1
+                        };
+                        static const oid ss_u_pred[] = {
+                            1, 3, 6, 1, 99, 90, 4, MAX_SUBID
+                        };
+                        static const oid ss_r_pred[] = {
+                            1, 3, 6, 1, 99, 200, 4, MAX_SUBID
+                        };
+                        netsnmp_subtree split_sub;
+                        size_t sgi;
+
+                        memset(&split_sub, 0, sizeof(split_sub));
+                        split_sub.start_a =
+                            NETSNMP_REMOVE_CONST(oid *, ss_start);
+                        split_sub.start_len = OID_LENGTH(ss_start);
+
+                        for (sgi = 0; sgi < 6; sgi++) {
+                            int remap = (int)(sgi & 1);
+                            int is_inc = (sgi >= 2 && sgi < 4);
+                            int is_reg = (sgi >= 4);
+                            const oid *req_o = is_inc ? ss_start : ss_req;
+                            size_t req_l = is_inc ?
+                                OID_LENGTH(ss_start) : OID_LENGTH(ss_req);
+                            const oid *rep_o = is_reg ?
+                                (remap ? ss_r_pred : ss_u_pred) :
+                                (remap ? ss_r_gap : ss_u_gap);
+                            size_t rep_l = is_reg ?
+                                (remap ? OID_LENGTH(ss_r_pred) :
+                                         OID_LENGTH(ss_u_pred)) :
+                                (remap ? OID_LENGTH(ss_r_gap) :
+                                         OID_LENGTH(ss_u_gap));
+
+                            memset(&sp, 0, sizeof(sp));
+                            memcpy(sp.name, ss_root, sizeof(ss_root));
+                            sp.name_len = OID_LENGTH(ss_root);
+                            if (remap) {
+                                memcpy(sp.base, ss_base, sizeof(ss_base));
+                                sp.base_len = OID_LENGTH(ss_base);
+                            }
+                            sp.sess = &d_sess;
+                            asp = _t128_init_delegated_batch(
+                                req_o, req_l, NULL, 0, MODE_GETNEXT,
+                                (long)(9180 + sgi));
+                            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                asp->requests[0].subtree = &split_sub;
+                                if (is_inc)
+                                    asp->requests[0].inclusive = 2;
+                                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(
+                                    resp_pdu, rep_o, rep_l, ASN_INTEGER,
+                                    &iv, sizeof(iv));
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                    &sp);
+                                if (cache)
+                                    proxy_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, (int)(80 + sgi), resp_pdu,
+                                        cache);
+                                OKF(asp->requests[0].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[0].status ==
+                                        (is_reg ? SNMP_ERR_GENERR :
+                                                  SNMP_ERR_NOERROR) &&
+                                    asp->requests[0].inclusive == 0 &&
+                                    asp->requests[0].requestvb->type ==
+                                        (is_reg ? ASN_NULL : ASN_PRIV_RETRY) &&
+                                    (is_reg ||
+                                     snmp_oid_compare(
+                                         asp->requests[0].requestvb->name,
+                                         asp->requests[0].requestvb->
+                                             name_length,
+                                         ss_u_gap, OID_LENGTH(ss_u_gap)) == 0),
+                                    ("proxy_got_response split-subtree gap "
+                                     "case=%lu", (unsigned long)sgi));
+                            } else {
+                                OK(0, "allocated split-subtree gap test");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+                        }
+
+                        /*
+                         * target > lower_oid with inclusive == 1 must retain
+                         * original target and inclusive flag across multi-step
+                         * predecessor-gap retries instead of accepting
+                         * O2 < target.
+                         */
+                        {
+                            static const oid ss_target[] = {
+                                1, 3, 6, 1, 99, 90, 8
+                            };
+                            static const oid ss_t_r[] = {
+                                1, 3, 6, 1, 99, 200, 8
+                            };
+                            static const oid ss_tg_u1[] = {
+                                1, 3, 6, 1, 99, 90, 7, MAX_SUBID, 1
+                            };
+                            static const oid ss_tg_u2[] = {
+                                1, 3, 6, 1, 99, 90, 7, MAX_SUBID, 2
+                            };
+                            static const oid ss_tg_r1[] = {
+                                1, 3, 6, 1, 99, 200, 7, MAX_SUBID, 1
+                            };
+                            static const oid ss_tg_r2[] = {
+                                1, 3, 6, 1, 99, 200, 7, MAX_SUBID, 2
+                            };
+                            long iv = 42;
+                            int rm_i;
+                            static const int rx_op =
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE;
+
+                            for (rm_i = 0; rm_i < 2; rm_i++) {
+                                const oid *g1 = rm_i ? ss_tg_r1 : ss_tg_u1;
+                                size_t g1l = rm_i ? OID_LENGTH(ss_tg_r1) :
+                                                    OID_LENGTH(ss_tg_u1);
+                                const oid *g2 = rm_i ? ss_tg_r2 : ss_tg_u2;
+                                size_t g2l = rm_i ? OID_LENGTH(ss_tg_r2) :
+                                                    OID_LENGTH(ss_tg_u2);
+                                const oid *hit = rm_i ? ss_t_r : ss_target;
+                                size_t hitl = rm_i ? OID_LENGTH(ss_t_r) :
+                                                     OID_LENGTH(ss_target);
+
+                                memset(&sp, 0, sizeof(sp));
+                                memcpy(sp.name, ss_root, sizeof(ss_root));
+                                sp.name_len = OID_LENGTH(ss_root);
+                                if (rm_i) {
+                                    memcpy(sp.base, ss_base, sizeof(ss_base));
+                                    sp.base_len = OID_LENGTH(ss_base);
+                                }
+                                sp.sess = &d_sess;
+                                asp = _t128_init_delegated_batch(
+                                    ss_target, OID_LENGTH(ss_target), NULL, 0,
+                                    MODE_GETNEXT, (long)(9280 + rm_i));
+                                if (asp) {
+                                    int step1_ok = 0, step2_ok = 0;
+                                    int step3_ok = 0;
+
+                                    asp->requests[0].subtree = &split_sub;
+                                    asp->requests[0].inclusive = 1;
+                                    resp_pdu = snmp_pdu_create(
+                                        SNMP_MSG_RESPONSE);
+                                    if (resp_pdu) {
+                                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                        resp_pdu->errindex = 0;
+                                        snmp_pdu_add_variable(
+                                            resp_pdu, g1, g1l, ASN_INTEGER,
+                                            &iv, sizeof(iv));
+                                        cache = netsnmp_create_delegated_cache(
+                                            NULL, NULL, asp->reqinfo,
+                                            &asp->requests[0], &sp);
+                                        if (cache)
+                                            proxy_got_response(
+                                                rx_op, &d_sess, 280 + rm_i,
+                                                resp_pdu, cache);
+                                        step1_ok =
+                                            (asp->requests[0].status ==
+                                                 SNMP_ERR_NOERROR &&
+                                             asp->requests[0].inclusive == 1 &&
+                                             asp->requests[0].requestvb->type ==
+                                                 ASN_PRIV_RETRY &&
+                                             snmp_oid_compare(
+                                                 asp->requests[0].
+                                                     requestvb->name,
+                                                 asp->requests[0].
+                                                     requestvb->name_length,
+                                                 ss_target,
+                                                 OID_LENGTH(ss_target)) == 0);
+                                        snmp_free_pdu(resp_pdu);
+                                    }
+
+                                    resp_pdu = snmp_pdu_create(
+                                        SNMP_MSG_RESPONSE);
+                                    if (resp_pdu) {
+                                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                        resp_pdu->errindex = 0;
+                                        asp->requests[0].delegated =
+                                            REQUEST_IS_DELEGATED;
+                                        snmp_pdu_add_variable(
+                                            resp_pdu, g2, g2l, ASN_INTEGER,
+                                            &iv, sizeof(iv));
+                                        cache = netsnmp_create_delegated_cache(
+                                            NULL, NULL, asp->reqinfo,
+                                            &asp->requests[0], &sp);
+                                        if (cache)
+                                            proxy_got_response(
+                                                rx_op, &d_sess, 282 + rm_i,
+                                                resp_pdu, cache);
+                                        step2_ok =
+                                            (asp->requests[0].status ==
+                                                 SNMP_ERR_NOERROR &&
+                                             asp->requests[0].inclusive == 1 &&
+                                             asp->requests[0].requestvb->type ==
+                                                 ASN_PRIV_RETRY &&
+                                             snmp_oid_compare(
+                                                 asp->requests[0].
+                                                     requestvb->name,
+                                                 asp->requests[0].
+                                                     requestvb->name_length,
+                                                 ss_target,
+                                                 OID_LENGTH(ss_target)) == 0);
+                                        snmp_free_pdu(resp_pdu);
+                                    }
+
+                                    resp_pdu = snmp_pdu_create(
+                                        SNMP_MSG_RESPONSE);
+                                    if (resp_pdu) {
+                                        resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                        resp_pdu->errindex = 0;
+                                        asp->requests[0].delegated =
+                                            REQUEST_IS_DELEGATED;
+                                        snmp_pdu_add_variable(
+                                            resp_pdu, hit, hitl, ASN_INTEGER,
+                                            &iv, sizeof(iv));
+                                        cache = netsnmp_create_delegated_cache(
+                                            NULL, NULL, asp->reqinfo,
+                                            &asp->requests[0], &sp);
+                                        if (cache)
+                                            proxy_got_response(
+                                                rx_op, &d_sess, 284 + rm_i,
+                                                resp_pdu, cache);
+                                        step3_ok =
+                                            (asp->requests[0].status ==
+                                                 SNMP_ERR_NOERROR &&
+                                             asp->requests[0].inclusive == 0 &&
+                                             asp->requests[0].requestvb->type ==
+                                                 ASN_INTEGER &&
+                                             snmp_oid_compare(
+                                                 asp->requests[0].
+                                                     requestvb->name,
+                                                 asp->requests[0].
+                                                     requestvb->name_length,
+                                                 ss_target,
+                                                 OID_LENGTH(ss_target)) == 0);
+                                        snmp_free_pdu(resp_pdu);
+                                    }
+
+                                    OKF(step1_ok && step2_ok && step3_ok,
+                                        ("proxy inclusive target > lower_oid "
+                                         "retains target across gap "
+                                         "(remap=%d %d/%d/%d)",
+                                         rm_i, step1_ok, step2_ok, step3_ok));
+                                    free_agent_snmp_session(asp);
+                                } else {
+                                    OK(0, "setup target > lower_oid test");
+                                }
+                            }
+                        }
+
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    (!defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM))
+                        /*
+                         * Multi-varbind gap-cursor chaining (tail->next = cur)
+                         * and unused cursor slot reuse (if (unused)).
+                         */
+                        {
+                            static const oid mc_t1[] = {
+                                1, 3, 6, 1, 99, 90, 8
+                            };
+                            static const oid mc_t2[] = {
+                                1, 3, 6, 1, 99, 90, 9
+                            };
+                            static const oid mc_g1a[] = {
+                                1, 3, 6, 1, 99, 200, 7, MAX_SUBID, 1
+                            };
+                            static const oid mc_g1b[] = {
+                                1, 3, 6, 1, 99, 200, 8, MAX_SUBID, 1
+                            };
+                            static const oid mc_t1_r[] = {
+                                1, 3, 6, 1, 99, 200, 8
+                            };
+                            static const oid mc_g2b[] = {
+                                1, 3, 6, 1, 99, 200, 8, MAX_SUBID, 2
+                            };
+                            static const oid mc_g1a_alt[] = {
+                                1, 3, 6, 1, 99, 200, 7, MAX_SUBID, 5
+                            };
+                            static const oid mc_t2_r[] = {
+                                1, 3, 6, 1, 99, 200, 9
+                            };
+                            netsnmp_session *mc_srv, *mc_cli;
+                            netsnmp_pdu *mc_cap = NULL;
+                            struct simple_proxy sp_a, sp_b;
+                            netsnmp_mib_handler mc_h;
+                            netsnmp_handler_registration mc_r;
+                            netsnmp_pdu *dummy_p;
+                            int step, chain_ok = 0, reuse_ok = 0;
+                            long mc_v = 9;
+                            static const int rx_op =
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE;
+
+                            mc_srv = netsnmp_callback_open(0, _t128_capture_cb,
+                                                           NULL, NULL);
+                            if (mc_srv)
+                                mc_srv->callback_magic = &mc_cap;
+                            mc_cli = mc_srv ?
+                                netsnmp_callback_open(mc_srv->local_port, NULL,
+                                                      NULL, NULL) : NULL;
+                            dummy_p = _t128_create_restricted_bulk_pdu(0, 1);
+                            if (mc_cli && dummy_p)
+                                _t128_configure_loopback_session(mc_cli,
+                                                                 dummy_p);
+                            if (dummy_p)
+                                snmp_free_pdu(dummy_p);
+                            memset(&sp_a, 0, sizeof(sp_a));
+                            memcpy(sp_a.name, ss_root, sizeof(ss_root));
+                            sp_a.name_len = OID_LENGTH(ss_root);
+                            memcpy(sp_a.base, ss_base, sizeof(ss_base));
+                            sp_a.base_len = OID_LENGTH(ss_base);
+                            sp_a.sess = mc_cli;
+                            sp_b = sp_a;
+                            memset(&mc_h, 0, sizeof(mc_h));
+                            memset(&mc_r, 0, sizeof(mc_r));
+                            mc_h.myvoid = &sp_a;
+                            mc_r.handler = &mc_h;
+
+                            asp = (mc_srv && mc_cli) ?
+                                _t128_init_delegated_batch(
+                                    mc_t1, OID_LENGTH(mc_t1),
+                                    mc_t2, OID_LENGTH(mc_t2),
+                                    MODE_GETNEXT, 9290) : NULL;
+                            if (asp) {
+                                asp->requests[0].subtree = &split_sub;
+                                asp->requests[0].inclusive = 1;
+                                asp->requests[1].subtree = &split_sub;
+                                asp->requests[1].inclusive = 1;
+
+                                /* Install head (r0) and tail->next (r1). */
+                                resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                                if (resp_pdu) {
+                                    resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                    resp_pdu->errindex = 0;
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, mc_g1a, OID_LENGTH(mc_g1a),
+                                        ASN_INTEGER, &mc_v, sizeof(mc_v));
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, mc_g1b, OID_LENGTH(mc_g1b),
+                                        ASN_INTEGER, &mc_v, sizeof(mc_v));
+                                    cache = netsnmp_create_delegated_cache(
+                                        NULL, NULL, asp->reqinfo,
+                                        &asp->requests[0], &sp_a);
+                                    if (cache)
+                                        proxy_got_response(rx_op, mc_cli, 290,
+                                                           resp_pdu, cache);
+                                    snmp_free_pdu(resp_pdu);
+                                }
+                                mc_cap = NULL;
+                                proxy_handler(&mc_h, &mc_r, asp->reqinfo,
+                                              asp->requests);
+                                for (step = 0; step < 4 && !mc_cap; step++) {
+                                    fd_set fdset;
+                                    int numfds = 0, block = 1;
+                                    struct timeval tv;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &tv,
+                                                     &block);
+                                    tv.tv_sec = 0;
+                                    tv.tv_usec = 50000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &tv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                                chain_ok =
+                                    (mc_cap && mc_cap->variables &&
+                                     mc_cap->variables->next_variable &&
+                                     snmp_oid_compare(
+                                         mc_cap->variables->name,
+                                         mc_cap->variables->name_length,
+                                         mc_g1a, OID_LENGTH(mc_g1a)) == 0 &&
+                                     snmp_oid_compare(
+                                         mc_cap->variables->next_variable->name,
+                                         mc_cap->variables->next_variable->
+                                             name_length,
+                                         mc_g1b, OID_LENGTH(mc_g1b)) == 0);
+                                if (mc_cap) {
+                                    snmp_free_pdu(mc_cap);
+                                    mc_cap = NULL;
+                                }
+
+                                /* Complete r0 (marks head unused) + keep r1. */
+                                resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                                if (resp_pdu) {
+                                    resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                    resp_pdu->errindex = 0;
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, mc_t1_r, OID_LENGTH(mc_t1_r),
+                                        ASN_INTEGER, &mc_v, sizeof(mc_v));
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, mc_g2b, OID_LENGTH(mc_g2b),
+                                        ASN_INTEGER, &mc_v, sizeof(mc_v));
+                                    cache = netsnmp_create_delegated_cache(
+                                        NULL, NULL, asp->reqinfo,
+                                        &asp->requests[0], &sp_a);
+                                    if (cache)
+                                        proxy_got_response(rx_op, mc_cli, 291,
+                                                           resp_pdu, cache);
+                                    snmp_free_pdu(resp_pdu);
+                                }
+
+                                /* Reuse head unused slot for (sp_b, vb0). */
+                                asp->requests[0].inclusive = 1;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_DELEGATED;
+                                asp->requests[0].next = NULL;
+                                resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                                if (resp_pdu) {
+                                    resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                    resp_pdu->errindex = 0;
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, mc_g1a_alt,
+                                        OID_LENGTH(mc_g1a_alt), ASN_INTEGER,
+                                        &mc_v, sizeof(mc_v));
+                                    cache = netsnmp_create_delegated_cache(
+                                        NULL, NULL, asp->reqinfo,
+                                        &asp->requests[0], &sp_b);
+                                    if (cache)
+                                        proxy_got_response(rx_op, mc_cli, 292,
+                                                           resp_pdu, cache);
+                                    snmp_free_pdu(resp_pdu);
+                                }
+                                mc_h.myvoid = &sp_b;
+                                mc_cap = NULL;
+                                proxy_handler(&mc_h, &mc_r, asp->reqinfo,
+                                              &asp->requests[0]);
+                                for (step = 0; step < 4 && !mc_cap; step++) {
+                                    fd_set fdset;
+                                    int numfds = 0, block = 1;
+                                    struct timeval tv;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &tv,
+                                                     &block);
+                                    tv.tv_sec = 0;
+                                    tv.tv_usec = 50000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &tv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                                reuse_ok =
+                                    (mc_cap && mc_cap->variables &&
+                                     snmp_oid_compare(
+                                         mc_cap->variables->name,
+                                         mc_cap->variables->name_length,
+                                         mc_g1a_alt,
+                                         OID_LENGTH(mc_g1a_alt)) == 0);
+                                if (mc_cap) {
+                                    snmp_free_pdu(mc_cap);
+                                    mc_cap = NULL;
+                                }
+
+                                /* Verify r1's chained cursor remained valid. */
+                                mc_h.myvoid = &sp_a;
+                                proxy_handler(&mc_h, &mc_r, asp->reqinfo,
+                                              &asp->requests[1]);
+                                for (step = 0; step < 4 && !mc_cap; step++) {
+                                    fd_set fdset;
+                                    int numfds = 0, block = 1;
+                                    struct timeval tv;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &tv,
+                                                     &block);
+                                    tv.tv_sec = 0;
+                                    tv.tv_usec = 50000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &tv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                                reuse_ok = reuse_ok &&
+                                    (mc_cap && mc_cap->variables &&
+                                     snmp_oid_compare(
+                                         mc_cap->variables->name,
+                                         mc_cap->variables->name_length,
+                                         mc_g2b, OID_LENGTH(mc_g2b)) == 0);
+                                if (mc_cap) {
+                                    snmp_free_pdu(mc_cap);
+                                    mc_cap = NULL;
+                                }
+
+                                asp->requests[0].next = &asp->requests[1];
+                                resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                                if (resp_pdu) {
+                                    resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                    resp_pdu->errindex = 0;
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, mc_t2_r, OID_LENGTH(mc_t2_r),
+                                        ASN_INTEGER, &mc_v, sizeof(mc_v));
+                                    cache = netsnmp_create_delegated_cache(
+                                        NULL, NULL, asp->reqinfo,
+                                        &asp->requests[1], &sp_a);
+                                    if (cache)
+                                        proxy_got_response(rx_op, mc_cli, 293,
+                                                           resp_pdu, cache);
+                                    snmp_free_pdu(resp_pdu);
+                                }
+
+                                OK(chain_ok && reuse_ok,
+                                   "proxy gap-cursor chains multi-varbind "
+                                   "and reuses unused slots");
+                                if (mc_cli) {
+                                    snmp_close(mc_cli);
+                                    mc_cli = NULL;
+                                }
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup multi-varbind gap-cursor test");
+                            }
+                            if (mc_cli)
+                                snmp_close(mc_cli);
+                            if (mc_srv)
+                                snmp_close(mc_srv);
+                        }
+#endif /* CALLBACK_DOMAIN && (!DISABLE_SNMPV2C || USM) */
+                    }
+                }
+
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT) && defined(NETSNMP_SECMOD_USM) && \
+    !defined(WIN32)
+                /*
+                 * 3c-9. TCP SNMPv3 engineID-probe disconnect must forward
+                 *       OP_DISCONNECT to proxy_session_callback() so sp->sess
+                 *       is cleared before snmp_select_info2() frees it.
+                 */
+                {
+                    static const oid p3_oid[] = { 1, 3, 6, 1, 3, 128 };
+                    static const oid p3_q[] = { 1, 3, 6, 1, 3, 128, 1, 0 };
+                    netsnmp_transport *listener;
+                    struct sockaddr_in sin;
+                    socklen_t sinlen = sizeof(sin);
+
+                    memset(&sin, 0, sizeof(sin));
+                    listener = netsnmp_tdomain_transport("tcp:127.0.0.1:0", 1,
+                                                         "tcp");
+                    if (listener &&
+                        getsockname(listener->sock, (struct sockaddr *)&sin,
+                                    &sinlen) == 0) {
+                        char cfg_line[160];
+                        int cfd;
+                        netsnmp_subtree *px_sub;
+                        netsnmp_mib_handler *px_hnd;
+                        struct simple_proxy *px_sp;
+
+                        snprintf(cfg_line, sizeof(cfg_line),
+                                 "-v3 -l noAuthNoPriv -u t128probe -t 1 -r 0 "
+                                 "tcp:127.0.0.1:%d .1.3.6.1.3.128",
+                                 ntohs(sin.sin_port));
+                        proxy_parse_config("proxy", cfg_line);
+                        cfd = listener->f_accept(listener);
+                        px_sub = netsnmp_subtree_find(p3_oid,
+                                                      OID_LENGTH(p3_oid), NULL,
+                                                      "");
+                        px_hnd = px_sub ?
+                            netsnmp_find_handler_by_name(px_sub->reginfo,
+                                                         "proxy") : NULL;
+                        px_sp = px_hnd ? px_hnd->myvoid : NULL;
+                        if (cfd >= 0 && px_sp && px_sp->sess) {
+                            int cleared_immediately;
+                            fd_set fds;
+                            int numfds = 0, block = 1;
+                            struct timeval ptv;
+
+                            close(cfd);
+                            cfd = -1;
+                            asp = _t128_init_delegated_batch(
+                                p3_q, OID_LENGTH(p3_q), NULL, 0, MODE_GET,
+                                9173);
+                            if (asp) {
+                                asp->requests[0].subtree = px_sub;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                proxy_handler(px_hnd, px_sub->reginfo,
+                                              asp->reqinfo, asp->requests);
+                                free_agent_snmp_session(asp);
+                            }
+                            cleared_immediately = (px_sp->sess == NULL);
+                            FD_ZERO(&fds);
+                            snmp_select_info(&numfds, &fds, &ptv, &block);
+                            asp = _t128_init_delegated_batch(
+                                p3_q, OID_LENGTH(p3_q), NULL, 0, MODE_GET,
+                                9174);
+                            if (asp) {
+                                asp->requests[0].subtree = px_sub;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                proxy_handler(px_hnd, px_sub->reginfo,
+                                              asp->reqinfo, asp->requests);
+                                free_agent_snmp_session(asp);
+                            }
+                            proxy_free_config();
+                            OK(cleared_immediately,
+                               "TCP SNMPv3 engineID-probe disconnect clears "
+                               "proxy sp->sess without UAF");
+                        } else {
+                            OK(0, "setup TCP SNMPv3 proxy probe test");
+                            if (cfd >= 0)
+                                close(cfd);
+                            proxy_free_config();
+                        }
+                    } else {
+                        OK(0, "opened TCP listener for proxy probe test");
+                    }
+                    if (listener) {
+                        listener->f_close(listener);
+                        netsnmp_transport_free(listener);
+                    }
+                }
+#endif /* TCP_DOMAIN && !NO_LISTEN && NETSNMP_SECMOD_USM && !WIN32 */
+
+                /*
+                 * 3c-12. Unremapped (base_len == 0) proxy preserves OIDs in
+                 *        (pred(name), name), rejects regressions in the
+                 *        < prefix handler, and clears non-Pass-1 inclusive on
+                 *        synchronous aborts.
+                 */
+                {
+                    static const oid u_name[] = {
+                        1, 3, 6, 1, 4, 1, 9999, 10
+                    };
+                    static const oid u_in[] = {
+                        1, 3, 6, 1, 4, 1, 9999, 9, MAX_SUBID, 10
+                    };
+                    static const oid u_reg[] = {
+                        1, 3, 6, 1, 4, 1, 9999, 9, MAX_SUBID, 5
+                    };
+                    static const oid u_adv[] = {
+                        1, 3, 6, 1, 4, 1, 9999, 9, MAX_SUBID, 15
+                    };
+                    static const int u_modes[2] = {
+                        MODE_GETNEXT, MODE_GETBULK
+                    };
+                    struct simple_proxy sp12;
+                    netsnmp_mib_handler h12;
+                    netsnmp_handler_registration r12;
+                    netsnmp_subtree sub12;
+                    size_t ui;
+                    long u_iv = 11;
+
+                    memset(&sp12, 0, sizeof(sp12));
+                    memcpy(sp12.name, u_name, sizeof(u_name));
+                    sp12.name_len = OID_LENGTH(u_name);
+                    sp12.sess = &d_sess;
+                    memset(&h12, 0, sizeof(h12));
+                    h12.myvoid = &sp12;
+                    memset(&r12, 0, sizeof(r12));
+                    r12.handler = &h12;
+                    memset(&sub12, 0, sizeof(sub12));
+                    sub12.name_a = NETSNMP_REMOVE_CONST(oid *, u_name);
+                    sub12.namelen = OID_LENGTH(u_name);
+                    sub12.start_a = NETSNMP_REMOVE_CONST(oid *, u_name);
+                    sub12.start_len = OID_LENGTH(u_name);
+                    sub12.reginfo = &r12;
+
+                    for (ui = 0; ui < 4; ui++) {
+                        int m12 = u_modes[ui % 2];
+                        int is_gap = (ui >= 2);
+                        const oid *ro = is_gap ? u_adv : u_reg;
+                        size_t rl = is_gap ? OID_LENGTH(u_adv) :
+                                             OID_LENGTH(u_reg);
+
+                        asp = _t128_init_delegated_batch(
+                            u_in, OID_LENGTH(u_in), NULL, 0, m12,
+                            (long)(9220 + ui));
+                        resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                        if (asp && resp_pdu) {
+                            resp_pdu->errstat = SNMP_ERR_NOERROR;
+                            resp_pdu->errindex = 0;
+                            snmp_pdu_add_variable(resp_pdu, ro, rl, ASN_INTEGER,
+                                                  &u_iv, sizeof(u_iv));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                &sp12);
+                            if (cache)
+                                proxy_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, (int)(20 + ui), resp_pdu, cache);
+                            OKF(asp->requests[0].delegated ==
+                                    REQUEST_IS_NOT_DELEGATED &&
+                                asp->requests[0].requestvb->type ==
+                                    (is_gap ? ASN_PRIV_RETRY : ASN_NULL) &&
+                                (!is_gap ||
+                                 snmp_oid_compare(
+                                     asp->requests[0].requestvb->name,
+                                     asp->requests[0].requestvb->name_length,
+                                     u_adv, OID_LENGTH(u_adv)) == 0) &&
+                                asp->requests[0].status ==
+                                    (is_gap ? SNMP_ERR_NOERROR :
+                                              SNMP_ERR_GENERR),
+                                ("unremapped proxy_got_response (pred, name) "
+                                 "case=%lu st=%d",
+                                 (unsigned long)ui, asp->requests[0].status));
+                        } else {
+                            OK(0, "setup unremapped proxy response test");
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+
+                    /* Equal OID on unremapped < prefix: inclusive=1 vs 0. */
+                    for (ui = 0; ui < 2; ui++) {
+                        int inc12 = (ui == 1);
+
+                        asp = _t128_init_delegated_batch(
+                            u_in, OID_LENGTH(u_in), NULL, 0, MODE_GETNEXT,
+                            (long)(9226 + ui));
+                        resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                        if (asp && resp_pdu) {
+                            asp->requests[0].inclusive = inc12;
+                            resp_pdu->errstat = SNMP_ERR_NOERROR;
+                            resp_pdu->errindex = 0;
+                            snmp_pdu_add_variable(resp_pdu, u_in,
+                                                  OID_LENGTH(u_in),
+                                                  ASN_INTEGER, &u_iv,
+                                                  sizeof(u_iv));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                &sp12);
+                            if (cache)
+                                proxy_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, (int)(26 + ui), resp_pdu, cache);
+                            OKF(asp->requests[0].delegated ==
+                                    REQUEST_IS_NOT_DELEGATED &&
+                                asp->requests[0].inclusive == 0 &&
+                                asp->requests[0].requestvb->type == ASN_NULL &&
+                                asp->requests[0].status == SNMP_ERR_GENERR,
+                                ("unremapped proxy equal OID inclusive=%d "
+                                 "st=%d", inc12, asp->requests[0].status));
+                        } else {
+                            OK(0, "setup unremapped proxy equal OID test");
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+
+                    /*
+                     * > prefix on GETNEXT/GETBULK clears cursor, non-Pass-1
+                     * inclusive, and requestvb value without failing.
+                     */
+                    {
+                        static const oid u_above[] = {
+                            1, 3, 6, 1, 4, 1, 9999, 11, 0
+                        };
+                        static const int rx_op =
+                            NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE;
+
+                        for (ui = 0; ui < 2; ui++) {
+                            int m12 = u_modes[ui];
+
+                            asp = _t128_init_delegated_batch(
+                                u_in, OID_LENGTH(u_in), NULL, 0, m12,
+                                (long)(9294 + ui));
+                            if (asp) {
+                                asp->requests[0].inclusive = 1;
+                                resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                                if (resp_pdu) {
+                                    resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                    resp_pdu->errindex = 0;
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, u_above, OID_LENGTH(u_above),
+                                        ASN_INTEGER, &u_iv, sizeof(u_iv));
+                                    cache = netsnmp_create_delegated_cache(
+                                        NULL, NULL, asp->reqinfo,
+                                        &asp->requests[0], &sp12);
+                                    if (cache)
+                                        proxy_got_response(
+                                            rx_op, &d_sess, (int)(294 + ui),
+                                            resp_pdu, cache);
+                                    snmp_free_pdu(resp_pdu);
+                                }
+                                OKF(asp->requests[0].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[0].status ==
+                                        SNMP_ERR_NOERROR &&
+                                    asp->requests[0].inclusive == 0 &&
+                                    asp->requests[0].requestvb->type ==
+                                        ASN_NULL,
+                                    ("unremapped proxy > prefix mode=%d "
+                                     "clears inclusive cleanly", m12));
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup unremapped proxy > prefix test");
+                            }
+                        }
+                    }
+
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    (!defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM))
+                    {
+                        netsnmp_session *u_srv, *u_cli;
+                        netsnmp_pdu *u_cap = NULL;
+
+                        u_srv = netsnmp_callback_open(0, NULL, NULL, NULL);
+                        u_cli = u_srv ?
+                            netsnmp_callback_open(u_srv->local_port, NULL, NULL,
+                                                  NULL) : NULL;
+                        if (u_srv && u_cli) {
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                            u_cli->version = SNMP_VERSION_2c;
+                            free(u_cli->community);
+                            u_cli->community = (u_char *)strdup("public");
+                            u_cli->community_len = u_cli->community ? 6 : 0;
+#else
+                            u_cli->version = SNMP_VERSION_3;
+                            u_cli->flags |= SNMP_FLAGS_DONT_PROBE;
+                            free(u_cli->securityName);
+                            u_cli->securityName = strdup("restricted");
+                            u_cli->securityNameLen =
+                                u_cli->securityName ? 10 : 0;
+                            u_cli->securityModel = SNMP_SEC_MODEL_USM;
+                            u_cli->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+#endif
+                            sp12.sess = u_cli;
+                            {
+                                size_t step;
+
+                                u_srv->callback = _t128_capture_cb;
+                                u_srv->callback_magic = &u_cap;
+                                u_cap = NULL;
+                                asp = _t128_init_delegated_batch(
+                                    u_in, OID_LENGTH(u_in), NULL, 0,
+                                    MODE_GETNEXT, 9228);
+                                if (asp) {
+                                    asp->requests[0].subtree = &sub12;
+                                    asp->requests[0].delegated =
+                                        REQUEST_IS_NOT_DELEGATED;
+                                    proxy_handler(&h12, &r12, asp->reqinfo,
+                                                  asp->requests);
+                                    for (step = 0; step < 4 && !u_cap;
+                                         step++) {
+                                        fd_set fdset;
+                                        int numfds = 0, block = 1;
+                                        struct timeval ptv;
+
+                                        FD_ZERO(&fdset);
+                                        snmp_select_info(&numfds, &fdset, &ptv,
+                                                         &block);
+                                        ptv.tv_sec = 0;
+                                        ptv.tv_usec = 50000;
+                                        if (select(numfds, &fdset, NULL, NULL,
+                                                   &ptv) > 0)
+                                            snmp_read(&fdset);
+                                    }
+                                    OKF(u_cap != NULL && u_cap->variables &&
+                                        u_cap->variables->name_length ==
+                                            OID_LENGTH(u_in) &&
+                                        snmp_oid_compare(
+                                            u_cap->variables->name,
+                                            u_cap->variables->name_length,
+                                            u_in, OID_LENGTH(u_in)) == 0,
+                                        ("unremapped proxy_handler preserves "
+                                         "OID in (pred, name)"));
+                                    if (u_cap)
+                                        snmp_free_pdu(u_cap);
+                                    free_agent_snmp_session(asp);
+                                } else {
+                                    OK(0, "setup unremapped proxy_handler");
+                                }
+                            }
+
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                            /* Sync proxy_fill_in_session() abort clears inc. */
+                            free(u_cli->community);
+                            u_cli->community = NULL;
+                            u_cli->community_len = 0;
+                            asp = _t128_init_delegated_batch(
+                                u_name, OID_LENGTH(u_name), NULL, 0,
+                                MODE_GETNEXT, 9231);
+                            if (asp) {
+                                asp->pdu->community_len = 0;
+                                asp->requests[0].subtree = &sub12;
+                                asp->requests[0].inclusive = 1;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                proxy_handler(&h12, &r12, asp->reqinfo,
+                                              asp->requests);
+                                OK(asp->requests[0].status == SNMP_ERR_GENERR &&
+                                   asp->requests[0].inclusive == 0,
+                                   "proxy_handler clears inclusive on "
+                                   "proxy_fill_in_session() abort");
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup fill_in_session abort test");
+                            }
+#endif /* !NETSNMP_DISABLE_SNMPV2C */
+                        } else {
+                            OK(0, "opened callback sessions for 3c-12");
+                        }
+                        if (u_cli)
+                            snmp_close(u_cli);
+                        if (u_srv)
+                            snmp_close(u_srv);
+                    }
+#endif /* NETSNMP_TRANSPORT_CALLBACK_DOMAIN && (!DISABLE_SNMPV2C || USM) */
+
+                    /* Sync !sp->sess and OID len aborts vs Pass-1 inc. */
+                    sp12.sess = NULL;
+                    asp = _t128_init_delegated_batch(
+                        u_name, OID_LENGTH(u_name), NULL, 0, MODE_GETNEXT,
+                        9232);
+                    if (asp) {
+                        asp->requests[0].subtree = &sub12;
+                        asp->requests[0].inclusive = 1;
+                        asp->requests[0].delegated = REQUEST_IS_NOT_DELEGATED;
+                        proxy_handler(&h12, &r12, asp->reqinfo, asp->requests);
+                        OK(asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[0].inclusive == 0,
+                           "proxy_handler clears non-Pass-1 inclusive on "
+                           "!sp->sess abort");
+                        free_agent_snmp_session(asp);
+                    } else {
+                        OK(0, "setup !sp->sess non-Pass-1 abort test");
+                    }
+
+                    asp = _t128_init_delegated_batch(
+                        u_name, OID_LENGTH(u_name), NULL, 0, MODE_GET, 9233);
+                    if (asp) {
+                        asp->oldmode = SNMP_MSG_GETNEXT;
+                        asp->requests[0].subtree = &sub12;
+                        asp->requests[0].inclusive = 1;
+                        asp->requests[0].delegated = REQUEST_IS_NOT_DELEGATED;
+                        proxy_handler(&h12, &r12, asp->reqinfo, asp->requests);
+                        OK(asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[0].inclusive == 1,
+                           "proxy_handler preserves Pass-1 inclusive on "
+                           "!sp->sess abort");
+                        free_agent_snmp_session(asp);
+                    } else {
+                        OK(0, "setup !sp->sess Pass-1 abort test");
+                    }
+
+                    /*
+                     * 3c-13. Out-of-prefix (< base) regression vs valid
+                     *        inclusive boundary predecessor-gap in
+                     *        proxy_got_response().
+                     */
+                    {
+                        static const oid r13_sub[] = {
+                            1, 3, 6, 1, 4, 1, 9999, 10, 2
+                        };
+                        static const oid r13_base[] = {
+                            1, 3, 6, 1, 2, 1, 5
+                        };
+                        static const oid r13_bgap[] = {
+                            1, 3, 6, 1, 2, 1, 4, MAX_SUBID, 1
+                        };
+                        static const oid r13_upred[] = {
+                            1, 3, 6, 1, 4, 1, 9999, 9, MAX_SUBID
+                        };
+                        static const struct {
+                            int remap;
+                            int mode;
+                            int inc;
+                            const oid *req_o;
+                            size_t req_l;
+                            const oid *resp_o;
+                            size_t resp_l;
+                            int exp_st;
+                        } p13_cases[] = {
+                            { 1, MODE_GETNEXT, 0,
+                              r13_sub, OID_LENGTH(r13_sub),
+                              r13_bgap, OID_LENGTH(r13_bgap), SNMP_ERR_GENERR },
+                            { 1, MODE_GETBULK, 0,
+                              r13_sub, OID_LENGTH(r13_sub),
+                              r13_bgap, OID_LENGTH(r13_bgap), SNMP_ERR_GENERR },
+                            { 1, MODE_GETNEXT, 1,
+                              r13_sub, OID_LENGTH(r13_sub),
+                              r13_bgap, OID_LENGTH(r13_bgap), SNMP_ERR_GENERR },
+                            { 1, MODE_GETBULK, 1,
+                              r13_sub, OID_LENGTH(r13_sub),
+                              r13_bgap, OID_LENGTH(r13_bgap), SNMP_ERR_GENERR },
+                            { 0, MODE_GETNEXT, 1,
+                              u_name, OID_LENGTH(u_name),
+                              u_adv, OID_LENGTH(u_adv), SNMP_ERR_NOERROR },
+                            { 0, MODE_GETBULK, 2,
+                              u_name, OID_LENGTH(u_name),
+                              u_adv, OID_LENGTH(u_adv), SNMP_ERR_NOERROR },
+                            { 0, MODE_GETNEXT, 1,
+                              u_name, OID_LENGTH(u_name),
+                              r13_upred, OID_LENGTH(r13_upred),
+                              SNMP_ERR_GENERR },
+                            { 1, MODE_GETNEXT, 1,
+                              u_name, OID_LENGTH(u_name),
+                              r13_bgap, OID_LENGTH(r13_bgap), SNMP_ERR_NOERROR }
+                        };
+                        size_t pi;
+
+                        for (pi = 0;
+                             pi < sizeof(p13_cases) / sizeof(p13_cases[0]);
+                             pi++) {
+                            struct simple_proxy sp13;
+
+                            memset(&sp13, 0, sizeof(sp13));
+                            memcpy(sp13.name, u_name, sizeof(u_name));
+                            sp13.name_len = OID_LENGTH(u_name);
+                            if (p13_cases[pi].remap) {
+                                memcpy(sp13.base, r13_base, sizeof(r13_base));
+                                sp13.base_len = OID_LENGTH(r13_base);
+                            }
+                            sp13.sess = &d_sess;
+                            asp = _t128_init_delegated_batch(
+                                p13_cases[pi].req_o, p13_cases[pi].req_l,
+                                NULL, 0, p13_cases[pi].mode,
+                                (long)(9240 + pi));
+                            resp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                asp->requests[0].inclusive = p13_cases[pi].inc;
+                                resp_pdu->errstat = SNMP_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(
+                                    resp_pdu, p13_cases[pi].resp_o,
+                                    p13_cases[pi].resp_l, ASN_INTEGER,
+                                    &u_iv, sizeof(u_iv));
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo,
+                                    &asp->requests[0], &sp13);
+                                if (cache) {
+                                    proxy_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, (int)(40 + pi), resp_pdu,
+                                        cache);
+                                    OKF(asp->requests[0].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED &&
+                                        asp->requests[0].inclusive ==
+                                            ((pi == 7) ? p13_cases[pi].inc :
+                                                         0) &&
+                                        asp->requests[0].requestvb->type ==
+                                            ((p13_cases[pi].exp_st ==
+                                              SNMP_ERR_NOERROR) ?
+                                             ASN_PRIV_RETRY : ASN_NULL) &&
+                                        (pi < 4 || pi > 5 ||
+                                         snmp_oid_compare(
+                                             asp->requests[0].requestvb->name,
+                                             asp->requests[0].requestvb->
+                                                 name_length,
+                                             u_adv, OID_LENGTH(u_adv)) == 0) &&
+                                        asp->requests[0].status ==
+                                            p13_cases[pi].exp_st,
+                                        ("proxy_got_response 3c-13 case=%lu "
+                                         "st=%d",
+                                         (unsigned long)pi,
+                                         asp->requests[0].status));
+                                } else {
+                                    OK(0, "allocated cache for proxy 3c-13");
+                                }
+                            } else {
+                                OK(0, "setup proxy 3c-13 test");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+                        }
+                    }
+
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    (!defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM))
+                    /*
+                     * 3c-14. End-to-end handle_pdu() / handle_getnext_loop()
+                     *        retry across multi-object predecessor gaps:
+                     *        unremapped (pred, sp->name), remapped (pred,
+                     *        sp->base) GETBULK + inclusive==1 exact-base hit,
+                     *        and split-subtree (pred, start_a).
+                     */
+                    {
+                        netsnmp_session *ag_srv, *mgr_cli;
+                        netsnmp_session *be_srv, *be_cli, *be_to_cli;
+                        netsnmp_pdu *ag_req = NULL, *be_cap = NULL;
+
+                        ag_srv = netsnmp_callback_open(0, handle_snmp_packet,
+                                                       NULL, NULL);
+                        mgr_cli = ag_srv ?
+                            netsnmp_callback_open(ag_srv->local_port, NULL,
+                                                  NULL, NULL) : NULL;
+                        be_srv = netsnmp_callback_open(0, _t128_capture_cb,
+                                                       NULL, NULL);
+                        if (be_srv)
+                            be_srv->callback_magic = &be_cap;
+                        be_cli = be_srv ?
+                            netsnmp_callback_open(be_srv->local_port, NULL,
+                                                  NULL, NULL) : NULL;
+                        be_to_cli = be_cli ?
+                            netsnmp_callback_open(be_cli->local_port, NULL,
+                                                  NULL, NULL) : NULL;
+                        if (ag_srv && mgr_cli && be_srv && be_cli &&
+                            be_to_cli) {
+                            static const oid g_unmap[] = {
+                                1, 3, 6, 1, 99, 85, 10
+                            };
+                            static const oid g_umap_req[] = {
+                                1, 3, 6, 1, 99, 85, 1
+                            };
+                            static const oid g_umap_g1[] = {
+                                1, 3, 6, 1, 99, 85, 9, MAX_SUBID, 1
+                            };
+                            static const oid g_umap_g2[] = {
+                                1, 3, 6, 1, 99, 85, 9, MAX_SUBID, 2
+                            };
+                            static const oid g_umap_hit[] = {
+                                1, 3, 6, 1, 99, 85, 10, 1
+                            };
+                            static const oid g_rmap[] = {
+                                1, 3, 6, 1, 99, 86, 10
+                            };
+                            static const oid g_rbase[] = {
+                                1, 3, 6, 1, 99, 206, 10
+                            };
+                            static const oid g_inc_sib[] = {
+                                1, 3, 6, 1, 99, 86, 5
+                            };
+                            static const oid g_rmap_req[] = {
+                                1, 3, 6, 1, 99, 86, 1
+                            };
+                            static const oid g_rmap_g1[] = {
+                                1, 3, 6, 1, 99, 206, 9, MAX_SUBID, 1
+                            };
+                            static const oid g_rmap_g2[] = {
+                                1, 3, 6, 1, 99, 206, 9, MAX_SUBID, 2
+                            };
+                            static const oid g_rmap_bhit1[] = {
+                                1, 3, 6, 1, 99, 206, 10, 1
+                            };
+                            static const oid g_rmap_bhit2[] = {
+                                1, 3, 6, 1, 99, 206, 10, 2
+                            };
+                            static const oid g_rmap_lhit1[] = {
+                                1, 3, 6, 1, 99, 86, 10, 1
+                            };
+                            static const oid g_rmap_lhit2[] = {
+                                1, 3, 6, 1, 99, 86, 10, 2
+                            };
+                            static const oid g_split[] = {
+                                1, 3, 6, 1, 99, 87
+                            };
+                            static const oid g_sbase[] = {
+                                1, 3, 6, 1, 99, 207
+                            };
+                            static const oid g_smid[] = {
+                                1, 3, 6, 1, 99, 87, 4
+                            };
+                            static const oid g_sg1[] = {
+                                1, 3, 6, 1, 99, 207, 4, MAX_SUBID, 1
+                            };
+                            static const oid g_sg2[] = {
+                                1, 3, 6, 1, 99, 207, 4, MAX_SUBID, 2
+                            };
+                            static const oid g_sbhit[] = {
+                                1, 3, 6, 1, 99, 207, 5, 1
+                            };
+                            static const oid g_slhit[] = {
+                                1, 3, 6, 1, 99, 87, 5, 1
+                            };
+                            struct simple_proxy sp_u, sp_r, sp_s;
+                            netsnmp_handler_registration *reg_u, *reg_r, *reg_i,
+                                                         *reg_s, *reg_m;
+                            netsnmp_pdu *dummy, *mgr_cap = NULL;
+                            int gi;
+
+                            snmp_register_callback(
+                                SNMP_CALLBACK_APPLICATION,
+                                SNMPD_CALLBACK_ACM_CHECK_INITIAL,
+                                _t128_acm_initial_callback, NULL);
+
+                            dummy = _t128_create_restricted_bulk_pdu(0, 1);
+                            if (dummy) {
+                                _t128_configure_loopback_session(mgr_cli,
+                                                                 dummy);
+                                _t128_configure_loopback_session(ag_srv,
+                                                                 dummy);
+                                _t128_configure_loopback_session(be_cli,
+                                                                 dummy);
+                                _t128_configure_loopback_session(be_to_cli,
+                                                                 dummy);
+                                snmp_free_pdu(dummy);
+                            }
+                            be_cli->retries = 0;
+                            be_cli->timeout = 1000000;
+                            mgr_cli->retries = 0;
+                            mgr_cli->timeout = 1000000;
+
+                            memset(&sp_u, 0, sizeof(sp_u));
+                            memcpy(sp_u.name, g_unmap, sizeof(g_unmap));
+                            sp_u.name_len = OID_LENGTH(g_unmap);
+                            sp_u.sess = be_cli;
+                            reg_u = netsnmp_create_handler_registration(
+                                "t128_pg_u", proxy_handler, g_unmap,
+                                OID_LENGTH(g_unmap), HANDLER_CAN_RONLY);
+                            if (reg_u) {
+                                reg_u->handler->myvoid = &sp_u;
+                                netsnmp_register_handler(reg_u);
+                            }
+
+                            memset(&sp_r, 0, sizeof(sp_r));
+                            memcpy(sp_r.name, g_rmap, sizeof(g_rmap));
+                            sp_r.name_len = OID_LENGTH(g_rmap);
+                            memcpy(sp_r.base, g_rbase, sizeof(g_rbase));
+                            sp_r.base_len = OID_LENGTH(g_rbase);
+                            sp_r.sess = be_cli;
+                            reg_r = netsnmp_create_handler_registration(
+                                "t128_pg_r", proxy_handler, g_rmap,
+                                OID_LENGTH(g_rmap), HANDLER_CAN_RONLY);
+                            if (reg_r) {
+                                reg_r->handler->myvoid = &sp_r;
+                                netsnmp_register_handler(reg_r);
+                            }
+
+                            reg_i = netsnmp_create_handler_registration(
+                                "t128_pg_i", _t128_proxy_split_dummy_handler,
+                                g_inc_sib, OID_LENGTH(g_inc_sib),
+                                HANDLER_CAN_RONLY);
+                            if (reg_i)
+                                netsnmp_register_handler(reg_i);
+
+                            memset(&sp_s, 0, sizeof(sp_s));
+                            memcpy(sp_s.name, g_split, sizeof(g_split));
+                            sp_s.name_len = OID_LENGTH(g_split);
+                            memcpy(sp_s.base, g_sbase, sizeof(g_sbase));
+                            sp_s.base_len = OID_LENGTH(g_sbase);
+                            sp_s.sess = be_cli;
+                            reg_s = netsnmp_create_handler_registration(
+                                "t128_pg_s", proxy_handler, g_split,
+                                OID_LENGTH(g_split), HANDLER_CAN_RONLY);
+                            if (reg_s) {
+                                reg_s->handler->myvoid = &sp_s;
+                                netsnmp_register_handler(reg_s);
+                            }
+                            reg_m = netsnmp_create_handler_registration(
+                                "t128_pg_m", _t128_proxy_split_dummy_handler,
+                                g_smid, OID_LENGTH(g_smid), HANDLER_CAN_RONLY);
+                            if (reg_m)
+                                netsnmp_register_handler(reg_m);
+
+                            /*
+                             * Helper macro-less inline driver: 4 end-to-end
+                             * scenarios over handle_snmp_packet ->
+                             * handle_getnext_loop() -> check_delayed_request().
+                             */
+                            for (gi = 0; gi < 5; gi++) {
+                                const oid *seq_o[4];
+                                size_t seq_l[4];
+                                long seq_v[4];
+                                int nsteps = (gi == 1) ? 4 :
+                                    ((gi == 4) ? 2 : 3);
+                                int ok_wire = 1, s_idx;
+
+                                mgr_cap = NULL;
+                                if (gi == 0) {
+                                    /* Unremapped GETNEXT: 2 gaps -> .85.10.1 */
+                                    ag_req = _t128_create_restricted_pdu(
+                                        SNMP_MSG_GETNEXT, 0, 0);
+                                    if (ag_req)
+                                        snmp_pdu_add_variable(
+                                            ag_req, g_umap_req,
+                                            OID_LENGTH(g_umap_req), ASN_NULL,
+                                            NULL, 0);
+                                    seq_o[0] = g_umap_g1;
+                                    seq_l[0] = OID_LENGTH(g_umap_g1);
+                                    seq_v[0] = 111;
+                                    seq_o[1] = g_umap_g2;
+                                    seq_l[1] = OID_LENGTH(g_umap_g2);
+                                    seq_v[1] = 222;
+                                    seq_o[2] = g_umap_hit;
+                                    seq_l[2] = OID_LENGTH(g_umap_hit);
+                                    seq_v[2] = 777;
+                                } else if (gi == 1) {
+                                    /*
+                                     * Remapped GETBULK Cr=2: 2 gaps -> .10.1,
+                                     * .10.2.
+                                     */
+                                    ag_req = _t128_create_restricted_bulk_pdu(
+                                        0, 2);
+                                    if (ag_req)
+                                        snmp_pdu_add_variable(
+                                            ag_req, g_rmap_req,
+                                            OID_LENGTH(g_rmap_req), ASN_NULL,
+                                            NULL, 0);
+                                    seq_o[0] = g_rmap_g1;
+                                    seq_l[0] = OID_LENGTH(g_rmap_g1);
+                                    seq_v[0] = 111;
+                                    seq_o[1] = g_rmap_g2;
+                                    seq_l[1] = OID_LENGTH(g_rmap_g2);
+                                    seq_v[1] = 222;
+                                    seq_o[2] = g_rmap_bhit1;
+                                    seq_l[2] = OID_LENGTH(g_rmap_bhit1);
+                                    seq_v[2] = 555;
+                                    seq_o[3] = g_rmap_bhit2;
+                                    seq_l[3] = OID_LENGTH(g_rmap_bhit2);
+                                    seq_v[3] = 666;
+                                } else if (gi == 2) {
+                                    /*
+                                     * Remapped inclusive == 2 (from .86.5 OOR):
+                                     * 2 gaps then exact sp->base (.206.10).
+                                     */
+                                    ag_req = _t128_create_restricted_pdu(
+                                        SNMP_MSG_GETNEXT, 0, 0);
+                                    if (ag_req)
+                                        snmp_pdu_add_variable(
+                                            ag_req, g_inc_sib,
+                                            OID_LENGTH(g_inc_sib), ASN_NULL,
+                                            NULL, 0);
+                                    seq_o[0] = g_rmap_g1;
+                                    seq_l[0] = OID_LENGTH(g_rmap_g1);
+                                    seq_v[0] = 111;
+                                    seq_o[1] = g_rmap_g2;
+                                    seq_l[1] = OID_LENGTH(g_rmap_g2);
+                                    seq_v[1] = 222;
+                                    seq_o[2] = g_rbase;
+                                    seq_l[2] = OID_LENGTH(g_rbase);
+                                    seq_v[2] = 888;
+                                } else if (gi == 3) {
+                                    /*
+                                     * Split-subtree GETNEXT: 2 gaps -> .87.5.1.
+                                     */
+                                    ag_req = _t128_create_restricted_pdu(
+                                        SNMP_MSG_GETNEXT, 0, 0);
+                                    if (ag_req)
+                                        snmp_pdu_add_variable(
+                                            ag_req, g_smid, OID_LENGTH(g_smid),
+                                            ASN_NULL, NULL, 0);
+                                    seq_o[0] = g_sg1;
+                                    seq_l[0] = OID_LENGTH(g_sg1);
+                                    seq_v[0] = 111;
+                                    seq_o[1] = g_sg2;
+                                    seq_l[1] = OID_LENGTH(g_sg2);
+                                    seq_v[1] = 222;
+                                    seq_o[2] = g_sbhit;
+                                    seq_l[2] = OID_LENGTH(g_sbhit);
+                                    seq_v[2] = 999;
+                                } else {
+                                    /*
+                                     * Remapped inclusive == 2: non-advancing
+                                     * repeated gap OID stops after 2 queries
+                                     * with GENERR (no infinite loop).
+                                     */
+                                    ag_req = _t128_create_restricted_pdu(
+                                        SNMP_MSG_GETNEXT, 0, 0);
+                                    if (ag_req)
+                                        snmp_pdu_add_variable(
+                                            ag_req, g_inc_sib,
+                                            OID_LENGTH(g_inc_sib), ASN_NULL,
+                                            NULL, 0);
+                                    seq_o[0] = g_rmap_g1;
+                                    seq_l[0] = OID_LENGTH(g_rmap_g1);
+                                    seq_v[0] = 111;
+                                    seq_o[1] = g_rmap_g1;
+                                    seq_l[1] = OID_LENGTH(g_rmap_g1);
+                                    seq_v[1] = 111;
+                                }
+
+                                if (ag_req)
+                                    snmp_async_send(mgr_cli, ag_req,
+                                                    _t128_capture_cb, &mgr_cap);
+
+                                for (s_idx = 0; s_idx < nsteps; s_idx++) {
+                                    be_cap = NULL;
+                                    _t128_pump_agent(&be_cap);
+                                    if (!be_cap || !be_cap->variables) {
+                                        ok_wire = 0;
+                                        if (be_cap) {
+                                            snmp_free_pdu(be_cap);
+                                            be_cap = NULL;
+                                        }
+                                        break;
+                                    }
+                                    /*
+                                     * Verify each retry advances strictly to
+                                     * the previously returned gap OID.
+                                     */
+                                    if (s_idx > 0 && s_idx < 3 &&
+                                        snmp_oid_compare(
+                                            be_cap->variables->name,
+                                            be_cap->variables->name_length,
+                                            seq_o[s_idx - 1],
+                                            seq_l[s_idx - 1]) != 0)
+                                        ok_wire = 0;
+
+                                    resp_pdu = snmp_pdu_create(
+                                        SNMP_MSG_RESPONSE);
+                                    if (resp_pdu) {
+                                        resp_pdu->reqid = be_cap->reqid;
+                                        resp_pdu->msgid = be_cap->msgid;
+                                        snmp_pdu_add_variable(
+                                            resp_pdu, seq_o[s_idx],
+                                            seq_l[s_idx], ASN_INTEGER,
+                                            &seq_v[s_idx],
+                                            sizeof(seq_v[s_idx]));
+                                        if (!snmp_send(be_to_cli, resp_pdu)) {
+                                            snmp_free_pdu(resp_pdu);
+                                            ok_wire = 0;
+                                        }
+                                    }
+                                    snmp_free_pdu(be_cap);
+                                    be_cap = NULL;
+                                }
+
+                                _t128_pump_agent(&mgr_cap);
+
+                                if (gi == 0) {
+                                    OKF(ok_wire && mgr_cap != NULL &&
+                                        mgr_cap->errstat == SNMP_ERR_NOERROR &&
+                                        mgr_cap->variables != NULL &&
+                                        mgr_cap->variables->val.integer &&
+                                        *mgr_cap->variables->val.integer ==
+                                            777 &&
+                                        snmp_oid_compare(
+                                            mgr_cap->variables->name,
+                                            mgr_cap->variables->name_length,
+                                            g_umap_hit,
+                                            OID_LENGTH(g_umap_hit)) == 0,
+                                        ("proxy gap retry end-to-end "
+                                         "unremapped GETNEXT lands on target "
+                                         "(ok=%d)", ok_wire));
+                                } else if (gi == 1) {
+                                    netsnmp_variable_list *v2 =
+                                        (mgr_cap && mgr_cap->variables) ?
+                                        mgr_cap->variables->next_variable :
+                                        NULL;
+
+                                    OKF(ok_wire && mgr_cap != NULL &&
+                                        mgr_cap->errstat == SNMP_ERR_NOERROR &&
+                                        mgr_cap->variables != NULL &&
+                                        v2 != NULL &&
+                                        mgr_cap->variables->val.integer &&
+                                        *mgr_cap->variables->val.integer ==
+                                            555 &&
+                                        v2->val.integer &&
+                                        *v2->val.integer == 666 &&
+                                        snmp_oid_compare(
+                                            mgr_cap->variables->name,
+                                            mgr_cap->variables->name_length,
+                                            g_rmap_lhit1,
+                                            OID_LENGTH(g_rmap_lhit1)) == 0 &&
+                                        snmp_oid_compare(
+                                            v2->name, v2->name_length,
+                                            g_rmap_lhit2,
+                                            OID_LENGTH(g_rmap_lhit2)) == 0,
+                                        ("proxy gap retry end-to-end remapped "
+                                         "GETBULK lands on target (ok=%d)",
+                                         ok_wire));
+                                } else if (gi == 2) {
+                                    OKF(ok_wire && mgr_cap != NULL &&
+                                        mgr_cap->errstat == SNMP_ERR_NOERROR &&
+                                        mgr_cap->variables != NULL &&
+                                        mgr_cap->variables->val.integer &&
+                                        *mgr_cap->variables->val.integer ==
+                                            888 &&
+                                        snmp_oid_compare(
+                                            mgr_cap->variables->name,
+                                            mgr_cap->variables->name_length,
+                                            g_rmap, OID_LENGTH(g_rmap)) == 0,
+                                        ("proxy gap retry end-to-end inclusive "
+                                         "exact base hit (ok=%d)", ok_wire));
+                                } else if (gi == 3) {
+                                    OKF(ok_wire && mgr_cap != NULL &&
+                                        mgr_cap->errstat == SNMP_ERR_NOERROR &&
+                                        mgr_cap->variables != NULL &&
+                                        mgr_cap->variables->val.integer &&
+                                        *mgr_cap->variables->val.integer ==
+                                            999 &&
+                                        snmp_oid_compare(
+                                            mgr_cap->variables->name,
+                                            mgr_cap->variables->name_length,
+                                            g_slhit, OID_LENGTH(g_slhit)) == 0,
+                                        ("proxy gap retry end-to-end split "
+                                         "subtree lands on start_a (ok=%d)",
+                                         ok_wire));
+                                } else {
+                                    OKF(ok_wire && mgr_cap != NULL &&
+                                        mgr_cap->errstat == SNMP_ERR_GENERR &&
+                                        be_cap == NULL,
+                                        ("proxy gap retry rejects repeated "
+                                         "gap OID with GENERR (ok=%d st=%ld)",
+                                         ok_wire,
+                                         mgr_cap ? mgr_cap->errstat : -1L));
+                                }
+                                if (mgr_cap)
+                                    snmp_free_pdu(mgr_cap);
+                            }
+
+                            snmp_unregister_callback(
+                                SNMP_CALLBACK_APPLICATION,
+                                SNMPD_CALLBACK_ACM_CHECK_INITIAL,
+                                _t128_acm_initial_callback, NULL, 0);
+
+                            unregister_mib(NETSNMP_REMOVE_CONST(oid *, g_unmap),
+                                           OID_LENGTH(g_unmap));
+                            unregister_mib(NETSNMP_REMOVE_CONST(oid *, g_rmap),
+                                           OID_LENGTH(g_rmap));
+                            unregister_mib(
+                                NETSNMP_REMOVE_CONST(oid *, g_inc_sib),
+                                OID_LENGTH(g_inc_sib));
+                            unregister_mib(NETSNMP_REMOVE_CONST(oid *, g_smid),
+                                           OID_LENGTH(g_smid));
+                            unregister_mib(NETSNMP_REMOVE_CONST(oid *, g_split),
+                                           OID_LENGTH(g_split));
+                        } else {
+                            OK(0, "setup proxy gap retry end-to-end test");
+                        }
+                        if (be_to_cli)
+                            snmp_close(be_to_cli);
+                        if (be_cli)
+                            snmp_close(be_cli);
+                        if (be_srv)
+                            snmp_close(be_srv);
+                        if (mgr_cli)
+                            snmp_close(mgr_cli);
+                        if (ag_srv)
+                            snmp_close(ag_srv);
+                    }
+#endif /* CALLBACK && (V2C || USM) */
+                }
+            }
+        }
+    }
+#endif /* USING_UCD_SNMP_PROXY_MODULE */
 
     snmp_unregister_callback(SNMP_CALLBACK_APPLICATION,
                              SNMPD_CALLBACK_ACM_CHECK,
