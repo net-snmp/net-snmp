@@ -559,34 +559,42 @@ get_set_cache(netsnmp_agent_session *asp)
                 asp->vbcount = ptr->vbcount;
             }
             asp->requests = ptr->requests;
+            if (asp->requests)
+                asp->vbcount = ptr->vbcount;
 
             netsnmp_assert(NULL != asp->reqinfo);
             asp->reqinfo->asp = asp;
             asp->reqinfo->agent_data = ptr->agent_data;
-            
+
             /*
              * update request reqinfo, if it's out of date.
              * yyy-rks: investigate when/why sometimes they match,
              * sometimes they don't.
              */
-            if(asp->requests && asp->requests->agent_req_info != asp->reqinfo) {
-                /*
-                 * - one don't match case: agentx subagents. prev asp & reqinfo
-                 *   freed, request reqinfo ptrs not cleared.
-                 */
-                netsnmp_request_info *tmp = asp->requests;
-                DEBUGMSGTL(("verbose:asp",
-                            "  reqinfo %p doesn't match cached reqinfo %p\n",
-                            asp->reqinfo, asp->requests->agent_req_info));
-                for(; tmp; tmp = tmp->next)
-                    tmp->agent_req_info = asp->reqinfo;
-            } else if (asp->requests) {
-                /*
-                 * - match case: ?
-                 */
-                DEBUGMSGTL(("verbose:asp",
-                            "  reqinfo %p matches cached reqinfo %p\n",
-                            asp->reqinfo, asp->requests->agent_req_info));
+            if (asp->requests) {
+                int i;
+
+                if (asp->requests->agent_req_info != asp->reqinfo) {
+                    /*
+                     * - one don't match case: agentx subagents. prev asp &
+                     *   reqinfo freed, request reqinfo ptrs not cleared.
+                     */
+                    DEBUGMSGTL(("verbose:asp",
+                                "  reqinfo %p doesn't match cached "
+                                "reqinfo %p\n", asp->reqinfo,
+                                asp->requests->agent_req_info));
+                } else {
+                    /*
+                     * - match case: ?
+                     */
+                    DEBUGMSGTL(("verbose:asp",
+                                "  reqinfo %p matches cached reqinfo %p\n",
+                                asp->reqinfo, asp->requests->agent_req_info));
+                }
+                for (i = 0; i < asp->vbcount; i++) {
+                    if (asp->requests[i].agent_req_info != asp->reqinfo)
+                        asp->requests[i].agent_req_info = asp->reqinfo;
+                }
             } else {
                 DEBUGMSGTL(("verbose:asp", "  asp->requests is NULL\n"));
             }
