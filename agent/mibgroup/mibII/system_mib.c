@@ -212,7 +212,12 @@ int             system_module_count = 0;
 static int
 system_store(int a, int b, void *c, void *d)
 {
-    char            line[SNMP_MAXBUF_SMALL];
+    /*
+     * Large enough for the longest "psyslocation " prefix plus a value of
+     * SYS_STRING_LEN - 1 bytes written as "0x" + two hex digits per byte +
+     * a terminating NUL.
+     */
+    char            line[sizeof("psyslocation ") + 2 + 2 * SYS_STRING_LEN + 1];
     char           *cur;
 
     if (sysLocationSet > 0) {
