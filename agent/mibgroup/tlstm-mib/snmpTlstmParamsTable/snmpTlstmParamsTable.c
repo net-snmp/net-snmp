@@ -1277,24 +1277,41 @@ _save_entry(snmpTlstmParamsTable_entry *entry, void *type)
                        entry->snmpTargetParamsName_len]);
     netsnmp_assert(0 == entry->snmpTlstmParamsClientFingerprint[
                        entry->snmpTlstmParamsClientFingerprint_len]);
-    cptr = line + snprintf(line, sizeof(line), "%s ", mib_token);
-    cptr = read_config_save_octet_string(cptr,
-                                         (const u_char *)entry->snmpTargetParamsName,
-                                         entry->snmpTargetParamsName_len);
-    snprintf(cptr, line + sizeof(line) - cptr, " --%s %s %d",
-             hashType, entry->snmpTlstmParamsClientFingerprint,
-             entry->snmpTlstmParamsRowStatus);
+    {
+        const char *const end = line + sizeof(line);
+        int len = snprintf(line, sizeof(line), "%s ", mib_token);
+
+        if (len < 0 || (size_t)len >= sizeof(line))
+            goto too_long;
+        cptr = read_config_save_octet_string2(line + len, sizeof(line) - len,
+                                             (const u_char *)entry->snmpTargetParamsName,
+                                             entry->snmpTargetParamsName_len);
+        if (!cptr)
+            goto too_long;
+        len = snprintf(cptr, end - cptr, " --%s %s %d",
+                       hashType, entry->snmpTlstmParamsClientFingerprint,
+                       entry->snmpTlstmParamsRowStatus);
+        if (len < 0 || len >= end - cptr)
+            goto too_long;
+    }
 
     read_config_store(type, line);
     DEBUGMSGTL(("tlstmParamsTable:row:save", "saving entry '%s'\n", line));
 
     return SNMP_ERR_NOERROR;
+
+too_long:
+    snmp_log(LOG_ERR,
+             "tlstmParamsTable _save_entry: line buffer too small\n");
+    return SNMP_ERR_GENERR;
 }
 
 static int
 _save_params(snmpTlstmParams *params, void *app_type)
 {
     char line[SNMP_MAXBUF], *cptr, *hashType;
+    const char *const end = line + sizeof(line);
+    int len;
 
     if (NULL == params)
         return SNMP_ERR_GENERR;
@@ -1305,19 +1322,30 @@ _save_params(snmpTlstmParams *params, void *app_type)
                  params->hashType);
         return SNMP_ERR_GENERR;
     }
-    cptr = line + snprintf(line, sizeof(line), "%s ", mib_token);
-    cptr = read_config_save_octet_string(cptr,
+    len = snprintf(line, sizeof(line), "%s ", mib_token);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = read_config_save_octet_string2(line + len, sizeof(line) - len,
                                          (const u_char *)params->name,
                                          strlen(params->name));
-    snprintf(cptr, line + sizeof(line) - cptr, " --%s %s %d",
-             hashType, params->fingerprint ? params->fingerprint : "",
-             RS_ACTIVE);
+    if (!cptr)
+        goto too_long;
+    len = snprintf(cptr, end - cptr, " --%s %s %d",
+                   hashType, params->fingerprint ? params->fingerprint : "",
+                   RS_ACTIVE);
+    if (len < 0 || len >= end - cptr)
+        goto too_long;
 
     DEBUGMSGTL(("tlstmParamsTable:params:save", "saving params '%s'\n",
                 line));
     read_config_store(app_type, line);
 
     return SNMP_ERR_NOERROR;
+
+too_long:
+    snmp_log(LOG_ERR,
+             "tlstmParamsTable _save_params: line buffer too small\n");
+    return SNMP_ERR_GENERR;
 }
 
 static void

@@ -1082,6 +1082,8 @@ static int
 _save_entry(certToTSN_entry *entry, void *app_type)
 {
     char line[SNMP_MAXBUF], *cptr, *hashType, *mapType, *data = NULL;
+    const char *const end = line + sizeof(line);
+    int len;
 
     if (NULL == entry)
         return SNMP_ERR_GENERR;
@@ -1096,26 +1098,43 @@ _save_entry(certToTSN_entry *entry, void *app_type)
     if (TSNM_tlstmCertSpecified == entry->mapType)
         data = entry->data;
 
-    cptr = line + snprintf(line, sizeof(line), "%s %ld --%s %s --%s",
-                           MAP_MIB_CONFIG_TOKEN, entry->tlstmCertToTSNID,
-                           hashType, entry->fingerprint, mapType);
+    len = snprintf(line, sizeof(line), "%s %ld --%s %s --%s",
+                   MAP_MIB_CONFIG_TOKEN, entry->tlstmCertToTSNID,
+                   hashType, entry->fingerprint, mapType);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = line + len;
     if (data) {
+        if (cptr >= end - 1)
+            goto too_long;
         *cptr++ = ' ';
-        cptr = read_config_save_octet_string(cptr, (const u_char *)data,
-                                             entry->data_len);
+        cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                              (const u_char *)data,
+                                              entry->data_len);
+        if (!cptr)
+            goto too_long;
     }
-    snprintf(cptr, line + sizeof(line) - cptr, " %d", entry->rowStatus);
+    len = snprintf(cptr, end - cptr, " %d", entry->rowStatus);
+    if (len < 0 || len >= end - cptr)
+        goto too_long;
 
     DEBUGMSGTL(("tlstmCertToTSNTable:save", "saving '%s'\n", line));
     read_config_store(app_type, line);
 
     return SNMP_ERR_NOERROR;
+
+too_long:
+    snmp_log(LOG_ERR,
+             "tlstmCertToTSNTable _save_entry: line buffer too small\n");
+    return SNMP_ERR_GENERR;
 }
 
 static int
 _save_map(netsnmp_cert_map *map, int row_status, void *app_type)
 {
     char line[SNMP_MAXBUF], *cptr, *hashType, *mapType, *data = NULL;
+    const char *const end = line + sizeof(line);
+    int len;
 
     if (NULL == map)
         return SNMP_ERR_GENERR;
@@ -1137,20 +1156,35 @@ _save_map(netsnmp_cert_map *map, int row_status, void *app_type)
     if (TSNM_tlstmCertSpecified == map->mapType)
         data = (char*)map->data;
 
-    cptr = line + snprintf(line, sizeof(line), "%s %d --%s %s --%s",
-                           MAP_MIB_CONFIG_TOKEN, map->priority,
-                           hashType, map->fingerprint, mapType);
+    len = snprintf(line, sizeof(line), "%s %d --%s %s --%s",
+                   MAP_MIB_CONFIG_TOKEN, map->priority,
+                   hashType, map->fingerprint, mapType);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = line + len;
     if (data) {
+        if (cptr >= end - 1)
+            goto too_long;
         *cptr++ = ' ';
-        cptr = read_config_save_octet_string(cptr, (const u_char *)data,
-                                             strlen(data));
+        cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                              (const u_char *)data,
+                                              strlen(data));
+        if (!cptr)
+            goto too_long;
     }
-    snprintf(cptr, line + sizeof(line) - cptr, " %d", row_status);
+    len = snprintf(cptr, end - cptr, " %d", row_status);
+    if (len < 0 || len >= end - cptr)
+        goto too_long;
 
     DEBUGMSGTL(("tlstmCertToTSNTable:save", "saving '%s'\n", line));
     read_config_store(app_type, line);
 
     return SNMP_ERR_NOERROR;
+
+too_long:
+    snmp_log(LOG_ERR,
+             "tlstmCertToTSNTable _save_map: line buffer too small\n");
+    return SNMP_ERR_GENERR;
 }
 
 static int

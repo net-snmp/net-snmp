@@ -10,6 +10,7 @@
 #include <net-snmp/net-snmp-features.h>
 #include <net-snmp/agent/mib_module_config.h>
 #include <net-snmp/library/vacm.h>
+#include <net-snmp/library/cert_util.h>
 
 #ifdef USING_TARGET_SNMPTARGETADDRENTRY_MODULE
 #include "target/snmpTargetAddrEntry_data.h"
@@ -54,6 +55,18 @@ t126_fmt_cb(void *ctx, char *buf, size_t len)
 #include "if-mib/ifXTable/ifXTable.h"
 #endif
 
+#ifdef USING_TLSTM_MIB_SNMPTLSTMADDRTABLE_MODULE
+#include "tlstm-mib/snmpTlstmAddrTable/snmpTlstmAddrTable.h"
+#endif
+
+#ifdef USING_TLSTM_MIB_SNMPTLSTMCERTTOTSNTABLE_MODULE
+#include "tlstm-mib/snmpTlstmCertToTSNTable/snmpTlstmCertToTSNTable.h"
+#endif
+
+#ifdef USING_TLSTM_MIB_SNMPTLSTMPARAMSTABLE_MODULE
+#include "tlstm-mib/snmpTlstmParamsTable/snmpTlstmParamsTable.h"
+#endif
+
 static char *
 t126_read_file(const char *path)
 {
@@ -82,6 +95,15 @@ t126_read_file(const char *path)
 static int
 t126_shutdown_cb(int majorID, int minorID, void *serve, void *client)
 {
+#ifdef USING_TLSTM_MIB_SNMPTLSTMPARAMSTABLE_MODULE
+    shutdown_snmpTlstmParamsTable();
+#endif
+#ifdef USING_TLSTM_MIB_SNMPTLSTMADDRTABLE_MODULE
+    shutdown_snmpTlstmAddrTable();
+#endif
+#ifdef USING_TLSTM_MIB_SNMPTLSTMCERTTOTSNTABLE_MODULE
+    shutdown_snmpTlstmCertToTSNTable();
+#endif
 #ifdef USING_TARGET_SNMPTARGETADDRENTRY_MODULE
     shutdown_snmpTargetAddrEntry_data();
 #endif
@@ -113,6 +135,17 @@ run_t126(void)
 #ifdef USING_TARGET_SNMPTARGETPARAMSENTRY_MODULE
     struct targetParamTable_struct *tp_ok = NULL;
     struct targetParamTable_struct *tp_big = NULL;
+#endif
+#ifdef USING_TLSTM_MIB_SNMPTLSTMCERTTOTSNTABLE_MODULE
+    netsnmp_cert_map *m_ok = NULL;
+    netsnmp_cert_map *m_big = NULL;
+#endif
+#ifdef USING_TLSTM_MIB_SNMPTLSTMADDRTABLE_MODULE
+    snmpTlstmAddr  *a_ok = NULL;
+    snmpTlstmAddr  *a_big = NULL;
+#endif
+#ifdef USING_TLSTM_MIB_SNMPTLSTMPARAMSTABLE_MODULE
+    snmpTlstmParams *p_ok = NULL;
 #endif
 
     SOCK_STARTUP;
@@ -345,6 +378,73 @@ run_t126(void)
     snmpTargetParamTable_add(tp_big);
 #endif
 
+#ifdef USING_TLSTM_MIB_SNMPTLSTMCERTTOTSNTABLE_MODULE
+    /*
+     * 5. snmpTlstmCertToTSNTable: valid _save_map persisted, oversized dropped.
+     */
+    init_snmpTlstmCertToTSNTable();
+    m_ok = netsnmp_cert_map_alloc((char *)"01020304", NULL);
+    if (m_ok) {
+        m_ok->priority = 1233;
+        m_ok->hashType = NS_HASH_SHA1;
+        m_ok->mapType = TSNM_tlstmCertSpecified;
+        m_ok->flags = NSCM_FROM_MIB | NSCM_NONVOLATILE;
+        m_ok->data = strdup("map\nuser");
+        netsnmp_cert_map_add(m_ok);
+    }
+    m_big = netsnmp_cert_map_alloc((char *)"01020304", NULL);
+    if (m_big) {
+        m_big->priority = 1234;
+        m_big->hashType = NS_HASH_SHA1;
+        m_big->mapType = TSNM_tlstmCertSpecified;
+        m_big->flags = NSCM_FROM_MIB | NSCM_NONVOLATILE;
+        m_big->data = malloc(2101);
+        memset(m_big->data, '\x0a', 2100);
+        m_big->data[2100] = '\0';
+        netsnmp_cert_map_add(m_big);
+    }
+#endif
+
+#ifdef USING_TLSTM_MIB_SNMPTLSTMADDRTABLE_MODULE
+    /*
+     * 6. snmpTlstmAddrTable: valid row persisted, oversized _save_addrs rejected.
+     */
+    init_snmpTlstmAddrTable();
+
+    a_ok = netsnmp_tlstmAddr_create((char *)"tla_ok");
+    if (a_ok) {
+        a_ok->hashType = NS_HASH_SHA1;
+        a_ok->fingerprint = strdup("01020304");
+        a_ok->identity = strdup("host\nname");
+        a_ok->flags = TLSTM_ADDR_FROM_MIB | TLSTM_ADDR_NONVOLATILE;
+        netsnmp_tlstmAddr_add(a_ok);
+    }
+
+    a_big = netsnmp_tlstmAddr_create((char *)"tla_long");
+    if (a_big) {
+        a_big->hashType = NS_HASH_SHA1;
+        a_big->fingerprint = strdup("01020304");
+        a_big->identity = malloc(2101);
+        memset(a_big->identity, '\x0a', 2100);
+        a_big->identity[2100] = '\0';
+        a_big->flags = TLSTM_ADDR_FROM_MIB | TLSTM_ADDR_NONVOLATILE;
+        netsnmp_tlstmAddr_add(a_big);
+    }
+#endif
+
+#ifdef USING_TLSTM_MIB_SNMPTLSTMPARAMSTABLE_MODULE
+    /*
+     * 7. snmpTlstmParamsTable: valid row persisted cleanly.
+     */
+    init_snmpTlstmParamsTable();
+    p_ok = netsnmp_tlstmParams_create("tlp_ok", NS_HASH_SHA1,
+                                      "01020304", 8);
+    if (p_ok) {
+        p_ok->flags = TLSTM_PARAMS_FROM_MIB | TLSTM_PARAMS_NONVOLATILE;
+        netsnmp_tlstmParams_add(p_ok);
+    }
+#endif
+
     snmp_call_callbacks(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA, NULL);
     vacm_save("vacm", "t126");
 
@@ -427,9 +527,52 @@ run_t126(void)
            strstr(content, "0x74705f6c6f6e67") == NULL,
            "store_snmpTargetParamsEntry drops >1024-byte row cleanly");
 #endif
+#ifdef USING_TLSTM_MIB_SNMPTLSTMCERTTOTSNTABLE_MODULE
+        OK(strstr(content, "snmpTlstmCertToTSNEntry 1233 --sha1 01020304 --sn 0x6d61700a75736572 1") != NULL,
+           "snmpTlstmCertToTSNTable persists valid _save_map entry");
+        OK(strstr(content, "snmpTlstmCertToTSNEntry 1234 ") == NULL,
+           "snmpTlstmCertToTSNTable drops oversized _save_map entry cleanly");
+#endif
+#ifdef USING_TLSTM_MIB_SNMPTLSTMADDRTABLE_MODULE
+        OK(strstr(content, "snmpTlstmAddrEntry 0x746c615f6f6b --sha1 01020304 0x686f73740a6e616d65 1") != NULL,
+           "snmpTlstmAddrTable persists valid _save_addrs entry");
+        OK(strstr(content, "tla_long") == NULL &&
+           strstr(content, "0x746c615f6c6f6e67") == NULL,
+           "snmpTlstmAddrTable drops oversized _save_addrs entry cleanly");
+#endif
+#ifdef USING_TLSTM_MIB_SNMPTLSTMPARAMSTABLE_MODULE
+        OK(strstr(content, "snmpTlstmParamsEntry 0x746c705f6f6b --sha1 01020304 1") != NULL,
+           "snmpTlstmParamsTable persists valid _save_params entry");
+#endif
         free(content);
     }
 
+#ifdef USING_TLSTM_MIB_SNMPTLSTMPARAMSTABLE_MODULE
+    if (p_ok) {
+        netsnmp_tlstmParams_remove(p_ok);
+        netsnmp_tlstmParams_free(p_ok);
+    }
+#endif
+#ifdef USING_TLSTM_MIB_SNMPTLSTMADDRTABLE_MODULE
+    if (a_big) {
+        netsnmp_tlstmAddr_remove(a_big);
+        netsnmp_tlstmAddr_free(a_big);
+    }
+    if (a_ok) {
+        netsnmp_tlstmAddr_remove(a_ok);
+        netsnmp_tlstmAddr_free(a_ok);
+    }
+#endif
+#ifdef USING_TLSTM_MIB_SNMPTLSTMCERTTOTSNTABLE_MODULE
+    if (m_big) {
+        netsnmp_cert_map_remove(m_big);
+        netsnmp_cert_map_free(m_big);
+    }
+    if (m_ok) {
+        netsnmp_cert_map_remove(m_ok);
+        netsnmp_cert_map_free(m_ok);
+    }
+#endif
 #ifdef USING_TARGET_SNMPTARGETPARAMSENTRY_MODULE
     if (tp_ok)
         snmpTargetParamTable_remove(tp_ok);
