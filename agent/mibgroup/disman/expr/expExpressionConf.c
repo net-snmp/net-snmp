@@ -53,28 +53,39 @@ char *
 _parse_expECols( char *line, struct expExpression *entry )
 {
     void  *vp;
-    size_t tmp;
+    unsigned int tmp = 0;
     size_t len;
 
     len  = EXP_STR3_LEN; vp = entry->expExpression;
     line = read_config_read_data(ASN_OCTET_STR, line,  &vp, &len);
 
-    line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-    entry->expValueType = tmp;
+    if (line) {
+        tmp = 0;
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->expValueType = tmp;
+    }
 
     len  = EXP_STR2_LEN; vp = entry->expComment;
     line = read_config_read_data(ASN_OCTET_STR, line,  &vp, &len);
 
-    line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-    entry->expDeltaInterval = tmp;
+    if (line) {
+        tmp = 0;
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->expDeltaInterval = tmp;
+    }
 
-    vp   = entry->expPrefix;
-    entry->expPrefix_len = MAX_OID_LEN;
-    line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                &entry->expPrefix_len);
+    if (line) {
+        vp   = entry->expPrefix;
+        entry->expPrefix_len = MAX_OID_LEN;
+        line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                    &entry->expPrefix_len);
+    }
 
-    line = read_config_read_data(ASN_UNSIGNED, line,  &tmp, NULL);
-    entry->flags |= (tmp & EXP_FLAG_ACTIVE);
+    if (line) {
+        tmp = 0;
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->flags |= (tmp & EXP_FLAG_ACTIVE);
+    }
 
     return line;
 }
@@ -212,6 +223,8 @@ parse_expETable(const char *token, char *line)
     len   = EXP_STR1_LEN; vp = ename;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = expExpression_createEntry( owner, ename, 0 );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:expr:conf", "(%s, %s) ", owner, ename));
     

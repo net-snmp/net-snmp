@@ -44,31 +44,46 @@ char *
 _parse_expOCols( char *line, struct expObject *entry )
 {
     void  *vp;
-    size_t tmp;
+    unsigned int tmp = 0;
 
-    vp   = entry->expObjectID;
-    entry->expObjectID_len = MAX_OID_LEN;
-    line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                &entry->expObjectID_len);
+    if (line) {
+        vp   = entry->expObjectID;
+        entry->expObjectID_len = MAX_OID_LEN;
+        line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                    &entry->expObjectID_len);
+    }
 
-    line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-    entry->expObjectSampleType = tmp;
+    if (line) {
+        tmp = 0;
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->expObjectSampleType = tmp;
+    }
 
-    vp   = entry->expObjDeltaD;
-    entry->expObjDeltaD_len = MAX_OID_LEN;
-    line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                &entry->expObjDeltaD_len);
+    if (line) {
+        vp   = entry->expObjDeltaD;
+        entry->expObjDeltaD_len = MAX_OID_LEN;
+        line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                    &entry->expObjDeltaD_len);
+    }
 
-    line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-    entry->expObjDiscontinuityType = tmp;
+    if (line) {
+        tmp = 0;
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->expObjDiscontinuityType = tmp;
+    }
 
-    vp   = entry->expObjCond;
-    entry->expObjCond_len = MAX_OID_LEN;
-    line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                &entry->expObjCond_len);
+    if (line) {
+        vp   = entry->expObjCond;
+        entry->expObjCond_len = MAX_OID_LEN;
+        line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                    &entry->expObjCond_len);
+    }
 
-    line = read_config_read_data(ASN_UNSIGNED, line,  &tmp, NULL);
-    entry->flags |= tmp;
+    if (line) {
+        tmp = 0;
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->flags |= tmp;
+    }
 
     return line;
 }
@@ -79,7 +94,7 @@ parse_expOTable(const char *token, char *line)
 {
     char   owner[EXP_STR1_LEN+1];
     char   oname[EXP_STR1_LEN+1];
-    long   idx;
+    u_long idx = 0;
     void  *vp;
     size_t len;
     struct expObject *entry;
@@ -96,10 +111,12 @@ parse_expOTable(const char *token, char *line)
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     len   = EXP_STR1_LEN; vp = oname;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
-    line  = read_config_read_data(ASN_UNSIGNED,  line, &idx, NULL);
-    entry = expObject_createEntry( owner, oname, idx, 0 );
+    line  = read_config_read_data_ulong(ASN_UNSIGNED, line, &idx);
+    entry = expObject_createEntry( owner, oname, (long)idx, 0 );
+    if (!entry)
+        return;
 
-    DEBUGMSG(("disman:expr:conf", "(%s, %s, %ld) ", owner, oname, idx));
+    DEBUGMSG(("disman:expr:conf", "(%s, %s, %lu) ", owner, oname, idx));
     
     /*
      * Read in the accessible column values.

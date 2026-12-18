@@ -98,6 +98,16 @@ t126_fmt_cb(void *ctx, char *buf, size_t len)
 #include "disman/schedule/schedConf.h"
 #endif
 
+#if defined(USING_DISMAN_EXPR_EXPEXPRESSION_MODULE) && defined(USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE)
+#include "disman/expr/expExpression.h"
+#include "disman/expr/expExpressionConf.h"
+#endif
+
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+#include "disman/expr/expObject.h"
+#include "disman/expr/expObjectConf.h"
+#endif
+
 static char *
 t126_read_file(const char *path)
 {
@@ -950,6 +960,82 @@ run_t126(void)
         }
         netsnmp_tdata_delete_table(schedule_table);
         schedule_table = NULL;
+    }
+#endif
+
+#if defined(USING_DISMAN_EXPR_EXPEXPRESSION_MODULE) && defined(USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE)
+    /*
+     * 13. parse_expETable() guards OID length and reused tmp on truncated lines.
+     */
+    {
+        char            etrunc[] = "\"o126\" \"etrunc\" \"1+1\"";
+        char            estale[] = "\"o126\" \"exptr\" \"1\" 3";
+        struct expExpression *ee;
+
+        init_expr_table_data();
+        parse_expETable("_expETable", etrunc);
+        parse_expETable("_expETable", estale);
+        ee = expExpression_getEntry("o126", "etrunc");
+        OK(ee && ee->expPrefix_len != MAX_OID_LEN,
+           "parse_expETable avoids MAX_OID_LEN on truncated line");
+        ee = expExpression_getEntry("o126", "exptr");
+        OK(ee &&
+           ee->expValueType == EXPVALTYPE_TIMETICKS &&
+           ee->expDeltaInterval == 0 &&
+           (ee->flags & EXP_FLAG_ACTIVE) == 0,
+           "parse_expETable ignores stale tmp on truncated line");
+
+        while (expr_table_data &&
+               netsnmp_tdata_row_first(expr_table_data) != NULL)
+            expExpression_removeEntry(netsnmp_tdata_row_first(expr_table_data));
+        netsnmp_tdata_delete_table(expr_table_data);
+        expr_table_data = NULL;
+    }
+#endif
+
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+    /*
+     * 14. parse_expOTable() guards OID lengths and reused tmp on truncated lines.
+     */
+    {
+        char            otrunc[] = "\"o126\" \"otrunc\" 1";
+        char            ostale[] = "\"o126\" \"objtr\" 1 .1.3.6.1 3";
+        netsnmp_tdata_row *crow;
+
+        init_expObject_table_data();
+        parse_expOTable("_expOTable", otrunc);
+        crow = netsnmp_tdata_row_first(expObject_table_data);
+        if (crow && crow->data) {
+            struct expObject *eo = (struct expObject *)crow->data;
+
+            OK(eo->expObjectID_len != MAX_OID_LEN &&
+               eo->expObjDeltaD_len != MAX_OID_LEN &&
+               eo->expObjCond_len != MAX_OID_LEN,
+               "parse_expOTable avoids MAX_OID_LEN on truncated line");
+        } else {
+            OK(0, "parse_expOTable created truncated entry");
+        }
+        while (expObject_table_data &&
+               netsnmp_tdata_row_first(expObject_table_data) != NULL)
+            expObject_removeEntry(netsnmp_tdata_row_first(expObject_table_data));
+
+        parse_expOTable("_expOTable", ostale);
+        crow = netsnmp_tdata_row_first(expObject_table_data);
+        if (crow && crow->data) {
+            struct expObject *eo = (struct expObject *)crow->data;
+
+            OK(eo->expObjectSampleType == EXPSAMPLETYPE_CHANGED &&
+               eo->expObjDiscontinuityType == EXPDISCID_TIMETICKS &&
+               (eo->flags & (EXP_OBJ_FLAG_OWILD | EXP_OBJ_FLAG_DDISC)) == 0,
+               "parse_expOTable ignores stale tmp on truncated line");
+        } else {
+            OK(0, "parse_expOTable created objtr entry");
+        }
+        while (expObject_table_data &&
+               netsnmp_tdata_row_first(expObject_table_data) != NULL)
+            expObject_removeEntry(netsnmp_tdata_row_first(expObject_table_data));
+        netsnmp_tdata_delete_table(expObject_table_data);
+        expObject_table_data = NULL;
     }
 #endif
 
