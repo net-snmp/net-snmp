@@ -142,26 +142,40 @@ vacm_save_view(struct vacm_viewEntry *view, const char *token,
                const char *type)
 {
     char            line[4096];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
+    int             len;
 
     memset(line, 0, sizeof(line));
-    snprintf(line, sizeof(line), "%s%s %d %d %d ", token, "View",
-            view->viewStatus, view->viewStorageType, view->viewType);
-    cptr = &line[strlen(line)]; /* the NULL */
+    len = snprintf(line, sizeof(line), "%s%s %d %d %d ", token, "View",
+                   view->viewStatus, view->viewStorageType, view->viewType);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = line + len;
 
-    cptr =
-        read_config_save_octet_string(cptr, (u_char *) view->viewName + 1,
-                                      view->viewName[0]);
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) view->viewName + 1,
+                                          view->viewName[0]);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr =
-        read_config_save_objid(cptr, view->viewSubtree+1,
-                               view->viewSubtreeLen > 0 ?
-                               view->viewSubtreeLen - 1 : 0);
+    cptr = read_config_save_objid2(cptr, end - cptr, view->viewSubtree + 1,
+                                   view->viewSubtreeLen > 0 ?
+                                   view->viewSubtreeLen - 1 : 0);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_octet_string(cptr, (u_char *) view->viewMask,
-                                         view->viewMaskLen);
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) view->viewMask,
+                                          view->viewMaskLen);
+    if (!cptr)
+        goto too_long;
 
     read_config_store(type, line);
+    return;
+
+too_long:
+    snmp_log(LOG_ERR, "vacm_save_view: line buffer too small\n");
 }
 
 void
@@ -221,37 +235,53 @@ vacm_save_access(struct vacm_accessEntry *access_entry, const char *token,
                  const char *type)
 {
     char            line[4096];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
+    int             len;
 
     memset(line, 0, sizeof(line));
-    snprintf(line, sizeof(line), "%s%s %d %d %d %d %d ",
-            token, "Access", access_entry->status,
-            access_entry->storageType, access_entry->securityModel,
-            access_entry->securityLevel, access_entry->contextMatch);
-    cptr = &line[strlen(line)]; /* the NULL */
-    cptr =
-        read_config_save_octet_string(cptr,
-                                      (u_char *) access_entry->groupName + 1,
-                                      access_entry->groupName[0] + 1);
+    len = snprintf(line, sizeof(line), "%s%s %d %d %d %d %d ",
+                   token, "Access", access_entry->status,
+                   access_entry->storageType, access_entry->securityModel,
+                   access_entry->securityLevel, access_entry->contextMatch);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = line + len;
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) access_entry->groupName + 1,
+                                          access_entry->groupName[0] + 1);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr =
-        read_config_save_octet_string(cptr,
-                                      (u_char *) access_entry->contextPrefix + 1,
-                                      access_entry->contextPrefix[0] + 1);
-
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) access_entry->contextPrefix + 1,
+                                          access_entry->contextPrefix[0] + 1);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_octet_string(cptr, (u_char *) access_entry->views[VACM_VIEW_READ],
-                                         strlen(access_entry->views[VACM_VIEW_READ]) + 1);
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) access_entry->views[VACM_VIEW_READ],
+                                          strlen(access_entry->views[VACM_VIEW_READ]) + 1);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr =
-        read_config_save_octet_string(cptr, (u_char *) access_entry->views[VACM_VIEW_WRITE],
-                                      strlen(access_entry->views[VACM_VIEW_WRITE]) + 1);
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) access_entry->views[VACM_VIEW_WRITE],
+                                          strlen(access_entry->views[VACM_VIEW_WRITE]) + 1);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr =
-        read_config_save_octet_string(cptr, (u_char *) access_entry->views[VACM_VIEW_NOTIFY],
-                                      strlen(access_entry->views[VACM_VIEW_NOTIFY]) + 1);
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) access_entry->views[VACM_VIEW_NOTIFY],
+                                          strlen(access_entry->views[VACM_VIEW_NOTIFY]) + 1);
+    if (!cptr)
+        goto too_long;
 
     read_config_store(type, line);
+    return;
+
+too_long:
+    snmp_log(LOG_ERR, "vacm_save_access: line buffer too small\n");
 }
 
 void
@@ -259,34 +289,49 @@ vacm_save_auth_access(struct vacm_accessEntry *access_entry,
                       const char *token, const char *type, int authtype)
 {
     char            line[4096];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
+    int             len;
 
     memset(line, 0, sizeof(line));
-    snprintf(line, sizeof(line), "%s%s %d %d %d %d %d ",
-            token, "AuthAccess", access_entry->status,
-            access_entry->storageType, access_entry->securityModel,
-            access_entry->securityLevel, access_entry->contextMatch);
-    cptr = &line[strlen(line)]; /* the NULL */
-    cptr =
-        read_config_save_octet_string(cptr,
-                                      (u_char *) access_entry->groupName + 1,
-                                      access_entry->groupName[0] + 1);
+    len = snprintf(line, sizeof(line), "%s%s %d %d %d %d %d ",
+                   token, "AuthAccess", access_entry->status,
+                   access_entry->storageType, access_entry->securityModel,
+                   access_entry->securityLevel, access_entry->contextMatch);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = line + len;
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) access_entry->groupName + 1,
+                                          access_entry->groupName[0] + 1);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr =
-        read_config_save_octet_string(cptr,
-                                      (u_char *) access_entry->contextPrefix + 1,
-                                      access_entry->contextPrefix[0] + 1);
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) access_entry->contextPrefix + 1,
+                                          access_entry->contextPrefix[0] + 1);
+    if (!cptr)
+        goto too_long;
 
-    snprintf(cptr, sizeof(line)-(cptr-line), " %d ", authtype);
-    while ( *cptr )
-        cptr++;
+    len = snprintf(cptr, end - cptr, " %d ", authtype);
+    if (len < 0 || len >= end - cptr)
+        goto too_long;
+    cptr += len;
+    if (cptr >= end - 1)
+        goto too_long;
 
     *cptr++ = ' ';
-    cptr = read_config_save_octet_string(cptr,
-                               (u_char *)access_entry->views[authtype],
-                                  strlen(access_entry->views[authtype]) + 1);
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *)access_entry->views[authtype],
+                                          strlen(access_entry->views[authtype]) + 1);
+    if (!cptr)
+        goto too_long;
 
     read_config_store(type, line);
+    return;
+
+too_long:
+    snmp_log(LOG_ERR, "vacm_save_auth_access: line buffer too small\n");
 }
 
 char *
@@ -408,23 +453,35 @@ vacm_save_group(struct vacm_groupEntry *group_entry, const char *token,
                 const char *type)
 {
     char            line[4096];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
+    int             len;
 
     memset(line, 0, sizeof(line));
-    snprintf(line, sizeof(line), "%s%s %d %d %d ",
-            token, "Group", group_entry->status,
-            group_entry->storageType, group_entry->securityModel);
-    cptr = &line[strlen(line)]; /* the NULL */
+    len = snprintf(line, sizeof(line), "%s%s %d %d %d ",
+                   token, "Group", group_entry->status,
+                   group_entry->storageType, group_entry->securityModel);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = line + len;
 
-    cptr =
-        read_config_save_octet_string(cptr,
-                                      (u_char *) group_entry->securityName + 1,
-                                      group_entry->securityName[0] + 1);
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) group_entry->securityName + 1,
+                                          group_entry->securityName[0] + 1);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_octet_string(cptr, (u_char *) group_entry->groupName,
-                                         strlen(group_entry->groupName) + 1);
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) group_entry->groupName,
+                                          strlen(group_entry->groupName) + 1);
+    if (!cptr)
+        goto too_long;
 
     read_config_store(type, line);
+    return;
+
+too_long:
+    snmp_log(LOG_ERR, "vacm_save_group: line buffer too small\n");
 }
 
 void

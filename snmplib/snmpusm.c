@@ -4252,46 +4252,72 @@ static void
 usm_save_user(struct usmUser *user, const char *token, const char *type)
 {
     char            line[4096];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
+    int             len;
 
     memset(line, 0, sizeof(line));
 
-    snprintf(line, sizeof(line), "%s %d %d ", token, user->userStatus,
-            user->userStorageType);
-    cptr = &line[strlen(line)]; /* the NULL */
-    cptr =
-        read_config_save_octet_string(cptr, user->engineID,
-                                      user->engineIDLen);
+    len = snprintf(line, sizeof(line), "%s %d %d ", token, user->userStatus,
+                   user->userStorageType);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = line + len;
+    cptr = read_config_save_octet_string2(cptr, end - cptr, user->engineID,
+                                          user->engineIDLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_octet_string(cptr, (u_char *) user->name,
-                                         (user->name == NULL) ? 0 :
-                                         strlen(user->name));
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) user->name,
+                                          (user->name == NULL) ? 0 :
+                                          strlen(user->name));
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_octet_string(cptr, (u_char *) user->secName,
-                                         (user->secName == NULL) ? 0 :
-                                         strlen(user->secName));
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) user->secName,
+                                          (user->secName == NULL) ? 0 :
+                                          strlen(user->secName));
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr =
-        read_config_save_objid(cptr, user->cloneFrom, user->cloneFromLen);
+    cptr = read_config_save_objid2(cptr, end - cptr, user->cloneFrom,
+                                   user->cloneFromLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_objid(cptr, user->authProtocol,
-                                  user->authProtocolLen);
+    cptr = read_config_save_objid2(cptr, end - cptr, user->authProtocol,
+                                   user->authProtocolLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr =
-        read_config_save_octet_string(cptr, user->authKey,
-                                      user->authKeyLen);
+    cptr = read_config_save_octet_string2(cptr, end - cptr, user->authKey,
+                                          user->authKeyLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_objid(cptr, user->privProtocol,
-                                  user->privProtocolLen);
+    cptr = read_config_save_objid2(cptr, end - cptr, user->privProtocol,
+                                   user->privProtocolLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr =
-        read_config_save_octet_string(cptr, user->privKey,
-                                      user->privKeyLen);
+    cptr = read_config_save_octet_string2(cptr, end - cptr, user->privKey,
+                                          user->privKeyLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_octet_string(cptr, user->userPublicString,
-                                         user->userPublicStringLen);
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          user->userPublicString,
+                                          user->userPublicStringLen);
+    if (!cptr)
+        goto too_long;
 
     read_config_store(type, line);
+    return;
+
+too_long:
+    snmp_log(LOG_ERR, "usm_save_user: line buffer too small\n");
 }
 
 static void

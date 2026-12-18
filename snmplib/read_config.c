@@ -2497,12 +2497,12 @@ read_config_store_data_prefix(char prefix, int type, char *storeto,
         case ASN_BIT_STR:
             *storeto++ = prefix;
             charpp = (u_char **) dataptr;
-            return read_config_save_octet_string(storeto, *charpp, len);
+            return read_config_save_octet_string2(storeto, 65536, *charpp, len);
 
         case ASN_OBJECT_ID:
             *storeto++ = prefix;
             oidpp = (oid **) dataptr;
-            return read_config_save_objid(storeto, *oidpp, len);
+            return read_config_save_objid2(storeto, 65536, *oidpp, len);
 
         default:
             DEBUGMSGTL(("read_config_store_data_prefix",

@@ -1154,13 +1154,17 @@ snmpv3_store(int majorID, int minorID, void *serverarg, void *clientarg)
     engineIDLen = snmpv3_get_engineID(c_engineID, SNMP_MAXBUF_SMALL);
 
     if (engineIDLen) {
+        int             len;
         /*
          * store the engineID used for this run 
          */
-        snprintf(line, sizeof(line), "oldEngineID ");
-        read_config_save_octet_string(line + strlen(line), c_engineID,
-                                      engineIDLen);
-        read_config_store(type, line);
+        len = snprintf(line, sizeof(line), "oldEngineID ");
+        if (len > 0 && (size_t)len < sizeof(line) &&
+            read_config_save_octet_string2(line + len, sizeof(line) - len,
+                                           c_engineID, engineIDLen))
+            read_config_store(type, line);
+        else
+            snmp_log(LOG_ERR, "snmpv3_store: line buffer too small\n");
     }
     return SNMPERR_SUCCESS;
 }                               /* snmpv3_store() */

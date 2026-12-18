@@ -322,21 +322,31 @@ netsnmp_save_all_data(netsnmp_data_list *head,
                       Netsnmp_Save_List_Data * data_list_save_ptr)
 {
     char buf[SNMP_MAXBUF], *cp;
+    const char *const end = buf + sizeof(buf);
+    int len;
 
     for (; head; head = head->next) {
         if (head->name) {
             /* save begining of line */
-            snprintf(buf, sizeof(buf), "%s ", token);
-            cp = buf + strlen(buf);
-            cp = read_config_save_octet_string(cp, (u_char*)head->name,
-                                               strlen(head->name));
+            len = snprintf(buf, sizeof(buf), "%s ", token);
+            if (len < 0 || (size_t)len >= sizeof(buf)) {
+                snmp_log(LOG_ERR,
+                         "netsnmp_save_all_data: line buffer too small\n");
+                continue;
+            }
+            cp = read_config_save_octet_string2(buf + len, sizeof(buf) - len,
+                                                (u_char *)head->name,
+                                                strlen(head->name));
+            if (!cp || cp >= end - 1) {
+                snmp_log(LOG_ERR,
+                         "netsnmp_save_all_data: line buffer too small\n");
+                continue;
+            }
             *cp++ = ' ';
             *cp = '\0';
 
             /* call registered function to save the rest */
-            if (!(data_list_save_ptr)(cp,
-                                      sizeof(buf) - strlen(buf),
-                                      head->data)) {
+            if (!(data_list_save_ptr)(cp, end - cp, head->data)) {
                 read_config_store(type, buf);
             }
         }
