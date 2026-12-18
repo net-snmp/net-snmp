@@ -5317,7 +5317,9 @@ init_usm(void)
     /*
      * XXX: def->init_sess_secmod move stuff from snmp_api.c
      */
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
     def->encode_reverse = usm_secmod_rgenerate_out_msg;
+#endif
     def->encode_forward = usm_secmod_generate_out_msg;
     def->decode = usm_secmod_process_in_msg;
     def->pdu_clone = usm_clone;
