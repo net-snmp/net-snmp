@@ -4357,14 +4357,127 @@ check_getnext_results(netsnmp_agent_session *asp)
     return count;
 }
 
+/**
+ * Account one resolved GETNEXT/GETBULK varbind toward the intermediate count
+ * and (for GETBULK) the estimated response size, marking ASN_PRIV_STOP when
+ * msgMaxSize is exceeded after at least one resolved varbind is retained.
+ * Returns 1 if truncated, 0 otherwise.
+ */
+static int
+_account_rough_varbind(netsnmp_agent_session *asp,
+                       netsnmp_variable_list *var_ptr,
+                       int *rough_size, int *count, int allow_stop)
+{
+    int val_len;
+
+    if (var_ptr->type == ASN_NULL || var_ptr->type == ASN_PRIV_RETRY)
+        return 0;
+
+    ++(*count);
+    DEBUGIF("results:intermediate") {
+        DEBUGMSGTL(("results:intermediate", "\t"));
+        DEBUGMSGVAR(("results:intermediate", var_ptr));
+        DEBUGMSG(("results:intermediate", "\n"));
+    }
+    if (asp->pdu->command != SNMP_MSG_GETBULK || asp->pdu->msgMaxSize <= 0)
+        return 0;
+
+    /*
+     * make a very rough guesstimate of the encoded varbind size by
+     * adding the name and val lengths. If these rough sizes add up
+     * to more than the msgMaxSize, stop gathering new varbinds.
+     */
+    /* sizeof(oid) is 8 on 64bit systems :-( Hardcode for 4 */
+    if (var_ptr->type == ASN_OBJECT_ID && sizeof(long) == 8)
+        val_len = var_ptr->val_len / 2;
+    else
+        val_len = var_ptr->val_len;
+
+    *rough_size += var_ptr->name_length + val_len;
+    DEBUGMSGTL(("results:intermediate", "\t+ %" NETSNMP_PRIz "d %d = %d\n",
+                var_ptr->name_length, val_len, *rough_size));
+    if (allow_stop && *count > 1 && *rough_size > asp->pdu->msgMaxSize) {
+        DEBUGMSGTL(("results", "estimating packet too big; stop gathering\n"));
+        var_ptr->type = ASN_PRIV_STOP;
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * Estimate response size across resolved varbinds in wire (row-major) order
+ * and stop GETBULK processing when msgMaxSize is exceeded.
+ */
+static int
+_getbulk_check_rough_size(netsnmp_agent_session *asp, int *count)
+{
+    netsnmp_variable_list *var_ptr;
+    int rough_size = 0;
+    int n, r, repeats, i, j;
+    int has_unresolved = 0;
+
+    *count = 0;
+    DEBUGMSGTL(("results:intermediate",
+                "getnext results, before next pass:\n"));
+    if (asp->pdu->command != SNMP_MSG_GETBULK) {
+        for (var_ptr = asp->pdu->variables; var_ptr;
+             var_ptr = var_ptr->next_variable) {
+            _account_rough_varbind(asp, var_ptr, &rough_size, count, 0);
+        }
+        return 0;
+    }
+
+    n = asp->pdu->errstat;
+    if (n < 0)
+        n = 0;
+    if (n > asp->vbcount)
+        n = asp->vbcount;
+    for (i = 0, var_ptr = asp->pdu->variables; i < n && var_ptr;
+         i++, var_ptr = var_ptr->next_variable) {
+        if (var_ptr->type == ASN_NULL || var_ptr->type == ASN_PRIV_RETRY) {
+            has_unresolved = 1;
+        } else {
+            _account_rough_varbind(asp, var_ptr, &rough_size, count, 0);
+        }
+    }
+
+    r = asp->vbcount - n;
+    repeats = asp->pdu->errindex;
+    if (asp->bulkcache && repeats > 0 && r > 0) {
+        for (j = 0; j < repeats; j++) {
+            for (i = 0; i < r; i++) {
+                const netsnmp_variable_list *prev_ptr;
+                int active;
+
+                var_ptr = asp->bulkcache[i * repeats + j];
+                if (!var_ptr)
+                    continue;
+                prev_ptr = (j > 0) ? asp->bulkcache[i * repeats + j - 1] : NULL;
+                active = (j == 0) ||
+                    (prev_ptr && prev_ptr->type != ASN_NULL &&
+                     prev_ptr->type != ASN_PRIV_RETRY &&
+                     prev_ptr->type != SNMP_ENDOFMIBVIEW);
+                if (var_ptr->type == ASN_NULL ||
+                    var_ptr->type == ASN_PRIV_RETRY) {
+                    if (active)
+                        has_unresolved = 1;
+                } else if (_account_rough_varbind(asp, var_ptr, &rough_size,
+                                                  count, !has_unresolved)) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 /** repeatedly calls getnext handlers looking for an answer till all
    requests are satisfied.  It's expected that one pass has been made
    before entering this function */
 int
 handle_getnext_loop(netsnmp_agent_session *asp)
 {
-    int             status, prev_status, rough_size, count = 0, total, val_len;
-    netsnmp_variable_list *var_ptr;
+    int             status, prev_status, count = 0, pending, total;
 
     if (NULL == asp || NULL == asp->pdu)
         return SNMP_ERR_GENERR;
@@ -4397,58 +4510,17 @@ handle_getnext_loop(netsnmp_agent_session *asp)
         /*
          * need to keep going we're not done yet. 
          */
-        count = check_getnext_results(asp);
+        pending = check_getnext_results(asp);
         if (asp->status != SNMP_ERR_NOERROR)
             return asp->status;
-        if (!count)
-            /*
-             * nothing left, quit now 
-             */
+        if ((pending || (asp->pdu->command == SNMP_MSG_GETBULK &&
+                         asp->bulkcache)) &&
+            _getbulk_check_rough_size(asp, &count))
             break;
-
-        count = rough_size = 0;
-        DEBUGMSGTL(("results:intermediate",
-                    "getnext results, before next pass:\n"));
-        for (var_ptr = asp->pdu->variables; var_ptr; 
-             var_ptr = var_ptr->next_variable) {
-            if (var_ptr->type == ASN_NULL || var_ptr->type == ASN_PRIV_RETRY) {
-                continue;
-            }
-            ++count;
-            DEBUGIF("results:intermediate") {
-                DEBUGMSGTL(("results:intermediate", "\t"));
-                DEBUGMSGVAR(("results:intermediate", var_ptr));
-                DEBUGMSG(("results:intermediate", "\n"));
-            }
+        if (!pending)
             /*
-             * make a very rough guesstimate of the encoded varbind size by
-             * adding the name and val lengths. If these rough sizes add up
-             * to more than the msgMaxSize, stop gathering new varbinds.
-             *
-             * [Increasing the accuracy of this estimate would allow us to
-             * do better at filling packets and collecting fewer varbinds that
-             * we'll later have to trim. This is left as an exercise for the
-             * reader.]
+             * nothing left, quit now
              */
-            rough_size += var_ptr->name_length;
-            /** sizeof(oid) is 8 on 64bit systems :-( Hardcode for 4 */
-            if (var_ptr->type == ASN_OBJECT_ID && sizeof(long) == 8)
-                val_len = (var_ptr->val_len / 2);
-            else
-                val_len = var_ptr->val_len;
-
-            DEBUGMSGTL(("results:intermediate", "\t+ %" NETSNMP_PRIz "d %d = %d\n",
-                        var_ptr->name_length, val_len, rough_size));
-            if (rough_size > asp->pdu->msgMaxSize) {
-                DEBUGMSGTL(("results",
-                            "estimating packet too big; stop gathering\n"));
-                asp->pdu->flags |= UCD_MSG_FLAG_BULK_TOOBIG |
-                    UCD_MSG_FLAG_FORWARD_ENCODE;
-                var_ptr->type = ASN_PRIV_STOP;
-                break;
-            }
-        }
-        if (rough_size > asp->pdu->msgMaxSize)
             break;
 
         status = netsnmp_reassign_requests(asp);
