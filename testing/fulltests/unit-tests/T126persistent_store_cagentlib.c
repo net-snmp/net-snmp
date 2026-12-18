@@ -119,6 +119,21 @@ t126_fmt_cb(void *ctx, char *buf, size_t len)
 #include "disman/nslookup/lookupResultsTable.h"
 #endif
 
+#if defined(USING_DISMAN_PING_PINGCTLTABLE_MODULE) || \
+    defined(USING_DISMAN_PING_PINGRESULTSTABLE_MODULE) || \
+    defined(USING_DISMAN_PING_PINGPROBEHISTORYTABLE_MODULE)
+#include "header_complex.h"
+#include "disman/ping/pingCtlTable.h"
+#endif
+
+#ifdef USING_DISMAN_PING_PINGRESULTSTABLE_MODULE
+#include "disman/ping/pingResultsTable.h"
+#endif
+
+#ifdef USING_DISMAN_PING_PINGPROBEHISTORYTABLE_MODULE
+#include "disman/ping/pingProbeHistoryTable.h"
+#endif
+
 static char *
 t126_find_line_payload(const char *content, const char *prefix,
                        const char *must_contain, size_t *line_len_out)
@@ -188,6 +203,69 @@ t126_clear_lookup_results(void)
             free(d->lookupCtlOwnerIndex);
             free(d->lookupCtlOperationName);
             free(d->lookupResultsAddress);
+            free(d);
+        }
+    }
+}
+#endif
+
+#ifdef USING_DISMAN_PING_PINGCTLTABLE_MODULE
+static void
+t126_free_ping_table(void)
+{
+    while (pingCtlTableStorage) {
+        struct pingCtlTable_data *pd =
+            (struct pingCtlTable_data *)
+            header_complex_extract_entry(&pingCtlTableStorage,
+                                         pingCtlTableStorage);
+        if (pd) {
+            free(pd->pingCtlOwnerIndex);
+            free(pd->pingCtlTestName);
+            free(pd->pingCtlTargetAddress);
+            free(pd->pingCtlDataFill);
+            free(pd->pingCtlTrapGeneration);
+            free(pd->pingCtlType);
+            free(pd->pingCtlDescr);
+            free(pd->pingCtlSourceAddress);
+            free(pd);
+        }
+    }
+}
+#endif
+
+#ifdef USING_DISMAN_PING_PINGRESULTSTABLE_MODULE
+static void
+t126_clear_ping_results(void)
+{
+    while (pingResultsTableStorage) {
+        struct pingResultsTable_data *d =
+            (struct pingResultsTable_data *)
+            header_complex_extract_entry(&pingResultsTableStorage,
+                                         pingResultsTableStorage);
+        if (d) {
+            free(d->pingCtlOwnerIndex);
+            free(d->pingCtlTestName);
+            free(d->pingResultsIpTargetAddress);
+            free(d->pingResultsLastGoodProbe);
+            free(d);
+        }
+    }
+}
+#endif
+
+#ifdef USING_DISMAN_PING_PINGPROBEHISTORYTABLE_MODULE
+static void
+t126_clear_ping_history(void)
+{
+    while (pingProbeHistoryTableStorage) {
+        struct pingProbeHistoryTable_data *d =
+            (struct pingProbeHistoryTable_data *)
+            header_complex_extract_entry(&pingProbeHistoryTableStorage,
+                                         pingProbeHistoryTableStorage);
+        if (d) {
+            free(d->pingCtlOwnerIndex);
+            free(d->pingCtlTestName);
+            free(d->pingProbeHistoryTime);
             free(d);
         }
     }
@@ -305,6 +383,10 @@ run_t126(void)
 #ifdef USING_DISMAN_NSLOOKUP_LOOKUPCTLTABLE_MODULE
     struct lookupTable_data *l_ok = NULL;
     struct lookupTable_data *l_big = NULL;
+#endif
+#ifdef USING_DISMAN_PING_PINGCTLTABLE_MODULE
+    struct pingCtlTable_data *p_big = NULL;
+    struct pingCtlTable_data *p_ascii = NULL;
 #endif
 
     SOCK_STARTUP;
@@ -869,6 +951,116 @@ run_t126(void)
     }
 #endif
 
+#ifdef USING_DISMAN_PING_PINGCTLTABLE_MODULE
+    p_big = SNMP_MALLOC_TYPEDEF(struct pingCtlTable_data);
+    if (p_big) {
+        netsnmp_variable_list *vars = NULL;
+
+        p_big->pingCtlOwnerIndex = strdup("po126");
+        p_big->pingCtlOwnerIndexLen = 5;
+        p_big->pingCtlTestName = strdup("pbig");
+        p_big->pingCtlTestNameLen = 4;
+        p_big->pingCtlTargetAddressType = 1;
+        p_big->pingCtlTargetAddress = strdup("127.0.0.1");
+        p_big->pingCtlTargetAddressLen = strlen("127.0.0.1");
+        p_big->pingCtlDataFillLen = 2100;
+        p_big->pingCtlDataFill = malloc(p_big->pingCtlDataFillLen);
+        memset(p_big->pingCtlDataFill, '\x0a', p_big->pingCtlDataFillLen);
+        p_big->pingCtlStorageType = ST_NONVOLATILE;
+        p_big->pingCtlTrapGeneration = strdup("");
+        p_big->pingCtlType = malloc(2 * sizeof(oid));
+        p_big->pingCtlType[0] = 0;
+        p_big->pingCtlType[1] = 0;
+        p_big->pingCtlTypeLen = 2;
+        p_big->pingCtlDescr = strdup("pd\nscr");
+        p_big->pingCtlDescrLen = strlen("pd\nscr");
+        p_big->pingCtlSourceAddressType = 1;
+        p_big->pingCtlSourceAddress = strdup("");
+        p_big->pingCtlRowStatus = RS_ACTIVE;
+        p_big->storageType = ST_NONVOLATILE;
+        p_big->pingProbeHistoryMaxIndex = 77;
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                                  p_big->pingCtlOwnerIndex,
+                                  p_big->pingCtlOwnerIndexLen);
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                                  p_big->pingCtlTestName,
+                                  p_big->pingCtlTestNameLen);
+        if (header_complex_add_data(&pingCtlTableStorage, vars, p_big) == NULL)
+            snmp_free_varbind(vars);
+    }
+    p_ascii = SNMP_MALLOC_TYPEDEF(struct pingCtlTable_data);
+    if (p_ascii) {
+        netsnmp_variable_list *vars = NULL;
+
+        p_ascii->pingCtlOwnerIndex = strdup("po126");
+        p_ascii->pingCtlOwnerIndexLen = 5;
+        p_ascii->pingCtlTestName = strdup("pascii");
+        p_ascii->pingCtlTestNameLen = 6;
+        p_ascii->pingCtlTargetAddressType = 1;
+        p_ascii->pingCtlTargetAddress = strdup("127.0.0.1");
+        p_ascii->pingCtlTargetAddressLen = strlen("127.0.0.1");
+        p_ascii->pingCtlDataFillLen = 4200;
+        p_ascii->pingCtlDataFill = malloc(p_ascii->pingCtlDataFillLen);
+        memset(p_ascii->pingCtlDataFill, 'A', p_ascii->pingCtlDataFillLen);
+        p_ascii->pingCtlStorageType = ST_NONVOLATILE;
+        p_ascii->pingCtlTrapGeneration = strdup("");
+        p_ascii->pingCtlType = malloc(2 * sizeof(oid));
+        p_ascii->pingCtlType[0] = 0;
+        p_ascii->pingCtlType[1] = 0;
+        p_ascii->pingCtlTypeLen = 2;
+        p_ascii->pingCtlDescr = strdup("pascii descr");
+        p_ascii->pingCtlDescrLen = strlen("pascii descr");
+        p_ascii->pingCtlSourceAddressType = 1;
+        p_ascii->pingCtlSourceAddress = strdup("");
+        p_ascii->pingCtlRowStatus = RS_ACTIVE;
+        p_ascii->storageType = ST_NONVOLATILE;
+        p_ascii->pingProbeHistoryMaxIndex = 78;
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                                  p_ascii->pingCtlOwnerIndex,
+                                  p_ascii->pingCtlOwnerIndexLen);
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                                  p_ascii->pingCtlTestName,
+                                  p_ascii->pingCtlTestNameLen);
+        if (header_complex_add_data(&pingCtlTableStorage, vars, p_ascii) == NULL)
+            snmp_free_varbind(vars);
+    }
+    store_pingCtlTable(0, 0, NULL, NULL);
+#endif
+
+#ifdef USING_DISMAN_PING_PINGRESULTSTABLE_MODULE
+    {
+        char            ok[] =
+            "\"lo\" \"prok\" 2 1 \"127.0.0.1\" 10 30 20 4 5 900 0x07d00102";
+        char           *over =
+            t126_fmt_with_hex("\"lo\" \"prover\" 1 1 ", 2100,
+                              " 10 20 15 3 3 500 0x01020304");
+
+        parse_pingResultsTable("pingResultsTable", ok);
+        if (over) {
+            parse_pingResultsTable("pingResultsTable", over);
+            free(over);
+        }
+        store_pingResultsTable(0, 0, NULL, NULL);
+        t126_clear_ping_results();
+    }
+#endif
+
+#ifdef USING_DISMAN_PING_PINGPROBEHISTORYTABLE_MODULE
+    {
+        char            ok[] = "\"lo\" \"phok\" 1 42 -5 -12 0x07d00102";
+        char           *over =
+            t126_fmt_with_hex("\"lo\" \"phover\" 1 42 -5 -12 ", 2100, "");
+
+        parse_pingProbeHistoryTable("pingProbeHistoryTable", ok);
+        if (over) {
+            parse_pingProbeHistoryTable("pingProbeHistoryTable", over);
+            free(over);
+        }
+        store_pingProbeHistoryTable(0, 0, NULL, NULL);
+        t126_clear_ping_history();
+    }
+#endif
+
     snmp_call_callbacks(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA, NULL);
     vacm_save("vacm", "t126");
 
@@ -1244,8 +1436,115 @@ run_t126(void)
             t126_clear_lookup_results();
         }
 #endif
+#ifdef USING_DISMAN_PING_PINGCTLTABLE_MODULE
+        {
+            size_t          llen = 0;
+            size_t          alen = 0;
+            char           *payload = t126_find_line_payload(content,
+                                                             "pingCtlTable ",
+                                                             "\"pbig\"",
+                                                             &llen);
+            char           *apayload = t126_find_line_payload(content,
+                                                              "pingCtlTable ",
+                                                              "\"pascii\"",
+                                                              &alen);
+
+            OK(p_big != NULL && p_big->pingCtlRowStatus == RS_NOTINSERVICE,
+               "store_pingCtlTable transitions active row to notInService");
+            OK(payload != NULL && llen > SNMP_MAXBUF,
+               "store_pingCtlTable persists >4096-byte hex row cleanly");
+            OK(apayload != NULL && alen > SNMP_MAXBUF,
+               "store_pingCtlTable persists >=4096-byte printable ASCII row cleanly");
+            t126_free_ping_table();
+            if (payload) {
+                struct pingCtlTable_data *rp;
+
+                parse_pingCtlTable("pingCtlTable", payload);
+                rp = pingCtlTableStorage ?
+                    (struct pingCtlTable_data *)pingCtlTableStorage->data :
+                    NULL;
+                OK(rp != NULL && rp->pingCtlDataFillLen == 2100 &&
+                   rp->pingCtlDataFill != NULL &&
+                   (unsigned char)rp->pingCtlDataFill[0] == '\x0a' &&
+                   (unsigned char)rp->pingCtlDataFill[2099] == '\x0a' &&
+                   rp->pingProbeHistoryMaxIndex == 77,
+                   "parse_pingCtlTable reloads >4096-byte hex row intact");
+                free(payload);
+            }
+            t126_free_ping_table();
+            if (apayload) {
+                struct pingCtlTable_data *rp;
+
+                parse_pingCtlTable("pingCtlTable", apayload);
+                rp = pingCtlTableStorage ?
+                    (struct pingCtlTable_data *)pingCtlTableStorage->data :
+                    NULL;
+                OK(rp != NULL && rp->pingCtlDataFillLen == 4200 &&
+                   rp->pingCtlDataFill != NULL &&
+                   rp->pingCtlDataFill[0] == 'A' &&
+                   rp->pingCtlDataFill[4199] == 'A' &&
+                   rp->pingProbeHistoryMaxIndex == 78,
+                   "parse_pingCtlTable reloads >=4096-byte ASCII row intact");
+                free(apayload);
+            }
+        }
+#endif
+#ifdef USING_DISMAN_PING_PINGRESULTSTABLE_MODULE
+        {
+            char           *line = t126_find_line_payload(content,
+                                                          "pingResultsTable ",
+                                                          NULL, NULL);
+            struct pingResultsTable_data *pr;
+
+            OK(line != NULL && strstr(line, "\"prok\"") != NULL &&
+               strstr(content, "prover") == NULL,
+               "store_pingResultsTable persists valid row and drops oversized row");
+            if (line) {
+                parse_pingResultsTable("pingResultsTable", line);
+                free(line);
+            }
+            pr = pingResultsTableStorage ?
+                 (struct pingResultsTable_data *)pingResultsTableStorage->data :
+                 NULL;
+            OK(pr != NULL && pr->pingResultsOperStatus == 2 &&
+               pr->pingResultsMinRtt == 10 &&
+               pr->pingResultsMaxRtt == 30 &&
+               pr->pingResultsProbeResponses == 4 &&
+               pr->pingResultsRttSumOfSquares == 900,
+               "parse_pingResultsTable reloads pingResults scalars intact");
+            t126_clear_ping_results();
+        }
+#endif
+#ifdef USING_DISMAN_PING_PINGPROBEHISTORYTABLE_MODULE
+        {
+            char           *line = t126_find_line_payload(content,
+                                                          "pingProbeHistoryTable ",
+                                                          NULL, NULL);
+            struct pingProbeHistoryTable_data *ph;
+
+            OK(line != NULL && strstr(line, "\"phok\"") != NULL &&
+               strstr(content, "phover") == NULL,
+               "store_pingProbeHistoryTable persists valid row and drops oversized row");
+            if (line) {
+                parse_pingProbeHistoryTable("pingProbeHistoryTable", line);
+                free(line);
+            }
+            ph = pingProbeHistoryTableStorage ?
+                 (struct pingProbeHistoryTable_data *)
+                 pingProbeHistoryTableStorage->data : NULL;
+            OK(ph != NULL && ph->pingProbeHistoryResponse == 42 &&
+               ph->pingProbeHistoryStatus == -5 &&
+               ph->pingProbeHistoryLastRC == -12,
+               "parse_pingProbeHistoryTable reloads response and negative Status/LastRC");
+            t126_clear_ping_history();
+        }
+#endif
         free(content);
     }
+
+#ifdef USING_DISMAN_PING_PINGCTLTABLE_MODULE
+    t126_free_ping_table();
+#endif
 
 #ifdef USING_DISMAN_NSLOOKUP_LOOKUPCTLTABLE_MODULE
     while (lookupCtlTableStorage) {

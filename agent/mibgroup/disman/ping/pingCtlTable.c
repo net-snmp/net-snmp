@@ -426,7 +426,6 @@ pingCtlTable_cleaner(struct header_complex_index *thestuff)
 void
 parse_pingCtlTable(const char *token, char *line)
 {
-    size_t          tmpint;
     struct pingCtlTable_data *StorageTmp =
         SNMP_MALLOC_STRUCT(pingCtlTable_data);
 
@@ -458,9 +457,8 @@ parse_pingCtlTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->pingCtlTargetAddressType,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->pingCtlTargetAddressType);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -472,20 +470,19 @@ parse_pingCtlTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingCtlDataSize, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingCtlDataSize);
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingCtlTimeOut, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingCtlTimeOut);
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingCtlProbeCount, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingCtlProbeCount);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->pingCtlAdminStatus, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->pingCtlAdminStatus);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -497,16 +494,15 @@ parse_pingCtlTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingCtlFrequency, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingCtlFrequency);
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingCtlMaxRows, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingCtlMaxRows);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->pingCtlStorageType, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->pingCtlStorageType);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -518,14 +514,13 @@ parse_pingCtlTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingCtlTrapProbeFailureFilter,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->
+                                    pingCtlTrapProbeFailureFilter);
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingCtlTrapTestFailureFilter,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingCtlTrapTestFailureFilter);
 
     line =
         read_config_read_data(ASN_OBJECT_ID, line,
@@ -546,9 +541,8 @@ parse_pingCtlTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->pingCtlSourceAddressType,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->pingCtlSourceAddressType);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -560,26 +554,21 @@ parse_pingCtlTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->pingCtlIfIndex, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->pingCtlIfIndex);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->pingCtlByPassRouteTable,
-                              &tmpint);
+        read_config_read_data_long(line, &StorageTmp->pingCtlByPassRouteTable);
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingCtlDSField, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingCtlDSField);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->pingCtlRowStatus, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->pingCtlRowStatus);
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingProbeHistoryMaxIndex,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingProbeHistoryMaxIndex);
 
     StorageTmp->storageType = ST_NONVOLATILE;
     pingCtlTable_add(StorageTmp);
@@ -603,6 +592,124 @@ out:
 
 
 
+static char    *
+format_pingCtlTable(void *ctx, char *buf, size_t len)
+{
+    struct pingCtlTable_data *StorageTmp = ctx;
+    const char     *const end = buf + len;
+    char           *cptr;
+    int             n;
+
+    n = snprintf(buf, len, "pingCtlTable ");
+    if (n < 0 || (size_t) n >= len)
+        return NULL;
+    cptr = buf + n;
+
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                &StorageTmp->pingCtlOwnerIndex,
+                                &StorageTmp->pingCtlOwnerIndexLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->pingCtlTestName,
+                                &StorageTmp->pingCtlTestNameLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->pingCtlTargetAddressType);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->pingCtlTargetAddress,
+                                &StorageTmp->pingCtlTargetAddressLen);
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->pingCtlDataSize);
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->pingCtlTimeOut);
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->pingCtlProbeCount);
+
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->pingCtlAdminStatus);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->pingCtlDataFill,
+                                &StorageTmp->pingCtlDataFillLen);
+
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->pingCtlFrequency);
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->pingCtlMaxRows);
+
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->pingCtlStorageType);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->pingCtlTrapGeneration,
+                                &StorageTmp->pingCtlTrapGenerationLen);
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->
+                                      pingCtlTrapProbeFailureFilter);
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->
+                                      pingCtlTrapTestFailureFilter);
+    cptr =
+        read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->pingCtlType,
+                                &StorageTmp->pingCtlTypeLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->pingCtlDescr,
+                                &StorageTmp->pingCtlDescrLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->pingCtlSourceAddressType);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->pingCtlSourceAddress,
+                                &StorageTmp->pingCtlSourceAddressLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->pingCtlIfIndex);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->pingCtlByPassRouteTable);
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->pingCtlDSField);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->pingCtlRowStatus);
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->pingProbeHistoryMaxIndex);
+
+    return cptr;
+}
+
 /*
  * store_pingCtlTable():
  *   stores .conf file entries needed to configure the mib.
@@ -611,8 +718,6 @@ int
 store_pingCtlTable(int majorID, int minorID, void *serverarg,
                    void *clientarg)
 {
-    char            line[SNMP_MAXBUF];
-    char           *cptr = NULL;
     struct pingCtlTable_data *StorageTmp = NULL;
     struct header_complex_index *hcindex = NULL;
 
@@ -625,123 +730,11 @@ store_pingCtlTable(int majorID, int minorID, void *serverarg,
         StorageTmp = (struct pingCtlTable_data *) hcindex->data;
 
         if (StorageTmp->storageType != ST_READONLY) {
-            memset(line, 0, sizeof(line));
-            strcat(line, "pingCtlTable ");
-            cptr = line + strlen(line);
-
-
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingCtlOwnerIndex,
-                                       &StorageTmp->pingCtlOwnerIndexLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingCtlTestName,
-                                       &StorageTmp->pingCtlTestNameLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       pingCtlTargetAddressType, NULL);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingCtlTargetAddress,
-                                       &StorageTmp->
-                                       pingCtlTargetAddressLen);
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->pingCtlDataSize,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->pingCtlTimeOut,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->pingCtlProbeCount,
-                                       NULL);
-
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->pingCtlAdminStatus,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingCtlDataFill,
-                                       &StorageTmp->pingCtlDataFillLen);
-
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->pingCtlFrequency,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->pingCtlMaxRows,
-                                       NULL);
-
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->pingCtlStorageType,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingCtlTrapGeneration,
-                                       &StorageTmp->
-                                       pingCtlTrapGenerationLen);
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       pingCtlTrapProbeFailureFilter,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       pingCtlTrapTestFailureFilter,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_OBJECT_ID, cptr,
-                                       &StorageTmp->pingCtlType,
-                                       &StorageTmp->pingCtlTypeLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingCtlDescr,
-                                       &StorageTmp->pingCtlDescrLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       pingCtlSourceAddressType, NULL);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingCtlSourceAddress,
-                                       &StorageTmp->
-                                       pingCtlSourceAddressLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->pingCtlIfIndex,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       pingCtlByPassRouteTable, NULL);
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->pingCtlDSField,
-                                       NULL);
-
             if (StorageTmp->pingCtlRowStatus == RS_ACTIVE)
                 StorageTmp->pingCtlRowStatus = RS_NOTINSERVICE;
 
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->pingCtlRowStatus,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       pingProbeHistoryMaxIndex, NULL);
-
-
-
-            snmpd_store_config(line);
+            snmpd_store_config_formatted("store_pingCtlTable",
+                                         format_pingCtlTable, StorageTmp);
         }
     }
     DEBUGMSGTL(("pingCtlTable", "done.\n"));
