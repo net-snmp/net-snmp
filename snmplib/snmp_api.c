@@ -3083,10 +3083,12 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
 {
     u_char         *global_data, *sec_params, *spdu_hdr_e;
     size_t          global_data_len, sec_params_len;
-    u_char          spdu_buf[SNMP_MAX_MSG_SIZE];
-    size_t          spdu_buf_len, spdu_len;
+    size_t          orig_out_length = *out_length;
+    u_char          spdu_stack[SNMP_MAX_MSG_SIZE];
+    u_char         *spdu_alloc = NULL, *spdu_buf = spdu_stack;
+    size_t          spdu_max_len, spdu_buf_len, spdu_len;
     u_char         *cp;
-    int             result;
+    int             result = -1;
     struct snmp_secmod_def *sptr;
 
     global_data = packet;
@@ -3103,31 +3105,42 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
 
 
     /*
-     * build a scopedPDU structure into spdu_buf
+     * build a scopedPDU structure into spdu_buf, bounded by the local
+     * buffer (growing dynamically for larger packet buffers) and the space
+     * remaining in the caller's packet buffer
      */
-    spdu_buf_len = sizeof(spdu_buf);
+    spdu_max_len = SNMP_MIN(sec_params_len, (size_t)65544);
+    if (spdu_max_len > sizeof(spdu_stack)) {
+        spdu_alloc = malloc(spdu_max_len);
+        if (spdu_alloc == NULL) {
+            session->s_snmp_errno = SNMPERR_MALLOC;
+            return -1;
+        }
+        spdu_buf = spdu_alloc;
+    }
+    spdu_buf_len = spdu_max_len;
     DEBUGDUMPSECTION("send", "ScopedPdu");
     cp = snmpv3_scopedPDU_header_build(pdu, spdu_buf, &spdu_buf_len,
                                        &spdu_hdr_e);
     if (cp == NULL)
-        return -1;
+        goto out;
 
     /*
      * build the PDU structure onto the end of spdu_buf 
      */
     DEBUGPRINTPDUTYPE("send", ((pdu_data) ? *pdu_data : 0x00));
     if (pdu_data) {
-        if (cp + pdu_data_len > spdu_buf + sizeof(spdu_buf)) {
+        if (pdu_data_len > spdu_buf_len) {
             snmp_log(LOG_ERR, "%s: PDU too big (%" NETSNMP_PRIz "d > %" NETSNMP_PRIz "d)\n",
-                     NETSNMP_FUNCTION, pdu_data_len, sizeof(spdu_buf));
-            return -1;
+                     NETSNMP_FUNCTION, pdu_data_len, spdu_buf_len);
+            goto out;
         }
         memcpy(cp, pdu_data, pdu_data_len);
         cp += pdu_data_len;
     } else {
         cp = snmp_pdu_build(pdu, cp, &spdu_buf_len);
         if (cp == NULL)
-            return -1;
+            goto out;
     }
     DEBUGINDENTADD(-4);         /* return from Scoped PDU */
 
@@ -3135,11 +3148,11 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
      * re-encode the actual ASN.1 length of the scopedPdu
      */
     spdu_len = cp - spdu_hdr_e; /* length of scopedPdu minus ASN.1 headers */
-    spdu_buf_len = sizeof(spdu_buf);
+    spdu_buf_len = spdu_max_len;
     if (asn_build_sequence(spdu_buf, &spdu_buf_len,
                            (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
                            spdu_len) == NULL)
-        return -1;
+        goto out;
     spdu_len = cp - spdu_buf;   /* the length of the entire scopedPdu */
 
 
@@ -3148,7 +3161,7 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
      * message - the entire message to transmitted on the wire is returned
      */
     cp = NULL;
-    *out_length = sizeof(spdu_buf);
+    *out_length = orig_out_length;
     DEBUGDUMPSECTION("send", "SM msgSecurityParameters");
     sptr = find_sec_mod(pdu->securityModel);
     if (sptr && sptr->encode_forward) {
@@ -3156,7 +3169,8 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
         parms.msgProcModel = pdu->msgParseModel;
         parms.globalData = global_data;
         parms.globalDataLen = global_data_len;
-        parms.maxMsgSize = SNMP_MAX_MSG_SIZE;
+        parms.maxMsgSize = (int)SNMP_MIN(orig_out_length,
+                                         (size_t)SNMP_MAX_PACKET_LEN);
         parms.secModel = pdu->securityModel;
         parms.secEngineID = pdu->securityEngineID;
         parms.secEngineIDLen = pdu->securityEngineIDLen;
@@ -3185,6 +3199,8 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
         result = -1;
     }
     DEBUGINDENTLESS();
+  out:
+    free(spdu_alloc);
     return result;
 
 }                               /* end snmpv3_packet_build() */
