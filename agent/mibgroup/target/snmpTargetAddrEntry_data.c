@@ -521,7 +521,8 @@ static void
 snmpd_parse_config_targetAddr(const char *token, char *char_ptr)
 {
     const char     *cptr = char_ptr;
-    char            buff[1024], *bptr;
+    char            buff[1024], *bptr, *dbgbuf;
+    size_t          dbgsize;
     struct targetAddrTable_struct *newEntry;
     int             i;
     size_t          bufl;
@@ -605,24 +606,37 @@ snmpd_parse_config_targetAddr(const char *token, char *char_ptr)
         snmpTargetAddrTable_dispose(newEntry);
         return;
     }
-    bptr = buff;
-    bptr += snprintf(bptr, buff + sizeof(buff) - bptr, "snmp_parse_config_targetAddr, read: ");
+    /* The tDomain can be up to MAX_OID_LEN arcs, so this debug line does not
+     * fit in buff[1024]. Size it from the row's column lengths instead. */
+    dbgsize = 128 + 4 * (size_t) newEntry->nameLen +
+        12 * (size_t) newEntry->tDomainLen +
+        3 * (size_t) newEntry->tAddressLen +
+        (size_t) newEntry->tagListLen + (size_t) newEntry->paramsLen;
+    dbgbuf = malloc(dbgsize);
+    if (!dbgbuf) {
+        snmpTargetAddrTable_dispose(newEntry);
+        return;
+    }
+    dbgbuf[0] = '\0';
+    bptr = dbgbuf;
+    bptr += snprintf(bptr, dbgbuf + dbgsize - bptr, "snmp_parse_config_targetAddr, read: ");
     bptr = read_config_save_octet_string(bptr, (u_char*)newEntry->nameData,
                                          newEntry->nameLen);
     *bptr++ = '\n';
     for (i = 0; i < newEntry->tDomainLen; i++) {
-        bptr += snprintf(bptr, buff + sizeof(buff) - bptr,
+        bptr += snprintf(bptr, dbgbuf + dbgsize - bptr,
                          ".%d", (int) newEntry->tDomain[i]);
     }
     for (i = 0; i < newEntry->tAddressLen; i++)
-        bptr += snprintf(bptr, buff + sizeof(buff) - bptr, " %02x",
+        bptr += snprintf(bptr, dbgbuf + dbgsize - bptr, " %02x",
                          ((u_char *)newEntry->tAddress)[i]);
-    bptr += snprintf(bptr, buff + sizeof(buff) - bptr,
+    bptr += snprintf(bptr, dbgbuf + dbgsize - bptr,
                      " %d %d %s %s %d %d\n", newEntry->timeout,
                      newEntry->retryCount, newEntry->tagListData,
                      newEntry->paramsData, newEntry->storageType,
                      newEntry->rowStatus);
-    DEBUGMSGTL(("snmpTargetAddrEntry", "%s", buff));
+    DEBUGMSGTL(("snmpTargetAddrEntry", "%s", dbgbuf));
+    free(dbgbuf);
 
     snmpTargetAddrTable_addToList(newEntry, &aAddrTable);
 }                               /* snmpd_parse_config_target */
