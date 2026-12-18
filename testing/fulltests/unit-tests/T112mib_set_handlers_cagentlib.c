@@ -91,8 +91,12 @@ init_snmp("snmpd");
     struct targetAddrTable_struct *addr_entry;
     struct targetParamTable_struct *param_entry;
 
-    /* 1a. write_snmpTargetAddrTDomain unaligned length & TAddress NULL -> WRONGLENGTH */
+    /* 1a. write_snmpTargetAddrTDomain zero/unaligned length & TAddress NULL -> WRONGLENGTH */
     addr_oid[10] = 2; /* snmpTargetAddrTDomain */
+    rc = write_snmpTargetAddrTDomain(RESERVE1, NULL, ASN_OBJECT_ID, 0,
+                                     NULL, addr_oid, addr_oid_len);
+    OK(rc == SNMP_ERR_WRONGLENGTH,
+       "write_snmpTargetAddrTDomain rejects zero var_val_len with WRONGLENGTH");
     rc = write_snmpTargetAddrTDomain(RESERVE1, NULL, ASN_OBJECT_ID, 3,
                                      NULL, addr_oid, addr_oid_len);
     OK(rc == SNMP_ERR_WRONGLENGTH,

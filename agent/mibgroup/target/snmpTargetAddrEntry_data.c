@@ -316,7 +316,6 @@ store_snmpTargetAddrEntry(int majorID, int minorID, void *serverarg,
 {
     const struct targetAddrTable_struct *curr_struct;
     char            line[SNMP_MAXBUF], *ep = line + sizeof(line);
-    int             i;
 
     curr_struct = aAddrTable;
     while (curr_struct != NULL) {
@@ -331,9 +330,14 @@ store_snmpTargetAddrEntry(int majorID, int minorID, void *serverarg,
                  cur, (const u_char*)curr_struct->nameData,
                  curr_struct->nameLen);
             *cur++ = ' ';
-            for (i = 0; i < curr_struct->tDomainLen; i++) {
-                cur += snprintf(cur, ep - cur, ".%i",
-                                (int) curr_struct->tDomain[i]);
+            cur = read_config_save_objid2(cur, ep - cur,
+                                          curr_struct->tDomain,
+                                          curr_struct->tDomainLen);
+            if (!cur || cur >= ep - 1) {
+                snmp_log(LOG_ERR,
+                         "store_snmpTargetAddrEntry: line buffer too small\n");
+                curr_struct = curr_struct->next;
+                continue;
             }
             *cur++ = ' ';
             cur = read_config_save_octet_string(
