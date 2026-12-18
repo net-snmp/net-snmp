@@ -187,7 +187,7 @@ expExpressionTable_add(struct expExpressionTable_data *thedata)
 void
 parse_expExpressionTable(const char *token, char *line)
 {
-    size_t          tmpint;
+    size_t          tmpint = 0;
     oid            *tmpoid = NULL;
     struct expExpressionTable_data *StorageTmp =
         SNMP_MALLOC_STRUCT(expExpressionTable_data);

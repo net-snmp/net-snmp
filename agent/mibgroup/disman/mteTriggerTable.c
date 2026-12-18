@@ -666,7 +666,7 @@ parse_simple_monitor(const char *token, char *line)
 void
 parse_mteTriggerTable(const char *token, char *line)
 {
-    size_t          tmpint;
+    size_t          tmpint = 0;
     oid            *tmpoid = NULL;
     struct mteTriggerTable_data *StorageTmp =
         SNMP_MALLOC_STRUCT(mteTriggerTable_data);
