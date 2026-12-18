@@ -1799,6 +1799,25 @@ netsnmp_remove_from_delegated(netsnmp_agent_session *asp)
     return 0;
 }
 
+static void
+_request_set_mode_error(netsnmp_request_info *request, int err)
+{
+    if (!request)
+        return;
+
+    if (request->status == SNMP_ERR_NOERROR
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+        || err == SNMP_ERR_COMMITFAILED
+        || err == SNMP_ERR_UNDOFAILED
+#endif
+        ) {
+        netsnmp_request_set_error(request, err);
+    } else {
+        request->processed = 1;
+        request->delegated = REQUEST_IS_NOT_DELEGATED;
+    }
+}
+
 /*
  * netsnmp_remove_delegated_requests_for_session
  *
@@ -1832,7 +1851,7 @@ netsnmp_remove_delegated_requests_for_session(netsnmp_session *sess)
                 /*
                  * matched! mark request as done
                  */
-                netsnmp_request_set_error(request, SNMP_ERR_GENERR);
+                _request_set_mode_error(request, SNMP_ERR_GENERR);
                 ++count;
             }
         }
@@ -3244,6 +3263,9 @@ handle_var_requests(netsnmp_agent_session *asp)
 {
     int             i, retstatus = SNMP_ERR_NOERROR,
         status = SNMP_ERR_NOERROR, final_status = SNMP_ERR_NOERROR;
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    const int       had_prior_error = (asp->status != SNMP_ERR_NOERROR);
+#endif
     netsnmp_handler_registration *reginfo;
 
     asp->reqinfo->asp = asp;
@@ -3287,6 +3309,14 @@ handle_var_requests(netsnmp_agent_session *asp)
 						      asp->treecache[i].
 						      requests_begin,
 						      SNMP_ERR_UNDOFAILED);
+            break;
+
+        case MODE_SET_FREE:
+            if (!had_prior_error)
+                retstatus = netsnmp_check_requests_status(
+                    asp, asp->treecache[i].requests_begin, 0);
+            else
+                retstatus = asp->status;
             break;
 #endif /* NETSNMP_NO_WRITE_SUPPORT */
 
@@ -3354,7 +3384,8 @@ netsnmp_check_delegated_requests(void)
                 netsnmp_check_all_requests_status(asp, SNMP_ERR_COMMITFAILED);
             else if (asp->mode == MODE_SET_UNDO)
                 netsnmp_check_all_requests_status(asp, SNMP_ERR_UNDOFAILED);
-            else
+            else if (asp->mode != MODE_SET_FREE ||
+                     asp->status == SNMP_ERR_NOERROR)
 #endif /* NETSNMP_NO_WRITE_SUPPORT */
                 netsnmp_check_all_requests_status(asp, 0);
             
