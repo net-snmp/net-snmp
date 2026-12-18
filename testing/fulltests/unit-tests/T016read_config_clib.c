@@ -291,4 +291,26 @@ for (i = 0; i < sizeof(test_input) / sizeof(test_input[0]); i++) {
 #endif
     }
 #endif
+
+    {
+        char            long_in[4500];
+        u_char         *decoded = NULL;
+        size_t          decoded_len = 0;
+        const char     *next;
+
+        long_in[0] = '"';
+        memset(long_in + 1, 'A', 4200);
+        long_in[4201] = '\\';
+        long_in[4202] = '"';
+        long_in[4203] = '"';
+        memcpy(long_in + 4204, " next", 6);
+        next = read_config_read_octet_string_const(long_in, &decoded,
+                                                   &decoded_len);
+        OK(next != NULL && strcmp(next, "next") == 0 &&
+           decoded != NULL && decoded_len == 4201 &&
+           decoded[0] == 'A' && decoded[4199] == 'A' && decoded[4200] == '"' &&
+           decoded[4201] == '\0',
+           "read_config_read_octet_string_const dynamically sizes >4096-byte strings");
+        free(decoded);
+    }
 }

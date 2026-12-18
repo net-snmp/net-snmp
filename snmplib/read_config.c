@@ -1873,59 +1873,54 @@ copy_nword(char *from, char *to, int len)
     return NETSNMP_REMOVE_CONST(char *, copy_nword_const(from, to, len));
 }
 
+static const char *
+copy_nword_common(const char *from, char *to, size_t len, size_t *out_len)
+{
+    char            quote = 0;
+    size_t          decoded = 0;
+
+    if (!from || (!to && !out_len))
+        return NULL;
+    if ((*from == '\"') || (*from == '\''))
+        quote = *(from++);
+    while (*from != '\0' &&
+           (quote ? *from != quote : !isspace((unsigned char)*from))) {
+        char            ch;
+
+        if ((*from == '\\') && (*(from + 1) != '\0')) {
+            ch = *(from + 1);
+            from += 2;
+        } else {
+            ch = *from++;
+        }
+        decoded++;
+        if (to && len > 0) {    /* don't copy beyond len bytes */
+            *to++ = ch;
+            if (--len == 0)
+                *(to - 1) = '\0'; /* null protect the last spot */
+        }
+    }
+    if (quote) {
+        if (*from == '\0') {
+            if (to)
+                DEBUGMSGTL(("read_config_copy_word",
+                            "no end quote found in config string\n"));
+        } else
+            from++;
+    }
+    if (to && len > 0)
+        *to = '\0';
+    if (out_len)
+        *out_len = decoded;
+    return skip_white_const(from);
+}
+
 const char           *
 copy_nword_const(const char *from, char *to, int len)
 {
-    char            quote;
     if (!from || !to)
         return NULL;
-    if ((*from == '\"') || (*from == '\'')) {
-        quote = *(from++);
-        while ((*from != quote) && (*from != 0)) {
-            if ((*from == '\\') && (*(from + 1) != 0)) {
-                if (len > 0) {  /* don't copy beyond len bytes */
-                    *to++ = *(from + 1);
-                    if (--len == 0)
-                        *(to - 1) = '\0';       /* null protect the last spot */
-                }
-                from = from + 2;
-            } else {
-                if (len > 0) {  /* don't copy beyond len bytes */
-                    *to++ = *from++;
-                    if (--len == 0)
-                        *(to - 1) = '\0';       /* null protect the last spot */
-                } else
-                    from++;
-            }
-        }
-        if (*from == 0) {
-            DEBUGMSGTL(("read_config_copy_word",
-                        "no end quote found in config string\n"));
-        } else
-            from++;
-    } else {
-        while (*from != 0 && !isspace((unsigned char)(*from))) {
-            if ((*from == '\\') && (*(from + 1) != 0)) {
-                if (len > 0) {  /* don't copy beyond len bytes */
-                    *to++ = *(from + 1);
-                    if (--len == 0)
-                        *(to - 1) = '\0';       /* null protect the last spot */
-                }
-                from = from + 2;
-            } else {
-                if (len > 0) {  /* don't copy beyond len bytes */
-                    *to++ = *from++;
-                    if (--len == 0)
-                        *(to - 1) = '\0';       /* null protect the last spot */
-                } else
-                    from++;
-            }
-        }
-    }
-    if (len > 0)
-        *to = 0;
-    from = skip_white_const(from);
-    return (from);
+    return copy_nword_common(from, to, len > 0 ? (size_t)len : 0, NULL);
 }                               /* copy_nword */
 
 /*
@@ -2151,16 +2146,17 @@ read_config_read_octet_string_const(const char *readfrom, u_char ** str,
          * malloc string space if needed (including NULL terminator) 
          */
         if (*str == NULL) {
-            char            buf[SNMP_MAXBUF];
-            readfrom = copy_nword_const(readfrom, buf, sizeof(buf));
+            size_t          decoded_len = 0;
 
-            *len = strlen(buf);
+            (void)copy_nword_common(readfrom, NULL, 0, &decoded_len);
+            *len = decoded_len;
             *str = malloc(*len + 1);
             if (*str == NULL)
                 goto err;
-            memcpy(*str, buf, *len + 1);
+            readfrom = copy_nword_common(readfrom, (char *)*str, *len + 1,
+                                         NULL);
         } else {
-            readfrom = copy_nword_const(readfrom, (char *) *str, *len);
+            readfrom = copy_nword_common(readfrom, (char *)*str, *len, NULL);
             if (*len)
                 *len = strlen((char *) *str);
         }
