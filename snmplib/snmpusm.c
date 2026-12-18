@@ -1654,7 +1654,7 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
     ptr = *wholeMsg = globalData;
     if (theTotalLength > *wholeMsgLen) {
         DEBUGMSGTL(("usm", "Message won't fit in buffer.\n"));
-        return SNMPERR_USM_GENERICERROR;
+        return SNMPERR_TOO_LONG;
     }
 
     ptr_len = *wholeMsgLen = theTotalLength;
