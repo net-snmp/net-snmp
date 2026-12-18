@@ -153,23 +153,23 @@ mteObjects_createEntry(const char *owner, const char *oname, int index, int flag
         entry->flags |= MTE_OBJECT_FLAG_FIXED;
 
     /*
-     * Check whether there's already a row with the same indexes
-     *   (XXX - relies on private internal data ???)
+     * Check whether there's already a row with the same indexes.
      */
-    row2 = netsnmp_tdata_row_get_byoid(objects_table_data,
-                                       row->oid_index.oids,
-                                       row->oid_index.len); 
+    row2 = netsnmp_tdata_row_get_byidx(objects_table_data, row->indexes);
     if (row2) {
         if (flags & MTE_OBJECT_FLAG_NEXT) {
+            netsnmp_variable_list *idx_var =
+                row->indexes->next_variable->next_variable;
+
             /*
              * If appropriate, keep incrementing the final
              * index value until we find a free slot...
              */
             while (row2) {
-                row->oid_index.oids[row->oid_index.len]++;
-                row2 = netsnmp_tdata_row_get_byoid(objects_table_data,
-                                                   row->oid_index.oids,
-                                                  row->oid_index.len); 
+                entry->mteOIndex++;
+                *idx_var->val.integer = entry->mteOIndex;
+                row2 = netsnmp_tdata_row_get_byidx(objects_table_data,
+                                                   row->indexes);
             }
         } else {
             /*
@@ -185,7 +185,11 @@ mteObjects_createEntry(const char *owner, const char *oname, int index, int flag
     /*
      * ... finally, insert the row into the (common) table container
      */
-    netsnmp_tdata_add_row(objects_table_data, row);
+    if (netsnmp_tdata_add_row(objects_table_data, row) != SNMPERR_SUCCESS) {
+        netsnmp_tdata_delete_row(row);
+        SNMP_FREE(entry);
+        return NULL;
+    }
     return row;
 }
 
@@ -211,6 +215,8 @@ mteObjects_addOID(const char *owner, const char *oname, int index,
 
     row = mteObjects_createEntry(owner, oname, index,
                            MTE_OBJECT_FLAG_FIXED|MTE_OBJECT_FLAG_NEXT);
+    if (!row || !row->data)
+        return NULL;
     entry = (struct mteObject *)row->data;
 
     entry->mteObjectID_len = name_buf_len;

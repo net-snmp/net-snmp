@@ -75,6 +75,10 @@ t126_fmt_cb(void *ctx, char *buf, size_t len)
 #include "notification/snmpNotifyFilterProfileTable_data.h"
 #endif
 
+#ifdef USING_DISMAN_EVENT_MTEOBJECTS_MODULE
+#include "disman/event/mteObjects.h"
+#endif
+
 static char *
 t126_read_file(const char *path)
 {
@@ -619,6 +623,43 @@ run_t126(void)
 #endif
         free(content);
     }
+
+#ifdef USING_DISMAN_EVENT_MTEOBJECTS_MODULE
+    /*
+     * 8b. mteObjects_createEntry() duplicate rejection and NEXT index allocation.
+     */
+    {
+        netsnmp_tdata_row *r1;
+        netsnmp_tdata_row *r2;
+        netsnmp_tdata_row *rdup;
+        netsnmp_tdata_row *rnext;
+
+        init_objects_table_data();
+        r1 = mteObjects_createEntry("o126", "monext", 1, 0);
+        r2 = mteObjects_createEntry("o126", "monext", 2, 0);
+        rdup = mteObjects_createEntry("o126", "monext", 1, 0);
+        rnext = mteObjects_createEntry("o126", "monext", 1,
+                                       MTE_OBJECT_FLAG_NEXT);
+        OK(r1 != NULL && r2 != NULL && rdup == NULL,
+           "mteObjects_createEntry rejects duplicate index when NEXT unset");
+        OK(rnext != NULL && rnext->data != NULL &&
+           ((struct mteObject *)rnext->data)->mteOIndex == 3 &&
+           rnext->indexes != NULL &&
+           rnext->indexes->next_variable != NULL &&
+           rnext->indexes->next_variable->next_variable != NULL &&
+           *rnext->indexes->next_variable->next_variable->val.integer == 3,
+           "mteObjects_createEntry NEXT increments past colliding indexes");
+        while (objects_table_data &&
+               (r1 = netsnmp_tdata_row_first(objects_table_data)) != NULL) {
+            struct mteObject *oe =
+                (struct mteObject *)
+                netsnmp_tdata_remove_and_delete_row(objects_table_data, r1);
+            free(oe);
+        }
+        netsnmp_tdata_delete_table(objects_table_data);
+        objects_table_data = NULL;
+    }
+#endif
 
 #ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
     if (fp_ok)
