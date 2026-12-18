@@ -3349,7 +3349,14 @@ netsnmp_check_delegated_requests(void)
             /*
              * check request status
              */
-            netsnmp_check_all_requests_status(asp, 0);
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+            if (asp->mode == MODE_SET_COMMIT)
+                netsnmp_check_all_requests_status(asp, SNMP_ERR_COMMITFAILED);
+            else if (asp->mode == MODE_SET_UNDO)
+                netsnmp_check_all_requests_status(asp, SNMP_ERR_UNDOFAILED);
+            else
+#endif /* NETSNMP_NO_WRITE_SUPPORT */
+                netsnmp_check_all_requests_status(asp, 0);
             
             old_head = agent_delegated_list;
 
