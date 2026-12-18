@@ -315,7 +315,7 @@ store_snmpTargetAddrEntry(int majorID, int minorID, void *serverarg,
                           void *clientarg)
 {
     const struct targetAddrTable_struct *curr_struct;
-    char            line[1024], *ep = line + sizeof(line);
+    char            line[SNMP_MAXBUF], *ep = line + sizeof(line);
     int             i;
 
     curr_struct = aAddrTable;
@@ -521,7 +521,7 @@ static void
 snmpd_parse_config_targetAddr(const char *token, char *char_ptr)
 {
     const char     *cptr = char_ptr;
-    char            buff[1024], *bptr;
+    char            buff[SNMP_MAXBUF], *bptr;
     struct targetAddrTable_struct *newEntry;
     int             i;
     size_t          bufl;
