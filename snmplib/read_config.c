@@ -2474,6 +2474,50 @@ read_config_store_data2(int type, char *storeto, size_t olen, void *dataptr,
 }
 
 char           *
+read_config_read_data_long(char *readfrom, long *val)
+{
+    int             tmp = 0;
+
+    if (!val || !readfrom)
+        return NULL;
+    readfrom = read_config_read_data(ASN_INTEGER, readfrom, &tmp, NULL);
+    *val = tmp;
+    return readfrom;
+}
+
+char           *
+read_config_read_data_ulong(int type, char *readfrom, u_long * val)
+{
+    unsigned int    tmp = 0;
+
+    if (!val || !readfrom ||
+        (type != ASN_UNSIGNED && type != ASN_TIMETICKS))
+        return NULL;
+    readfrom = read_config_read_data(type, readfrom, &tmp, NULL);
+    *val = tmp;
+    return readfrom;
+}
+
+char           *
+read_config_store_data2_long(char *storeto, size_t olen, long val)
+{
+    int             tmp = (int) val;
+
+    return read_config_store_data2(ASN_INTEGER, storeto, olen, &tmp, NULL);
+}
+
+char           *
+read_config_store_data2_ulong(int type, char *storeto, size_t olen,
+                              u_long val)
+{
+    unsigned int    tmp = (unsigned int) val;
+
+    if (type != ASN_UNSIGNED && type != ASN_TIMETICKS)
+        return NULL;
+    return read_config_store_data2(type, storeto, olen, &tmp, NULL);
+}
+
+char           *
 read_config_store_data_prefix(char prefix, int type, char *storeto,
                               void *dataptr, size_t len)
 {

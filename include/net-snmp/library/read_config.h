@@ -132,6 +132,17 @@ extern          "C" {
     char           *read_config_store_data2(int type, char *storeto,
                                             size_t olen, void *dataptr,
                                             size_t * len);
+    NETSNMP_IMPORT
+    char           *read_config_read_data_long(char *readfrom, long *val);
+    NETSNMP_IMPORT
+    char           *read_config_read_data_ulong(int type, char *readfrom,
+                                                u_long * val);
+    NETSNMP_IMPORT
+    char           *read_config_store_data2_long(char *storeto, size_t olen,
+                                                 long val);
+    NETSNMP_IMPORT
+    char           *read_config_store_data2_ulong(int type, char *storeto,
+                                                  size_t olen, u_long val);
     char           *read_config_store_data_prefix(char prefix, int type,
                                                   char *storeto,
                                                   void *dataptr, size_t len);

@@ -431,4 +431,63 @@ for (i = 0; i < sizeof(test_input) / sizeof(test_input[0]); i++) {
            "read_config_read_octet_string_const dynamically sizes >4096-byte strings");
         free(decoded);
     }
+
+    {
+        char            lbuf[32];
+        char           *lend;
+        char           *rptr;
+        long            lval = 123L;
+        u_long          ulval = 456UL;
+
+        lend = read_config_store_data2_long(lbuf, sizeof(lbuf), -42L);
+        OK(lend != NULL && strcmp(lbuf, " -42") == 0,
+           "read_config_store_data2_long formats negative long");
+        rptr = read_config_read_data_long(lbuf, &lval);
+        OK(rptr == NULL && lval == -42L,
+           "read_config_read_data_long parses final negative long token");
+
+        lval = 123L;
+        strcpy(lbuf, " -42 next");
+        rptr = read_config_read_data_long(lbuf, &lval);
+        OK(rptr != NULL && strcmp(rptr, "next") == 0 && lval == -42L,
+           "read_config_read_data_long parses negative long before next token");
+
+        lend = read_config_store_data2_ulong(ASN_UNSIGNED, lbuf, sizeof(lbuf),
+                                             0x80000001UL);
+        OK(lend != NULL && strcmp(lbuf, " 2147483649") == 0,
+           "read_config_store_data2_ulong formats high-bit u_long");
+        rptr = read_config_read_data_ulong(ASN_UNSIGNED, lbuf, &ulval);
+        OK(rptr == NULL && ulval == 0x80000001UL,
+           "read_config_read_data_ulong parses final high-bit u_long token");
+
+        ulval = 456UL;
+        strcpy(lbuf, " 2147483649 next");
+        rptr = read_config_read_data_ulong(ASN_TIMETICKS, lbuf, &ulval);
+        OK(rptr != NULL && strcmp(rptr, "next") == 0 &&
+           ulval == 0x80000001UL,
+           "read_config_read_data_ulong parses timeticks before next token");
+
+        OK(read_config_store_data2_long(lbuf, 3, -42L) == NULL &&
+           lbuf[0] == '\0',
+           "read_config_store_data2_long rejects truncated buffer");
+        OK(read_config_store_data2_ulong(ASN_UNSIGNED, lbuf, 3,
+                                         0x80000001UL) == NULL &&
+           lbuf[0] == '\0',
+           "read_config_store_data2_ulong rejects truncated buffer");
+        OK(read_config_read_data_long(NULL, &lval) == NULL && lval == -42L,
+           "read_config_read_data_long preserves value on NULL input");
+        OK(read_config_read_data_ulong(ASN_UNSIGNED, NULL, &ulval) == NULL &&
+           ulval == 0x80000001UL,
+           "read_config_read_data_ulong preserves value on NULL input");
+        OK(read_config_read_data_ulong(ASN_INTEGER, lbuf, &ulval) == NULL &&
+           ulval == 0x80000001UL,
+           "read_config_read_data_ulong preserves value on invalid type");
+        lbuf[0] = 'X';
+        OK(read_config_store_data2_ulong(ASN_INTEGER, lbuf, sizeof(lbuf),
+                                         1UL) == NULL && lbuf[0] == 'X',
+           "read_config_store_data2_ulong rejects ASN_INTEGER");
+        OK(read_config_store_data2_ulong(ASN_OCTET_STR, lbuf, sizeof(lbuf),
+                                         1UL) == NULL && lbuf[0] == 'X',
+           "read_config_store_data2_ulong rejects ASN_OCTET_STR");
+    }
 }
