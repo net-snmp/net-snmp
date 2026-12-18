@@ -760,7 +760,8 @@ int
 store_snmpNotifyTable(int majorID, int minorID, void *serverarg,
                       void *clientarg)
 {
-    char            line[SNMP_MAXBUF];
+    char           *line;
+    size_t          linelen;
     char           *cptr;
     struct snmpNotifyTable_data *StorageTmp;
     struct header_complex_index *hcindex;
@@ -780,7 +781,26 @@ store_snmpNotifyTable(int majorID, int minorID, void *serverarg,
         if ((StorageTmp->snmpNotifyStorageType == ST_NONVOLATILE) ||
             (StorageTmp->snmpNotifyStorageType == ST_PERMANENT) ){
 
-            memset(line, 0, sizeof(line));
+            /*
+             * Size the line for this row: the "snmpNotifyTable " keyword,
+             * each octet string written as "0x" + two hex digits per byte
+             * (or quoted, which is shorter), a prefix character and an
+             * integer of at most 20 characters (a signed long) for each of
+             * the three integers, plus the NUL. The name and tag are not
+             * bounded by a fixed buffer, so the size comes from their real
+             * lengths.
+             */
+            linelen = sizeof("snmpNotifyTable ") +
+                2 * ((size_t) StorageTmp->snmpNotifyNameLen +
+                     (size_t) StorageTmp->snmpNotifyTagLen) +
+                2 * (1 + 2) + 3 * (1 + 20) + 1;
+            line = malloc(linelen);
+            if (!line) {
+                snmp_log(LOG_ERR,
+                         "store_snmpNotifyTable: out of memory storing row\n");
+                return SNMPERR_GENERR;
+            }
+            memset(line, 0, linelen);
             strcat(line, "snmpNotifyTable ");
             cptr = line + strlen(line);
 
@@ -806,6 +826,7 @@ store_snmpNotifyTable(int majorID, int minorID, void *serverarg,
                                        NULL);
 
             snmpd_store_config(line);
+            free(line);
         }
     }
     DEBUGMSGTL(("snmpNotifyTable", "done.\n"));
