@@ -507,15 +507,19 @@ netsnmp_callback_hook_build(netsnmp_session * sp,
 #endif
 #if !defined(NETSNMP_DISABLE_SNMPV1) || !defined(NETSNMP_DISABLE_SNMPV2C)
         if (pdu->community_len == 0) {
+            u_char *community;
+
             if (sp->community_len == 0) {
                 sp->s_snmp_errno = SNMPERR_BAD_COMMUNITY;
                 return -1;
             }
-            pdu->community = netsnmp_memdup(sp->community, sp->community_len);
-            if (pdu->community == NULL) {
+            community = netsnmp_memdup(sp->community, sp->community_len);
+            if (community == NULL) {
                 sp->s_snmp_errno = SNMPERR_MALLOC;
                 return -1;
             }
+            free(pdu->community);
+            pdu->community = community;
             pdu->community_len = sp->community_len;
         }
         break;
