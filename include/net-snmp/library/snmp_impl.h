@@ -143,6 +143,12 @@ SOFTWARE.
     int             _netsnmp_sess_cancel_if_closing(struct session_list *slp,
                                                     netsnmp_session *ss,
                                                     long reqid, void *cb_data);
+    NETSNMP_IMPORT
+    void            _netsnmp_sess_pin_read_depth(struct session_list *slp,
+                                                 netsnmp_session *ss);
+    NETSNMP_IMPORT
+    void            _netsnmp_sess_unpin_read_depth(struct session_list *slp,
+                                                   netsnmp_session *ss);
 
     int             has_access(u_char, int, int, int);
 #ifdef __cplusplus

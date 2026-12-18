@@ -1585,7 +1585,7 @@ snmpv3_engineID_probe(struct session_list *slp,
                       netsnmp_session * in_session)
 {
     netsnmp_session *session;
-    int             status;
+    int             status, ret = 1;
     struct snmp_secmod_def *sptr = NULL;
 
     if (slp == NULL || slp->session == NULL) {
@@ -1594,6 +1594,7 @@ snmpv3_engineID_probe(struct session_list *slp,
 
     session = slp->session;
     netsnmp_assert_or_return(session != NULL, 0);
+    _netsnmp_sess_pin_read_depth(slp, NULL);
     sptr = find_sec_mod(session->securityModel);
 
     /*
@@ -1608,12 +1609,21 @@ snmpv3_engineID_probe(struct session_list *slp,
             DEBUGMSGTL(("snmp_api", "probing for engineID using security model callback...\n"));
             /* security model specific mechanism of determining engineID */
             status = (*sptr->probe_engineid) (slp, in_session);
-            if (status != SNMPERR_SUCCESS)
-                return 0;
+            if (status != SNMPERR_SUCCESS) {
+                ret = 0;
+                goto out;
+            }
         } else {
             /* XXX: default to the default RFC5343 contextEngineID Probe? */
-            return 0;
+            ret = 0;
+            goto out;
         }
+    }
+
+    if (slp->internal &&
+        (slp->internal->close_deferred || slp->internal->stream_closing)) {
+        ret = 0;
+        goto out;
     }
 
     /*
@@ -1623,10 +1633,18 @@ snmpv3_engineID_probe(struct session_list *slp,
     if (sptr && sptr->post_probe_engineid) {
         status = (*sptr->post_probe_engineid)(slp, in_session);
         if (status != SNMPERR_SUCCESS)
-            return 0;
+            ret = 0;
     }
 
-    return 1;
+out:
+    if (slp->internal &&
+        (slp->internal->close_deferred || slp->internal->stream_closing)) {
+        if (session->s_snmp_errno == SNMPERR_SUCCESS)
+            session->s_snmp_errno = SNMPERR_BAD_SESSION;
+        ret = 0;
+    }
+    _netsnmp_sess_unpin_read_depth(slp, NULL);
+    return ret;
 }
 
 /*******************************************************************-o-******
@@ -2325,6 +2343,46 @@ _snmp_reap_deferred_closes(void)
             break;
         snmp_sess_close(slp);
     }
+}
+
+void
+_netsnmp_sess_pin_read_depth(struct session_list *slp, netsnmp_session *ss)
+{
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (slp == NULL && ss != NULL) {
+        for (slp = Sessions; slp; slp = slp->next) {
+            if (slp->session == ss)
+                break;
+        }
+    }
+    if (slp != NULL && slp->internal != NULL)
+        slp->internal->read_depth++;
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+}
+
+void
+_netsnmp_sess_unpin_read_depth(struct session_list *slp, netsnmp_session *ss)
+{
+    int reap = 0;
+
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (slp == NULL && ss != NULL) {
+        for (slp = Sessions; slp; slp = slp->next) {
+            if (slp->session == ss)
+                break;
+        }
+    }
+    if (slp != NULL && slp->internal != NULL) {
+        if (slp->internal->read_depth > 0)
+            slp->internal->read_depth--;
+        if (slp->internal->close_deferred &&
+            slp->internal->read_depth == 0 &&
+            slp->internal->poll_depth == 0)
+            reap = 1;
+    }
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (reap)
+        _snmp_reap_deferred_closes();
 }
 
 int
@@ -5752,6 +5810,13 @@ _sess_async_send(struct session_list *slp,
             /** no packet to send?? */
             return 0;
         }
+        if (isp->close_deferred || isp->stream_closing) {
+            SNMP_FREE(isp->obuf);
+            isp->opacket = NULL;
+            isp->opacket_len = 0;
+            session->s_snmp_errno = SNMPERR_BAD_SESSION;
+            return 0;
+        }
     }
 
     /*
@@ -5901,9 +5966,11 @@ snmp_sess_async_send_cp(struct session_list *slp, netsnmp_pdu *pdu,
      * send pdu
      */
 
+    _netsnmp_sess_pin_read_depth(slp, NULL);
     rc = _sess_async_send(slp, pdu, callback, cb_data, cp_inc);
     if (rc == 0)
         SET_SNMP_ERROR(slp->session->s_snmp_errno);
+    _netsnmp_sess_unpin_read_depth(slp, NULL);
     return rc;
 }
 
