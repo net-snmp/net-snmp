@@ -1762,8 +1762,10 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
                                ASN_OCTET_STR), otstlen);
 
     offSet = ptr_len - remaining;
-    asn_build_sequence(&ptr[offSet], &remaining,
-                       (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR), seq_len);
+    if (asn_build_sequence(&ptr[offSet], &remaining,
+                           (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
+                           seq_len) == NULL)
+        return SNMPERR_TOO_LONG;
 
     offSet = ptr_len - remaining;
     DEBUGDUMPHEADER("send", "msgAuthoritativeEngineID");
@@ -1853,9 +1855,10 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
      * FIX  4 is a magic number!
      */
     remaining = theTotalLength;
-    asn_build_sequence(ptr, &remaining,
-                       (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
-                       theTotalLength - 4);
+    if (asn_build_sequence(ptr, &remaining,
+                           (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
+                           theTotalLength - 4) == NULL)
+        return SNMPERR_TOO_LONG;
 
 
     /*

@@ -1262,6 +1262,13 @@ asn_build_sequence(u_char * data,
         ERROR_MSG(ebuf);
         return NULL;
     }
+    if (length > 0xFFFF) {
+        snprintf(ebuf, sizeof(ebuf),
+                "%s: length %" NETSNMP_PRIz "u > 65535: PUNT", errpre,
+                length);
+        ERROR_MSG(ebuf);
+        return NULL;
+    }
     *datalength -= 4;
     *data++ = type;
     *data++ = (u_char) (0x02 | ASN_LONG_LEN);

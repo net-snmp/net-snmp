@@ -3542,9 +3542,10 @@ _snmp_build(u_char ** pkt, size_t * pkt_len, size_t * offset,
     case SNMP_VERSION_2c:
 #endif
 #if !defined(NETSNMP_DISABLE_SNMPV1) || !defined(NETSNMP_DISABLE_SNMPV2C)
-        asn_build_sequence(*pkt, &length,
-                           (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
-                           cp - h0e);
+        if (asn_build_sequence(*pkt, &length,
+                               (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
+                               cp - h0e) == NULL)
+            return -1;
         break;
 #endif /* support for community based SNMP */
 
@@ -3786,14 +3787,17 @@ snmp_pdu_build(const netsnmp_pdu *pdu, u_char * cp, size_t * out_length)
     /*
      * insert actual length of variable-bindings sequence 
      */
-    asn_build_sequence(h2, &length,
-                       (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
-                       cp - h2e);
+    if (asn_build_sequence(h2, &length,
+                           (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
+                           cp - h2e) == NULL)
+        return NULL;
 
     /*
      * insert actual length of PDU sequence 
      */
-    asn_build_sequence(h1, &length, (u_char) pdu->command, cp - h1e);
+    if (asn_build_sequence(h1, &length, (u_char) pdu->command,
+                           cp - h1e) == NULL)
+        return NULL;
 
     return cp;
 }
