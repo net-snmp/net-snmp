@@ -125,6 +125,24 @@ _t128_ser_handler(netsnmp_mib_handler *handler,
     }
     return SNMP_ERR_NOERROR;
 }
+static int _t128_sync_next_calls = 0;
+
+static int
+_t128_sync_err_handler(netsnmp_mib_handler *handler,
+                       netsnmp_handler_registration *reginfo,
+                       netsnmp_agent_request_info *reqinfo,
+                       netsnmp_request_info *requests)
+{
+    (void)handler;
+    (void)reginfo;
+    if (reqinfo && reqinfo->mode == MODE_GET) {
+        netsnmp_set_request_error(reqinfo, requests, SNMP_ERR_GENERR);
+        return SNMP_ERR_GENERR;
+    }
+    _t128_sync_next_calls++;
+    return SNMP_ERR_NOERROR;
+}
+
 #if !defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM)
 static int _t128_trap_sink1_sends = 0;
 static int _t128_trap_sink2_sends = 0;
@@ -17693,6 +17711,80 @@ test_main(void)
                 }
             }
 #endif /* NETSNMP_SECMOD_USM */
+
+            /*
+             * 4m-3. notifyTable_register_notifications() bail cleanup handles
+             *       filter profile creation failures without double-freeing
+             *       nptr, leaking session strings, or double-closing ss.
+             */
+#ifndef NETSNMP_DISABLE_SNMPV2C
+            {
+                netsnmp_session *b2_ss;
+                int b2_cfd;
+
+                b2_ss = netsnmp_create_v1v2_notification_session(
+                    "tcp:127.0.0.1", port_s, "public", NULL, SNMP_VERSION_2c,
+                    SNMP_MSG_TRAP2, "t128bail2", "t128bail2", "");
+                b2_cfd = t_listener->f_accept(t_listener);
+                if (b2_cfd >= 0)
+                    close(b2_cfd);
+                OK(b2_ss == NULL &&
+                   get_notifyTable2("t128bail2", 9) == NULL &&
+                   get_addrForName2("t128bail2", 9) == NULL &&
+                   get_paramEntry2("t128bail2", 9) == NULL,
+                   "notifyTable_register_notifications v1v2 filter bail "
+                   "cleans up without double-free or leak");
+#ifdef NETSNMP_TRANSPORT_UDP_DOMAIN
+                b2_ss = netsnmp_create_v1v2_notification_session(
+                    "udp:127.0.0.1", "162", "public", NULL, SNMP_VERSION_2c,
+                    SNMP_MSG_TRAP2, "t128bailu", "t128bailu", "");
+                OK(b2_ss == NULL &&
+                   get_notifyTable2("t128bailu", 9) == NULL &&
+                   get_addrForName2("t128bailu", 9) == NULL,
+                   "notifyTable_register_notifications close_sess=1 bail "
+                   "cleans up cleanly");
+#endif
+            }
+#endif /* !NETSNMP_DISABLE_SNMPV2C */
+#ifdef NETSNMP_SECMOD_USM
+            {
+                static char b3_user[] = "t128v3bail";
+                u_char b3_eid[SNMP_MAXBUF_SMALL];
+                size_t b3_eid_len;
+                struct usmUser *b3_u;
+                netsnmp_session *b3_ss;
+                char b3_dest[40];
+                int b3_cfd;
+
+                snprintf(b3_dest, sizeof(b3_dest), "tcp:127.0.0.1:%s", port_s);
+                b3_eid_len = snmpv3_get_engineID(b3_eid, sizeof(b3_eid));
+                b3_u = usm_create_user();
+                if (b3_u) {
+                    b3_u->engineID = netsnmp_memdup(b3_eid, b3_eid_len);
+                    b3_u->engineIDLen = b3_eid_len;
+                    b3_u->name = strdup(b3_user);
+                    b3_u->secName = strdup(b3_user);
+                    usm_add_user(b3_u);
+                }
+                b3_ss = netsnmp_create_v3user_notification_session(
+                    b3_dest, b3_user, SNMP_SEC_LEVEL_NOAUTH, NULL,
+                    SNMP_MSG_INFORM, NULL, 0, NULL, "t128bail3", "t128bail3",
+                    "");
+                b3_cfd = t_listener->f_accept(t_listener);
+                if (b3_cfd >= 0)
+                    close(b3_cfd);
+                OK(b3_ss == NULL &&
+                   get_notifyTable2("t128bail3", 9) == NULL &&
+                   get_addrForName2("t128bail3", 9) == NULL &&
+                   get_paramEntry2("t128bail3", 9) == NULL,
+                   "notifyTable_register_notifications v3user filter bail "
+                   "cleans up without double-close or leak");
+                if (b3_u) {
+                    usm_remove_user(b3_u);
+                    usm_free_user(b3_u);
+                }
+            }
+#endif /* NETSNMP_SECMOD_USM */
         } else {
             OK(0, "opened TCP listener for early trap disconnect test");
         }
@@ -17706,6 +17798,69 @@ test_main(void)
         snmpd_free_trapsinks();
     }
 #endif
+
+    /*
+     * 4n. Synchronous handle_pdu() Pass-1 inclusive MODE_GET failure returns
+     *     the error immediately without calling handle_getnext_loop().
+     */
+    {
+        static const oid se_oid[] = { 1, 3, 6, 1, 99, 96, 1 };
+        netsnmp_handler_registration *se_reg;
+        netsnmp_session se_sess;
+        netsnmp_pdu *se_pdu;
+        netsnmp_agent_session *se_asp;
+        int se_rc = SNMP_ERR_NOERROR;
+
+        se_reg = netsnmp_create_handler_registration(
+            "t128_sync_err", _t128_sync_err_handler, se_oid,
+            OID_LENGTH(se_oid), HANDLER_CAN_RONLY);
+        if (se_reg)
+            netsnmp_register_handler(se_reg);
+        snmp_sess_init(&se_sess);
+#ifndef NETSNMP_DISABLE_SNMPV2C
+        se_sess.version = SNMP_VERSION_2c;
+        se_sess.community = (u_char *)NETSNMP_REMOVE_CONST(char *, "public");
+        se_sess.community_len = 6;
+#elif !defined(NETSNMP_DISABLE_SNMPV1)
+        se_sess.version = SNMP_VERSION_1;
+        se_sess.community = (u_char *)NETSNMP_REMOVE_CONST(char *, "public");
+        se_sess.community_len = 6;
+#elif defined(NETSNMP_SECMOD_USM)
+        se_sess.version = SNMP_VERSION_3;
+        se_sess.securityModel = SNMP_SEC_MODEL_USM;
+        se_sess.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+        se_sess.securityName = NETSNMP_REMOVE_CONST(char *, "t128sync");
+        se_sess.securityNameLen = 8;
+#else
+        se_sess.version = SNMP_VERSION_3;
+        se_sess.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+        se_sess.securityName = NETSNMP_REMOVE_CONST(char *, "t128sync");
+        se_sess.securityNameLen = 8;
+#endif
+        se_pdu = snmp_pdu_create(SNMP_MSG_GETNEXT);
+        if (se_pdu) {
+            se_pdu->version = se_sess.version;
+            snmp_pdu_add_variable(se_pdu, se_oid, OID_LENGTH(se_oid),
+                                  ASN_PRIV_INCL_RANGE, NULL, 0);
+        }
+        se_asp = se_pdu ? init_agent_snmp_session(&se_sess, se_pdu) : NULL;
+        if (se_pdu)
+            snmp_free_pdu(se_pdu);
+        _t128_sync_next_calls = 0;
+        if (se_asp) {
+            se_rc = handle_pdu(se_asp);
+            OKF(se_rc == SNMP_ERR_GENERR && se_asp->status == SNMP_ERR_GENERR &&
+                _t128_sync_next_calls == 0,
+                ("handle_pdu sync Pass-1 inclusive error aborts immediately "
+                 "(rc=%d st=%d next=%d)",
+                 se_rc, se_asp->status, _t128_sync_next_calls));
+            free_agent_snmp_session(se_asp);
+        } else {
+            OK(0, "setup sync handle_pdu Pass-1 error test");
+        }
+        unregister_mib(NETSNMP_REMOVE_CONST(oid *, se_oid),
+                       OID_LENGTH(se_oid));
+    }
 
     snmp_unregister_callback(SNMP_CALLBACK_APPLICATION,
                              SNMPD_CALLBACK_ACM_CHECK,
