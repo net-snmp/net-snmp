@@ -29,8 +29,18 @@ cat >>"$2.c" <<EOF
 #include <unistd.h>
 #endif
 
+static int _netsnmp_run_test(void);
+
 int
 main(int argc, char *argv[]) {
+   (void)argc;
+   (void)argv;
+   netsnmp_set_line_buffering(stdout);
+   return _netsnmp_run_test();
+}
+
+static int
+_netsnmp_run_test(void) {
 
 EOF
 echo >>"$2.c" "#line 1 \"$1\""
