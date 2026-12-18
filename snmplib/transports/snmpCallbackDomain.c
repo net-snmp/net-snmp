@@ -340,19 +340,25 @@ netsnmp_callback_send(netsnmp_transport *t, const void *buf, int size,
 int
 netsnmp_callback_close(netsnmp_transport *t)
 {
-    int             rc;
+    int             rc = 0, i;
     netsnmp_callback_info *mystuff = t->data;
     DEBUGMSGTL(("transport_callback", "hook_close enter\n"));
 
+    if (mystuff) {
+        for (i = 0; i < 2; i++) {
+            if (NETSNMP_IS_VALID_SOCKET(mystuff->pipefds[i])) {
 #ifdef HAVE_CLOSESOCKET
-    rc  = closesocket(mystuff->pipefds[0]);
-    rc |= closesocket(mystuff->pipefds[1]);
+                rc |= closesocket(mystuff->pipefds[i]);
 #else
-    rc  = close(mystuff->pipefds[0]);
-    rc |= close(mystuff->pipefds[1]);
+                rc |= close(mystuff->pipefds[i]);
 #endif
+                mystuff->pipefds[i] = NETSNMP_INVALID_SOCKET;
+            }
+        }
+    }
+    t->sock = NETSNMP_INVALID_SOCKET;
 
-    rc |= netsnmp_transport_remove_from_list(&trlist, t);
+    netsnmp_transport_remove_from_list(&trlist, t);
 
     DEBUGMSGTL(("transport_callback", "hook_close exit\n"));
     return rc;
