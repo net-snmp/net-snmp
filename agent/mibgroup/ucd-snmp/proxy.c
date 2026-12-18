@@ -570,18 +570,16 @@ proxy_handler(netsnmp_mib_handler *handler,
 
     case MODE_SET_UNDO:
         /*
-         *  If we set successfully (status == NOERROR),
-         *     we can't back out again, so need to report the fact.
-         *  If we failed to set successfully, then we're fine.
+         *  All varbinds in this batch were sent in one atomic SET PDU. If any
+         *  failed, the backend did not apply the batch and UNDO is not needed.
+         *  Only report UNDOFAILED when all varbinds in the batch succeeded.
          */
-        for (request = requests; request; request=request->next) {
-            if (request->status == SNMP_ERR_NOERROR) {
-                netsnmp_set_request_error(reqinfo, requests,
-                                          SNMP_ERR_UNDOFAILED);
-                return SNMP_ERR_UNDOFAILED;
-	    }
-	}
-        return SNMP_ERR_NOERROR;
+        for (request = requests; request; request = request->next) {
+            if (request->status != SNMP_ERR_NOERROR)
+                return SNMP_ERR_NOERROR;
+        }
+        netsnmp_set_request_error(reqinfo, requests, SNMP_ERR_UNDOFAILED);
+        return SNMP_ERR_UNDOFAILED;
 
     case MODE_SET_RESERVE1:
     case MODE_SET_RESERVE2:
