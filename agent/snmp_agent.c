@@ -3678,6 +3678,25 @@ netsnmp_check_requests_error(netsnmp_request_info *requests)
 }
 #endif /* NETSNMP_FEATURE_REMOVE_CHECK_REQUESTS_ERROR */
 
+static void
+_check_single_request_status(netsnmp_agent_session *asp,
+                             const netsnmp_request_info *request,
+                             int look_for_specific)
+{
+    if (request->agent_req_info != asp->reqinfo) {
+        DEBUGMSGTL(("verbose:asp",
+                    "**reqinfo %p doesn't match cached reqinfo %p\n",
+                    asp->reqinfo, request->agent_req_info));
+    }
+    if (request->status != SNMP_ERR_NOERROR &&
+        (!look_for_specific || request->status == look_for_specific)
+        && (look_for_specific || asp->index == 0
+            || request->index <= asp->index)) {
+        asp->index = request->index;
+        asp->status = request->status;
+    }
+}
+
 int
 netsnmp_check_requests_status(netsnmp_agent_session *asp,
                               netsnmp_request_info *requests,
@@ -3687,18 +3706,7 @@ netsnmp_check_requests_status(netsnmp_agent_session *asp,
      * find any errors marked in the requests 
      */
     while (requests) {
-        if(requests->agent_req_info != asp->reqinfo) {
-            DEBUGMSGTL(("verbose:asp",
-                        "**reqinfo %p doesn't match cached reqinfo %p\n",
-                        asp->reqinfo, requests->agent_req_info));
-        }
-        if (requests->status != SNMP_ERR_NOERROR &&
-            (!look_for_specific || requests->status == look_for_specific)
-            && (look_for_specific || asp->index == 0
-                || requests->index <= asp->index)) {
-            asp->index = requests->index;
-            asp->status = requests->status;
-        }
+        _check_single_request_status(asp, requests, look_for_specific);
         requests = requests->next;
     }
     return asp->status;
@@ -3714,7 +3722,93 @@ netsnmp_check_all_requests_status(netsnmp_agent_session *asp,
                                       asp->treecache[i].requests_begin,
                                       look_for_specific);
     }
+    if (asp->requests) {
+        for (i = 0; i < asp->vbcount; i++) {
+            if (asp->requests[i].status != SNMP_ERR_NOERROR) {
+                _check_single_request_status(asp, &asp->requests[i],
+                                             look_for_specific);
+            }
+        }
+    }
     return asp->status;
+}
+
+static void
+_isolate_invalid_subtree_requests(netsnmp_agent_session *asp, int idx,
+                                  int had_prior_error, int *inv_status)
+{
+    netsnmp_request_info *req, *next_req;
+    netsnmp_request_info *surv_head = NULL, *surv_tail = NULL;
+    netsnmp_request_info *inv_head = NULL, *inv_tail = NULL;
+    int has_valid = 0, has_invalid = 0;
+    int new_idx;
+
+    (void)had_prior_error;
+    *inv_status = SNMP_ERR_NOERROR;
+    for (req = asp->treecache[idx].requests_begin; req; req = req->next) {
+        if (NULL == req->subtree || NULL == req->subtree->reginfo)
+            has_invalid = 1;
+        else
+            has_valid = 1;
+    }
+    if (!has_invalid)
+        return;
+    if (!has_valid) {
+        asp->treecache[idx].subtree = NULL;
+        return;
+    }
+
+    for (req = asp->treecache[idx].requests_begin; req; req = next_req) {
+        next_req = req->next;
+        req->next = NULL;
+        if (NULL == req->subtree || NULL == req->subtree->reginfo) {
+            req->prev = inv_tail;
+            if (inv_tail)
+                inv_tail->next = req;
+            else
+                inv_head = req;
+            inv_tail = req;
+        } else {
+            req->prev = surv_tail;
+            if (surv_tail)
+                surv_tail->next = req;
+            else
+                surv_head = req;
+            surv_tail = req;
+        }
+    }
+
+    asp->treecache[idx].requests_begin = surv_head;
+    asp->treecache[idx].requests_end = surv_tail;
+    if (NULL == asp->treecache[idx].subtree ||
+        NULL == asp->treecache[idx].subtree->reginfo)
+        asp->treecache[idx].subtree = surv_head->subtree;
+
+    if (asp->treecache_num + 1 >= asp->treecache_len &&
+        !_treecache_expand(asp)) {
+        int err = _agent_error_for_mode(asp->mode);
+
+        _set_requests_mode_error(inv_head, err);
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+        if (asp->mode == MODE_SET_COMMIT || asp->mode == MODE_SET_UNDO) {
+            *inv_status = err;
+            netsnmp_check_requests_status(asp, inv_head, err);
+        } else if (asp->mode == MODE_SET_FREE && had_prior_error) {
+            *inv_status = SNMP_ERR_NOERROR;
+        } else
+#endif
+        {
+            *inv_status = err;
+            netsnmp_check_requests_status(asp, inv_head, 0);
+        }
+        netsnmp_delete_request_infos(inv_head);
+        return;
+    }
+
+    new_idx = ++(asp->treecache_num);
+    asp->treecache[new_idx].subtree = NULL;
+    asp->treecache[new_idx].requests_begin = inv_head;
+    asp->treecache[new_idx].requests_end = inv_tail;
 }
 
 int
@@ -3722,9 +3816,7 @@ handle_var_requests(netsnmp_agent_session *asp)
 {
     int             i, retstatus = SNMP_ERR_NOERROR,
         status = SNMP_ERR_NOERROR, final_status = SNMP_ERR_NOERROR;
-#ifndef NETSNMP_NO_WRITE_SUPPORT
     const int       had_prior_error = (asp->status != SNMP_ERR_NOERROR);
-#endif
     netsnmp_handler_registration *reginfo;
 
     asp->reqinfo->asp = asp;
@@ -3734,6 +3826,10 @@ handle_var_requests(netsnmp_agent_session *asp)
      * now, have the subtrees in the cache go search for their results 
      */
     for (i = 0; i <= asp->treecache_num; i++) {
+        int split_err = SNMP_ERR_NOERROR;
+
+        _isolate_invalid_subtree_requests(asp, i, had_prior_error, &split_err);
+
         /*
          * don't call handlers w/null reginfo.
          * - when is this? sub agent disconnected while request processing?
@@ -3805,7 +3901,9 @@ handle_var_requests(netsnmp_agent_session *asp)
         /*
          * WWW: drop support for this? 
          */
-        if (final_status == SNMP_ERR_NOERROR && status != SNMP_ERR_NOERROR) {
+        if ((final_status == SNMP_ERR_NOERROR && status != SNMP_ERR_NOERROR) ||
+            status == SNMP_ERR_COMMITFAILED ||
+            status == SNMP_ERR_UNDOFAILED) {
             /*
              * we can't break here, since some processing needs to be
              * done for all requests anyway (IE, SET handling for UNDO
@@ -3816,6 +3914,12 @@ handle_var_requests(netsnmp_agent_session *asp)
              * GETNEXT, ...) 
              */
             final_status = status;
+        }
+        if (split_err != SNMP_ERR_NOERROR &&
+            (final_status == SNMP_ERR_NOERROR ||
+             split_err == SNMP_ERR_COMMITFAILED ||
+             split_err == SNMP_ERR_UNDOFAILED)) {
+            final_status = split_err;
         }
     }
 
