@@ -23,9 +23,12 @@ int test_main(void);
 #include <sys/un.h>
 #endif
 #include <net-snmp/agent/agent_callbacks.h>
+#include <net-snmp/library/snmptsm.h>
 #ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
 #include <net-snmp/library/snmpCallbackDomain.h>
 #endif
+extern int      snmpv3_engineID_probe(struct session_list *slp,
+                                      netsnmp_session *in_session);
 #ifdef USING_UCD_SNMP_PROXY_MODULE
 #include "ucd-snmp/proxy.h"
 extern void     proxy_free_config(void);
@@ -111,6 +114,186 @@ extern void     netsnmp_subtree_join(netsnmp_subtree *root);
 extern void     netsnmp_subtree_free(netsnmp_subtree *a);
 
 static int _t128_data_free_count = 0;
+static int _t128_cap_send_len = 0;
+static int _t128_cap_send_calls = 0;
+static u_char _t128_cap_send_buf[4096];
+
+static int
+_t128_cap_send(netsnmp_transport *t, const void *buf, int size,
+               void **opaque, int *olength)
+{
+    (void)t;
+    (void)opaque;
+    (void)olength;
+    _t128_cap_send_calls++;
+    _t128_cap_send_len = size;
+    if (buf && size > 0) {
+        size_t copy_len = (size_t)size;
+
+        if (copy_len > sizeof(_t128_cap_send_buf))
+            copy_len = sizeof(_t128_cap_send_buf);
+        memcpy(_t128_cap_send_buf, buf, copy_len);
+    }
+    return size;
+}
+
+static int
+_t128_cap_close(netsnmp_transport *t)
+{
+    (void)t;
+    return 0;
+}
+
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT) && \
+    !defined(NETSNMP_DISABLE_SNMPV2C) && !defined(WIN32)
+struct _t128_synch_ctx {
+    int             disconnect_calls;
+    int             dummy_calls;
+    int             close_in_cb;
+    snmp_callback   next_cb;
+};
+
+static int _t128_synch_resp_cb_calls = 0;
+
+static void
+_t128_synch_resp_cb(void)
+{
+    _t128_synch_resp_cb_calls++;
+}
+
+static int
+_t128_synch_next_cb(int op, netsnmp_session *sp, int reqid,
+                    netsnmp_pdu *pdu, void *magic)
+{
+    (void)op;
+    (void)sp;
+    (void)reqid;
+    (void)pdu;
+    (void)magic;
+    return 1;
+}
+
+static int
+_t128_synch_orig_cb(int op, netsnmp_session *sp, int reqid,
+                    netsnmp_pdu *pdu, void *magic)
+{
+    struct _t128_synch_ctx *ctx = magic;
+
+    (void)reqid;
+    (void)pdu;
+    if (op == NETSNMP_CALLBACK_OP_DISCONNECT && ctx) {
+        ctx->disconnect_calls++;
+        if (ctx->next_cb && sp)
+            sp->callback = ctx->next_cb;
+        if (ctx->close_in_cb && sp)
+            snmp_close(sp);
+    } else if (ctx) {
+        ctx->dummy_calls++;
+    }
+    return 1;
+}
+#endif /* TCP_DOMAIN && !NO_LISTEN && !DISABLE_SNMPV2C && !WIN32 */
+
+static int
+_t128_pos_hook_build(netsnmp_session *sp, netsnmp_pdu *pdu, u_char *buf,
+                     size_t *len)
+{
+    (void)sp;
+    (void)pdu;
+    if (buf && *len >= 300) {
+        memset(buf, 0x30, 300);
+        *len = 300;
+    }
+    return 1;
+}
+
+static int
+_t128_post_build_close_hook(netsnmp_session *sp, netsnmp_pdu *pdu,
+                            u_char *buf, size_t *len)
+{
+    _t128_pos_hook_build(sp, pdu, buf, len);
+    if (sp)
+        snmp_close(sp);
+    return 1;
+}
+
+static int
+_t128_err_hook_rbuild(netsnmp_session *sp, netsnmp_pdu *pdu, u_char **buf,
+                      size_t *buf_len, size_t *out_len)
+{
+    (void)pdu;
+    (void)buf;
+    (void)buf_len;
+    *out_len = 700;
+    if (sp)
+        sp->s_snmp_errno = SNMPERR_GENERR;
+    return -1;
+}
+
+static int _t128_close_cb_op = -1;
+
+static int
+_t128_close_on_err_cb(int op, netsnmp_session *sp, int reqid,
+                      netsnmp_pdu *pdu, void *magic)
+{
+    int *fired = magic;
+
+    (void)reqid;
+    (void)pdu;
+    _t128_close_cb_op = op;
+    if (fired)
+        (*fired)++;
+    if (sp)
+        snmp_close(sp);
+    return 1;
+}
+
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT) && !defined(WIN32)
+static int _t128_sc_send_ok = -1;
+static int _t128_sc_send_err = 0;
+
+static int
+_t128_stream_close_send_cb(int op, netsnmp_session *sp, int reqid,
+                           netsnmp_pdu *pdu, void *magic)
+{
+    netsnmp_pdu *p2;
+
+    (void)reqid;
+    (void)pdu;
+    (void)magic;
+    if (op == NETSNMP_CALLBACK_OP_DISCONNECT && sp) {
+        p2 = snmp_pdu_create(SNMP_MSG_GET);
+        if (p2) {
+            p2->version = sp->version;
+            _t128_sc_send_ok = snmp_async_send(sp, p2, NULL, NULL);
+            _t128_sc_send_err = sp->s_snmp_errno;
+            if (_t128_sc_send_ok == 0)
+                snmp_free_pdu(p2);
+        }
+    }
+    return 1;
+}
+#endif
+
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+static int _t128_tsm_err_logs = 0;
+
+static int
+_t128_tsm_log_cb(int majorID, int minorID, void *serverarg, void *clientarg)
+{
+    const struct snmp_log_message *slm = serverarg;
+
+    (void)majorID;
+    (void)minorID;
+    (void)clientarg;
+    if (slm && slm->msg &&
+        strstr(slm->msg, "needed to free transport data") != NULL)
+        _t128_tsm_err_logs++;
+    return 0;
+}
+#endif /* NETSNMP_USE_REVERSE_ASNENCODING */
 #if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
     (!defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM))
 static int _t128_mib_40_calls = 0;
@@ -14005,6 +14188,2757 @@ test_main(void)
 #endif /* NETSNMP_TRANSPORT_CALLBACK_DOMAIN */
             }
         }
+    }
+
+    /*
+     * 4l. asn_build_sequence(), custom build hooks, snmpv3_packet_build(), and
+     *     _build_initial_pdu_packet() truncate oversized GETBULK responses
+     *     cleanly across SNMPv3 (reverse & forward, <= 1472 and > 1472), TSM,
+     *     and SNMPv2c without 484-byte truncation, silent error masking, or
+     *     spin.
+     */
+    {
+        static const oid b_oid_base[] = { 1, 3, 6, 1, 4, 1, 8072, 99, 40, 1 };
+        char payload[600];
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+        int orig_rev;
+
+        orig_rev = netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                          NETSNMP_DS_LIB_REVERSE_ENCODE);
+#endif
+        memset(payload, 'A', sizeof(payload));
+
+        /*
+         * 4l-0. asn_build_sequence() rejects lengths > 0xFFFF, and custom
+         *       hook_build (> 0 return) / hook_realloc_build (< 0 return)
+         *       behave cleanly when output exceeds msgMaxSize.
+         */
+        {
+            u_char seq_buf[16];
+            size_t seq_len = sizeof(seq_buf);
+            u_char *seq_rc;
+            netsnmp_session h_tmpl;
+            netsnmp_transport *h_tr;
+            struct session_list *h_slp;
+            netsnmp_session *h_live;
+            netsnmp_pdu *h_pdu;
+            int b_rc;
+
+            seq_rc = asn_build_sequence(seq_buf, &seq_len,
+                                        ASN_SEQUENCE | ASN_CONSTRUCTOR,
+                                        0x10000);
+            OK(seq_rc == NULL,
+               "asn_build_sequence rejects length exceeding 0xFFFF");
+
+#if !defined(NETSNMP_DISABLE_SNMPV1) || !defined(NETSNMP_DISABLE_SNMPV2C)
+            {
+                u_char cs_buf[64];
+                size_t cs_len = sizeof(cs_buf);
+                u_char cs_comm[] = "public";
+                size_t cs_clen = sizeof(cs_comm) - 1;
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                long cs_ver = SNMP_VERSION_2c;
+#else
+                long cs_ver = SNMP_VERSION_1;
+#endif
+                u_char *cs_rc = snmp_comstr_build(cs_buf, &cs_len, cs_comm,
+                                                  &cs_clen, &cs_ver, 70000);
+
+                OK(cs_rc == NULL,
+                   "snmp_comstr_build returns NULL when messagelen > 0xFFFF");
+            }
+#endif
+
+            /*
+             * Verify forward-mode snmp_pdu_build() (VarBindList > 0xFFFF and
+             * PDU > 0xFFFF with VarBindList <= 0xFFFF) and _snmp_build()
+             * (message > 0xFFFF with snmp_pdu_build() succeeding) reject >
+             * 0xFFFF SEQUENCE lengths instead of truncating.
+             */
+            {
+                static const oid sb_oid[] = { 1, 3, 6, 1, 99, 1, 0 };
+                u_char *sb_buf = calloc(1, 67000);
+                u_char *chunk = calloc(1, 33000);
+
+                if (sb_buf && chunk) {
+                    netsnmp_pdu *sp_pdu;
+                    size_t out_len;
+                    u_char *rcp;
+
+                    memset(chunk, 'z', 33000);
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                           NETSNMP_DS_LIB_REVERSE_ENCODE, 0);
+#endif
+                    sp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (sp_pdu) {
+                        sp_pdu->reqid = 1;
+                        sp_pdu->errstat = 0;
+                        sp_pdu->errindex = 0;
+                        snmp_pdu_add_variable(sp_pdu, sb_oid,
+                                              OID_LENGTH(sb_oid),
+                                              ASN_OCTET_STR, chunk, 32760);
+                        snmp_pdu_add_variable(sp_pdu, sb_oid,
+                                              OID_LENGTH(sb_oid),
+                                              ASN_OCTET_STR, chunk, 32760);
+                        out_len = 67000;
+                        rcp = snmp_pdu_build(sp_pdu, sb_buf, &out_len);
+                        OK(rcp == NULL,
+                           "snmp_pdu_build rejects VarBindList > 0xFFFF");
+                        snmp_free_pdu(sp_pdu);
+                    } else {
+                        OK(0, "allocated VarBindList overflow PDU");
+                    }
+
+                    sp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (sp_pdu) {
+                        sp_pdu->reqid = 1;
+                        sp_pdu->errstat = 0;
+                        sp_pdu->errindex = 0;
+                        snmp_pdu_add_variable(sp_pdu, sb_oid,
+                                              OID_LENGTH(sb_oid),
+                                              ASN_OCTET_STR, chunk, 32750);
+                        snmp_pdu_add_variable(sp_pdu, sb_oid,
+                                              OID_LENGTH(sb_oid),
+                                              ASN_OCTET_STR, chunk, 32748);
+                        out_len = 67000;
+                        rcp = snmp_pdu_build(sp_pdu, sb_buf, &out_len);
+                        OK(rcp == NULL,
+                           "snmp_pdu_build rejects PDU > 0xFFFF when "
+                           "VarBindList <= 0xFFFF");
+                        snmp_free_pdu(sp_pdu);
+                    } else {
+                        OK(0, "allocated PDU sequence overflow PDU");
+                    }
+
+#if !defined(NETSNMP_DISABLE_SNMPV2C) || !defined(NETSNMP_DISABLE_SNMPV1)
+                    {
+                        netsnmp_session sb_sess;
+                        u_char sb_comm[] = "public";
+                        size_t sb_off = 0;
+                        int sb_rc;
+
+                        snmp_sess_init(&sb_sess);
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                        sb_sess.version = SNMP_VERSION_2c;
+#else
+                        sb_sess.version = SNMP_VERSION_1;
+#endif
+                        sb_sess.community = sb_comm;
+                        sb_sess.community_len = sizeof(sb_comm) - 1;
+                        sp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                        if (sp_pdu) {
+                            sp_pdu->version = sb_sess.version;
+                            sp_pdu->reqid = 1;
+                            sp_pdu->errstat = 0;
+                            sp_pdu->errindex = 0;
+                            snmp_pdu_add_variable(sp_pdu, sb_oid,
+                                                  OID_LENGTH(sb_oid),
+                                                  ASN_OCTET_STR, chunk, 32750);
+                            snmp_pdu_add_variable(sp_pdu, sb_oid,
+                                                  OID_LENGTH(sb_oid),
+                                                  ASN_OCTET_STR, chunk, 32735);
+                            out_len = 67000;
+                            rcp = snmp_pdu_build(sp_pdu, sb_buf, &out_len);
+                            out_len = 67000;
+                            sb_rc = snmp_build(&sb_buf, &out_len, &sb_off,
+                                               &sb_sess, sp_pdu);
+                            OKF(rcp != NULL && sb_rc == -1,
+                                ("_snmp_build rejects msg > 0xFFFF when "
+                                 "snmp_pdu_build succeeds (pdu_ok=%d rc=%d)",
+                                 rcp != NULL, sb_rc));
+                            snmp_free_pdu(sp_pdu);
+                        } else {
+                            OK(0, "allocated _snmp_build overflow PDU");
+                        }
+                    }
+#endif
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                           NETSNMP_DS_LIB_REVERSE_ENCODE,
+                                           orig_rev);
+#endif
+                } else {
+                    OK(0, "allocated >0xFFFF PDU build test buffers");
+                }
+                free(sb_buf);
+                free(chunk);
+            }
+
+            /*
+             * snmp_build() / snmpv3_build() with SNMP_DEFAULT_SECMODEL on both
+             * session and PDU when NETSNMP_DS_LIB_SECMODEL is NULL must not
+             * dereference NULL in se_find_value_in_slist().
+             */
+            {
+                static u_char v3s_eng[] = {
+                    0x80, 0x00, 0x1f, 0x88, 0x80, 0x01
+                };
+                static char v3s_user[] = "t128nullsm";
+                const char *orig_sm = netsnmp_ds_get_string(
+                    NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_SECMODEL);
+                char *saved_sm = orig_sm ? strdup(orig_sm) : NULL;
+                netsnmp_session sb_sess;
+                netsnmp_pdu *sb_pdu;
+                u_char *sb_pkt = calloc(1, 512);
+                size_t sb_plen = 512, sb_off = 0;
+                int sb_rc;
+
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_SECMODEL, NULL);
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_REVERSE_ENCODE, 0);
+#endif
+                snmp_sess_init(&sb_sess);
+                sb_sess.version = SNMP_VERSION_3;
+                sb_sess.securityModel = SNMP_DEFAULT_SECMODEL;
+                sb_sess.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                sb_sess.securityName = v3s_user;
+                sb_sess.securityNameLen = strlen(v3s_user);
+                sb_sess.contextName = NETSNMP_REMOVE_CONST(char *, "");
+                sb_sess.contextNameLen = 0;
+                sb_sess.securityEngineID = v3s_eng;
+                sb_sess.securityEngineIDLen = sizeof(v3s_eng);
+                sb_pdu = snmp_pdu_create(SNMP_MSG_GET);
+                if (sb_pdu && sb_pkt) {
+                    sb_pdu->version = SNMP_VERSION_3;
+                    sb_pdu->securityModel = SNMP_DEFAULT_SECMODEL;
+                    snmp_add_null_var(sb_pdu, b_oid_base,
+                                      OID_LENGTH(b_oid_base));
+                    sb_rc = snmp_build(&sb_pkt, &sb_plen, &sb_off, &sb_sess,
+                                       sb_pdu);
+#ifdef NETSNMP_SECMOD_USM
+                    OKF(sb_rc == 0 &&
+                        sb_pdu->securityModel == SNMP_SEC_MODEL_USM &&
+                        sb_plen > 0,
+                        ("snmpv3_build resolves SNMP_DEFAULT_SECMODEL with "
+                         "NULL defSecurityModel (rc=%d sm=%d len=%"
+                         NETSNMP_PRIz "u)",
+                         sb_rc, sb_pdu->securityModel, sb_plen));
+#else
+                    OKF(sb_rc == -1 &&
+                        sb_pdu->securityModel == SNMP_SEC_MODEL_USM,
+                        ("snmpv3_build safely handles NULL defSecurityModel "
+                         "without USM (rc=%d sm=%d)",
+                         sb_rc, sb_pdu->securityModel));
+#endif
+                } else {
+                    OK(0, "allocated snmpv3_build NULL defSecurityModel test");
+                }
+                snmp_free_pdu(sb_pdu);
+                free(sb_pkt);
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_REVERSE_ENCODE, orig_rev);
+#endif
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_SECMODEL, saved_sm);
+                free(saved_sm);
+            }
+
+            h_tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+            if (h_tr) {
+                h_tr->sock = NETSNMP_INVALID_SOCKET;
+                h_tr->msgMaxSize = 65507;
+                h_tr->f_send = _t128_cap_send;
+                h_tr->f_close = _t128_cap_close;
+            }
+            snmp_sess_init(&h_tmpl);
+            h_tmpl.version = SNMP_VERSION_3;
+            h_tmpl.flags |= SNMP_FLAGS_DONT_PROBE;
+            h_tmpl.sndMsgMaxSize = 65507;
+            h_slp = h_tr ? snmp_sess_add_ex(&h_tmpl, h_tr, NULL, NULL, NULL,
+                                            _t128_pos_hook_build, NULL, NULL,
+                                            NULL) : NULL;
+            h_live = h_slp ? snmp_sess_session(h_slp) : NULL;
+            h_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+            if (h_slp && h_live && h_pdu) {
+                h_pdu->version = SNMP_VERSION_3;
+                h_pdu->msgMaxSize = 200;
+                snmp_add_null_var(h_pdu, b_oid_base, OID_LENGTH(b_oid_base));
+                b_rc = _build_initial_pdu_packet(h_slp, h_pdu, 1);
+                OKF(b_rc == SNMPERR_GENERR &&
+                    h_live->s_snmp_errno == SNMPERR_TOO_LONG,
+                    ("hook_build >0 return with len > msgMaxSize yields "
+                     "SNMPERR_TOO_LONG (rc=%d err=%d)",
+                     b_rc, h_live->s_snmp_errno));
+                if (b_rc == SNMPERR_SUCCESS &&
+                    snmp_sess_send(h_slp, h_pdu) != 0)
+                    h_pdu = NULL;
+            } else {
+                OK(0, "setup hook_build positive return test");
+            }
+            if (h_pdu)
+                snmp_free_pdu(h_pdu);
+            if (h_slp)
+                snmp_sess_close(h_slp);
+
+            h_tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+            if (h_tr) {
+                h_tr->sock = NETSNMP_INVALID_SOCKET;
+                h_tr->msgMaxSize = 65507;
+                h_tr->f_send = _t128_cap_send;
+                h_tr->f_close = _t128_cap_close;
+            }
+            h_slp = h_tr ? snmp_sess_add_ex(&h_tmpl, h_tr, NULL, NULL, NULL,
+                                            NULL, _t128_err_hook_rbuild, NULL,
+                                            NULL) : NULL;
+            h_live = h_slp ? snmp_sess_session(h_slp) : NULL;
+            h_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+            if (h_slp && h_live && h_pdu) {
+                h_pdu->version = SNMP_VERSION_3;
+                h_pdu->msgMaxSize = 600;
+                snmp_add_null_var(h_pdu, b_oid_base, OID_LENGTH(b_oid_base));
+                b_rc = _build_initial_pdu_packet(h_slp, h_pdu, 1);
+                OKF(b_rc == SNMPERR_GENERR &&
+                    h_live->s_snmp_errno == SNMPERR_GENERR,
+                    ("hook_realloc_build error clears out_len > msgMaxSize "
+                     "(rc=%d err=%d)", b_rc, h_live->s_snmp_errno));
+            } else {
+                OK(0, "setup hook_realloc_build error test");
+            }
+            if (h_pdu)
+                snmp_free_pdu(h_pdu);
+            if (h_slp)
+                snmp_sess_close(h_slp);
+
+            /*
+             * snmp_async_send() whose error callback calls snmp_close() must
+             * not UAF slp->session->s_snmp_errno in snmp_sess_async_send_cp().
+             */
+            {
+                netsnmp_transport *c_tr;
+                netsnmp_session *c_ss;
+                netsnmp_pdu *c_pdu;
+                int c_fired = 0, c_rc;
+
+                c_tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+                if (c_tr) {
+                    c_tr->sock = NETSNMP_INVALID_SOCKET;
+                    c_tr->msgMaxSize = 65507;
+                    c_tr->f_send = _t128_cap_send;
+                    c_tr->f_close = _t128_cap_close;
+                }
+                c_ss = c_tr ? snmp_add_full(&h_tmpl, c_tr, NULL, NULL, NULL,
+                                            NULL, _t128_err_hook_rbuild, NULL,
+                                            NULL) : NULL;
+                c_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (c_ss && c_pdu) {
+                    c_pdu->version = SNMP_VERSION_3;
+                    c_pdu->msgMaxSize = 600;
+                    snmp_add_null_var(c_pdu, b_oid_base,
+                                      OID_LENGTH(b_oid_base));
+                    _t128_close_cb_op = -1;
+                    c_rc = snmp_async_send(c_ss, c_pdu, _t128_close_on_err_cb,
+                                           &c_fired);
+                    if (c_rc == 0)
+                        snmp_free_pdu(c_pdu);
+                    OKF(c_rc == 0 && c_fired == 1 &&
+                        _t128_close_cb_op == NETSNMP_CALLBACK_OP_SEND_FAILED &&
+                        snmp_sess_pointer(c_ss) == NULL,
+                        ("snmp_async_send handles snmp_close() inside error "
+                         "callback without UAF (rc=%d fired=%d op=%d)",
+                         c_rc, c_fired, _t128_close_cb_op));
+                    if (snmp_sess_pointer(c_ss) != NULL)
+                        snmp_close(c_ss);
+                } else {
+                    if (c_pdu)
+                        snmp_free_pdu(c_pdu);
+                    if (c_ss)
+                        snmp_close(c_ss);
+                    OK(0, "setup snmp_async_send close-in-callback test");
+                }
+            }
+
+            /*
+             * snmp_build_var_op() writes the full encoded varbind length (not
+             * the 4-byte header length) into the ASN.1 SEQUENCE header.
+             */
+            {
+                u_char vb_buf[64];
+                size_t vb_len = sizeof(vb_buf);
+                long vb_val = 42;
+                u_char *vb_end;
+                size_t encoded_len;
+                oid parsed_oid[MAX_OID_LEN];
+                size_t parsed_oid_len = MAX_OID_LEN;
+                u_char parsed_type = 0;
+                size_t parsed_val_len = 0;
+                u_char *val_p, *parsed_val = NULL;
+                size_t parse_rem, vb_oid_len = OID_LENGTH(b_oid_base);
+                long decoded_val = 0;
+
+                vb_end = snmp_build_var_op(vb_buf,
+                                           NETSNMP_REMOVE_CONST(oid *,
+                                                                b_oid_base),
+                                           &vb_oid_len,
+                                           ASN_INTEGER,
+                                           sizeof(vb_val), &vb_val,
+                                           &vb_len);
+                encoded_len = vb_end ? (size_t)(vb_end - vb_buf) : 0;
+                parse_rem = encoded_len;
+                val_p = vb_end ? snmp_parse_var_op(vb_buf, parsed_oid,
+                                                   &parsed_oid_len,
+                                                   &parsed_type,
+                                                   &parsed_val_len,
+                                                   &parsed_val,
+                                                   &parse_rem) : NULL;
+                if (val_p && parsed_val && val_p >= parsed_val &&
+                    parsed_type == ASN_INTEGER) {
+                    size_t vlen = (size_t)(val_p - parsed_val);
+
+                    if (asn_parse_int(parsed_val, &vlen, &parsed_type,
+                                      &decoded_val,
+                                      sizeof(decoded_val)) == NULL)
+                        decoded_val = -1;
+                }
+                OKF(vb_end != NULL && encoded_len > 4 && val_p != NULL &&
+                    parse_rem == 0 && parsed_type == ASN_INTEGER &&
+                    decoded_val == 42 &&
+                    parsed_oid_len == OID_LENGTH(b_oid_base) &&
+                    snmp_oid_compare(parsed_oid, parsed_oid_len, b_oid_base,
+                                     OID_LENGTH(b_oid_base)) == 0,
+                    ("snmp_build_var_op writes valid SEQUENCE length "
+                     "(len=%lu rem=%lu type=%u val=%ld)",
+                     (unsigned long)encoded_len, (unsigned long)parse_rem,
+                     (unsigned)parsed_type, decoded_val));
+            }
+
+            /*
+             * _sess_async_send() must fail with SNMPERR_BAD_SESSION and skip
+             * f_send() when the session becomes close_deferred during build,
+             * and snmpv3_engineID_probe() must set SNMPERR_BAD_SESSION when
+             * close_deferred is already pending with s_snmp_errno == SUCCESS.
+             */
+            {
+                netsnmp_transport *pb_tr;
+                netsnmp_session *pb_ss;
+                struct session_list *pb_slp;
+                netsnmp_pdu *pb_pdu;
+                int pb_rc;
+
+                pb_tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+                if (pb_tr) {
+                    pb_tr->sock = NETSNMP_INVALID_SOCKET;
+                    pb_tr->msgMaxSize = 65507;
+                    pb_tr->f_send = _t128_cap_send;
+                    pb_tr->f_close = _t128_cap_close;
+                }
+                pb_ss = pb_tr ? snmp_add_full(&h_tmpl, pb_tr, NULL, NULL, NULL,
+                                              _t128_post_build_close_hook, NULL,
+                                              NULL, NULL) : NULL;
+                pb_slp = pb_ss ? snmp_sess_pointer(pb_ss) : NULL;
+                pb_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pb_slp && pb_pdu) {
+                    pb_pdu->version = SNMP_VERSION_3;
+                    pb_pdu->msgMaxSize = 600;
+                    snmp_add_null_var(pb_pdu, b_oid_base,
+                                      OID_LENGTH(b_oid_base));
+                    _t128_cap_send_calls = 0;
+                    _netsnmp_sess_pin_read_depth(pb_slp, NULL);
+                    pb_rc = snmp_sess_async_send_cp(pb_slp, pb_pdu, NULL, NULL,
+                                                    0);
+                    if (pb_rc == 0)
+                        snmp_free_pdu(pb_pdu);
+                    OKF(pb_rc == 0 && _t128_cap_send_calls == 0 &&
+                        pb_ss->s_snmp_errno == SNMPERR_BAD_SESSION,
+                        ("_sess_async_send rejects post-build close_deferred "
+                         "(rc=%d sends=%d err=%d)",
+                         pb_rc, _t128_cap_send_calls, pb_ss->s_snmp_errno));
+                    _netsnmp_sess_unpin_read_depth(pb_slp, NULL);
+                    if (snmp_sess_pointer(pb_ss) != NULL)
+                        snmp_close(pb_ss);
+                } else {
+                    if (pb_pdu)
+                        snmp_free_pdu(pb_pdu);
+                    if (pb_ss)
+                        snmp_close(pb_ss);
+                    OK(0, "setup post-build close_deferred send test");
+                }
+            }
+#ifdef NETSNMP_SECMOD_USM
+            {
+                netsnmp_transport *ep_tr;
+                netsnmp_session ep_tmpl, *ep_ss;
+                struct session_list *ep_slp;
+                int ep_rc;
+
+                ep_tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+                if (ep_tr) {
+                    ep_tr->sock = NETSNMP_INVALID_SOCKET;
+                    ep_tr->msgMaxSize = 65507;
+                    ep_tr->f_send = _t128_cap_send;
+                    ep_tr->f_close = _t128_cap_close;
+                }
+                snmp_sess_init(&ep_tmpl);
+                ep_tmpl.version = SNMP_VERSION_3;
+                ep_tmpl.securityModel = SNMP_SEC_MODEL_USM;
+                ep_tmpl.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                ep_tmpl.flags |= SNMP_FLAGS_DONT_PROBE;
+                ep_ss = ep_tr ? snmp_add(&ep_tmpl, ep_tr, NULL, NULL) : NULL;
+                ep_slp = ep_ss ? snmp_sess_pointer(ep_ss) : NULL;
+                if (ep_slp) {
+                    _netsnmp_sess_pin_read_depth(ep_slp, NULL);
+                    snmp_close(ep_ss);
+                    ep_ss->s_snmp_errno = SNMPERR_SUCCESS;
+                    ep_ss->flags |= SNMP_FLAGS_DONT_PROBE;
+                    ep_rc = snmpv3_engineID_probe(ep_slp, ep_ss);
+                    OKF(ep_rc == 0 &&
+                        ep_ss->s_snmp_errno == SNMPERR_BAD_SESSION,
+                        ("snmpv3_engineID_probe sets SNMPERR_BAD_SESSION on "
+                         "close_deferred (rc=%d err=%d)",
+                         ep_rc, ep_ss->s_snmp_errno));
+                    _netsnmp_sess_unpin_read_depth(ep_slp, NULL);
+                    if (snmp_sess_pointer(ep_ss) != NULL)
+                        snmp_close(ep_ss);
+                } else {
+                    if (ep_ss)
+                        snmp_close(ep_ss);
+                    OK(0, "setup snmpv3_engineID_probe close_deferred test");
+                }
+
+                /* Unknown securityModel skips probe cleanly (sptr == NULL). */
+                ep_tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+                if (ep_tr) {
+                    ep_tr->sock = NETSNMP_INVALID_SOCKET;
+                    ep_tr->msgMaxSize = 65507;
+                    ep_tr->f_send = _t128_cap_send;
+                    ep_tr->f_close = _t128_cap_close;
+                }
+                snmp_sess_init(&ep_tmpl);
+                ep_tmpl.version = SNMP_VERSION_3;
+                ep_tmpl.securityModel = 9999;
+                ep_tmpl.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                ep_tmpl.flags |= SNMP_FLAGS_DONT_PROBE;
+                ep_ss = ep_tr ? snmp_add(&ep_tmpl, ep_tr, NULL, NULL) : NULL;
+                ep_slp = ep_ss ? snmp_sess_pointer(ep_ss) : NULL;
+                if (ep_slp) {
+                    ep_ss->flags &= ~SNMP_FLAGS_DONT_PROBE;
+                    ep_rc = snmpv3_engineID_probe(ep_slp, ep_ss);
+                    OKF(ep_rc == 0,
+                        ("snmpv3_engineID_probe handles unknown secmod "
+                         "(rc=%d)", ep_rc));
+                    snmp_close(ep_ss);
+                } else {
+                    if (ep_tr)
+                        netsnmp_transport_free(ep_tr);
+                    OK(0, "setup snmpv3_engineID_probe unknown secmod test");
+                }
+            }
+#endif /* NETSNMP_SECMOD_USM */
+
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT) && !defined(WIN32)
+            /*
+             * stream_closing (with close_deferred == 0) must abort both
+             * in-callback and post-disconnect _sess_async_send() calls, and
+             * probe_engineid() failures must set SNMPERR_BAD_SESSION on
+             * stream close.
+             */
+            {
+                netsnmp_transport *sc_l;
+                struct sockaddr_in sc_sin;
+                socklen_t sc_sinlen = sizeof(sc_sin);
+
+                memset(&sc_sin, 0, sizeof(sc_sin));
+                sc_l = netsnmp_tdomain_transport("tcp:127.0.0.1:0", 1, "tcp");
+                if (sc_l &&
+                    getsockname(sc_l->sock, (struct sockaddr *)&sc_sin,
+                                &sc_sinlen) == 0) {
+                    char sc_dest[40];
+                    netsnmp_transport *sc_tr;
+                    netsnmp_session sc_tmpl, *sc_ss;
+                    int sc_cfd, step, post_rc = -1, post_err = 0;
+
+                    snprintf(sc_dest, sizeof(sc_dest), "tcp:127.0.0.1:%u",
+                             (unsigned)ntohs(sc_sin.sin_port));
+                    sc_tr = netsnmp_tdomain_transport(sc_dest, 0, "tcp");
+                    sc_cfd = sc_tr ? sc_l->f_accept(sc_l) : -1;
+                    snmp_sess_init(&sc_tmpl);
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                    sc_tmpl.version = SNMP_VERSION_2c;
+                    sc_tmpl.community =
+                        (u_char *)NETSNMP_REMOVE_CONST(char *, "public");
+                    sc_tmpl.community_len = 6;
+#elif !defined(NETSNMP_DISABLE_SNMPV1)
+                    sc_tmpl.version = SNMP_VERSION_1;
+                    sc_tmpl.community =
+                        (u_char *)NETSNMP_REMOVE_CONST(char *, "public");
+                    sc_tmpl.community_len = 6;
+#else
+                    sc_tmpl.version = SNMP_VERSION_3;
+                    sc_tmpl.flags |= SNMP_FLAGS_DONT_PROBE;
+#endif
+                    sc_tmpl.callback = _t128_stream_close_send_cb;
+                    sc_ss = (sc_tr && sc_cfd >= 0) ?
+                        snmp_add(&sc_tmpl, sc_tr, NULL, NULL) : NULL;
+                    if (!sc_ss && sc_tr) {
+                        if (sc_tr->f_close)
+                            sc_tr->f_close(sc_tr);
+                        netsnmp_transport_free(sc_tr);
+                    }
+                    if (sc_ss && sc_cfd >= 0) {
+                        netsnmp_pdu *p3;
+
+                        _t128_sc_send_ok = -1;
+                        _t128_sc_send_err = 0;
+                        close(sc_cfd);
+                        sc_cfd = -1;
+                        for (step = 0; step < 6 && _t128_sc_send_ok == -1;
+                             step++) {
+                            fd_set fdset;
+                            struct timeval tv;
+                            int numfds = 0, block = 1;
+
+                            FD_ZERO(&fdset);
+                            snmp_select_info(&numfds, &fdset, &tv, &block);
+                            tv.tv_sec = 0;
+                            tv.tv_usec = 50000;
+                            if (numfds > 0 &&
+                                select(numfds, &fdset, NULL, NULL, &tv) > 0)
+                                snmp_read(&fdset);
+                        }
+                        p3 = snmp_pdu_create(SNMP_MSG_GET);
+                        if (p3) {
+                            p3->version = sc_ss->version;
+                            sc_ss->s_snmp_errno = 0;
+                            post_rc = snmp_async_send(sc_ss, p3, NULL, NULL);
+                            post_err = sc_ss->s_snmp_errno;
+                            if (post_rc == 0)
+                                snmp_free_pdu(p3);
+                        }
+                        OKF(_t128_sc_send_ok == 0 &&
+                            _t128_sc_send_err == SNMPERR_BAD_SESSION &&
+                            snmp_sess_pointer(sc_ss) != NULL &&
+                            post_rc == 0 && post_err == SNMPERR_BAD_SESSION,
+                            ("_sess_async_send rejects stream_closing "
+                             "(cb_rc=%d cb_err=%d post_rc=%d post_err=%d)",
+                             _t128_sc_send_ok, _t128_sc_send_err,
+                             post_rc, post_err));
+                    } else {
+                        OK(0, "setup _sess_async_send stream_closing test");
+                    }
+                    if (sc_cfd >= 0)
+                        close(sc_cfd);
+                    if (sc_ss && snmp_sess_pointer(sc_ss) != NULL)
+                        snmp_close(sc_ss);
+
+                    if (find_sec_mod(NETSNMP_TSM_SECURITY_MODEL) != NULL) {
+                        netsnmp_transport *tp_tr;
+                        netsnmp_session tp_tmpl, *tp_ss;
+                        struct session_list *tp_slp;
+                        int tp_cfd, tp_rc = -1;
+
+                        tp_tr = netsnmp_tdomain_transport(sc_dest, 0, "tcp");
+                        tp_cfd = tp_tr ? sc_l->f_accept(sc_l) : -1;
+                        snmp_sess_init(&tp_tmpl);
+                        tp_tmpl.version = SNMP_VERSION_3;
+                        tp_tmpl.securityModel = SNMP_SEC_MODEL_TSM;
+                        tp_tmpl.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                        tp_tmpl.retries = 0;
+                        tp_tmpl.timeout = 50000;
+                        tp_ss = (tp_tr && tp_cfd >= 0) ?
+                            snmp_add(&tp_tmpl, tp_tr, NULL, NULL) : NULL;
+                        if (!tp_ss && tp_tr) {
+                            if (tp_tr->f_close)
+                                tp_tr->f_close(tp_tr);
+                            netsnmp_transport_free(tp_tr);
+                        }
+                        tp_slp = tp_ss ? snmp_sess_pointer(tp_ss) : NULL;
+                        if (tp_slp && tp_cfd >= 0) {
+                            close(tp_cfd);
+                            tp_cfd = -1;
+                            tp_ss->flags &= ~SNMP_FLAGS_DONT_PROBE;
+                            tp_ss->s_snmp_errno = SNMPERR_SUCCESS;
+                            tp_rc = snmpv3_engineID_probe(tp_slp, tp_ss);
+                            OKF(tp_rc == 0 &&
+                                tp_ss->s_snmp_errno == SNMPERR_ABORT,
+                                ("snmpv3_engineID_probe TSM stream close "
+                                 "fails cleanly (rc=%d err=%d)",
+                                 tp_rc, tp_ss->s_snmp_errno));
+                        } else {
+                            OK(0, "setup TSM stream probe close test");
+                        }
+                        if (tp_cfd >= 0)
+                            close(tp_cfd);
+                        if (tp_ss && snmp_sess_pointer(tp_ss) != NULL)
+                            snmp_close(tp_ss);
+                    }
+                } else {
+                    OK(0, "opened TCP listener for stream_closing test");
+                }
+                if (sc_l) {
+                    sc_l->f_close(sc_l);
+                    netsnmp_transport_free(sc_l);
+                }
+            }
+#endif /* NETSNMP_TRANSPORT_TCP_DOMAIN && !NO_LISTEN_SUPPORT && !WIN32 */
+        }
+
+#ifdef NETSNMP_SECMOD_USM
+        /*
+         * 4l-1. Direct snmpv3_packet_build() on a 484-byte heap buffer with
+         *       a >484-byte scopedPDU must fail cleanly without overflowing.
+         */
+        {
+            static u_char v3_eng[] = { 0x80, 0x00, 0x1f, 0x88, 0x80, 0x01 };
+            static char v3_user[] = "t128v3user";
+            netsnmp_session v3_sess;
+            netsnmp_pdu *v3_pdu;
+            u_char *small_buf;
+            size_t out_len;
+            int b_rc, i;
+
+            snmp_sess_init(&v3_sess);
+            v3_sess.version = SNMP_VERSION_3;
+            v3_sess.securityModel = SNMP_SEC_MODEL_USM;
+            v3_sess.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+            v3_sess.securityName = v3_user;
+            v3_sess.securityNameLen = strlen(v3_user);
+            v3_sess.securityEngineID = v3_eng;
+            v3_sess.securityEngineIDLen = sizeof(v3_eng);
+
+            v3_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+            small_buf = malloc(SNMP_MIN_MAX_LEN);
+            if (v3_pdu && small_buf) {
+                v3_pdu->version = SNMP_VERSION_3;
+                v3_pdu->msgid = 1001;
+                v3_pdu->reqid = 1001;
+                v3_pdu->msgMaxSize = SNMP_MIN_MAX_LEN;
+                v3_pdu->securityModel = SNMP_SEC_MODEL_USM;
+                v3_pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                v3_pdu->securityName = strdup(v3_user);
+                v3_pdu->securityNameLen = strlen(v3_user);
+                v3_pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                v3_pdu->securityEngineIDLen = sizeof(v3_eng);
+                v3_pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                         sizeof(v3_eng));
+                v3_pdu->contextEngineIDLen = sizeof(v3_eng);
+                for (i = 0; i < 5; i++) {
+                    oid o[10];
+
+                    memcpy(o, b_oid_base, sizeof(b_oid_base));
+                    o[9] = (oid)(i + 1);
+                    snmp_pdu_add_variable(v3_pdu, o, OID_LENGTH(o),
+                                          ASN_OCTET_STR, payload, 120);
+                }
+                out_len = SNMP_MIN_MAX_LEN;
+                b_rc = snmpv3_packet_build(&v3_sess, v3_pdu, small_buf,
+                                           &out_len, NULL, 0);
+                OK(b_rc != 0,
+                   "snmpv3_packet_build rejects >484B scopedPDU on 484B "
+                   "buffer without heap overflow");
+            } else {
+                OK(0, "allocated snmpv3_packet_build overflow test buffers");
+            }
+            free(small_buf);
+            if (v3_pdu)
+                snmp_free_pdu(v3_pdu);
+
+            /*
+             * 4l-1b. ScopedPDU (~436B) fits inside sec_params_len (~459B) so
+             *        snmp_pdu_build() succeeds, but total message (~501B)
+             *        exceeds 484B: usm_generate_out_msg() must return
+             *        SNMPERR_TOO_LONG without overflowing small_buf.
+             */
+            v3_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+            small_buf = malloc(SNMP_MIN_MAX_LEN);
+            if (v3_pdu && small_buf) {
+                v3_pdu->version = SNMP_VERSION_3;
+                v3_pdu->msgid = 1002;
+                v3_pdu->reqid = 1002;
+                v3_pdu->msgMaxSize = SNMP_MIN_MAX_LEN;
+                v3_pdu->securityModel = SNMP_SEC_MODEL_USM;
+                v3_pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                v3_pdu->securityName = strdup(v3_user);
+                v3_pdu->securityNameLen = strlen(v3_user);
+                v3_pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                v3_pdu->securityEngineIDLen = sizeof(v3_eng);
+                v3_pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                         sizeof(v3_eng));
+                v3_pdu->contextEngineIDLen = sizeof(v3_eng);
+                snmp_pdu_add_variable(v3_pdu, b_oid_base,
+                                      OID_LENGTH(b_oid_base),
+                                      ASN_OCTET_STR, payload, 380);
+                out_len = SNMP_MIN_MAX_LEN;
+                b_rc = snmpv3_packet_build(&v3_sess, v3_pdu, small_buf,
+                                           &out_len, NULL, 0);
+                OKF(b_rc == SNMPERR_TOO_LONG,
+                    ("snmpv3_packet_build returns SNMPERR_TOO_LONG when "
+                     "USM envelope overflows 484B buffer (rc=%d)", b_rc));
+            } else {
+                OK(0, "allocated snmpv3_packet_build USM overflow buffers");
+            }
+            free(small_buf);
+            if (v3_pdu)
+                snmp_free_pdu(v3_pdu);
+
+            /*
+             * 4l-1b2. Forward USM encode_forward() rejects messages > 0xFFFF.
+             */
+            {
+                struct snmp_secmod_def *usm_mod =
+                    find_sec_mod(SNMP_SEC_MODEL_USM);
+                u_char *ug_whole = calloc(1, 66560);
+                u_char *ug_spdu = calloc(1, 65540);
+                u_char ug_sec[256];
+                size_t ug_wlen = 66560, ug_slen = sizeof(ug_sec);
+                u_char *ug_out = NULL;
+
+                if (usm_mod && usm_mod->encode_forward && ug_whole && ug_spdu) {
+                    struct snmp_secmod_outgoing_params parms;
+                    int u_rc;
+
+                    memset(&parms, 0, sizeof(parms));
+                    ug_whole[0] = (u_char)(ASN_SEQUENCE | ASN_CONSTRUCTOR);
+                    ug_whole[1] = 0x82;
+                    parms.globalData = ug_whole;
+                    parms.globalDataLen = 16;
+                    parms.maxMsgSize = 66560;
+                    parms.secModel = SNMP_SEC_MODEL_USM;
+                    parms.secEngineID = v3_eng;
+                    parms.secEngineIDLen = sizeof(v3_eng);
+                    parms.secName = v3_user;
+                    parms.secNameLen = strlen(v3_user);
+                    parms.secLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    parms.scopedPdu = ug_spdu;
+                    parms.scopedPduLen = 65540;
+                    parms.secParams = ug_sec;
+                    parms.secParamsLen = &ug_slen;
+                    parms.wholeMsg = &ug_out;
+                    parms.wholeMsgLen = &ug_wlen;
+                    parms.session = &v3_sess;
+                    u_rc = (*usm_mod->encode_forward)(&parms);
+                    OKF(u_rc == SNMPERR_TOO_LONG && ug_wlen == 66560,
+                        ("usm_generate_out_msg encode_forward rejects >0xFFFF "
+                         "msg without clobbering len (rc=%d len=%"
+                         NETSNMP_PRIz "u)", u_rc, ug_wlen));
+                } else {
+                    OK(0, "allocated usm_generate_out_msg overflow buffers");
+                }
+                free(ug_whole);
+                free(ug_spdu);
+            }
+
+            /*
+             * 4l-1c. netsnmp_wrap_up_request() translates SNMPERR_TOO_LONG
+             *        from _build_initial_pdu_packet() into SNMP_ERR_TOOBIG.
+             */
+            {
+                netsnmp_transport *wu_tr;
+                netsnmp_session wu_tmpl, *wu_ss;
+                struct usmUser *wu_u;
+                netsnmp_pdu *wu_orig, *wu_parsed = NULL;
+                netsnmp_agent_session *wu_asp;
+                int wu_rc = -1, wu_parse_rc = -1;
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                int wu_orig_rev = netsnmp_ds_get_boolean(
+                    NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_REVERSE_ENCODE);
+
+                netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_REVERSE_ENCODE, 0);
+#endif
+                wu_u = usm_create_user();
+                if (wu_u) {
+                    wu_u->engineID = netsnmp_memdup(v3_eng, sizeof(v3_eng));
+                    wu_u->engineIDLen = sizeof(v3_eng);
+                    wu_u->name = strdup(v3_user);
+                    wu_u->secName = strdup(v3_user);
+                    usm_add_user(wu_u);
+                }
+                wu_tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+                if (wu_tr) {
+                    wu_tr->sock = NETSNMP_INVALID_SOCKET;
+                    wu_tr->msgMaxSize = 65507;
+                    wu_tr->f_send = _t128_cap_send;
+                    wu_tr->f_close = _t128_cap_close;
+                }
+                snmp_sess_init(&wu_tmpl);
+                wu_tmpl.version = SNMP_VERSION_3;
+                wu_tmpl.securityModel = SNMP_SEC_MODEL_USM;
+                wu_tmpl.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                wu_tmpl.securityName = v3_user;
+                wu_tmpl.securityNameLen = strlen(v3_user);
+                wu_tmpl.securityEngineID = v3_eng;
+                wu_tmpl.securityEngineIDLen = sizeof(v3_eng);
+                wu_tmpl.flags |= SNMP_FLAGS_DONT_PROBE |
+                                 SNMP_FLAGS_USER_CREATED;
+                wu_ss = wu_tr ? snmp_add(&wu_tmpl, wu_tr, NULL, NULL) : NULL;
+                wu_orig = snmp_pdu_create(SNMP_MSG_GET);
+                if (wu_orig) {
+                    wu_orig->version = SNMP_VERSION_3;
+                    wu_orig->msgid = 1003;
+                    wu_orig->reqid = 1003;
+                    wu_orig->msgMaxSize = SNMP_MIN_MAX_LEN;
+                    wu_orig->securityModel = SNMP_SEC_MODEL_USM;
+                    wu_orig->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    wu_orig->securityName = strdup(v3_user);
+                    wu_orig->securityNameLen = strlen(v3_user);
+                    wu_orig->securityEngineID = netsnmp_memdup(
+                        v3_eng, sizeof(v3_eng));
+                    wu_orig->securityEngineIDLen = sizeof(v3_eng);
+                    wu_orig->contextEngineID = netsnmp_memdup(
+                        v3_eng, sizeof(v3_eng));
+                    wu_orig->contextEngineIDLen = sizeof(v3_eng);
+                    snmp_pdu_add_variable(wu_orig, b_oid_base,
+                                          OID_LENGTH(b_oid_base),
+                                          ASN_NULL, NULL, 0);
+                }
+                wu_asp = (wu_ss && wu_orig) ?
+                    init_agent_snmp_session(wu_ss, wu_orig) : NULL;
+                if (wu_orig)
+                    snmp_free_pdu(wu_orig);
+                if (wu_asp && wu_asp->pdu) {
+                    snmp_free_varbind(wu_asp->pdu->variables);
+                    wu_asp->pdu->variables = NULL;
+                    snmp_pdu_add_variable(wu_asp->pdu, b_oid_base,
+                                          OID_LENGTH(b_oid_base),
+                                          ASN_OCTET_STR, payload, 380);
+                    _t128_cap_send_calls = 0;
+                    _t128_cap_send_len = 0;
+                    wu_rc = netsnmp_wrap_up_request(wu_asp, SNMP_ERR_NOERROR);
+                    wu_parsed = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (wu_parsed && _t128_cap_send_len > 0)
+                        wu_parse_rc = snmp_parse(NULL, wu_ss, wu_parsed,
+                                                 _t128_cap_send_buf,
+                                                 (size_t)_t128_cap_send_len);
+                }
+                OKF(wu_rc == 1 && _t128_cap_send_calls == 1 &&
+                    wu_parse_rc == SNMPERR_SUCCESS && wu_parsed &&
+                    wu_parsed->errstat == SNMP_ERR_TOOBIG,
+                    ("netsnmp_wrap_up_request maps SNMPERR_TOO_LONG to "
+                     "SNMP_ERR_TOOBIG (rc=%d calls=%d prc=%d err=%ld)",
+                     wu_rc, _t128_cap_send_calls, wu_parse_rc,
+                     wu_parsed ? wu_parsed->errstat : -1));
+                if (wu_parsed)
+                    snmp_free_pdu(wu_parsed);
+                if (wu_ss)
+                    snmp_close(wu_ss);
+                if (wu_u) {
+                    usm_remove_user(wu_u);
+                    usm_free_user(wu_u);
+                }
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_REVERSE_ENCODE,
+                                       wu_orig_rev);
+#endif
+            }
+        }
+
+        /*
+         * 4l-2. _build_initial_pdu_packet() bulk truncation for SNMPv3:
+         *       - msgMaxSize=600 (reverse & forward) fits <= 600B
+         *       - msgMaxSize=2048 (reverse) exceeds old 1472B spdu_buf cap
+         *       - msgMaxSize=484 single oversized varbind returns TOO_LONG
+         *       - ASN_PRIV_STOP sentinel, bulk=0, unknown-user error,
+         *         SNMP_DEFAULT_SECMODEL forward mode, and TSM retry restore
+         */
+        {
+            static u_char v3_eng[] = { 0x80, 0x00, 0x1f, 0x88, 0x80, 0x02 };
+            static char v3_user[] = "t128v3bulk";
+            netsnmp_session tmpl;
+            netsnmp_transport *tr;
+            struct session_list *slp;
+            netsnmp_session *sp_live;
+            netsnmp_pdu *pdu;
+            int rc, i, vb_cnt, mode_i;
+
+            tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+            if (tr) {
+                tr->sock = NETSNMP_INVALID_SOCKET;
+                tr->msgMaxSize = 65507;
+                tr->f_send = _t128_cap_send;
+                tr->f_close = _t128_cap_close;
+            }
+            snmp_sess_init(&tmpl);
+            tmpl.version = SNMP_VERSION_3;
+            tmpl.securityModel = SNMP_SEC_MODEL_USM;
+            tmpl.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+            tmpl.securityName = v3_user;
+            tmpl.securityNameLen = strlen(v3_user);
+            tmpl.securityEngineID = v3_eng;
+            tmpl.securityEngineIDLen = sizeof(v3_eng);
+            tmpl.sndMsgMaxSize = 65507;
+            tmpl.rcvMsgMaxSize = 65507;
+            slp = tr ? snmp_sess_add(&tmpl, tr, NULL, NULL) : NULL;
+            sp_live = slp ? snmp_sess_session(slp) : NULL;
+
+            if (slp && sp_live) {
+                for (mode_i = 0; mode_i < 2; mode_i++) {
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                           NETSNMP_DS_LIB_REVERSE_ENCODE,
+                                           mode_i == 0 ? 1 : 0);
+#else
+                    if (mode_i == 0)
+                        continue;
+#endif
+                    pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (pdu) {
+                        pdu->version = SNMP_VERSION_3;
+                        pdu->msgid = 1100 + mode_i;
+                        pdu->reqid = 1100 + mode_i;
+                        pdu->msgMaxSize = 600;
+                        pdu->securityModel = SNMP_SEC_MODEL_USM;
+                        pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                        pdu->securityName = strdup(v3_user);
+                        pdu->securityNameLen = strlen(v3_user);
+                        pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                               sizeof(v3_eng));
+                        pdu->securityEngineIDLen = sizeof(v3_eng);
+                        pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                              sizeof(v3_eng));
+                        pdu->contextEngineIDLen = sizeof(v3_eng);
+                        for (i = 0; i < 12; i++) {
+                            oid o[10];
+
+                            memcpy(o, b_oid_base, sizeof(b_oid_base));
+                            o[9] = (oid)(i + 1);
+                            snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                                  ASN_OCTET_STR, payload, 90);
+                        }
+                        _t128_cap_send_len = 0;
+                        rc = _build_initial_pdu_packet(slp, pdu, 1);
+                        vb_cnt = count_varbinds(pdu->variables);
+                        if (rc == SNMPERR_SUCCESS) {
+                            if (snmp_sess_send(slp, pdu) == 0)
+                                snmp_free_pdu(pdu);
+                        } else {
+                            snmp_free_pdu(pdu);
+                        }
+                        OKF(rc == SNMPERR_SUCCESS &&
+                            vb_cnt >= 1 && vb_cnt < 12 &&
+                            _t128_cap_send_len > SNMP_MIN_MAX_LEN &&
+                            _t128_cap_send_len <= 600,
+                            ("_build_initial_pdu_packet SNMPv3 msgMaxSize=600 "
+                             "truncates cleanly (%s, vb=%d, len=%d)",
+                             mode_i == 0 ? "reverse" : "forward",
+                             vb_cnt, _t128_cap_send_len));
+                    } else {
+                        OK(0, "allocated SNMPv3 msgMaxSize=600 bulk PDU");
+                    }
+                }
+
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_REVERSE_ENCODE, 1);
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1102;
+                    pdu->reqid = 1102;
+                    pdu->msgMaxSize = 2048;
+                    pdu->securityModel = SNMP_SEC_MODEL_USM;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    pdu->securityName = strdup(v3_user);
+                    pdu->securityNameLen = strlen(v3_user);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    for (i = 0; i < 30; i++) {
+                        oid o[10];
+
+                        memcpy(o, b_oid_base, sizeof(b_oid_base));
+                        o[9] = (oid)(i + 1);
+                        snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                              ASN_OCTET_STR, payload, 100);
+                    }
+                    _t128_cap_send_len = 0;
+                    rc = _build_initial_pdu_packet(slp, pdu, 1);
+                    vb_cnt = count_varbinds(pdu->variables);
+                    if (rc == SNMPERR_SUCCESS) {
+                        if (snmp_sess_send(slp, pdu) == 0)
+                            snmp_free_pdu(pdu);
+                    } else {
+                        snmp_free_pdu(pdu);
+                    }
+                    OKF(rc == SNMPERR_SUCCESS &&
+                        vb_cnt > 10 && vb_cnt < 30 &&
+                        _t128_cap_send_len > SNMP_MAX_MSG_SIZE &&
+                        _t128_cap_send_len <= 2048,
+                        ("_build_initial_pdu_packet SNMPv3 msgMaxSize=2048 "
+                         "exceeds 1472B cap cleanly (vb=%d, len=%d)",
+                         vb_cnt, _t128_cap_send_len));
+                } else {
+                    OK(0, "allocated SNMPv3 msgMaxSize=2048 bulk PDU");
+                }
+
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1103;
+                    pdu->reqid = 1103;
+                    pdu->msgMaxSize = SNMP_MIN_MAX_LEN;
+                    pdu->securityModel = SNMP_SEC_MODEL_USM;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    pdu->securityName = strdup(v3_user);
+                    pdu->securityNameLen = strlen(v3_user);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    snmp_pdu_add_variable(pdu, b_oid_base,
+                                          OID_LENGTH(b_oid_base),
+                                          ASN_OCTET_STR, payload, 500);
+                    rc = _build_initial_pdu_packet(slp, pdu, 1);
+                    OK(rc == SNMPERR_GENERR &&
+                       sp_live->s_snmp_errno == SNMPERR_TOO_LONG,
+                       "_build_initial_pdu_packet SNMPv3 oversized first "
+                       "varbind returns SNMPERR_TOO_LONG");
+                    snmp_free_pdu(pdu);
+                } else {
+                    OK(0, "allocated SNMPv3 single oversized varbind PDU");
+                }
+
+                /* ASN_PRIV_STOP sentinel truncates within active prefix. */
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    netsnmp_variable_list *vp;
+
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1104;
+                    pdu->reqid = 1104;
+                    pdu->msgMaxSize = 600;
+                    pdu->securityModel = SNMP_SEC_MODEL_USM;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    pdu->securityName = strdup(v3_user);
+                    pdu->securityNameLen = strlen(v3_user);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    for (i = 0; i < 6; i++) {
+                        oid o[10];
+
+                        memcpy(o, b_oid_base, sizeof(b_oid_base));
+                        o[9] = (oid)(i + 1);
+                        vp = snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                                   ASN_OCTET_STR, payload,
+                                                   150);
+                        if (i == 4 && vp)
+                            vp->type = ASN_PRIV_STOP;
+                    }
+                    _t128_cap_send_len = 0;
+                    rc = _build_initial_pdu_packet(slp, pdu, 1);
+                    vb_cnt = count_varbinds(pdu->variables);
+                    if (rc == SNMPERR_SUCCESS) {
+                        if (snmp_sess_send(slp, pdu) == 0)
+                            snmp_free_pdu(pdu);
+                    } else {
+                        snmp_free_pdu(pdu);
+                    }
+                    OKF(rc == SNMPERR_SUCCESS &&
+                        vb_cnt >= 1 && vb_cnt < 4 &&
+                        _t128_cap_send_len > 0 &&
+                        _t128_cap_send_len <= 600,
+                        ("_build_initial_pdu_packet trims active prefix "
+                         "before ASN_PRIV_STOP (vb=%d, len=%d)",
+                         vb_cnt, _t128_cap_send_len));
+                } else {
+                    OK(0, "allocated SNMPv3 ASN_PRIV_STOP PDU");
+                }
+
+                /* Non-bulk oversized PDU (bulk == 0) returns TOO_LONG. */
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1105;
+                    pdu->reqid = 1105;
+                    pdu->msgMaxSize = 600;
+                    pdu->securityModel = SNMP_SEC_MODEL_USM;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    pdu->securityName = strdup(v3_user);
+                    pdu->securityNameLen = strlen(v3_user);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    for (i = 0; i < 6; i++) {
+                        oid o[10];
+
+                        memcpy(o, b_oid_base, sizeof(b_oid_base));
+                        o[9] = (oid)(i + 1);
+                        snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                              ASN_OCTET_STR, payload, 150);
+                    }
+                    rc = _build_initial_pdu_packet(slp, pdu, 0);
+                    OKF(rc == SNMPERR_GENERR &&
+                        sp_live->s_snmp_errno == SNMPERR_TOO_LONG,
+                        ("_build_initial_pdu_packet non-bulk oversized PDU "
+                         "returns SNMPERR_TOO_LONG (rc=%d, err=%d)",
+                         rc, sp_live->s_snmp_errno));
+                    snmp_free_pdu(pdu);
+                } else {
+                    OK(0, "allocated SNMPv3 non-bulk oversized PDU");
+                }
+
+                /*
+                 * Reverse build failure after scopedPDU > msgMaxSize
+                 * (unknown auth user) must not trigger TOO_LONG assert.
+                 */
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    static const char nouser[] = "t128_nouser";
+
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1106;
+                    pdu->reqid = 1106;
+                    pdu->msgMaxSize = 600;
+                    pdu->securityModel = SNMP_SEC_MODEL_USM;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_AUTHNOPRIV;
+                    pdu->securityName = strdup(nouser);
+                    pdu->securityNameLen = strlen(nouser);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    for (i = 0; i < 6; i++) {
+                        oid o[10];
+
+                        memcpy(o, b_oid_base, sizeof(b_oid_base));
+                        o[9] = (oid)(i + 1);
+                        snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                              ASN_OCTET_STR, payload, 150);
+                    }
+                    rc = _build_initial_pdu_packet(slp, pdu, 1);
+                    OKF(rc == SNMPERR_GENERR &&
+                        sp_live->s_snmp_errno ==
+                            SNMPERR_USM_UNKNOWNSECURITYNAME,
+                        ("_build_initial_pdu_packet reverse error with "
+                         "oversized scopedPDU fails cleanly (rc=%d, err=%d)",
+                         rc, sp_live->s_snmp_errno));
+                    snmp_free_pdu(pdu);
+                } else {
+                    OK(0, "allocated SNMPv3 unknown-user oversized PDU");
+                }
+#endif /* NETSNMP_USE_REVERSE_ASNENCODING */
+
+                /*
+                 * Forward mode with pdu->securityModel=SNMP_DEFAULT_SECMODEL
+                 * must resolve session->securityModel and trim cleanly.
+                 */
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_REVERSE_ENCODE, 0);
+#endif
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1108;
+                    pdu->reqid = 1108;
+                    pdu->msgMaxSize = 600;
+                    pdu->securityModel = SNMP_DEFAULT_SECMODEL;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    pdu->securityName = strdup(v3_user);
+                    pdu->securityNameLen = strlen(v3_user);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    for (i = 0; i < 12; i++) {
+                        oid o[10];
+
+                        memcpy(o, b_oid_base, sizeof(b_oid_base));
+                        o[9] = (oid)(i + 1);
+                        snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                              ASN_OCTET_STR, payload, 90);
+                    }
+                    _t128_cap_send_len = 0;
+                    rc = _build_initial_pdu_packet(slp, pdu, 1);
+                    vb_cnt = count_varbinds(pdu->variables);
+                    if (rc == SNMPERR_SUCCESS) {
+                        if (snmp_sess_send(slp, pdu) == 0)
+                            snmp_free_pdu(pdu);
+                    } else {
+                        snmp_free_pdu(pdu);
+                    }
+                    OKF(rc == SNMPERR_SUCCESS &&
+                        vb_cnt >= 1 && vb_cnt < 12 &&
+                        _t128_cap_send_len > SNMP_MIN_MAX_LEN &&
+                        _t128_cap_send_len <= 600,
+                        ("_build_initial_pdu_packet forward mode resolves "
+                         "SNMP_DEFAULT_SECMODEL (vb=%d, len=%d)",
+                         vb_cnt, _t128_cap_send_len));
+                } else {
+                    OK(0, "allocated SNMPv3 default-secmodel forward PDU");
+                }
+
+                /*
+                 * Forward mode with BOTH session->securityModel and
+                 * pdu->securityModel == SNMP_DEFAULT_SECMODEL when
+                 * NETSNMP_DS_LIB_SECMODEL is NULL must not segfault.
+                 */
+                {
+                    int orig_sess_sm = sp_live->securityModel;
+                    const char *orig_sm = netsnmp_ds_get_string(
+                        NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_SECMODEL);
+                    char *saved_sm = orig_sm ? strdup(orig_sm) : NULL;
+
+                    netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                          NETSNMP_DS_LIB_SECMODEL, NULL);
+                    sp_live->securityModel = SNMP_DEFAULT_SECMODEL;
+                    pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (pdu) {
+                        pdu->version = SNMP_VERSION_3;
+                        pdu->msgid = 1109;
+                        pdu->reqid = 1109;
+                        pdu->msgMaxSize = 600;
+                        pdu->securityModel = SNMP_DEFAULT_SECMODEL;
+                        pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                        pdu->securityName = strdup(v3_user);
+                        pdu->securityNameLen = strlen(v3_user);
+                        pdu->securityEngineID = netsnmp_memdup(
+                            v3_eng, sizeof(v3_eng));
+                        pdu->securityEngineIDLen = sizeof(v3_eng);
+                        pdu->contextEngineID = netsnmp_memdup(
+                            v3_eng, sizeof(v3_eng));
+                        pdu->contextEngineIDLen = sizeof(v3_eng);
+                        for (i = 0; i < 12; i++) {
+                            oid o[10];
+
+                            memcpy(o, b_oid_base, sizeof(b_oid_base));
+                            o[9] = (oid)(i + 1);
+                            snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                                  ASN_OCTET_STR, payload, 90);
+                        }
+                        _t128_cap_send_len = 0;
+                        rc = _build_initial_pdu_packet(slp, pdu, 1);
+                        vb_cnt = count_varbinds(pdu->variables);
+                        if (rc == SNMPERR_SUCCESS) {
+                            if (snmp_sess_send(slp, pdu) == 0)
+                                snmp_free_pdu(pdu);
+                        } else {
+                            snmp_free_pdu(pdu);
+                        }
+                        OKF(rc == SNMPERR_SUCCESS &&
+                            vb_cnt >= 1 && vb_cnt < 12 &&
+                            _t128_cap_send_len > SNMP_MIN_MAX_LEN &&
+                            _t128_cap_send_len <= 600,
+                            ("_build_initial_pdu_packet forward mode resolves "
+                             "NULL defSecurityModel (vb=%d, len=%d)",
+                             vb_cnt, _t128_cap_send_len));
+                    } else {
+                        OK(0, "allocated NULL defSecurityModel bulk PDU");
+                    }
+                    sp_live->securityModel = orig_sess_sm;
+                    netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                          NETSNMP_DS_LIB_SECMODEL, saved_sm);
+                    free(saved_sm);
+                }
+
+                /*
+                 * Forward mode single varbind overflowing USM envelope on
+                 * msgMaxSize=484 must return SNMPERR_TOO_LONG.
+                 */
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1109;
+                    pdu->reqid = 1109;
+                    pdu->msgMaxSize = SNMP_MIN_MAX_LEN;
+                    pdu->securityModel = SNMP_SEC_MODEL_USM;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    pdu->securityName = strdup(v3_user);
+                    pdu->securityNameLen = strlen(v3_user);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    snmp_pdu_add_variable(pdu, b_oid_base,
+                                          OID_LENGTH(b_oid_base),
+                                          ASN_OCTET_STR, payload, 380);
+                    rc = _build_initial_pdu_packet(slp, pdu, 1);
+                    OKF(rc == SNMPERR_GENERR &&
+                        sp_live->s_snmp_errno == SNMPERR_TOO_LONG,
+                        ("_build_initial_pdu_packet forward USM overflow "
+                         "returns SNMPERR_TOO_LONG (rc=%d, err=%d)",
+                         rc, sp_live->s_snmp_errno));
+                    snmp_free_pdu(pdu);
+                } else {
+                    OK(0, "allocated SNMPv3 forward oversized varbind PDU");
+                }
+
+                /*
+                 * Forward mode GETBULK with orig_count == 2 (vb0=380B fits
+                 * spdu_buf but overflows USM; vb0+vb1 overflows spdu_buf) must
+                 * still return SNMPERR_TOO_LONG rather than BAD_ASN1_BUILD.
+                 */
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    oid o2[10];
+
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1110;
+                    pdu->reqid = 1110;
+                    pdu->msgMaxSize = SNMP_MIN_MAX_LEN;
+                    pdu->securityModel = SNMP_SEC_MODEL_USM;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    pdu->securityName = strdup(v3_user);
+                    pdu->securityNameLen = strlen(v3_user);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    snmp_pdu_add_variable(pdu, b_oid_base,
+                                          OID_LENGTH(b_oid_base),
+                                          ASN_OCTET_STR, payload, 380);
+                    memcpy(o2, b_oid_base, sizeof(b_oid_base));
+                    o2[9] = 2;
+                    snmp_pdu_add_variable(pdu, o2, OID_LENGTH(o2),
+                                          ASN_OCTET_STR, payload, 20);
+                    rc = _build_initial_pdu_packet(slp, pdu, 1);
+                    OKF(rc == SNMPERR_GENERR &&
+                        sp_live->s_snmp_errno == SNMPERR_TOO_LONG,
+                        ("_build_initial_pdu_packet forward USM 2-vb overflow "
+                         "returns SNMPERR_TOO_LONG (rc=%d, err=%d)",
+                         rc, sp_live->s_snmp_errno));
+                    snmp_free_pdu(pdu);
+                } else {
+                    OK(0, "allocated forward 2-vb USM overflow PDU");
+                }
+
+                /*
+                 * Forward mode GETBULK with invalid varbind at k=1 must return
+                 * SNMPERR_BAD_ASN1_BUILD instead of silently truncating.
+                 */
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    netsnmp_variable_list *vp;
+                    oid o[10];
+
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1111;
+                    pdu->reqid = 1111;
+                    pdu->msgMaxSize = 600;
+                    pdu->securityModel = SNMP_SEC_MODEL_USM;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    pdu->securityName = strdup(v3_user);
+                    pdu->securityNameLen = strlen(v3_user);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    for (i = 0; i < 3; i++) {
+                        memcpy(o, b_oid_base, sizeof(b_oid_base));
+                        o[9] = (oid)(i + 1);
+                        vp = snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                                   ASN_OCTET_STR, payload, 20);
+                        if (i == 1 && vp)
+                            vp->type = 0xff;
+                    }
+                    rc = _build_initial_pdu_packet(slp, pdu, 1);
+                    OKF(rc == SNMPERR_GENERR &&
+                        sp_live->s_snmp_errno == SNMPERR_BAD_ASN1_BUILD,
+                        ("_build_initial_pdu_packet forward invalid vb k=1 "
+                         "returns BAD_ASN1_BUILD (rc=%d, err=%d)",
+                         rc, sp_live->s_snmp_errno));
+                    snmp_free_pdu(pdu);
+                } else {
+                    OK(0, "allocated forward invalid vb PDU");
+                }
+
+                /* Forward-mode ASN_PRIV_STOP, bulk=0, unknown-user, & parse. */
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    netsnmp_variable_list *vp;
+
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1112;
+                    pdu->reqid = 1112;
+                    pdu->msgMaxSize = 600;
+                    pdu->securityModel = SNMP_SEC_MODEL_USM;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    pdu->securityName = strdup(v3_user);
+                    pdu->securityNameLen = strlen(v3_user);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    for (i = 0; i < 6; i++) {
+                        oid o[10];
+
+                        memcpy(o, b_oid_base, sizeof(b_oid_base));
+                        o[9] = (oid)(i + 1);
+                        vp = snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                                   ASN_OCTET_STR, payload, 150);
+                        if (i == 4 && vp)
+                            vp->type = ASN_PRIV_STOP;
+                    }
+                    _t128_cap_send_len = 0;
+                    rc = _build_initial_pdu_packet(slp, pdu, 1);
+                    vb_cnt = count_varbinds(pdu->variables);
+                    if (rc == SNMPERR_SUCCESS) {
+                        if (snmp_sess_send(slp, pdu) == 0)
+                            snmp_free_pdu(pdu);
+                    } else {
+                        snmp_free_pdu(pdu);
+                    }
+                    OKF(rc == SNMPERR_SUCCESS && vb_cnt >= 1 && vb_cnt < 4 &&
+                        _t128_cap_send_len > 0 && _t128_cap_send_len <= 600,
+                        ("_build_initial_pdu_packet forward ASN_PRIV_STOP "
+                         "trims active prefix (vb=%d, len=%d)",
+                         vb_cnt, _t128_cap_send_len));
+                    if (rc == SNMPERR_SUCCESS && _t128_cap_send_len > 0 &&
+                        (size_t)_t128_cap_send_len <=
+                            sizeof(_t128_cap_send_buf)) {
+                        netsnmp_pdu *parsed = snmp_pdu_create(0);
+
+                        if (parsed) {
+                            int p_rc = snmp_parse(NULL, sp_live, parsed,
+                                                  _t128_cap_send_buf,
+                                                  (size_t)_t128_cap_send_len);
+
+                            OKF(p_rc == SNMPERR_SUCCESS &&
+                                parsed->command == SNMP_MSG_RESPONSE &&
+                                count_varbinds(parsed->variables) == vb_cnt,
+                                ("forward-encoded SNMPv3 trimmed packet "
+                                 "parses cleanly (rc=%d, vb=%d)",
+                                 p_rc, count_varbinds(parsed->variables)));
+                            snmp_free_pdu(parsed);
+                        } else {
+                            OK(0, "allocated forward SNMPv3 parse PDU");
+                        }
+                    }
+                } else {
+                    OK(0, "allocated forward ASN_PRIV_STOP PDU");
+                }
+
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1113;
+                    pdu->reqid = 1113;
+                    pdu->msgMaxSize = 600;
+                    pdu->securityModel = SNMP_SEC_MODEL_USM;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    pdu->securityName = strdup(v3_user);
+                    pdu->securityNameLen = strlen(v3_user);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    for (i = 0; i < 6; i++) {
+                        oid o[10];
+
+                        memcpy(o, b_oid_base, sizeof(b_oid_base));
+                        o[9] = (oid)(i + 1);
+                        snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                              ASN_OCTET_STR, payload, 150);
+                    }
+                    rc = _build_initial_pdu_packet(slp, pdu, 0);
+                    OKF(rc == SNMPERR_GENERR &&
+                        sp_live->s_snmp_errno == SNMPERR_TOO_LONG,
+                        ("_build_initial_pdu_packet forward non-bulk returns "
+                         "SNMPERR_TOO_LONG (rc=%d, err=%d)",
+                         rc, sp_live->s_snmp_errno));
+                    snmp_free_pdu(pdu);
+                } else {
+                    OK(0, "allocated forward non-bulk SNMPv3 PDU");
+                }
+
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                if (pdu) {
+                    static const char nouser[] = "t128_nouser_fwd";
+
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1114;
+                    pdu->reqid = 1114;
+                    pdu->msgMaxSize = 600;
+                    pdu->securityModel = SNMP_SEC_MODEL_USM;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_AUTHNOPRIV;
+                    pdu->securityName = strdup(nouser);
+                    pdu->securityNameLen = strlen(nouser);
+                    pdu->securityEngineID = netsnmp_memdup(v3_eng,
+                                                           sizeof(v3_eng));
+                    pdu->securityEngineIDLen = sizeof(v3_eng);
+                    pdu->contextEngineID = netsnmp_memdup(v3_eng,
+                                                          sizeof(v3_eng));
+                    pdu->contextEngineIDLen = sizeof(v3_eng);
+                    snmp_pdu_add_variable(pdu, b_oid_base,
+                                          OID_LENGTH(b_oid_base),
+                                          ASN_OCTET_STR, payload, 40);
+                    rc = _build_initial_pdu_packet(slp, pdu, 1);
+                    OKF(rc == SNMPERR_GENERR &&
+                        sp_live->s_snmp_errno ==
+                            SNMPERR_USM_UNKNOWNSECURITYNAME,
+                        ("_build_initial_pdu_packet forward unknown auth user "
+                         "fails cleanly (rc=%d, err=%d)",
+                         rc, sp_live->s_snmp_errno));
+                    snmp_free_pdu(pdu);
+                } else {
+                    OK(0, "allocated forward unknown-user SNMPv3 PDU");
+                }
+
+                /*
+                 * Forward-mode snmpv3_packet_build() handles ~2500B scopedPDU
+                 * (> 1472B stack ceiling) via heap spdu_alloc and parses back.
+                 */
+                {
+                    u_char *big_buf = calloc(1, 4096);
+                    size_t big_len = 4096;
+                    netsnmp_pdu *big_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+
+                    if (big_buf && big_pdu) {
+                        int b_rc;
+
+                        big_pdu->version = SNMP_VERSION_3;
+                        big_pdu->msgid = 1119;
+                        big_pdu->reqid = 1119;
+                        big_pdu->msgMaxSize = 4096;
+                        big_pdu->securityModel = SNMP_SEC_MODEL_USM;
+                        big_pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                        big_pdu->securityName = strdup(v3_user);
+                        big_pdu->securityNameLen = strlen(v3_user);
+                        big_pdu->securityEngineID = netsnmp_memdup(
+                            v3_eng, sizeof(v3_eng));
+                        big_pdu->securityEngineIDLen = sizeof(v3_eng);
+                        big_pdu->contextEngineID = netsnmp_memdup(
+                            v3_eng, sizeof(v3_eng));
+                        big_pdu->contextEngineIDLen = sizeof(v3_eng);
+                        for (i = 0; i < 5; i++) {
+                            oid o[10];
+
+                            memcpy(o, b_oid_base, sizeof(b_oid_base));
+                            o[9] = (oid)(i + 1);
+                            snmp_pdu_add_variable(big_pdu, o, OID_LENGTH(o),
+                                                  ASN_OCTET_STR, payload, 500);
+                        }
+                        b_rc = snmpv3_packet_build(sp_live, big_pdu, big_buf,
+                                                   &big_len, NULL, 0);
+                        if (b_rc == 0 && big_len > SNMP_MAX_MSG_SIZE &&
+                            big_len <= 4096) {
+                            netsnmp_pdu *parsed = snmp_pdu_create(0);
+
+                            if (parsed) {
+                                int p_rc = snmp_parse(NULL, sp_live, parsed,
+                                                      big_buf, big_len);
+
+                                OKF(p_rc == SNMPERR_SUCCESS &&
+                                    count_varbinds(parsed->variables) == 5,
+                                    ("snmpv3_packet_build ~2500B scopedPDU "
+                                     "builds via heap and parses (len=%"
+                                     NETSNMP_PRIz "u, rc=%d)", big_len, p_rc));
+                                snmp_free_pdu(parsed);
+                            } else {
+                                OK(0, "allocated parsed PDU for ~2500B build");
+                            }
+                        } else {
+                            OKF(0, ("snmpv3_packet_build ~2500B scopedPDU "
+                                    "failed (rc=%d, len=%" NETSNMP_PRIz "u)",
+                                    b_rc, big_len));
+                        }
+
+                        {
+                            u_char *spdu_in = malloc(4096);
+
+                            if (spdu_in) {
+                                size_t spdu_in_rem = 4096;
+                                u_char *spdu_end = snmp_pdu_build(
+                                    big_pdu, spdu_in, &spdu_in_rem);
+
+                                if (spdu_end) {
+                                    size_t spdu_in_len =
+                                        (size_t)(spdu_end - spdu_in);
+                                    size_t pd_len = 4096;
+                                    int pd_rc = snmpv3_packet_build(
+                                        sp_live, big_pdu, big_buf, &pd_len,
+                                        spdu_in, spdu_in_len);
+                                    netsnmp_pdu *pd_parsed = (pd_rc == 0) ?
+                                        snmp_pdu_create(0) : NULL;
+                                    int pd_prc = pd_parsed ?
+                                        snmp_parse(NULL, sp_live, pd_parsed,
+                                                   big_buf, pd_len) : -1;
+                                    size_t tiny_len = SNMP_MIN_MAX_LEN;
+                                    u_char *tiny_buf = malloc(SNMP_MIN_MAX_LEN);
+                                    int over_rc = tiny_buf ?
+                                        snmpv3_packet_build(
+                                            sp_live, big_pdu, tiny_buf,
+                                            &tiny_len, spdu_in, spdu_in_len) :
+                                        0;
+
+                                    OKF(pd_rc == 0 &&
+                                        pd_len > SNMP_MAX_MSG_SIZE &&
+                                        pd_parsed != NULL &&
+                                        pd_prc == SNMPERR_SUCCESS &&
+                                        count_varbinds(pd_parsed->variables) ==
+                                            5 &&
+                                        over_rc != 0,
+                                        ("snmpv3_packet_build handles non-NULL "
+                                         "pdu_data fit and overflow (rc=%d "
+                                         "len=%" NETSNMP_PRIz "u prc=%d "
+                                         "over=%d)",
+                                         pd_rc, pd_len, pd_prc, over_rc));
+                                    free(tiny_buf);
+                                    if (pd_parsed)
+                                        snmp_free_pdu(pd_parsed);
+                                } else {
+                                    OK(0, "pre-encoded ~2500B pdu_data");
+                                }
+                                free(spdu_in);
+                            } else {
+                                OK(0, "allocated spdu_in for pdu_data test");
+                            }
+                        }
+                    } else {
+                        OK(0, "allocated snmpv3_packet_build ~2500B buffers");
+                    }
+                    free(big_buf);
+                    if (big_pdu)
+                        snmp_free_pdu(big_pdu);
+                }
+
+                /* Forward-mode retransmit > 2048B SNMPv3/USM PDU. */
+                {
+                    netsnmp_session v3r_tmpl;
+                    netsnmp_transport *v3r_tr;
+                    struct session_list *v3r_slp;
+                    netsnmp_pdu *v3r_pdu;
+
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                           NETSNMP_DS_LIB_REVERSE_ENCODE, 0);
+#endif
+                    v3r_tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+                    if (v3r_tr) {
+                        v3r_tr->sock = NETSNMP_INVALID_SOCKET;
+                        v3r_tr->msgMaxSize = 4096;
+                        v3r_tr->f_send = _t128_cap_send;
+                        v3r_tr->f_close = _t128_cap_close;
+                    }
+                    snmp_sess_init(&v3r_tmpl);
+                    v3r_tmpl.version = SNMP_VERSION_3;
+                    v3r_tmpl.flags |= SNMP_FLAGS_DONT_PROBE;
+                    v3r_tmpl.securityModel = SNMP_SEC_MODEL_USM;
+                    v3r_tmpl.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    v3r_tmpl.securityName = v3_user;
+                    v3r_tmpl.securityNameLen = strlen(v3_user);
+                    v3r_tmpl.securityEngineID = v3_eng;
+                    v3r_tmpl.securityEngineIDLen = sizeof(v3_eng);
+                    v3r_tmpl.timeout = 1000;
+                    v3r_tmpl.retries = 1;
+                    v3r_tmpl.sndMsgMaxSize = 4096;
+                    v3r_slp = v3r_tr ? snmp_sess_add(&v3r_tmpl, v3r_tr,
+                                                     NULL, NULL) : NULL;
+                    if (v3r_slp && snmp_sess_session(v3r_slp))
+                        snmp_sess_session(v3r_slp)->flags |=
+                            SNMP_FLAGS_DONT_PROBE;
+                    v3r_pdu = snmp_pdu_create(SNMP_MSG_GET);
+                    if (v3r_slp && v3r_pdu) {
+                        v3r_pdu->version = SNMP_VERSION_3;
+                        v3r_pdu->msgid = 1120;
+                        v3r_pdu->reqid = 1120;
+                        v3r_pdu->msgMaxSize = 4096;
+                        v3r_pdu->securityModel = SNMP_SEC_MODEL_USM;
+                        v3r_pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                        v3r_pdu->securityName = strdup(v3_user);
+                        v3r_pdu->securityNameLen = strlen(v3_user);
+                        v3r_pdu->securityEngineID = netsnmp_memdup(
+                            v3_eng, sizeof(v3_eng));
+                        v3r_pdu->securityEngineIDLen = sizeof(v3_eng);
+                        v3r_pdu->contextEngineID = netsnmp_memdup(
+                            v3_eng, sizeof(v3_eng));
+                        v3r_pdu->contextEngineIDLen = sizeof(v3_eng);
+                        for (i = 0; i < 5; i++) {
+                            oid o[10];
+
+                            memcpy(o, b_oid_base, sizeof(b_oid_base));
+                            o[9] = (oid)(i + 1);
+                            snmp_pdu_add_variable(v3r_pdu, o, OID_LENGTH(o),
+                                                  ASN_OCTET_STR, payload, 500);
+                        }
+                        _t128_cap_send_calls = 0;
+                        _t128_cap_send_len = 0;
+                        if (snmp_sess_send(v3r_slp, v3r_pdu) == 0) {
+                            snmp_free_pdu(v3r_pdu);
+                            OK(0, "sent >2048B forward SNMPv3/USM GET");
+                        } else {
+                            int first_len = _t128_cap_send_len;
+                            struct timeval r_start, r_now;
+
+                            netsnmp_get_monotonic_clock(&r_start);
+                            _t128_cap_send_len = 0;
+                            while (_t128_cap_send_calls < 2) {
+#ifdef WIN32
+                                Sleep(2);
+#else
+                                struct timeval rtv;
+
+                                rtv.tv_sec = 0;
+                                rtv.tv_usec = 2000;
+                                select(0, NULL, NULL, NULL, &rtv);
+#endif
+                                snmp_sess_timeout(v3r_slp);
+                                netsnmp_get_monotonic_clock(&r_now);
+                                if ((r_now.tv_sec - r_start.tv_sec) *
+                                    1000000L +
+                                    (r_now.tv_usec - r_start.tv_usec) >=
+                                    100000)
+                                    break;
+                            }
+                            {
+                                netsnmp_session *v3r_ss =
+                                    snmp_sess_session(v3r_slp);
+                                netsnmp_pdu *v3r_parsed = NULL;
+                                int p_rc = -1;
+
+                                if (_t128_cap_send_calls == 2 &&
+                                    _t128_cap_send_len > 2048 &&
+                                    (size_t)_t128_cap_send_len <=
+                                        sizeof(_t128_cap_send_buf) && v3r_ss) {
+                                    v3r_parsed = snmp_pdu_create(0);
+                                    if (v3r_parsed)
+                                        p_rc = snmp_parse(NULL, v3r_ss,
+                                                          v3r_parsed,
+                                                          _t128_cap_send_buf,
+                                                          (size_t)
+                                                          _t128_cap_send_len);
+                                }
+                                OKF(_t128_cap_send_calls == 2 &&
+                                    first_len > 2048 && first_len <= 4096 &&
+                                    _t128_cap_send_len > 2048 &&
+                                    _t128_cap_send_len <= 4096 &&
+                                    p_rc == SNMPERR_SUCCESS &&
+                                    v3r_parsed != NULL &&
+                                    count_varbinds(v3r_parsed->variables) == 5,
+                                    ("snmp_sess_timeout retransmits >2048B "
+                                     "forward SNMPv3/USM PDU "
+                                     "(calls=%d first=%d resend=%d parse=%d)",
+                                     _t128_cap_send_calls, first_len,
+                                     _t128_cap_send_len, p_rc));
+                                if (v3r_parsed)
+                                    snmp_free_pdu(v3r_parsed);
+                            }
+                        }
+                    } else {
+                        if (v3r_pdu)
+                            snmp_free_pdu(v3r_pdu);
+                        OK(0, "setup forward >2048B SNMPv3 retransmit test");
+                    }
+                    if (v3r_slp)
+                        snmp_sess_close(v3r_slp);
+                }
+
+#if defined(NETSNMP_CAN_DO_CRYPTO) && \
+    defined(NETSNMP_ENABLE_SCAPI_AUTHPRIV) && \
+    ((defined(NETSNMP_USE_OPENSSL) && defined(HAVE_AES)) || \
+     ((defined(NETSNMP_USE_OPENSSL) || \
+       defined(NETSNMP_USE_INTERNAL_CRYPTO) || \
+       defined(NETSNMP_USE_PKCS11)) && !defined(NETSNMP_DISABLE_DES)))
+                /*
+                 * Forward-mode authPriv snmpv3_packet_build() + snmp_parse()
+                 * across all 8 scopedPduLen mod-8 alignments and the 255-byte
+                 * length-prediction boundary (AES and DES).
+                 */
+                {
+                    static const u_char ap_eng[] = {
+                        0x80, 0x00, 0x1f, 0x88, 0x80, 0x09
+                    };
+                    static const struct {
+                        const char *label;
+                        const char *uname;
+                        const oid  *priv_proto;
+                        size_t      priv_len;
+                    } priv_cases[] = {
+#if defined(NETSNMP_USE_OPENSSL) && defined(HAVE_AES)
+                        { "AES", "t128v3aes", usmAESPrivProtocol,
+                          OID_LENGTH(usmAESPrivProtocol) },
+#endif
+#if (defined(NETSNMP_USE_OPENSSL) || \
+     defined(NETSNMP_USE_INTERNAL_CRYPTO) || \
+     defined(NETSNMP_USE_PKCS11)) && !defined(NETSNMP_DISABLE_DES)
+                        { "DES", "t128v3des", usmDESPrivProtocol,
+                          OID_LENGTH(usmDESPrivProtocol) },
+#endif
+                    };
+                    static const size_t ap_plens[] = {
+                        16, 17, 18, 19, 20, 21, 22, 23,
+                        202, 203, 204, 205, 206, 501
+                    };
+                    u_char ap_auth[20] = {
+                        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+                        0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+                        0x67, 0x68, 0x69, 0x6a
+                    };
+                    u_char ap_priv[16] = {
+                        0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+                        0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70
+                    };
+                    u_char ap_pay[501];
+                    size_t ap_i;
+
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                           NETSNMP_DS_LIB_REVERSE_ENCODE, 0);
+#endif
+                    for (ap_i = 0; ap_i < sizeof(ap_pay); ap_i++)
+                        ap_pay[ap_i] = (u_char)((ap_i & 0x7f) + 1);
+
+                    for (ap_i = 0;
+                         ap_i < sizeof(priv_cases) / sizeof(priv_cases[0]);
+                         ap_i++) {
+                        netsnmp_session ap_sess;
+                        struct usmUser *ap_usr;
+                        size_t len_i;
+                        size_t pass_cnt = 0;
+                        size_t n_plens =
+                            sizeof(ap_plens) / sizeof(ap_plens[0]);
+                        int et_rc;
+
+                        snmp_sess_init(&ap_sess);
+                        ap_sess.version = SNMP_VERSION_3;
+                        ap_sess.securityModel = SNMP_SEC_MODEL_USM;
+                        ap_sess.securityLevel = SNMP_SEC_LEVEL_AUTHPRIV;
+                        ap_sess.securityName = strdup(priv_cases[ap_i].uname);
+                        ap_sess.securityNameLen =
+                            strlen(priv_cases[ap_i].uname);
+                        ap_sess.securityEngineID =
+                            netsnmp_memdup(ap_eng, sizeof(ap_eng));
+                        ap_sess.securityEngineIDLen = sizeof(ap_eng);
+                        ap_sess.securityAuthProto = snmp_duplicate_objid(
+                            usmHMACSHA1AuthProtocol,
+                            OID_LENGTH(usmHMACSHA1AuthProtocol));
+                        ap_sess.securityAuthProtoLen =
+                            OID_LENGTH(usmHMACSHA1AuthProtocol);
+                        ap_sess.securityPrivProto = snmp_duplicate_objid(
+                            priv_cases[ap_i].priv_proto,
+                            priv_cases[ap_i].priv_len);
+                        ap_sess.securityPrivProtoLen =
+                            priv_cases[ap_i].priv_len;
+                        ap_sess.securityAuthLocalKey =
+                            netsnmp_memdup(ap_auth, sizeof(ap_auth));
+                        ap_sess.securityAuthLocalKeyLen = sizeof(ap_auth);
+                        ap_sess.securityPrivLocalKey =
+                            netsnmp_memdup(ap_priv, sizeof(ap_priv));
+                        ap_sess.securityPrivLocalKeyLen = sizeof(ap_priv);
+                        ap_sess.engineBoots = 2;
+                        ap_sess.engineTime = 100;
+
+                        if (usm_create_user_from_session(&ap_sess) !=
+                            SNMPERR_SUCCESS) {
+                            OKF(0, ("usm_create_user_from_session failed "
+                                    "for forward %s", priv_cases[ap_i].label));
+                            netsnmp_cleanup_session(&ap_sess);
+                            continue;
+                        }
+                        et_rc = set_enginetime(ap_eng, sizeof(ap_eng),
+                                               2, 100, TRUE);
+                        if (et_rc != SNMPERR_SUCCESS) {
+                            OKF(0, ("set_enginetime failed for forward %s "
+                                    "(rc=%d)", priv_cases[ap_i].label, et_rc));
+                            ap_usr = usm_get_user(ap_eng, sizeof(ap_eng),
+                                                  priv_cases[ap_i].uname);
+                            if (ap_usr) {
+                                usm_remove_user(ap_usr);
+                                usm_free_user(ap_usr);
+                            }
+                            netsnmp_cleanup_session(&ap_sess);
+                            continue;
+                        }
+
+                        for (len_i = 0; len_i < n_plens; len_i++) {
+                            u_char ap_buf[1024];
+                            size_t ap_len = sizeof(ap_buf);
+                            netsnmp_pdu *ap_pdu;
+                            netsnmp_pdu *ap_parsed;
+                            int b_rc;
+
+                            ap_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                            ap_parsed = snmp_pdu_create(0);
+                            if (!ap_pdu || !ap_parsed) {
+                                if (ap_pdu)
+                                    snmp_free_pdu(ap_pdu);
+                                if (ap_parsed)
+                                    snmp_free_pdu(ap_parsed);
+                                break;
+                            }
+                            ap_pdu->version = SNMP_VERSION_3;
+                            ap_pdu->msgid = (long)(1200 + ap_i * 16 + len_i);
+                            ap_pdu->reqid = ap_pdu->msgid;
+                            ap_pdu->msgMaxSize = sizeof(ap_buf);
+                            ap_pdu->securityModel = SNMP_SEC_MODEL_USM;
+                            ap_pdu->securityLevel = SNMP_SEC_LEVEL_AUTHPRIV;
+                            ap_pdu->securityName =
+                                strdup(priv_cases[ap_i].uname);
+                            ap_pdu->securityNameLen =
+                                strlen(priv_cases[ap_i].uname);
+                            ap_pdu->securityEngineID =
+                                netsnmp_memdup(ap_eng, sizeof(ap_eng));
+                            ap_pdu->securityEngineIDLen = sizeof(ap_eng);
+                            ap_pdu->contextEngineID =
+                                netsnmp_memdup(ap_eng, sizeof(ap_eng));
+                            ap_pdu->contextEngineIDLen = sizeof(ap_eng);
+                            snmp_pdu_add_variable(ap_pdu, b_oid_base,
+                                                  OID_LENGTH(b_oid_base),
+                                                  ASN_OCTET_STR, ap_pay,
+                                                  ap_plens[len_i]);
+                            b_rc = snmpv3_packet_build(&ap_sess, ap_pdu,
+                                                       ap_buf, &ap_len,
+                                                       NULL, 0);
+                            if (b_rc == 0 &&
+                                snmp_parse(NULL, &ap_sess, ap_parsed,
+                                           ap_buf, ap_len) ==
+                                    SNMPERR_SUCCESS &&
+                                ap_parsed->variables &&
+                                ap_parsed->variables->type == ASN_OCTET_STR &&
+                                ap_parsed->variables->val_len ==
+                                    ap_plens[len_i] &&
+                                memcmp(ap_parsed->variables->val.string,
+                                       ap_pay, ap_plens[len_i]) == 0) {
+                                pass_cnt++;
+                            }
+                            snmp_free_pdu(ap_pdu);
+                            snmp_free_pdu(ap_parsed);
+                        }
+                        OKF(pass_cnt == n_plens,
+                            ("forward authPriv %s snmpv3_packet_build and "
+                             "snmp_parse round-trip (pass=%" NETSNMP_PRIz
+                             "u/%" NETSNMP_PRIz "u)",
+                             priv_cases[ap_i].label, pass_cnt, n_plens));
+
+                        ap_usr = usm_get_user(ap_eng, sizeof(ap_eng),
+                                              priv_cases[ap_i].uname);
+                        if (ap_usr) {
+                            usm_remove_user(ap_usr);
+                            usm_free_user(ap_usr);
+                        }
+                        netsnmp_cleanup_session(&ap_sess);
+                    }
+                }
+#endif /* authPriv forward round-trip */
+
+                /*
+                 * Forward 0-varbind header overflow (contextName) maps to
+                 * SNMPERR_TOO_LONG, and _forward_all_varbinds_valid() >64000B
+                 * distinguishes valid OCTET_STR from bad BIT_STR / non-str.
+                 */
+                {
+                    netsnmp_pdu *z_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    u_char *big64 = calloc(1, 64001);
+
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                           NETSNMP_DS_LIB_REVERSE_ENCODE, 0);
+#endif
+                    if (z_pdu && big64) {
+                        char *ctx = malloc(450);
+
+                        if (ctx) {
+                            memset(ctx, 'c', 450);
+                            z_pdu->version = SNMP_VERSION_3;
+                            z_pdu->msgid = 1290;
+                            z_pdu->reqid = 1290;
+                            z_pdu->msgMaxSize = SNMP_MIN_MAX_LEN;
+                            z_pdu->securityModel = SNMP_SEC_MODEL_USM;
+                            z_pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                            z_pdu->securityName = strdup(v3_user);
+                            z_pdu->securityNameLen = strlen(v3_user);
+                            z_pdu->securityEngineID =
+                                netsnmp_memdup(v3_eng, sizeof(v3_eng));
+                            z_pdu->securityEngineIDLen = sizeof(v3_eng);
+                            z_pdu->contextEngineID =
+                                netsnmp_memdup(v3_eng, sizeof(v3_eng));
+                            z_pdu->contextEngineIDLen = sizeof(v3_eng);
+                            z_pdu->contextName = ctx;
+                            z_pdu->contextNameLen = 450;
+                            sp_live->s_snmp_errno = 0;
+                            rc = _build_initial_pdu_packet(slp, z_pdu, 1);
+                            OKF(rc != SNMPERR_SUCCESS &&
+                                sp_live->s_snmp_errno == SNMPERR_TOO_LONG,
+                                ("_build_initial_pdu_packet 0-vb forward "
+                                 "contextName overflow returns TOO_LONG "
+                                 "(rc=%d err=%d)", rc, sp_live->s_snmp_errno));
+                        } else {
+                            OK(0, "allocated 0-vb forward contextName");
+                        }
+                    } else {
+                        OK(0, "allocated 0-vb forward overflow buffers");
+                    }
+                    if (z_pdu)
+                        snmp_free_pdu(z_pdu);
+
+                    if (big64) {
+                        static const struct {
+                            u_char      add_type;
+                            u_char      mut_type;
+                            u_char      first_byte;
+                            int         exp_err;
+                            const char *desc;
+                        } v64_cases[] = {
+                            { ASN_OCTET_STR, ASN_OCTET_STR, 0,
+                              SNMPERR_TOO_LONG, "valid >64000B OCTET_STR" },
+                            { ASN_BIT_STR, ASN_BIT_STR, 8,
+                              SNMPERR_BAD_ASN1_BUILD,
+                              "invalid >64000B BIT_STR" },
+                            { ASN_OCTET_STR, ASN_COUNTER, 0,
+                              SNMPERR_BAD_ASN1_BUILD,
+                              ">64000B non-string varbind" }
+                        };
+                        size_t vi;
+
+                        for (vi = 0;
+                             vi < sizeof(v64_cases) / sizeof(v64_cases[0]);
+                             vi++) {
+                            netsnmp_pdu *bp;
+                            netsnmp_variable_list *vp0;
+                            oid o2[10];
+
+                            bp = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                            if (bp) {
+                                bp->version = SNMP_VERSION_3;
+                                bp->msgid = (long)(1291 + vi);
+                                bp->reqid = bp->msgid;
+                                bp->msgMaxSize = 600;
+                                bp->securityModel = SNMP_SEC_MODEL_USM;
+                                bp->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                                bp->securityName = strdup(v3_user);
+                                bp->securityNameLen = strlen(v3_user);
+                                bp->securityEngineID =
+                                    netsnmp_memdup(v3_eng, sizeof(v3_eng));
+                                bp->securityEngineIDLen = sizeof(v3_eng);
+                                bp->contextEngineID =
+                                    netsnmp_memdup(v3_eng, sizeof(v3_eng));
+                                bp->contextEngineIDLen = sizeof(v3_eng);
+                                big64[0] = v64_cases[vi].first_byte;
+                                memcpy(o2, b_oid_base, sizeof(b_oid_base));
+                                o2[9] = 1;
+                                vp0 = snmp_pdu_add_variable(
+                                    bp, o2, OID_LENGTH(o2),
+                                    v64_cases[vi].add_type, big64, 64001);
+                                o2[9] = 2;
+                                snmp_pdu_add_variable(
+                                    bp, o2, OID_LENGTH(o2),
+                                    ASN_OCTET_STR, payload, 20);
+                                if (vp0)
+                                    vp0->type = v64_cases[vi].mut_type;
+                                sp_live->s_snmp_errno = 0;
+                                rc = _build_initial_pdu_packet(slp, bp, 1);
+                                OKF(rc != SNMPERR_SUCCESS &&
+                                    sp_live->s_snmp_errno ==
+                                        v64_cases[vi].exp_err,
+                                    ("_forward_all_varbinds_valid %s "
+                                     "(rc=%d err=%d)", v64_cases[vi].desc,
+                                     rc, sp_live->s_snmp_errno));
+                                snmp_free_pdu(bp);
+                            } else {
+                                OK(0, "allocated >64000B forward PDU");
+                            }
+                        }
+
+                        /* Mid-size (2000B/3000B) heap_buf growth and fail. */
+                        {
+                            static const struct {
+                                u_char      mut_type1;
+                                u_char      mut_type2;
+                                size_t      len1;
+                                size_t      len2;
+                                int         exp_err;
+                                const char *desc;
+                            } h_cases[] = {
+                                { ASN_OCTET_STR, ASN_OCTET_STR, 2000, 3000,
+                                  SNMPERR_TOO_LONG,
+                                  "valid 2000B/3000B heap_buf growth" },
+                                { ASN_COUNTER, ASN_OCTET_STR, 2000, 0,
+                                  SNMPERR_BAD_ASN1_BUILD,
+                                  "invalid 2000B non-int frees heap_buf" },
+                                { ASN_OCTET_STR, ASN_COUNTER, 2000, 3000,
+                                  SNMPERR_BAD_ASN1_BUILD,
+                                  "invalid 3000B vb2 frees realloc heap_buf" }
+                            };
+                            size_t hi;
+
+                            big64[0] = 0;
+                            for (hi = 0;
+                                 hi < sizeof(h_cases) / sizeof(h_cases[0]);
+                                 hi++) {
+                                netsnmp_pdu *hp =
+                                    snmp_pdu_create(SNMP_MSG_RESPONSE);
+                                netsnmp_variable_list *hv1, *hv2;
+                                oid ho[10];
+
+                                if (hp) {
+                                    hp->version = SNMP_VERSION_3;
+                                    hp->msgid = (long)(1295 + hi);
+                                    hp->reqid = hp->msgid;
+                                    hp->msgMaxSize = 600;
+                                    hp->securityModel = SNMP_SEC_MODEL_USM;
+                                    hp->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                                    hp->securityName = strdup(v3_user);
+                                    hp->securityNameLen = strlen(v3_user);
+                                    hp->securityEngineID =
+                                        netsnmp_memdup(v3_eng, sizeof(v3_eng));
+                                    hp->securityEngineIDLen = sizeof(v3_eng);
+                                    hp->contextEngineID =
+                                        netsnmp_memdup(v3_eng, sizeof(v3_eng));
+                                    hp->contextEngineIDLen = sizeof(v3_eng);
+                                    memcpy(ho, b_oid_base, sizeof(b_oid_base));
+                                    ho[9] = 1;
+                                    hv1 = snmp_pdu_add_variable(
+                                        hp, ho, OID_LENGTH(ho),
+                                        ASN_OCTET_STR, big64,
+                                        h_cases[hi].len1);
+                                    if (hv1)
+                                        hv1->type = h_cases[hi].mut_type1;
+                                    if (h_cases[hi].len2 > 0) {
+                                        ho[9] = 2;
+                                        hv2 = snmp_pdu_add_variable(
+                                            hp, ho, OID_LENGTH(ho),
+                                            ASN_OCTET_STR, big64,
+                                            h_cases[hi].len2);
+                                        if (hv2)
+                                            hv2->type = h_cases[hi].mut_type2;
+                                    }
+                                    sp_live->s_snmp_errno = 0;
+                                    rc = _build_initial_pdu_packet(slp, hp, 1);
+                                    OKF(rc != SNMPERR_SUCCESS &&
+                                        sp_live->s_snmp_errno ==
+                                            h_cases[hi].exp_err,
+                                        ("_forward_all_varbinds_valid %s "
+                                         "(rc=%d err=%d)", h_cases[hi].desc,
+                                         rc, sp_live->s_snmp_errno));
+                                    snmp_free_pdu(hp);
+                                } else {
+                                    OK(0, "allocated mid-size forward PDU");
+                                }
+                            }
+                        }
+                    }
+                    free(big64);
+                }
+
+                snmp_sess_close(slp);
+            } else {
+                if (slp)
+                    snmp_sess_close(slp);
+                OK(0, "opened in-memory capture session for SNMPv3");
+            }
+        }
+#endif /* NETSNMP_SECMOD_USM */
+
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+        /*
+         * 4l-2b. TSM bulk trimming clones/restores securityStateRef and clears
+         *        transport_data so tsm_rgenerate_out_msg() emits zero
+         *        "needed to free transport data" errors.
+         */
+        if (find_sec_mod(NETSNMP_TSM_SECURITY_MODEL) != NULL) {
+            static u_char tsm_eng[] = { 0x80, 0x00, 0x1f, 0x88, 0x80, 0x02 };
+            static char tsm_user[] = "t128tsmbulk";
+            netsnmp_session tsm_tmpl;
+            netsnmp_transport *tsm_tr;
+            struct session_list *tsm_slp;
+            netsnmp_pdu *pdu;
+            int rc, i, vb_cnt;
+
+            netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_REVERSE_ENCODE, 1);
+            tsm_tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+            if (tsm_tr) {
+                tsm_tr->sock = NETSNMP_INVALID_SOCKET;
+                tsm_tr->msgMaxSize = 65507;
+                tsm_tr->f_send = _t128_cap_send;
+                tsm_tr->f_close = _t128_cap_close;
+            }
+            snmp_sess_init(&tsm_tmpl);
+            tsm_tmpl.version = SNMP_VERSION_3;
+            tsm_tmpl.securityModel = NETSNMP_TSM_SECURITY_MODEL;
+            tsm_tmpl.securityLevel = SNMP_SEC_LEVEL_AUTHPRIV;
+            tsm_tmpl.securityName = tsm_user;
+            tsm_tmpl.securityNameLen = strlen(tsm_user);
+            tsm_tmpl.sndMsgMaxSize = 65507;
+            tsm_tmpl.rcvMsgMaxSize = 65507;
+            tsm_slp = tsm_tr ?
+                snmp_sess_add(&tsm_tmpl, tsm_tr, NULL, NULL) : NULL;
+            if (tsm_slp) {
+                netsnmp_tsmSecurityReference *tsm_ref;
+                netsnmp_tmStateReference *tm_ref;
+                netsnmp_log_handler *logh;
+                int had_tm_data = 0;
+
+                pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                tsm_ref = SNMP_MALLOC_TYPEDEF(netsnmp_tsmSecurityReference);
+                tm_ref = SNMP_MALLOC_TYPEDEF(netsnmp_tmStateReference);
+                if (pdu && tsm_ref && tm_ref) {
+                    strcpy(tm_ref->securityName, tsm_user);
+                    tm_ref->securityNameLen = strlen(tsm_user);
+                    tm_ref->transportSecurityLevel = SNMP_SEC_LEVEL_AUTHPRIV;
+                    tsm_ref->tmStateRef = tm_ref;
+
+                    pdu->version = SNMP_VERSION_3;
+                    pdu->msgid = 1107;
+                    pdu->reqid = 1107;
+                    pdu->msgMaxSize = 600;
+                    pdu->securityModel = NETSNMP_TSM_SECURITY_MODEL;
+                    pdu->securityLevel = SNMP_SEC_LEVEL_AUTHPRIV;
+                    pdu->securityName = strdup(tsm_user);
+                    pdu->securityNameLen = strlen(tsm_user);
+                    pdu->contextEngineID =
+                        netsnmp_memdup(tsm_eng, sizeof(tsm_eng));
+                    pdu->contextEngineIDLen = sizeof(tsm_eng);
+                    pdu->securityStateRef = tsm_ref;
+                    for (i = 0; i < 10; i++) {
+                        oid o[10];
+
+                        memcpy(o, b_oid_base, sizeof(b_oid_base));
+                        o[9] = (oid)(i + 1);
+                        snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                              ASN_OCTET_STR, payload, 100);
+                    }
+                    _t128_tsm_err_logs = 0;
+                    logh = netsnmp_register_loghandler(
+                        NETSNMP_LOGHANDLER_CALLBACK, LOG_DEBUG);
+                    snmp_register_callback(SNMP_CALLBACK_LIBRARY,
+                                           SNMP_CALLBACK_LOGGING,
+                                           _t128_tsm_log_cb, NULL);
+                    _t128_cap_send_len = 0;
+                    rc = _build_initial_pdu_packet(tsm_slp, pdu, 1);
+                    vb_cnt = count_varbinds(pdu->variables);
+                    had_tm_data = (pdu->transport_data != NULL &&
+                                   pdu->transport_data_length ==
+                                       sizeof(*tm_ref));
+                    snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                                             SNMP_CALLBACK_LOGGING,
+                                             _t128_tsm_log_cb, NULL, 0);
+                    netsnmp_remove_loghandler(logh);
+                    if (rc == SNMPERR_SUCCESS) {
+                        if (snmp_sess_send(tsm_slp, pdu) == 0)
+                            snmp_free_pdu(pdu);
+                    } else {
+                        snmp_free_pdu(pdu);
+                    }
+                    OKF(rc == SNMPERR_SUCCESS && vb_cnt >= 1 && vb_cnt < 10 &&
+                        _t128_cap_send_len > 0 && _t128_cap_send_len <= 600 &&
+                        had_tm_data && _t128_tsm_err_logs == 0,
+                        ("_build_initial_pdu_packet TSM trims cleanly "
+                         "without transport_data LOG_ERR "
+                         "(vb=%d, len=%d, errs=%d)",
+                         vb_cnt, _t128_cap_send_len, _t128_tsm_err_logs));
+                } else {
+                    free(tm_ref);
+                    free(tsm_ref);
+                    if (pdu)
+                        snmp_free_pdu(pdu);
+                    OK(0, "allocated SNMPv3 TSM bulk PDU");
+                }
+                snmp_sess_close(tsm_slp);
+            } else {
+                OK(0, "opened in-memory capture session for TSM");
+            }
+        }
+#endif /* NETSNMP_USE_REVERSE_ASNENCODING */
+
+#ifndef NETSNMP_DISABLE_SNMPV2C
+        /*
+         * 4l-3. _build_initial_pdu_packet() bulk truncation for SNMPv2c:
+         *       - msgMaxSize=1472 with 3 x 500B varbinds (reverse & forward)
+         *         keeps 2 varbinds (>1000B, <=1472B) and parses cleanly
+         *       - msgMaxSize=1472 with 3 x 600B varbinds keeps 2 varbinds
+         *         (>1200B, <=1472B) instead of returning GENERR
+         */
+        {
+            static u_char v2_comm[] = "t128comm";
+            netsnmp_session tmpl;
+            netsnmp_transport *tr;
+            struct session_list *slp;
+            netsnmp_pdu *pdu;
+            int rc, i, vb_cnt, mode_i;
+
+            tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+            if (tr) {
+                tr->sock = NETSNMP_INVALID_SOCKET;
+                tr->msgMaxSize = 65507;
+                tr->f_send = _t128_cap_send;
+                tr->f_close = _t128_cap_close;
+            }
+            snmp_sess_init(&tmpl);
+            tmpl.version = SNMP_VERSION_2c;
+            tmpl.community = v2_comm;
+            tmpl.community_len = 8;
+            tmpl.sndMsgMaxSize = 65507;
+            tmpl.rcvMsgMaxSize = 65507;
+            slp = tr ? snmp_sess_add(&tmpl, tr, NULL, NULL) : NULL;
+
+            if (slp) {
+                for (mode_i = 0; mode_i < 2; mode_i++) {
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                           NETSNMP_DS_LIB_REVERSE_ENCODE,
+                                           mode_i == 0 ? 1 : 0);
+#else
+                    if (mode_i == 0)
+                        continue;
+#endif
+                    pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (pdu) {
+                        pdu->version = SNMP_VERSION_2c;
+                        pdu->reqid = 1200 + mode_i;
+                        pdu->msgMaxSize = SNMP_MAX_MSG_SIZE;
+                        pdu->community = netsnmp_memdup(v2_comm, 8);
+                        pdu->community_len = 8;
+                        for (i = 0; i < 3; i++) {
+                            oid o[10];
+
+                            memcpy(o, b_oid_base, sizeof(b_oid_base));
+                            o[9] = (oid)(i + 1);
+                            snmp_pdu_add_variable(pdu, o, OID_LENGTH(o),
+                                                  ASN_OCTET_STR, payload, 500);
+                        }
+                        _t128_cap_send_len = 0;
+                        rc = _build_initial_pdu_packet(slp, pdu, 1);
+                        vb_cnt = count_varbinds(pdu->variables);
+                        if (rc == SNMPERR_SUCCESS) {
+                            if (snmp_sess_send(slp, pdu) == 0)
+                                snmp_free_pdu(pdu);
+                        } else {
+                            snmp_free_pdu(pdu);
+                        }
+                        OKF(rc == SNMPERR_SUCCESS && vb_cnt == 2 &&
+                            _t128_cap_send_len > 1000 &&
+                            _t128_cap_send_len <= SNMP_MAX_MSG_SIZE,
+                            ("_build_initial_pdu_packet SNMPv2c 3x500B keeps "
+                             "2 varbinds within 1472B (%s, vb=%d, len=%d)",
+                             mode_i == 0 ? "reverse" : "forward",
+                             vb_cnt, _t128_cap_send_len));
+                        if (rc == SNMPERR_SUCCESS &&
+                            _t128_cap_send_len > 0 &&
+                            (size_t)_t128_cap_send_len <=
+                                sizeof(_t128_cap_send_buf)) {
+                            netsnmp_session p_sess;
+                            netsnmp_pdu *parsed = snmp_pdu_create(0);
+
+                            snmp_sess_init(&p_sess);
+                            p_sess.version = SNMP_VERSION_2c;
+                            if (parsed) {
+                                int p_rc = snmp_parse(NULL, &p_sess, parsed,
+                                                      _t128_cap_send_buf,
+                                                      (size_t)
+                                                      _t128_cap_send_len);
+
+                                OKF(p_rc == SNMPERR_SUCCESS &&
+                                    parsed->command == SNMP_MSG_RESPONSE &&
+                                    parsed->errstat == SNMP_ERR_NOERROR &&
+                                    count_varbinds(parsed->variables) == 2,
+                                    ("_build_initial_pdu_packet SNMPv2c "
+                                     "trimmed wire packet parses cleanly "
+                                     "(%s, rc=%d, vb=%d)",
+                                     mode_i == 0 ? "reverse" : "forward",
+                                     p_rc,
+                                     count_varbinds(parsed->variables)));
+                                snmp_free_pdu(parsed);
+                            } else {
+                                OK(0, "allocated SNMPv2c wire parse PDU");
+                            }
+                        }
+                    } else {
+                        OK(0, "allocated SNMPv2c 3x500B bulk PDU");
+                    }
+
+                    pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                    if (pdu) {
+                        oid o2[10];
+
+                        pdu->version = SNMP_VERSION_2c;
+                        pdu->reqid = 1210 + mode_i;
+                        pdu->msgMaxSize = SNMP_MAX_MSG_SIZE;
+                        pdu->community = netsnmp_memdup(v2_comm, 8);
+                        pdu->community_len = 8;
+                        snmp_pdu_add_variable(pdu, b_oid_base,
+                                              OID_LENGTH(b_oid_base),
+                                              ASN_OCTET_STR, payload, 600);
+                        memcpy(o2, b_oid_base, sizeof(b_oid_base));
+                        o2[9] = 2;
+                        snmp_pdu_add_variable(pdu, o2, OID_LENGTH(o2),
+                                              ASN_OCTET_STR, payload, 600);
+                        o2[9] = 3;
+                        snmp_pdu_add_variable(pdu, o2, OID_LENGTH(o2),
+                                              ASN_OCTET_STR, payload, 600);
+                        _t128_cap_send_len = 0;
+                        rc = _build_initial_pdu_packet(slp, pdu, 1);
+                        vb_cnt = count_varbinds(pdu->variables);
+                        if (rc == SNMPERR_SUCCESS) {
+                            if (snmp_sess_send(slp, pdu) == 0)
+                                snmp_free_pdu(pdu);
+                        } else {
+                            snmp_free_pdu(pdu);
+                        }
+                        OKF(rc == SNMPERR_SUCCESS && vb_cnt == 2 &&
+                            _t128_cap_send_len > 1200 &&
+                            _t128_cap_send_len <= SNMP_MAX_MSG_SIZE,
+                            ("_build_initial_pdu_packet SNMPv2c >484B first "
+                             "varbind succeeds (%s, vb=%d, len=%d)",
+                             mode_i == 0 ? "reverse" : "forward",
+                             vb_cnt, _t128_cap_send_len));
+                    } else {
+                        OK(0, "allocated SNMPv2c >484B first varbind PDU");
+                    }
+                }
+                /* Forward-mode retransmit via snmp_sess_timeout() > 2048B. */
+                {
+                    netsnmp_session r_tmpl;
+                    netsnmp_transport *r_tr;
+                    struct session_list *r_slp;
+                    netsnmp_pdu *r_pdu;
+
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+                    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                           NETSNMP_DS_LIB_REVERSE_ENCODE, 0);
+#endif
+                    r_tr = SNMP_MALLOC_TYPEDEF(netsnmp_transport);
+                    if (r_tr) {
+                        r_tr->sock = NETSNMP_INVALID_SOCKET;
+                        r_tr->msgMaxSize = 4096;
+                        r_tr->f_send = _t128_cap_send;
+                        r_tr->f_close = _t128_cap_close;
+                    }
+                    snmp_sess_init(&r_tmpl);
+                    r_tmpl.version = SNMP_VERSION_2c;
+                    r_tmpl.community = v2_comm;
+                    r_tmpl.community_len = 8;
+                    r_tmpl.timeout = 1000;
+                    r_tmpl.retries = 1;
+                    r_tmpl.sndMsgMaxSize = 4096;
+                    r_slp = r_tr ? snmp_sess_add(&r_tmpl, r_tr, NULL, NULL) :
+                        NULL;
+                    r_pdu = snmp_pdu_create(SNMP_MSG_GET);
+                    if (r_slp && r_pdu) {
+                        r_pdu->version = SNMP_VERSION_2c;
+                        r_pdu->reqid = 1220;
+                        r_pdu->msgMaxSize = 4096;
+                        r_pdu->community = netsnmp_memdup(v2_comm, 8);
+                        r_pdu->community_len = 8;
+                        for (i = 0; i < 5; i++) {
+                            oid o[10];
+
+                            memcpy(o, b_oid_base, sizeof(b_oid_base));
+                            o[9] = (oid)(i + 1);
+                            snmp_pdu_add_variable(r_pdu, o, OID_LENGTH(o),
+                                                  ASN_OCTET_STR, payload, 500);
+                        }
+                        _t128_cap_send_calls = 0;
+                        _t128_cap_send_len = 0;
+                        if (snmp_sess_send(r_slp, r_pdu) == 0) {
+                            snmp_free_pdu(r_pdu);
+                            OK(0, "sent >2048B forward SNMPv2c GET");
+                        } else {
+                            int first_len = _t128_cap_send_len;
+                            struct timeval r_start, r_now;
+
+                            netsnmp_get_monotonic_clock(&r_start);
+                            _t128_cap_send_len = 0;
+                            while (_t128_cap_send_calls < 2) {
+#ifdef WIN32
+                                Sleep(2);
+#else
+                                struct timeval rtv;
+
+                                rtv.tv_sec = 0;
+                                rtv.tv_usec = 2000;
+                                select(0, NULL, NULL, NULL, &rtv);
+#endif
+                                snmp_sess_timeout(r_slp);
+                                netsnmp_get_monotonic_clock(&r_now);
+                                if ((r_now.tv_sec - r_start.tv_sec) * 1000000L +
+                                    (r_now.tv_usec - r_start.tv_usec) >= 100000)
+                                    break;
+                            }
+                            OKF(_t128_cap_send_calls == 2 &&
+                                first_len > 2048 && first_len <= 4096 &&
+                                _t128_cap_send_len == first_len,
+                                ("snmp_sess_timeout retransmits >2048B forward "
+                                 "PDU (calls=%d first=%d resend=%d)",
+                                 _t128_cap_send_calls, first_len,
+                                 _t128_cap_send_len));
+                        }
+                    } else {
+                        if (r_pdu)
+                            snmp_free_pdu(r_pdu);
+                        OK(0, "setup forward >2048B retransmit test");
+                    }
+                    if (r_slp)
+                        snmp_sess_close(r_slp);
+                }
+                snmp_sess_close(slp);
+            } else {
+                OK(0, "opened in-memory capture session for SNMPv2c");
+            }
+        }
+#endif /* !NETSNMP_DISABLE_SNMPV2C */
+
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+        netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_REVERSE_ENCODE, orig_rev);
+#endif
+
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT) && \
+    !defined(NETSNMP_DISABLE_SNMPV2C) && !defined(WIN32)
+        /*
+         * 4l-4. snmp_synch_response_cb() forwards OP_DISCONNECT to orig_cb,
+         *       gates SNMP_FLAGS_RESP_CALLBACK on !lstate.disconnected,
+         *       preserves callback overrides made in orig_cb, and pins
+         *       read_depth when orig_cb closes the session.
+         */
+        {
+            netsnmp_transport *sc_lis;
+            struct sockaddr_in sc_sin;
+            socklen_t sc_sinlen = sizeof(sc_sin);
+
+            memset(&sc_sin, 0, sizeof(sc_sin));
+            sc_lis = netsnmp_tdomain_transport("tcp:127.0.0.1:0", 1, "tcp");
+            if (sc_lis &&
+                getsockname(sc_lis->sock, (struct sockaddr *)&sc_sin,
+                            &sc_sinlen) == 0) {
+                static u_char sc_comm[] = "public";
+                char sc_dest[32];
+                size_t sc_i;
+
+                snprintf(sc_dest, sizeof(sc_dest), "tcp:127.0.0.1:%u",
+                         (unsigned)ntohs(sc_sin.sin_port));
+                for (sc_i = 0; sc_i < 5; sc_i++) {
+                    netsnmp_transport *sc_tr;
+                    netsnmp_session sc_tmpl, *sc_ss = NULL;
+                    struct session_list *sc_slp = NULL;
+                    struct _t128_synch_ctx sc_ctx;
+                    void (*resp_fn)(void) = _t128_synch_resp_cb;
+                    int sc_cfd;
+
+                    sc_tr = netsnmp_tdomain_transport(sc_dest, 0, "tcp");
+                    sc_cfd = sc_tr ? sc_lis->f_accept(sc_lis) : -1;
+                    snmp_sess_init(&sc_tmpl);
+                    sc_tmpl.version = SNMP_VERSION_2c;
+                    sc_tmpl.retries = 0;
+                    sc_tmpl.timeout = 500000;
+                    sc_tmpl.community = sc_comm;
+                    sc_tmpl.community_len = sizeof(sc_comm) - 1;
+                    memset(&sc_ctx, 0, sizeof(sc_ctx));
+                    sc_ctx.close_in_cb = (sc_i == 0 || sc_i == 4);
+                    sc_ctx.next_cb = _t128_synch_next_cb;
+                    if (sc_i != 2) {
+                        sc_tmpl.callback = _t128_synch_orig_cb;
+                        sc_tmpl.callback_magic = &sc_ctx;
+                    }
+                    sc_tmpl.flags |= SNMP_FLAGS_RESP_CALLBACK;
+                    memcpy(&sc_tmpl.myvoid, &resp_fn, sizeof(sc_tmpl.myvoid));
+                    if (sc_tr && sc_cfd >= 0) {
+                        if (sc_i == 3) {
+                            sc_slp = snmp_sess_add(&sc_tmpl, sc_tr,
+                                                   NULL, NULL);
+                            sc_ss = sc_slp ? snmp_sess_session(sc_slp) : NULL;
+                        } else {
+                            sc_ss = snmp_add(&sc_tmpl, sc_tr, NULL, NULL);
+                            if (sc_i == 4 && sc_ss)
+                                sc_slp = snmp_sess_pointer(sc_ss);
+                        }
+                    }
+                    if (sc_ss && sc_cfd >= 0 &&
+                        (sc_i < 3 || sc_slp != NULL)) {
+                        netsnmp_pdu *sc_req, *sc_resp = NULL;
+                        int sc_rc;
+
+                        close(sc_cfd);
+                        sc_cfd = -1;
+                        _t128_synch_resp_cb_calls = 0;
+                        sc_req = snmp_pdu_create(SNMP_MSG_GET);
+                        if (sc_req) {
+                            snmp_add_null_var(sc_req, b_oid_base,
+                                              OID_LENGTH(b_oid_base));
+                            if (sc_i >= 3)
+                                sc_rc = snmp_sess_synch_response(
+                                    sc_slp, sc_req, &sc_resp);
+                            else
+                                sc_rc = snmp_synch_response(
+                                    sc_ss, sc_req, &sc_resp);
+                        } else {
+                            sc_rc = -999;
+                        }
+                        if (sc_i == 0 || sc_i == 4) {
+                            OKF(sc_rc == STAT_ERROR && sc_resp == NULL &&
+                                sc_ctx.disconnect_calls == 1 &&
+                                sc_ctx.dummy_calls == 0 &&
+                                _t128_synch_resp_cb_calls == 0 &&
+                                snmp_sess_pointer(sc_ss) == NULL,
+                                ("%s close-in-cb disconnect "
+                                 "(rc=%d dc=%d rcb=%d)",
+                                 sc_i == 0 ? "snmp_synch_response_cb" :
+                                             "snmp_sess_synch_response",
+                                 sc_rc, sc_ctx.disconnect_calls,
+                                 _t128_synch_resp_cb_calls));
+                        } else if (sc_i == 2) {
+                            OKF(sc_rc == STAT_ERROR && sc_resp == NULL &&
+                                _t128_synch_resp_cb_calls == 0 &&
+                                sc_ss->callback == NULL &&
+                                sc_ss->callback_magic == NULL,
+                                ("snmp_synch_response_cb NULL orig_cb "
+                                 "disconnect suppresses RESP_CALLBACK "
+                                 "(rc=%d rcb=%d)",
+                                 sc_rc, _t128_synch_resp_cb_calls));
+                            snmp_close(sc_ss);
+                        } else {
+                            OKF(sc_rc == STAT_ERROR && sc_resp == NULL &&
+                                sc_ctx.disconnect_calls == 1 &&
+                                sc_ctx.dummy_calls == 0 &&
+                                _t128_synch_resp_cb_calls == 0 &&
+                                sc_ss->callback == _t128_synch_next_cb,
+                                ("%s preserves swapped cb "
+                                 "(rc=%d dc=%d rcb=%d)",
+                                 sc_i == 1 ? "snmp_synch_response_cb" :
+                                             "snmp_sess_synch_response",
+                                 sc_rc, sc_ctx.disconnect_calls,
+                                 _t128_synch_resp_cb_calls));
+                            if (sc_i == 3)
+                                snmp_sess_close(sc_slp);
+                            else
+                                snmp_close(sc_ss);
+                        }
+                        if (sc_resp)
+                            snmp_free_pdu(sc_resp);
+                    } else {
+                        OK(0, "setup snmp_synch_response_cb disconnect test");
+                        if (sc_cfd >= 0)
+                            close(sc_cfd);
+                        if (sc_i == 3 && sc_slp)
+                            snmp_sess_close(sc_slp);
+                        else if (sc_ss)
+                            snmp_close(sc_ss);
+                        else if (sc_tr)
+                            netsnmp_transport_free(sc_tr);
+                    }
+                }
+            } else {
+                OK(0, "opened TCP listener for snmp_synch_response_cb test");
+            }
+            if (sc_lis) {
+                sc_lis->f_close(sc_lis);
+                netsnmp_transport_free(sc_lis);
+            }
+        }
+#endif /* TCP_DOMAIN && !NO_LISTEN && !DISABLE_SNMPV2C && !WIN32 */
     }
 
     snmp_unregister_callback(SNMP_CALLBACK_APPLICATION,
