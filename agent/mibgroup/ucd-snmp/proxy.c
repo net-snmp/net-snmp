@@ -448,6 +448,19 @@ _proxy_clear_inclusive(const netsnmp_agent_request_info *reqinfo,
         request->inclusive = 0;
 }
 
+static netsnmp_request_info *
+_proxy_next_sent_request(const netsnmp_agent_request_info *reqinfo,
+                         netsnmp_request_info *request)
+{
+    if (!_proxy_is_inclusive_pass1(reqinfo))
+        return request;
+
+    while (request && request->requestvb &&
+           request->requestvb->type == SNMP_NOSUCHOBJECT)
+        request = request->next;
+    return request;
+}
+
 static int
 _proxy_is_getnext_or_getbulk(const netsnmp_agent_request_info *reqinfo)
 {
@@ -527,9 +540,22 @@ _proxy_mark_error_all(netsnmp_agent_request_info *reqinfo,
                       netsnmp_request_info *requests, int err)
 {
     netsnmp_request_info *request;
+    int marked = 0;
 
-    for (request = requests; request; request = request->next)
+    if (!reqinfo || !_proxy_is_inclusive_pass1(reqinfo)) {
+        for (request = requests; request; request = request->next)
+            netsnmp_set_request_error(reqinfo, request, err);
+        return;
+    }
+    for (request = _proxy_next_sent_request(reqinfo, requests); request;
+         request = _proxy_next_sent_request(reqinfo, request->next)) {
         netsnmp_set_request_error(reqinfo, request, err);
+        marked = 1;
+    }
+    if (!marked) {
+        for (request = requests; request; request = request->next)
+            netsnmp_set_request_error(reqinfo, request, err);
+    }
 }
 
 static void
@@ -686,7 +712,7 @@ proxy_handler(netsnmp_mib_handler *handler,
     u_char         *configured = NULL;
     netsnmp_delegated_cache *cache;
     struct proxy_delegated_box *cache_box;
-    int             result;
+    int             result, sent_count = 0;
 
     DEBUGMSGTL(("proxy", "proxy handler starting, mode = %d\n",
                 reqinfo->mode));
@@ -745,6 +771,16 @@ proxy_handler(netsnmp_mib_handler *handler,
         ourname = request->requestvb->name;
         ourlength = request->requestvb->name_length;
 
+        if (_proxy_is_inclusive_pass1(reqinfo) &&
+            snmp_oid_compare(ourname, ourlength, lower_oid, lower_len) < 0) {
+            DEBUGMSGTL(("proxy", "Pass-1 inclusive GET below range\n"));
+            request->delegated = REQUEST_IS_NOT_DELEGATED;
+            snmp_set_var_typed_value(request->requestvb, SNMP_NOSUCHOBJECT,
+                                     NULL, 0);
+            request = request->next;
+            continue;
+        }
+
         if ((reqinfo->mode == MODE_GETNEXT ||
              reqinfo->mode == MODE_GETBULK) &&
             (snmp_oid_compare(ourname, ourlength, lower_oid, lower_len) < 0 ||
@@ -771,7 +807,13 @@ proxy_handler(netsnmp_mib_handler *handler,
                                   request->requestvb->val.string,
                                   request->requestvb->val_len) == NULL)
             return _proxy_abort_handler(reqinfo, requests, pdu);
+        sent_count++;
         request = request->next;
+    }
+
+    if (sent_count == 0) {
+        snmp_free_pdu(pdu);
+        return SNMP_ERR_NOERROR;
     }
 
     /*
@@ -795,7 +837,10 @@ proxy_handler(netsnmp_mib_handler *handler,
     }
     /* Hold one reference across snmp_async_send_cp() for send errors. */
     cache_box->base.refcnt++;
-    netsnmp_handler_mark_requests_as_delegated(requests, REQUEST_IS_DELEGATED);
+    for (request = _proxy_next_sent_request(reqinfo, requests); request;
+         request = _proxy_next_sent_request(reqinfo, request->next)) {
+        request->delegated = REQUEST_IS_DELEGATED;
+    }
     result = snmp_async_send_cp(sp->sess, pdu, _proxy_async_got_response,
                                 cache_box, 1);
     if (result == 0) {
@@ -833,7 +878,8 @@ proxy_handler(netsnmp_mib_handler *handler,
  * errindex, falling back to all requests when errindex is out of range.
  */
 static void
-_proxy_set_requests_error(netsnmp_request_info *requests,
+_proxy_set_requests_error(netsnmp_agent_request_info *reqinfo,
+                          netsnmp_request_info *requests,
                           long errstat, long errindex)
 {
     int err;
@@ -845,10 +891,23 @@ _proxy_set_requests_error(netsnmp_request_info *requests,
 
     netsnmp_handler_mark_requests_as_delegated(requests,
                                                REQUEST_IS_NOT_DELEGATED);
-    if (errindex <= 0 || errindex > INT_MAX ||
-        netsnmp_request_set_error_idx(requests, err, errindex) !=
-        SNMPERR_SUCCESS) {
-        netsnmp_request_set_error_all(requests, err);
+    if (errindex > 0 && _proxy_is_inclusive_pass1(reqinfo)) {
+        netsnmp_request_info *err_req = _proxy_next_sent_request(reqinfo,
+                                                                 requests);
+        long i = 1;
+
+        while (err_req && i < errindex) {
+            err_req = _proxy_next_sent_request(reqinfo, err_req->next);
+            i++;
+        }
+        if (err_req)
+            netsnmp_set_request_error(reqinfo, err_req, err);
+        else
+            _proxy_mark_error_all(reqinfo, requests, err);
+    } else if (errindex <= 0 || errindex > INT_MAX ||
+               netsnmp_request_set_error_idx(requests, err, errindex) !=
+               SNMPERR_SUCCESS) {
+        _proxy_mark_error_all(reqinfo, requests, err);
     }
 }
 
@@ -970,21 +1029,24 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
 		 */
                 DEBUGMSGTL(("proxy", "got SET error %s, index %ld\n",
                             snmp_errstring(pdu->errstat), pdu->errindex));
-                _proxy_set_requests_error(requests, pdu->errstat,
-                                          pdu->errindex);
+                _proxy_set_requests_error(cache->reqinfo, requests,
+                                          pdu->errstat, pdu->errindex);
             }
 #endif /* !NETSNMP_NO_WRITE_SUPPORT */
             else {
-                _proxy_set_requests_error(requests, pdu->errstat,
-                                          pdu->errindex);
+                _proxy_set_requests_error(cache->reqinfo, requests,
+                                          pdu->errstat, pdu->errindex);
             }
 
         /*
          * update the original request varbinds with the results 
          */
-        } else for (var = vars, request = requests;
+        } else for (var = vars,
+                    request = _proxy_next_sent_request(cache->reqinfo,
+                                                       requests);
              request && var;
-             request = request->next, var = var->next_variable) {
+             request = _proxy_next_sent_request(cache->reqinfo, request->next),
+             var = var->next_variable) {
             if (!_proxy_valid_response_varbind(cache->reqinfo->mode, var)) {
                 DEBUGMSGTL(("proxy",
                             "invalid response varbind type 0x%02x (len=%d)\n",
@@ -1090,7 +1152,7 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
             _proxy_clear_inclusive(cache->reqinfo, requests);
             netsnmp_handler_mark_requests_as_delegated(
                 requests, REQUEST_IS_NOT_DELEGATED);
-            netsnmp_request_set_error_all(requests, SNMP_ERR_GENERR);
+            _proxy_mark_error_all(cache->reqinfo, requests, SNMP_ERR_GENERR);
         } else if (cache->reqinfo->mode == MODE_GETBULK) {
             /* fix bulk_to_next operations */
             netsnmp_bulk_to_next_fix_requests(requests);
@@ -1102,7 +1164,7 @@ fail_response:
         _proxy_clear_inclusive(cache->reqinfo, requests);
         netsnmp_handler_mark_requests_as_delegated(requests,
                                                    REQUEST_IS_NOT_DELEGATED);
-        netsnmp_request_set_error_all(requests, SNMP_ERR_GENERR);
+        _proxy_mark_error_all(cache->reqinfo, requests, SNMP_ERR_GENERR);
         netsnmp_free_delegated_cache(cache);
         return 1;
 
