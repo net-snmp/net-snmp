@@ -128,9 +128,18 @@ extern          "C" {
     NETSNMP_IMPORT
     char           *read_config_store_data(int type, char *storeto,
                                            void *dataptr, size_t * len);
+    NETSNMP_IMPORT
+    char           *read_config_store_data2(int type, char *storeto,
+                                            size_t olen, void *dataptr,
+                                            size_t * len);
     char           *read_config_store_data_prefix(char prefix, int type,
                                                   char *storeto,
                                                   void *dataptr, size_t len);
+    NETSNMP_IMPORT
+    char           *read_config_store_data_prefix2(char prefix, int type,
+                                                   char *storeto,
+                                                   size_t olen,
+                                                   void *dataptr, size_t len);
     int  read_config_files_of_type(int when, struct config_files *ctmp);
     NETSNMP_IMPORT
     void            read_config_store(const char *type, const char *line);

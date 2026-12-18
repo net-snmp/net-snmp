@@ -2461,54 +2461,95 @@ read_config_read_memory(int type, char *readfrom,
 char           *
 read_config_store_data(int type, char *storeto, void *dataptr, size_t * len)
 {
-    return read_config_store_data_prefix(' ', type, storeto, dataptr,
-                                                         (len ? *len : 0));
+    return read_config_store_data_prefix2(' ', type, storeto, 65537, dataptr,
+                                          (len ? *len : 0));
+}
+
+char           *
+read_config_store_data2(int type, char *storeto, size_t olen, void *dataptr,
+                        size_t * len)
+{
+    return read_config_store_data_prefix2(' ', type, storeto, olen, dataptr,
+                                          (len ? *len : 0));
 }
 
 char           *
 read_config_store_data_prefix(char prefix, int type, char *storeto,
                               void *dataptr, size_t len)
 {
+    return read_config_store_data_prefix2(prefix, type, storeto, 65537,
+                                          dataptr, len);
+}
+
+char           *
+read_config_store_data_prefix2(char prefix, int type, char *storeto,
+                               size_t olen, void *dataptr, size_t len)
+{
     int            *intp;
-    u_char        **charpp;
+    const u_char *const *charpp;
     unsigned int   *uintp;
     struct in_addr  in;
-    oid           **oidpp;
+    const oid *const *oidpp;
+    char           *const start = storeto;
+    char            sub[32];
+    int             n;
 
-    if (dataptr && storeto)
-        switch (type) {
-        case ASN_INTEGER:
-            intp = (int *) dataptr;
-            sprintf(storeto, "%c%d", prefix, *intp);
-            return (storeto + strlen(storeto));
+    if (!dataptr || !storeto || olen == 0)
+        return NULL;
 
-        case ASN_TIMETICKS:
-        case ASN_UNSIGNED:
-            uintp = (unsigned int *) dataptr;
-            sprintf(storeto, "%c%u", prefix, *uintp);
-            return (storeto + strlen(storeto));
+    switch (type) {
+    case ASN_INTEGER:
+        intp = (int *) dataptr;
+        n = snprintf(sub, sizeof(sub), "%c%d", prefix, *intp);
+        break;
 
-        case ASN_IPADDRESS:
-            in.s_addr = *(unsigned int *) dataptr; 
-            sprintf(storeto, "%c%s", prefix, inet_ntoa(in));
-            return (storeto + strlen(storeto));
+    case ASN_TIMETICKS:
+    case ASN_UNSIGNED:
+        uintp = (unsigned int *) dataptr;
+        n = snprintf(sub, sizeof(sub), "%c%u", prefix, *uintp);
+        break;
 
-        case ASN_OCTET_STR:
-        case ASN_BIT_STR:
-            *storeto++ = prefix;
-            charpp = (u_char **) dataptr;
-            return read_config_save_octet_string2(storeto, 65536, *charpp, len);
+    case ASN_IPADDRESS:
+        in.s_addr = *(unsigned int *) dataptr;
+        n = snprintf(sub, sizeof(sub), "%c%s", prefix, inet_ntoa(in));
+        break;
 
-        case ASN_OBJECT_ID:
-            *storeto++ = prefix;
-            oidpp = (oid **) dataptr;
-            return read_config_save_objid2(storeto, 65536, *oidpp, len);
+    case ASN_OCTET_STR:
+    case ASN_BIT_STR:
+        if (olen < 2)
+            goto err;
+        *storeto++ = prefix;
+        olen--;
+        charpp = (const u_char *const *) dataptr;
+        storeto = read_config_save_octet_string2(storeto, olen, *charpp, len);
+        if (!storeto)
+            goto err;
+        return storeto;
 
-        default:
-            DEBUGMSGTL(("read_config_store_data_prefix",
-                        "Fail: Unknown type: %d\n", type));
-            return NULL;
-        }
+    case ASN_OBJECT_ID:
+        if (olen < 2)
+            goto err;
+        *storeto++ = prefix;
+        olen--;
+        oidpp = (const oid *const *) dataptr;
+        storeto = read_config_save_objid2(storeto, olen, *oidpp, len);
+        if (!storeto)
+            goto err;
+        return storeto;
+
+    default:
+        DEBUGMSGTL(("read_config_store_data_prefix",
+                    "Fail: Unknown type: %d\n", type));
+        return NULL;
+    }
+
+    if (n <= 0 || (size_t)n >= sizeof(sub) || (size_t)n >= olen)
+        goto err;
+    memcpy(storeto, sub, (size_t)n + 1);
+    return storeto + n;
+
+err:
+    start[0] = '\0';
     return NULL;
 }
 

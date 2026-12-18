@@ -257,6 +257,124 @@ for (i = 0; i < sizeof(test_input) / sizeof(test_input[0]); i++) {
     OK(end == buf + 8 && strcmp(buf, ".1.3.6.1") == 0,
        "read_config_save_objid wrapper matches bounded helper");
 
+    {
+        int             ival = -42;
+        unsigned int    uval = 3000000000U;
+        unsigned int    addr = htonl(0x7f000001U);
+        u_char          s_arr[] = { 'h', 'i' };
+        u_char         *sp = s_arr;
+        size_t          slen = sizeof(s_arr);
+        oid             oid_arr[] = { 1, 3, 6 };
+        oid            *op = oid_arr;
+        size_t          oid_len = sizeof(oid_arr) / sizeof(oid_arr[0]);
+        char            sbuf[32];
+        char            chain[12];
+        const char     *const chain_end = chain + sizeof(chain);
+        char           *send;
+
+        sbuf[0] = 'X';
+        OK(read_config_store_data2(ASN_INTEGER, sbuf, 0, &ival, NULL) == NULL &&
+           sbuf[0] == 'X',
+           "read_config_store_data2 handles olen == 0");
+        OK(read_config_store_data2(ASN_INTEGER, NULL, 16, &ival, NULL) == NULL,
+           "read_config_store_data2 rejects NULL storeto");
+        sbuf[0] = 'X';
+        OK(read_config_store_data2(ASN_INTEGER, sbuf, 16, NULL, NULL) == NULL &&
+           sbuf[0] == 'X',
+           "read_config_store_data2 rejects NULL dataptr");
+        OK(read_config_store_data2(9999, sbuf, sizeof(sbuf), &ival,
+                                   NULL) == NULL,
+           "read_config_store_data2 rejects unknown type");
+
+        sbuf[4] = 'C';
+        send = read_config_store_data2(ASN_INTEGER, sbuf, 4, &ival, NULL);
+        OK(send == NULL && sbuf[0] == '\0' && sbuf[4] == 'C',
+           "read_config_store_data2 rejects truncated ASN_INTEGER");
+
+        sbuf[5] = 'C';
+        send = read_config_store_data2(ASN_INTEGER, sbuf, 5, &ival, NULL);
+        OK(send == sbuf + 4 && strcmp(sbuf, " -42") == 0 && sbuf[5] == 'C',
+           "read_config_store_data2 encodes ASN_INTEGER on exact fit");
+
+        sbuf[11] = 'C';
+        send = read_config_store_data2(ASN_UNSIGNED, sbuf, 11, &uval, NULL);
+        OK(send == NULL && sbuf[0] == '\0' && sbuf[11] == 'C',
+           "read_config_store_data2 rejects truncated ASN_UNSIGNED");
+
+        sbuf[12] = 'C';
+        send = read_config_store_data2(ASN_TIMETICKS, sbuf, 12, &uval, NULL);
+        OK(send == sbuf + 11 && strcmp(sbuf, " 3000000000") == 0 &&
+           sbuf[12] == 'C',
+           "read_config_store_data2 encodes ASN_TIMETICKS on exact fit");
+
+        sbuf[10] = 'C';
+        send = read_config_store_data2(ASN_IPADDRESS, sbuf, 10, &addr, NULL);
+        OK(send == NULL && sbuf[0] == '\0' && sbuf[10] == 'C',
+           "read_config_store_data2 rejects truncated ASN_IPADDRESS");
+
+        sbuf[11] = 'C';
+        send = read_config_store_data2(ASN_IPADDRESS, sbuf, 11, &addr, NULL);
+        OK(send == sbuf + 10 && strcmp(sbuf, " 127.0.0.1") == 0 &&
+           sbuf[11] == 'C',
+           "read_config_store_data2 encodes ASN_IPADDRESS on exact fit");
+
+        sbuf[1] = 'C';
+        send = read_config_store_data_prefix2(':', ASN_OCTET_STR, sbuf, 1,
+                                              &sp, slen);
+        OK(send == NULL && sbuf[0] == '\0' && sbuf[1] == 'C',
+           "read_config_store_data_prefix2 rejects olen == 1 before prefix");
+
+        sbuf[5] = 'C';
+        send = read_config_store_data_prefix2(':', ASN_OCTET_STR, sbuf, 5,
+                                              &sp, slen);
+        OK(send == NULL && sbuf[0] == '\0' && sbuf[5] == 'C',
+           "read_config_store_data_prefix2 rejects truncated ASN_OCTET_STR");
+
+        sbuf[6] = 'C';
+        send = read_config_store_data_prefix2(':', ASN_BIT_STR, sbuf, 6,
+                                              &sp, slen);
+        OK(send == sbuf + 5 && strcmp(sbuf, ":\"hi\"") == 0 && sbuf[6] == 'C',
+           "read_config_store_data_prefix2 encodes ASN_BIT_STR on exact fit");
+
+        sbuf[7] = 'C';
+        send = read_config_store_data2(ASN_OBJECT_ID, sbuf, 7, &op, &oid_len);
+        OK(send == NULL && sbuf[0] == '\0' && sbuf[7] == 'C',
+           "read_config_store_data2 rejects truncated ASN_OBJECT_ID");
+
+        sbuf[8] = 'C';
+        send = read_config_store_data2(ASN_OBJECT_ID, sbuf, 8, &op, &oid_len);
+        OK(send == sbuf + 7 && strcmp(sbuf, " .1.3.6") == 0 && sbuf[8] == 'C',
+           "read_config_store_data2 encodes ASN_OBJECT_ID on exact fit");
+
+        strcpy(chain, "tok");
+        send = chain + 3;
+        send = read_config_store_data2(ASN_OCTET_STR, send, chain_end - send,
+                                       &sp, &slen);
+        OK(send != NULL,
+           "read_config_store_data2 chains first field inside 12-byte buffer");
+        send = read_config_store_data2(ASN_OBJECT_ID, send,
+                                       send ? chain_end - send : 0,
+                                       &op, &oid_len);
+        OK(send == NULL,
+           "read_config_store_data2 rejects second chained field on overflow");
+        send = read_config_store_data2(ASN_INTEGER, send,
+                                       send ? chain_end - send : 0,
+                                       &ival, NULL);
+        OK(send == NULL,
+           "read_config_store_data2 keeps NULL across subsequent chained call");
+
+        sbuf[0] = '\0';
+        send = read_config_store_data(ASN_INTEGER, sbuf, &ival, NULL);
+        OK(send == sbuf + 4 && strcmp(sbuf, " -42") == 0,
+           "read_config_store_data wrapper matches bounded helper");
+
+        sbuf[0] = '\0';
+        send = read_config_store_data_prefix(':', ASN_OCTET_STR, sbuf,
+                                             &sp, slen);
+        OK(send == sbuf + 5 && strcmp(sbuf, ":\"hi\"") == 0,
+           "read_config_store_data_prefix wrapper matches bounded helper");
+    }
+
 #ifndef EIGHTBIT_SUBIDS
     {
         const oid       high_oid[] = { 1, 0x80000001UL, 0xffffffffUL };
