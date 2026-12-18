@@ -1,0 +1,42 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER snmpd and snmptrapd refuse an empty or too large user or group id
+
+SKIPIFNOT HAVE_UNISTD_H
+
+#
+# -u and -g are read with the other options, before -v prints the version
+# and ends the program; a user or group id that is refused ends it with an
+# error first. An empty id used to be taken as 0, so the daemon kept
+# running as root, and one above INT_MAX was cut to an int: 4294967296 was
+# taken as 0 and 4294967297 as 1.
+#
+
+for prog in snmpd snmptrapd; do
+  for opt in -u -g; do
+    if [ "$opt" = "-u" ]; then
+      what="user"
+    else
+      what="group"
+    fi
+
+    # an empty argument does not go through CAPTURE
+    NEWOUTPUTFILE
+    $DYNAMIC_ANALYZER $prog $opt '' -v > "$junkoutputfile" 2>&1
+    CHECKVALUEISNT "$?" "0" "$prog $opt '' is refused"
+    CHECK "Bad $what id"
+
+    for id in 4294967296 4294967297; do
+      CAPTURE "$prog $opt $id -v"
+      CHECKVALUEISNT "$?" "0" "$prog $opt $id is refused"
+      CHECK "Bad $what id: $id"
+    done
+  done
+
+  CAPTURE "$prog -u 1 -g 1 -v"
+  CHECK "NET-SNMP [Vv]ersion:"
+done
+
+FINISHED

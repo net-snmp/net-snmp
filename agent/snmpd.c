@@ -476,9 +476,12 @@ snmpd_parse_options(struct netsnmp_options *opts, int argc, char *argv[])
         case 'g':
             if (optarg != NULL) {
                 char           *ecp;
+                unsigned long   id;
                 int             gid;
 
-                gid = strtoul(optarg, &ecp, 10);
+                /* An empty number or one above INT_MAX is not a group id */
+                id = strtoul(optarg, &ecp, 10);
+                gid = ecp == optarg || id > INT_MAX ? -1 : (int)id;
 #if defined(HAVE_GETGRNAM) && defined(HAVE_PWD_H)
                 if (*ecp) {
                     struct group  *info;
@@ -657,9 +660,12 @@ snmpd_parse_options(struct netsnmp_options *opts, int argc, char *argv[])
         case 'u':
             if (optarg != NULL) {
                 char           *ecp;
+                unsigned long   id;
                 int             uid;
 
-                uid = strtoul(optarg, &ecp, 10);
+                /* An empty number or one above INT_MAX is not a user id */
+                id = strtoul(optarg, &ecp, 10);
+                uid = ecp == optarg || id > INT_MAX ? -1 : (int)id;
 #if defined(HAVE_GETPWNAM) && defined(HAVE_PWD_H)
                 if (*ecp) {
                     struct passwd  *info;
