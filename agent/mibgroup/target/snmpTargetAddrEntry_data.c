@@ -616,7 +616,7 @@ snmpd_parse_config_targetAddr(const char *token, char *char_ptr)
     *bptr++ = '\n';
     for (i = 0; i < newEntry->tDomainLen; i++) {
         bptr += snprintf(bptr, buff + sizeof(buff) - bptr,
-                         ".%d", (int) newEntry->tDomain[i]);
+                         ".%" NETSNMP_PRIo "u", newEntry->tDomain[i]);
     }
     for (i = 0; i < newEntry->tAddressLen; i++)
         bptr += snprintf(bptr, buff + sizeof(buff) - bptr, " %02x",
