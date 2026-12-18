@@ -155,7 +155,8 @@ vacm_save_view(struct vacm_viewEntry *view, const char *token,
     *cptr++ = ' ';
     cptr =
         read_config_save_objid(cptr, view->viewSubtree+1,
-                                     view->viewSubtreeLen-1);
+                               view->viewSubtreeLen > 0 ?
+                               view->viewSubtreeLen - 1 : 0);
     *cptr++ = ' ';
     cptr = read_config_save_octet_string(cptr, (u_char *) view->viewMask,
                                          view->viewMaskLen);
