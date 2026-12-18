@@ -78,6 +78,23 @@ proxyOptProc(int argc, char *const *argv, int opt)
     }
 }
 
+static struct simple_proxy *
+_proxy_get(struct simple_proxy *sp)
+{
+    if (sp && sp->refcnt > 0)
+        sp->refcnt++;
+    return sp;
+}
+
+static void
+_proxy_put(struct simple_proxy *sp)
+{
+    if (sp && sp->refcnt > 0 && --sp->refcnt == 0) {
+        SNMP_FREE(sp->context);
+        SNMP_FREE(sp);
+    }
+}
+
 /*
  * The library frees a stream session after its peer has closed the
  * connection, so forget it here. Requests for this proxy fail from then on.
@@ -92,6 +109,8 @@ proxy_session_callback(int operation, netsnmp_session *session, int reqid,
         sp->sess == session) {
         snmp_log(LOG_WARNING, "proxy: session closed by the proxied agent; "
                  "re-opening of TCP connection is not supported.\n");
+        session->callback = NULL;
+        session->callback_magic = NULL;
         sp->sess = NULL;
     }
     return 1;
@@ -205,6 +224,7 @@ proxy_parse_config(const char *token, char *line)
         goto cleanup_proxy;
     }
 
+    newp->refcnt = 1;
     newp->sess = ss;
     DEBUGMSGTL(("proxy_init", "name = %s\n", argv[arg]));
     newp->name_len = MAX_OID_LEN;
@@ -283,10 +303,7 @@ cleanup_proxy:
     ss->callback = NULL;
     ss->callback_magic = NULL;
     snmp_close(ss);
-    if (newp) {
-        SNMP_FREE(newp->context);
-        SNMP_FREE(newp);
-    }
+    _proxy_put(newp);
 
 cleanup_session:
     netsnmp_cleanup_session(&session);
@@ -314,9 +331,13 @@ proxy_free_config(void)
         unregister_mib_context(rm->name, rm->name_len,
                                DEFAULT_MIB_PRIORITY, 0, 0,
                                rm->context);
-        SNMP_FREE(rm->context);
-        snmp_close(rm->sess);
-        SNMP_FREE(rm);
+        if (rm->sess) {
+            rm->sess->callback = NULL;
+            rm->sess->callback_magic = NULL;
+            snmp_close(rm->sess);
+            rm->sess = NULL;
+        }
+        _proxy_put(rm);
     }
 }
 
@@ -405,7 +426,7 @@ proxy_free_filled_in_session_args(netsnmp_session *session, void **configured)
     }
 
     /* If used community string from pdu, release it from session now */
-    if (strcmp((const char *)(*configured), "-c") == 0) {
+    if (session != NULL && strcmp((const char *)(*configured), "-c") == 0) {
         free(session->community);
         session->community = NULL;
         session->community_len = 0;
@@ -432,6 +453,7 @@ shutdown_proxy(void)
 struct proxy_delegated_box {
     netsnmp_refcnt_void  base;
     int                  last_op;
+    struct simple_proxy *sp;
 };
 
 static int
@@ -626,7 +648,7 @@ _proxy_is_getnext_or_getbulk(const netsnmp_agent_request_info *reqinfo)
  * post-send cleanup across synchronous and deferred snmp_async_send_cp() paths.
  */
 static struct proxy_delegated_box *
-_proxy_create_delegated_box(void *val_ptr)
+_proxy_create_delegated_box(void *val_ptr, struct simple_proxy *sp)
 {
     struct proxy_delegated_box *box;
 
@@ -634,6 +656,7 @@ _proxy_create_delegated_box(void *val_ptr)
     if (box) {
         box->base.refcnt = 1;
         box->base.val = val_ptr;
+        box->sp = _proxy_get(sp);
     }
     return box;
 }
@@ -646,8 +669,10 @@ _proxy_release_delegated_box(struct proxy_delegated_box *box)
 {
     if (box && box->base.refcnt > 0) {
         box->base.refcnt--;
-        if (box->base.refcnt == 0)
+        if (box->base.refcnt == 0) {
+            _proxy_put(box->sp);
             SNMP_FREE(box);
+        }
     }
 }
 
@@ -680,6 +705,8 @@ _proxy_async_got_response(int operation, netsnmp_session *sess, int reqid,
     if (cache_box) {
         cache_box->base.val = NULL;
         cache_box->last_op = operation;
+        _proxy_put(cache_box->sp);
+        cache_box->sp = NULL;
         _proxy_release_delegated_box(cache_box);
     }
     return rc;
@@ -997,7 +1024,7 @@ proxy_handler(netsnmp_mib_handler *handler,
     DEBUGMSGTL(("proxy", "sending pdu\n"));
     cache = netsnmp_create_delegated_cache(handler, reginfo, reqinfo, requests,
                                            (void *)sp);
-    cache_box = _proxy_create_delegated_box(cache);
+    cache_box = _proxy_create_delegated_box(cache, sp);
     if (!cache || !cache_box) {
         _proxy_clear_gap_cursors(reqinfo, sp, requests);
         netsnmp_free_delegated_cache(cache);

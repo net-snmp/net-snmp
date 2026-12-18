@@ -20,6 +20,7 @@ struct simple_proxy {
     size_t          base_len;
     char           *context;
     netsnmp_session *sess;
+    int              refcnt;
     struct simple_proxy *next;
 };
 
