@@ -199,6 +199,10 @@ proxy_parse_config(const char *token, char *line)
     }
 
     newp = calloc(1, sizeof(struct simple_proxy));
+    if (!newp) {
+        config_perror("could not allocate memory for proxy");
+        goto cleanup_proxy;
+    }
 
     newp->sess = ss;
     DEBUGMSGTL(("proxy_init", "name = %s\n", argv[arg]));
@@ -206,9 +210,7 @@ proxy_parse_config(const char *token, char *line)
     if (!snmp_parse_oid(argv[arg++], newp->name, &newp->name_len)) {
         snmp_perror("proxy");
         config_perror("illegal proxy oid specified\n");
-        /*deallocate the memory previously allocated*/
-        SNMP_FREE(newp);
-        goto cleanup_session;
+        goto cleanup_proxy;
     }
 
     if (arg < argn) {
@@ -217,12 +219,16 @@ proxy_parse_config(const char *token, char *line)
         if (!snmp_parse_oid(argv[arg++], newp->base, &newp->base_len)) {
             snmp_perror("proxy");
             config_perror("illegal variable name specified (base oid)\n");
-            SNMP_FREE(newp);
-            goto cleanup_session;
+            goto cleanup_proxy;
         }
     }
-    if ( context_string )
+    if (context_string) {
         newp->context = strdup(context_string);
+        if (!newp->context) {
+            config_perror("could not allocate memory for proxy context");
+            goto cleanup_proxy;
+        }
+    }
 
     ss->callback = proxy_session_callback;
     ss->callback_magic = newp;
@@ -231,11 +237,34 @@ proxy_parse_config(const char *token, char *line)
     DEBUGMSGOID(("proxy_init", newp->name, newp->name_len));
     DEBUGMSG(("proxy_init", "\n"));
 
+    reg = netsnmp_create_handler_registration("proxy",
+                                              proxy_handler,
+                                              newp->name,
+                                              newp->name_len,
+                                              HANDLER_CAN_RWRITE);
+    if (!reg) {
+        config_perror("could not create proxy handler registration");
+        goto cleanup_proxy;
+    }
+    reg->handler->myvoid = newp;
+    if (context_string) {
+        reg->contextName = strdup(context_string);
+        if (!reg->contextName) {
+            config_perror(
+                "could not allocate memory for registration context");
+            netsnmp_handler_registration_free(reg);
+            goto cleanup_proxy;
+        }
+    }
+
+    if (netsnmp_register_handler(reg) != MIB_REGISTERED_OK) {
+        config_perror("failed to register proxy handler");
+        goto cleanup_proxy;
+    }
+
     /*
-     * add to our chain 
-     */
-    /*
-     * must be sorted! 
+     * add to our chain
+     * must be sorted!
      */
     listpp = &proxies;
     while (*listpp &&
@@ -244,30 +273,19 @@ proxy_parse_config(const char *token, char *line)
         listpp = &((*listpp)->next);
     }
 
-    /*
-     * listpp should be next in line from us. 
-     */
-    if (*listpp) {
-        /*
-         * make our next in the link point to the current link 
-         */
+    if (*listpp)
         newp->next = *listpp;
-    }
-    /*
-     * replace current link with us 
-     */
     *listpp = newp;
+    goto cleanup_session;
 
-    reg = netsnmp_create_handler_registration("proxy",
-                                              proxy_handler,
-                                              newp->name,
-                                              newp->name_len,
-                                              HANDLER_CAN_RWRITE);
-    reg->handler->myvoid = newp;
-    if (context_string)
-        reg->contextName = strdup(context_string);
-
-    netsnmp_register_handler(reg);
+cleanup_proxy:
+    ss->callback = NULL;
+    ss->callback_magic = NULL;
+    snmp_close(ss);
+    if (newp) {
+        SNMP_FREE(newp->context);
+        SNMP_FREE(newp);
+    }
 
 cleanup_session:
     netsnmp_cleanup_session(&session);
