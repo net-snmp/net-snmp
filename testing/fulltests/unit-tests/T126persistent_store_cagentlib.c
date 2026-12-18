@@ -134,6 +134,29 @@ t126_fmt_cb(void *ctx, char *buf, size_t len)
 #include "disman/ping/pingProbeHistoryTable.h"
 #endif
 
+#if defined(USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE) || \
+    defined(USING_DISMAN_TRACEROUTE_TRACEROUTERESULTSTABLE_MODULE) || \
+    defined(USING_DISMAN_TRACEROUTE_TRACEROUTEPROBEHISTORYTABLE_MODULE) || \
+    defined(USING_DISMAN_TRACEROUTE_TRACEROUTEHOPSTABLE_MODULE)
+#include "header_complex.h"
+#include "disman/traceroute/traceRouteCtlTable.h"
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+extern struct header_complex_index *traceRouteCtlTableStorage;
+#endif
+#endif
+
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTERESULTSTABLE_MODULE
+#include "disman/traceroute/traceRouteResultsTable.h"
+#endif
+
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTEPROBEHISTORYTABLE_MODULE
+#include "disman/traceroute/traceRouteProbeHistoryTable.h"
+#endif
+
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTEHOPSTABLE_MODULE
+#include "disman/traceroute/traceRouteHopsTable.h"
+#endif
+
 static char *
 t126_find_line_payload(const char *content, const char *prefix,
                        const char *must_contain, size_t *line_len_out)
@@ -272,6 +295,75 @@ t126_clear_ping_history(void)
 }
 #endif
 
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+static void
+t126_free_traceroute_table(void)
+{
+    while (traceRouteCtlTableStorage) {
+        struct traceRouteCtlTable_data *td =
+            (struct traceRouteCtlTable_data *)
+            header_complex_extract_entry(&traceRouteCtlTableStorage,
+                                         traceRouteCtlTableStorage);
+        if (td) {
+            free(td->traceRouteCtlOwnerIndex);
+            free(td->traceRouteCtlTestName);
+            free(td->traceRouteCtlTargetAddress);
+            free(td->traceRouteCtlSourceAddress);
+            free(td->traceRouteCtlMiscOptions);
+            free(td->traceRouteCtlDescr);
+            free(td->traceRouteCtlTrapGeneration);
+            free(td->traceRouteCtlType);
+            free(td);
+        }
+    }
+}
+#endif
+
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTERESULTSTABLE_MODULE
+static void
+t126_clear_tr_results(void)
+{
+    while (traceRouteResultsTableStorage) {
+        struct traceRouteResultsTable_data *d =
+            (struct traceRouteResultsTable_data *)
+            header_complex_extract_entry(&traceRouteResultsTableStorage,
+                                         traceRouteResultsTableStorage);
+        if (d)
+            free_traceRouteResultsTable_data(d);
+    }
+}
+#endif
+
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTEPROBEHISTORYTABLE_MODULE
+static void
+t126_clear_tr_history(void)
+{
+    while (traceRouteProbeHistoryTableStorage) {
+        struct traceRouteProbeHistoryTable_data *d =
+            (struct traceRouteProbeHistoryTable_data *)
+            header_complex_extract_entry(&traceRouteProbeHistoryTableStorage,
+                                         traceRouteProbeHistoryTableStorage);
+        if (d)
+            free_traceRouteProbeHistoryTable_data(d);
+    }
+}
+#endif
+
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTEHOPSTABLE_MODULE
+static void
+t126_clear_tr_hops(void)
+{
+    while (traceRouteHopsTableStorage) {
+        struct traceRouteHopsTable_data *d =
+            (struct traceRouteHopsTable_data *)
+            header_complex_extract_entry(&traceRouteHopsTableStorage,
+                                         traceRouteHopsTableStorage);
+        if (d)
+            free_traceRouteHopsTable_data(d);
+    }
+}
+#endif
+
 static char *
 t126_read_file(const char *path)
 {
@@ -387,6 +479,9 @@ run_t126(void)
 #ifdef USING_DISMAN_PING_PINGCTLTABLE_MODULE
     struct pingCtlTable_data *p_big = NULL;
     struct pingCtlTable_data *p_ascii = NULL;
+#endif
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+    struct traceRouteCtlTable_data *tr_big = NULL;
 #endif
 
     SOCK_STARTUP;
@@ -1061,6 +1156,101 @@ run_t126(void)
     }
 #endif
 
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+    tr_big = SNMP_MALLOC_TYPEDEF(struct traceRouteCtlTable_data);
+    if (tr_big) {
+        netsnmp_variable_list *vars = NULL;
+
+        tr_big->traceRouteCtlOwnerIndex = strdup("to126");
+        tr_big->traceRouteCtlOwnerIndexLen = 5;
+        tr_big->traceRouteCtlTestName = strdup("tbig");
+        tr_big->traceRouteCtlTestNameLen = 4;
+        tr_big->traceRouteCtlTargetAddressType = 1;
+        tr_big->traceRouteCtlTargetAddress = strdup("127.0.0.1");
+        tr_big->traceRouteCtlTargetAddressLen = strlen("127.0.0.1");
+        tr_big->traceRouteCtlSourceAddressType = 1;
+        tr_big->traceRouteCtlSourceAddress = strdup("");
+        tr_big->traceRouteCtlMiscOptions = strdup("");
+        tr_big->traceRouteCtlStorageType = ST_NONVOLATILE;
+        tr_big->traceRouteCtlDescrLen = 2100;
+        tr_big->traceRouteCtlDescr = malloc(tr_big->traceRouteCtlDescrLen);
+        memset(tr_big->traceRouteCtlDescr, '\x0a',
+               tr_big->traceRouteCtlDescrLen);
+        tr_big->traceRouteCtlTrapGeneration = strdup("");
+        tr_big->traceRouteCtlType = malloc(2 * sizeof(oid));
+        tr_big->traceRouteCtlType[0] = 0;
+        tr_big->traceRouteCtlType[1] = 0;
+        tr_big->traceRouteCtlTypeLen = 2;
+        tr_big->traceRouteCtlRowStatus = RS_ACTIVE;
+        tr_big->storageType = ST_NONVOLATILE;
+        tr_big->traceRouteProbeHistoryMaxIndex = 88;
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                                  tr_big->traceRouteCtlOwnerIndex,
+                                  tr_big->traceRouteCtlOwnerIndexLen);
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                                  tr_big->traceRouteCtlTestName,
+                                  tr_big->traceRouteCtlTestNameLen);
+        if (header_complex_add_data(&traceRouteCtlTableStorage, vars, tr_big) == NULL)
+            snmp_free_varbind(vars);
+    }
+    store_traceRouteCtlTable(0, 0, NULL, NULL);
+#endif
+
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTERESULTSTABLE_MODULE
+    {
+        char            ok[] =
+            "\"lo\" \"trok\" 2 7 3 1 \"127.0.0.1\" 10 9 0x07d00102";
+        char           *over =
+            t126_fmt_with_hex("\"lo\" \"trover\" 1 3 2 1 ", 2100,
+                              " 5 4 0x07d00102");
+
+        parse_traceRouteResultsTable("traceRouteResultsTable", ok);
+        if (over) {
+            parse_traceRouteResultsTable("traceRouteResultsTable", over);
+            free(over);
+        }
+        store_traceRouteResultsTable(0, 0, NULL, NULL);
+        t126_clear_tr_results();
+    }
+#endif
+
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTEPROBEHISTORYTABLE_MODULE
+    {
+        char            ok[] =
+            "\"lo\" \"tpok\" 11 12 13 1 \"10.0.0.1\" 55 -3 -7 0x07d00102";
+        char           *over =
+            t126_fmt_with_hex("\"lo\" \"tpover\" 1 2 3 1 ", 2100,
+                              " 55 -3 -7 0x07d00102");
+
+        parse_traceRouteProbeHistoryTable("traceRouteProbeHistoryTable", ok);
+        if (over) {
+            parse_traceRouteProbeHistoryTable("traceRouteProbeHistoryTable",
+                                              over);
+            free(over);
+        }
+        store_traceRouteProbeHistoryTable(0, 0, NULL, NULL);
+        t126_clear_tr_history();
+    }
+#endif
+
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTEHOPSTABLE_MODULE
+    {
+        char            ok[] =
+            "\"lo\" \"thok\" 4 1 \"10.0.0.2\" 5 15 10 200 4 3 0x07d00102";
+        char           *over =
+            t126_fmt_with_hex("\"lo\" \"thover\" 1 1 ", 2100,
+                              " 5 15 10 200 4 4 0x07d00102");
+
+        parse_traceRouteHopsTable("traceRouteHopsTable", ok);
+        if (over) {
+            parse_traceRouteHopsTable("traceRouteHopsTable", over);
+            free(over);
+        }
+        store_traceRouteHopsTable(0, 0, NULL, NULL);
+        t126_clear_tr_hops();
+    }
+#endif
+
     snmp_call_callbacks(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA, NULL);
     vacm_save("vacm", "t126");
 
@@ -1539,8 +1729,119 @@ run_t126(void)
             t126_clear_ping_history();
         }
 #endif
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+        {
+            size_t          llen = 0;
+            char           *payload =
+                t126_find_line_payload(content, "traceRouteCtlTable ", NULL,
+                                       &llen);
+
+            OK(payload != NULL && llen > SNMP_MAXBUF &&
+               strstr(payload, "\"tbig\"") != NULL,
+               "store_traceRouteCtlTable persists >4096-byte row cleanly");
+            t126_free_traceroute_table();
+            if (payload) {
+                struct traceRouteCtlTable_data *rtr;
+
+                parse_traceRouteCtlTable("traceRouteCtlTable", payload);
+                rtr = traceRouteCtlTableStorage ?
+                    (struct traceRouteCtlTable_data *)
+                    traceRouteCtlTableStorage->data : NULL;
+                OK(rtr != NULL && rtr->traceRouteCtlDescrLen == 2100 &&
+                   rtr->traceRouteCtlDescr != NULL &&
+                   (unsigned char)rtr->traceRouteCtlDescr[0] == '\x0a' &&
+                   (unsigned char)rtr->traceRouteCtlDescr[2099] == '\x0a' &&
+                   rtr->traceRouteProbeHistoryMaxIndex == 88,
+                   "parse_traceRouteCtlTable reloads >4096-byte row intact");
+                free(payload);
+            }
+        }
+#endif
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTERESULTSTABLE_MODULE
+        {
+            char           *line = t126_find_line_payload(content,
+                                                          "traceRouteResultsTable ",
+                                                          NULL, NULL);
+            struct traceRouteResultsTable_data *tr;
+
+            OK(line != NULL && strstr(line, "\"trok\"") != NULL &&
+               strstr(content, "trover") == NULL,
+               "store_traceRouteResultsTable persists valid row and drops oversized row");
+            if (line) {
+                parse_traceRouteResultsTable("traceRouteResultsTable", line);
+                free(line);
+            }
+            tr = traceRouteResultsTableStorage ?
+                 (struct traceRouteResultsTable_data *)
+                 traceRouteResultsTableStorage->data : NULL;
+            OK(tr != NULL && tr->traceRouteResultsOperStatus == 2 &&
+               tr->traceRouteResultsCurHopCount == 7 &&
+               tr->traceRouteResultsCurProbeCount == 3 &&
+               tr->traceRouteResultsTestSuccesses == 9,
+               "parse_traceRouteResultsTable reloads ASN_GAUGE and test counts");
+            t126_clear_tr_results();
+        }
+#endif
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTEPROBEHISTORYTABLE_MODULE
+        {
+            char           *line =
+                t126_find_line_payload(content, "traceRouteProbeHistoryTable ",
+                                       NULL, NULL);
+            struct traceRouteProbeHistoryTable_data *tp;
+
+            OK(line != NULL && strstr(line, "\"tpok\"") != NULL &&
+               strstr(content, "tpover") == NULL,
+               "store_traceRouteProbeHistoryTable persists valid row and drops oversized row");
+            if (line) {
+                parse_traceRouteProbeHistoryTable("traceRouteProbeHistoryTable",
+                                                  line);
+                free(line);
+            }
+            tp = traceRouteProbeHistoryTableStorage ?
+                 (struct traceRouteProbeHistoryTable_data *)
+                 traceRouteProbeHistoryTableStorage->data : NULL;
+            OK(tp != NULL && tp->traceRouteProbeHistoryIndex == 11 &&
+               tp->traceRouteProbeHistoryHopIndex == 12 &&
+               tp->traceRouteProbeHistoryProbeIndex == 13 &&
+               tp->traceRouteProbeHistoryResponse == 55 &&
+               tp->traceRouteProbeHistoryStatus == -3 &&
+               tp->traceRouteProbeHistoryLastRC == -7,
+               "parse_traceRouteProbeHistoryTable reloads indices and negative Status/LastRC");
+            t126_clear_tr_history();
+        }
+#endif
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTEHOPSTABLE_MODULE
+        {
+            char           *line = t126_find_line_payload(content,
+                                                          "traceRouteHopsTable ",
+                                                          NULL, NULL);
+            struct traceRouteHopsTable_data *th;
+
+            OK(line != NULL && strstr(line, "\"thok\"") != NULL &&
+               strstr(content, "thover") == NULL,
+               "store_traceRouteHopsTable persists valid row and drops oversized row");
+            if (line) {
+                parse_traceRouteHopsTable("traceRouteHopsTable", line);
+                free(line);
+            }
+            th = traceRouteHopsTableStorage ?
+                 (struct traceRouteHopsTable_data *)
+                 traceRouteHopsTableStorage->data : NULL;
+            OK(th != NULL && th->traceRouteHopsHopIndex == 4 &&
+               th->traceRouteHopsMinRtt == 5 &&
+               th->traceRouteHopsMaxRtt == 15 &&
+               th->traceRouteHopsRttSumOfSquares == 200 &&
+               th->traceRouteHopsProbeResponses == 3,
+               "parse_traceRouteHopsTable reloads hop metrics intact");
+            t126_clear_tr_hops();
+        }
+#endif
         free(content);
     }
+
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+    t126_free_traceroute_table();
+#endif
 
 #ifdef USING_DISMAN_PING_PINGCTLTABLE_MODULE
     t126_free_ping_table();
