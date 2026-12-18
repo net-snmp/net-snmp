@@ -852,8 +852,8 @@ _parse_mteTCols( char *line, struct mteTrigger *entry, int bcomp )
         }
     }
 
-    line = read_config_read_data(ASN_UNSIGNED,  line,
-                                &entry->mteTriggerFrequency, NULL);
+    line = read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                      &entry->mteTriggerFrequency);
 
     len  = MTE_STR1_LEN; vp = entry->mteTriggerOOwner;
     line = read_config_read_data(ASN_OCTET_STR, line, &vp, &len);
@@ -964,8 +964,11 @@ _parse_mteTDCols( char *line, struct mteTrigger *entry, int bcomp )
                 entry->flags |= MTE_TRIGGER_FLAG_DWILD;
         }
     }
-    line = read_config_read_data(ASN_UNSIGNED,  line,
-                                &entry->mteDeltaDiscontIDType, NULL);
+    if (line) {
+        tmp = 0;
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->mteDeltaDiscontIDType = tmp;
+    }
 
     return line;
 }
@@ -1027,11 +1030,13 @@ _parse_mteTExCols( char *line, struct mteTrigger *entry, int bcomp )
         len  = 1;
         vp   = &entry->mteTExStartup;
         line = read_config_read_data(ASN_OCTET_STR,  line, &vp, &len);
-    } else if (line) {
-        tmp = 0;
-        line  = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-        entry->mteTExStartup = ( tmp & 0xff ); tmp >>= 8;
-        entry->mteTExTest    = ( tmp & 0xff );
+    } else {
+        if (line) {
+            tmp = 0;
+            line  = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
+            entry->mteTExStartup = ( tmp & 0xff ); tmp >>= 8;
+            entry->mteTExTest    = ( tmp & 0xff );
+        }
     }
 
     len  = MTE_STR1_LEN; vp = entry->mteTExObjOwner;
@@ -1099,10 +1104,12 @@ _parse_mteTBlCols( char *line, struct mteTrigger *entry, int bcomp )
     size_t len;
 
     if (bcomp) {
-        line = read_config_read_data(ASN_UNSIGNED,  line,
-                                    &entry->mteTBoolComparison, NULL);
-        line = read_config_read_data(ASN_INTEGER,   line,
-                                    &entry->mteTBoolValue, NULL);
+        if (line) {
+            tmp = 0;
+            line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+            entry->mteTBoolComparison = tmp;
+        }
+        line = read_config_read_data_long(line, &entry->mteTBoolValue);
         if (line) {
             tmp = 0;
             line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
@@ -1116,8 +1123,7 @@ _parse_mteTBlCols( char *line, struct mteTrigger *entry, int bcomp )
             entry->mteTBoolComparison = ( tmp & 0x0f );
             entry->flags             |= ( tmp & MTE_TRIGGER_FLAG_BSTART );
         }
-        line = read_config_read_data(ASN_INTEGER,   line,
-                                    &entry->mteTBoolValue, NULL);
+        line = read_config_read_data_long(line, &entry->mteTBoolValue);
     }
 
 
@@ -1182,18 +1188,18 @@ char *
 _parse_mteTThCols( char *line, struct mteTrigger *entry, int bcomp )
 {
     void  *vp;
+    unsigned int tmp = 0;
     size_t len;
 
-    line = read_config_read_data(ASN_UNSIGNED,  line,
-                                &entry->mteTThStartup,    NULL);
-    line = read_config_read_data(ASN_INTEGER,   line,
-                                &entry->mteTThRiseValue,  NULL);
-    line = read_config_read_data(ASN_INTEGER,   line,
-                                &entry->mteTThFallValue,  NULL);
-    line = read_config_read_data(ASN_INTEGER,   line,
-                                &entry->mteTThDRiseValue, NULL);
-    line = read_config_read_data(ASN_INTEGER,   line,
-                                &entry->mteTThDFallValue, NULL);
+    if (line) {
+        tmp = 0;
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->mteTThStartup = tmp;
+    }
+    line = read_config_read_data_long(line, &entry->mteTThRiseValue);
+    line = read_config_read_data_long(line, &entry->mteTThFallValue);
+    line = read_config_read_data_long(line, &entry->mteTThDRiseValue);
+    line = read_config_read_data_long(line, &entry->mteTThDFallValue);
 
     len  = MTE_STR1_LEN;   vp = entry->mteTThObjOwner;
     line = read_config_read_data(ASN_OCTET_STR, line, &vp, &len);
@@ -1317,13 +1323,228 @@ parse_mteTriggerTable(const char *token, char *line)
  *
  * =============================================== */
 
-int
-store_mteTTable(int majorID, int minorID, void *serverarg, void *clientarg)
+static const char *
+_format_mteTHeader(char *buf, size_t len, const char *tok,
+                   struct mteTrigger *entry, char **cptr_out)
 {
-    char            line[SNMP_MAXBUF];
+    const char     *const end = buf + len;
+    char           *cptr, *cp;
+    size_t          tint;
+    int             n;
+
+    n = snprintf(buf, len, "%s ", tok);
+    if (n < 0 || (size_t) n >= len) {
+        *cptr_out = NULL;
+        return end;
+    }
+    cptr = buf + n;
+    cp   = entry->mteOwner;          tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                   &cp, &tint);
+    cp   = entry->mteTName;          tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    *cptr_out = cptr;
+    return end;
+}
+
+static char *
+_format_mteTTable(void *ctx, char *buf, size_t len)
+{
+    struct mteTrigger *entry = ctx;
+    const char     *end;
     char           *cptr, *cp;
     void           *vp;
     size_t          tint;
+
+    end = _format_mteTHeader(buf, len, "_mteTTable", entry, &cptr);
+
+    cp   = entry->mteTriggerComment; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    /*
+     * ... (but skip the mteTriggerTest and
+     *      assorted boolean flag fields)...
+     */
+    vp   = entry->mteTriggerValueID;
+    tint = entry->mteTriggerValueID_len;
+    cptr = read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                   cptr ? end - cptr : 0, &vp, &tint);
+    cp   = entry->mteTriggerTarget;  tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTriggerContext; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         entry->mteTriggerFrequency);
+    cp   = entry->mteTriggerOOwner;  tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTriggerObjects; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         entry->flags &
+                                         (MTE_TRIGGER_FLAG_VWILD |
+                                          MTE_TRIGGER_FLAG_CWILD |
+                                          MTE_TRIGGER_FLAG_ENABLED |
+                                          MTE_TRIGGER_FLAG_ACTIVE));
+    return cptr;
+}
+
+static char *
+_format_mteTDTable(void *ctx, char *buf, size_t len)
+{
+    struct mteTrigger *entry = ctx;
+    const char     *end;
+    char           *cptr;
+    void           *vp;
+    size_t          tint;
+
+    end = _format_mteTHeader(buf, len, "_mteTDTable", entry, &cptr);
+
+    vp   = entry->mteDeltaDiscontID;
+    tint = entry->mteDeltaDiscontID_len;
+    cptr = read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                   cptr ? end - cptr : 0, &vp, &tint);
+
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         entry->flags &
+                                         MTE_TRIGGER_FLAG_DWILD);
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         (u_long)entry->mteDeltaDiscontIDType);
+    return cptr;
+}
+
+static char *
+_format_mteTExTable(void *ctx, char *buf, size_t len)
+{
+    struct mteTrigger *entry = ctx;
+    const char     *end;
+    char           *cptr, *cp;
+    size_t          tint;
+
+    end = _format_mteTHeader(buf, len, "_mteTExTable", entry, &cptr);
+
+    cptr = read_config_store_data2_ulong(
+        ASN_UNSIGNED, cptr, cptr ? end - cptr : 0,
+        ((entry->mteTExTest & 0xff) << 8) |
+        (entry->mteTExStartup & 0xff));
+
+    cp   = entry->mteTExObjOwner;  tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTExObjects;   tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+
+    cp   = entry->mteTExEvOwner;   tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTExEvent;     tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    return cptr;
+}
+
+static char *
+_format_mteTBlTable(void *ctx, char *buf, size_t len)
+{
+    struct mteTrigger *entry = ctx;
+    const char     *end;
+    char           *cptr, *cp;
+    size_t          tint;
+
+    end = _format_mteTHeader(buf, len, "_mteTBlTable", entry, &cptr);
+
+    cptr = read_config_store_data2_ulong(
+        ASN_UNSIGNED, cptr, cptr ? end - cptr : 0,
+        (u_long)(entry->mteTBoolComparison |
+                 (entry->flags & MTE_TRIGGER_FLAG_BSTART)));
+    cptr = read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                        entry->mteTBoolValue);
+
+    cp   = entry->mteTBoolObjOwner; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTBoolObjects; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+
+    cp   = entry->mteTBoolEvOwner; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTBoolEvent;   tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    return cptr;
+}
+
+static char *
+_format_mteTThTable(void *ctx, char *buf, size_t len)
+{
+    struct mteTrigger *entry = ctx;
+    const char     *end;
+    char           *cptr, *cp;
+    size_t          tint;
+
+    end = _format_mteTHeader(buf, len, "_mteTThTable", entry, &cptr);
+
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         (u_long)entry->mteTThStartup);
+    cptr = read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                        entry->mteTThRiseValue);
+    cptr = read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                        entry->mteTThFallValue);
+    cptr = read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                        entry->mteTThDRiseValue);
+    cptr = read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                        entry->mteTThDFallValue);
+
+    cp   = entry->mteTThObjOwner; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTThObjects; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+
+    cp   = entry->mteTThRiseOwner; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTThRiseEvent; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTThFallOwner; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTThFallEvent; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+
+    cp   = entry->mteTThDRiseOwner; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTThDRiseEvent; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTThDFallOwner; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cp   = entry->mteTThDFallEvent; tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    return cptr;
+}
+
+int
+store_mteTTable(int majorID, int minorID, void *serverarg, void *clientarg)
+{
     netsnmp_tdata_row *row;
     struct mteTrigger  *entry;
 
@@ -1347,169 +1568,30 @@ store_mteTTable(int majorID, int minorID, void *serverarg, void *clientarg)
         /*
          * Save the basic mteTriggerTable entry...
          */
-        memset(line, 0, sizeof(line));
-        strcat(line, "_mteTTable ");
-        cptr = line + strlen(line);
-
-        cp   = entry->mteOwner;          tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        cp   = entry->mteTName;          tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        cp   = entry->mteTriggerComment; tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        /*
-         * ... (but skip the mteTriggerTest and
-         *      assorted boolean flag fields)...
-         */
-        vp   = entry->mteTriggerValueID;
-        tint = entry->mteTriggerValueID_len;
-        cptr = read_config_store_data(   ASN_OBJECT_ID, cptr, &vp,  &tint );
-        cp   = entry->mteTriggerTarget;  tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        cp   = entry->mteTriggerContext; tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        tint = entry->mteTriggerFrequency;
-        cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-        cp   = entry->mteTriggerOOwner;  tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        cp   = entry->mteTriggerObjects; tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        tint = entry->flags &
-                  (MTE_TRIGGER_FLAG_VWILD  |MTE_TRIGGER_FLAG_CWILD|
-                   MTE_TRIGGER_FLAG_ENABLED|MTE_TRIGGER_FLAG_ACTIVE);
-        cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
         /* XXX - Need to store the 'iquery' access information */
-        snmpd_store_config(line);
+        snmpd_store_config_formatted("store_mteTTable",
+                                     _format_mteTTable, entry);
 
         /*
          * ... then save the other (relevant) table entries separately,
          *       starting with mteDeltaDiscontinuityTable...
          */
-        if ( entry->flags & MTE_TRIGGER_FLAG_DELTA ) {
-            memset(line, 0, sizeof(line));
-            strcat(line, "_mteTDTable ");
-            cptr = line + strlen(line);
-
-            cp   = entry->mteOwner;          tint = strlen( cp );
-            cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTName;          tint = strlen( cp );
-            cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-
-            vp   = entry->mteDeltaDiscontID;
-            tint = entry->mteDeltaDiscontID_len;
-            cptr = read_config_store_data(   ASN_OBJECT_ID, cptr, &vp,  &tint );
-
-            tint = entry->flags & MTE_TRIGGER_FLAG_DWILD;
-            cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-            tint = entry->mteDeltaDiscontIDType;
-            cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-
-            snmpd_store_config(line);
-        }
+        if ( entry->flags & MTE_TRIGGER_FLAG_DELTA )
+            snmpd_store_config_formatted("store_mteTTable",
+                                         _format_mteTDTable, entry);
 
         /*
          * ... and the three type-specific trigger tables.
          */
-        if ( entry->mteTriggerTest & MTE_TRIGGER_EXISTENCE ) {
-            memset(line, 0, sizeof(line));
-            strcat(line, "_mteTExTable ");
-            cptr = line + strlen(line);
-
-            cp   = entry->mteOwner;          tint = strlen( cp );
-            cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTName;          tint = strlen( cp );
-            cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-
-            tint = (entry->mteTExTest    & 0xff) << 8;
-            tint|= (entry->mteTExStartup & 0xff);
-            cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-
-            cp   = entry->mteTExObjOwner;  tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTExObjects;   tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-
-            cp   = entry->mteTExEvOwner;   tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTExEvent;     tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-
-            snmpd_store_config(line);
-        }
-        if ( entry->mteTriggerTest & MTE_TRIGGER_BOOLEAN ) {
-            memset(line, 0, sizeof(line));
-            strcat(line, "_mteTBlTable ");
-            cptr = line + strlen(line);
-
-            cp   = entry->mteOwner;          tint = strlen( cp );
-            cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTName;          tint = strlen( cp );
-            cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-
-            tint =  entry->mteTBoolComparison;
-            tint |= (entry->flags & MTE_TRIGGER_FLAG_BSTART);
-            cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-            tint =  entry->mteTBoolValue;
-            cptr = read_config_store_data(   ASN_INTEGER,   cptr, &tint, NULL );
-
-            cp   = entry->mteTBoolObjOwner; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTBoolObjects; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-
-            cp   = entry->mteTBoolEvOwner; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTBoolEvent;   tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-
-            snmpd_store_config(line);
-        }
-        if ( entry->mteTriggerTest & MTE_TRIGGER_THRESHOLD ) {
-            memset(line, 0, sizeof(line));
-            strcat(line, "_mteTThTable ");
-            cptr = line + strlen(line);
-
-            cp   = entry->mteOwner;          tint = strlen( cp );
-            cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTName;          tint = strlen( cp );
-            cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-
-            cptr = read_config_store_data(ASN_UNSIGNED, cptr,
-                                         &entry->mteTThStartup,    NULL );
-            cptr = read_config_store_data(ASN_INTEGER,  cptr,
-                                         &entry->mteTThRiseValue,  NULL );
-            cptr = read_config_store_data(ASN_INTEGER,  cptr,
-                                         &entry->mteTThFallValue,  NULL );
-            cptr = read_config_store_data(ASN_INTEGER,  cptr,
-                                         &entry->mteTThDRiseValue, NULL );
-            cptr = read_config_store_data(ASN_INTEGER,  cptr,
-                                         &entry->mteTThDFallValue, NULL );
-
-            cp   = entry->mteTThObjOwner; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTThObjects; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-
-            cp   = entry->mteTThRiseOwner; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTThRiseEvent; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTThFallOwner; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTThFallEvent; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-
-            cp   = entry->mteTThDRiseOwner; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTThDRiseEvent; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTThDFallOwner; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-            cp   = entry->mteTThDFallEvent; tint = strlen( cp );
-            cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
-
-            snmpd_store_config(line);
-        }
+        if ( entry->mteTriggerTest & MTE_TRIGGER_EXISTENCE )
+            snmpd_store_config_formatted("store_mteTTable",
+                                         _format_mteTExTable, entry);
+        if ( entry->mteTriggerTest & MTE_TRIGGER_BOOLEAN )
+            snmpd_store_config_formatted("store_mteTTable",
+                                         _format_mteTBlTable, entry);
+        if ( entry->mteTriggerTest & MTE_TRIGGER_THRESHOLD )
+            snmpd_store_config_formatted("store_mteTTable",
+                                         _format_mteTThTable, entry);
     }
 
     DEBUGMSGTL(("disman:event:conf", "  done.\n"));

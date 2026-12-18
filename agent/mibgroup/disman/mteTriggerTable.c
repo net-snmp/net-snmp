@@ -714,8 +714,7 @@ parse_mteTriggerTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerSampleType, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->mteTriggerSampleType);
 
     line =
         read_config_read_data(ASN_OBJECT_ID, line,
@@ -727,9 +726,8 @@ parse_mteTriggerTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerValueIDWildcard,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->mteTriggerValueIDWildcard);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -750,13 +748,13 @@ parse_mteTriggerTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerContextNameWildcard,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->
+                                   mteTriggerContextNameWildcard);
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->mteTriggerFrequency, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->mteTriggerFrequency);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -777,15 +775,13 @@ parse_mteTriggerTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerEnabled, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->mteTriggerEnabled);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerEntryStatus, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->mteTriggerEntryStatus);
 
     /*
-     * delta table 
+     * delta table
      */
     line =
         read_config_read_data(ASN_OBJECT_ID, line,
@@ -799,18 +795,17 @@ parse_mteTriggerTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->
-                              mteTriggerDeltaDiscontinuityIDWildcard,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->
+                                   mteTriggerDeltaDiscontinuityIDWildcard);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->
-                              mteTriggerDeltaDiscontinuityIDType, &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->
+                                   mteTriggerDeltaDiscontinuityIDType);
 
     /*
-     * existence table 
+     * existence table
      */
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -874,22 +869,18 @@ parse_mteTriggerTable(const char *token, char *line)
     }
 
     /*
-     * boolean table 
+     * boolean table
      */
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerBooleanComparison,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->mteTriggerBooleanComparison);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerBooleanValue,
-                              &tmpint);
+        read_config_read_data_long(line, &StorageTmp->mteTriggerBooleanValue);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerBooleanStartup,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->mteTriggerBooleanStartup);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -932,32 +923,29 @@ parse_mteTriggerTable(const char *token, char *line)
     }
 
     /*
-     * threshold table 
+     * threshold table
      */
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerThresholdStartup,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->mteTriggerThresholdStartup);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerThresholdRising,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->mteTriggerThresholdRising);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerThresholdFalling,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->mteTriggerThresholdFalling);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerThresholdDeltaRising,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->
+                                   mteTriggerThresholdDeltaRising);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteTriggerThresholdDeltaFalling,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->
+                                   mteTriggerThresholdDeltaFalling);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -1075,21 +1063,17 @@ parse_mteTriggerTable(const char *token, char *line)
     }
 
     /*
-     * local internal variables 
+     * local internal variables
      */
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->have_copied_auth_info, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->have_copied_auth_info);
     if (StorageTmp->have_copied_auth_info) {
         line =
-            read_config_read_data(ASN_INTEGER, line,
-                                  &StorageTmp->pdu_version, &tmpint);
+            read_config_read_data_long(line, &StorageTmp->pdu_version);
         line =
-            read_config_read_data(ASN_INTEGER, line,
-                                  &StorageTmp->pdu_securityModel, &tmpint);
+            read_config_read_data_long(line, &StorageTmp->pdu_securityModel);
         line =
-            read_config_read_data(ASN_INTEGER, line,
-                                  &StorageTmp->pdu_securityLevel, &tmpint);
+            read_config_read_data_long(line, &StorageTmp->pdu_securityLevel);
         line =
             read_config_read_data(ASN_OBJECT_ID, line, &tmpoid, &tmpint);
         if (!netsnmp_tdomain_support
@@ -1142,6 +1126,296 @@ parse_mteTriggerTable(const char *token, char *line)
 } /* parse_mteTriggerTable */
 
 
+static char    *
+format_mteTriggerTable(void *ctx, char *buf, size_t len)
+{
+    struct mteTriggerTable_data *StorageTmp = ctx;
+    const char     *const end = buf + len;
+    char           *cptr;
+    int             n;
+
+    n = snprintf(buf, len, "mteTriggerTable ");
+    if (n < 0 || (size_t) n >= len)
+        return NULL;
+    cptr = buf + n;
+
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                &StorageTmp->mteOwner,
+                                &StorageTmp->mteOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerName,
+                                &StorageTmp->mteTriggerNameLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerComment,
+                                &StorageTmp->mteTriggerCommentLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerTest,
+                                &StorageTmp->mteTriggerTestLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->mteTriggerSampleType);
+    cptr =
+        read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerValueID,
+                                &StorageTmp->mteTriggerValueIDLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->mteTriggerValueIDWildcard);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerTargetTag,
+                                &StorageTmp->mteTriggerTargetTagLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerContextName,
+                                &StorageTmp->mteTriggerContextNameLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->mteTriggerContextNameWildcard);
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->mteTriggerFrequency);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerObjectsOwner,
+                                &StorageTmp->mteTriggerObjectsOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerObjects,
+                                &StorageTmp->mteTriggerObjectsLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->mteTriggerEnabled);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->mteTriggerEntryStatus);
+
+    /*
+     * delta table
+     */
+    cptr =
+        read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerDeltaDiscontinuityID,
+                                &StorageTmp->
+                                mteTriggerDeltaDiscontinuityIDLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->
+                                     mteTriggerDeltaDiscontinuityIDWildcard);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->
+                                     mteTriggerDeltaDiscontinuityIDType);
+
+    /*
+     * existence table
+     */
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerExistenceTest,
+                                &StorageTmp->mteTriggerExistenceTestLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerExistenceStartup,
+                                &StorageTmp->mteTriggerExistenceStartupLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerExistenceObjectsOwner,
+                                &StorageTmp->
+                                mteTriggerExistenceObjectsOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerExistenceObjects,
+                                &StorageTmp->mteTriggerExistenceObjectsLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerExistenceEventOwner,
+                                &StorageTmp->mteTriggerExistenceEventOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerExistenceEvent,
+                                &StorageTmp->mteTriggerExistenceEventLen);
+
+    /*
+     * boolean table
+     */
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->mteTriggerBooleanComparison);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->mteTriggerBooleanValue);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->mteTriggerBooleanStartup);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerBooleanObjectsOwner,
+                                &StorageTmp->mteTriggerBooleanObjectsOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerBooleanObjects,
+                                &StorageTmp->mteTriggerBooleanObjectsLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerBooleanEventOwner,
+                                &StorageTmp->mteTriggerBooleanEventOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerBooleanEvent,
+                                &StorageTmp->mteTriggerBooleanEventLen);
+
+    /*
+     * threshold table
+     */
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->mteTriggerThresholdStartup);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->mteTriggerThresholdRising);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->mteTriggerThresholdFalling);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->
+                                     mteTriggerThresholdDeltaRising);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->
+                                     mteTriggerThresholdDeltaFalling);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerThresholdObjectsOwner,
+                                &StorageTmp->
+                                mteTriggerThresholdObjectsOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerThresholdObjects,
+                                &StorageTmp->mteTriggerThresholdObjectsLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->
+                                mteTriggerThresholdRisingEventOwner,
+                                &StorageTmp->
+                                mteTriggerThresholdRisingEventOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerThresholdRisingEvent,
+                                &StorageTmp->
+                                mteTriggerThresholdRisingEventLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->
+                                mteTriggerThresholdFallingEventOwner,
+                                &StorageTmp->
+                                mteTriggerThresholdFallingEventOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->mteTriggerThresholdFallingEvent,
+                                &StorageTmp->
+                                mteTriggerThresholdFallingEventLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->
+                                mteTriggerThresholdDeltaRisingEventOwner,
+                                &StorageTmp->
+                                mteTriggerThresholdDeltaRisingEventOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->
+                                mteTriggerThresholdDeltaRisingEvent,
+                                &StorageTmp->
+                                mteTriggerThresholdDeltaRisingEventLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->
+                                mteTriggerThresholdDeltaFallingEventOwner,
+                                &StorageTmp->
+                                mteTriggerThresholdDeltaFallingEventOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->
+                                mteTriggerThresholdDeltaFallingEvent,
+                                &StorageTmp->
+                                mteTriggerThresholdDeltaFallingEventLen);
+
+    /*
+     * local internal variables
+     */
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->have_copied_auth_info);
+    if (StorageTmp->have_copied_auth_info) {
+        cptr =
+            read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                         StorageTmp->pdu_version);
+        cptr =
+            read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                         StorageTmp->pdu_securityModel);
+        cptr =
+            read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                         StorageTmp->pdu_securityLevel);
+        cptr =
+            read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                    cptr ? end - cptr : 0,
+                                    (void *)(&StorageTmp->pdu_tDomain),
+                                    &StorageTmp->pdu_tDomainLen);
+        cptr =
+            read_config_store_data2(ASN_OCTET_STR, cptr,
+                                    cptr ? end - cptr : 0,
+                                    &StorageTmp->pdu_transport,
+                                    &StorageTmp->pdu_transportLen);
+        cptr =
+            read_config_store_data2(ASN_OCTET_STR, cptr,
+                                    cptr ? end - cptr : 0,
+                                    &StorageTmp->pdu_community,
+                                    &StorageTmp->pdu_community_len);
+        cptr =
+            read_config_store_data2(ASN_OCTET_STR, cptr,
+                                    cptr ? end - cptr : 0,
+                                    &StorageTmp->pdu_securityName,
+                                    &StorageTmp->pdu_securityNameLen);
+    }
+
+    return cptr;
+}
+
 /*
  * store_mteTriggerTable():
  *   stores .conf file entries needed to configure the mib.
@@ -1150,8 +1424,6 @@ int
 store_mteTriggerTable(int majorID, int minorID, void *serverarg,
                       void *clientarg)
 {
-    char            line[SNMP_MAXBUF];
-    char           *cptr;
     struct mteTriggerTable_data *StorageTmp;
     struct header_complex_index *hcindex;
 
@@ -1161,307 +1433,9 @@ store_mteTriggerTable(int majorID, int minorID, void *serverarg,
          hcindex = hcindex->next) {
         StorageTmp = (struct mteTriggerTable_data *) hcindex->data;
 
-
-        if (StorageTmp->storageType == ST_NONVOLATILE) {
-
-            memset(line, 0, sizeof(line));
-            strcat(line, "mteTriggerTable ");
-            cptr = line + strlen(line);
-
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->mteOwner,
-                                       &StorageTmp->mteOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->mteTriggerName,
-                                       &StorageTmp->mteTriggerNameLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->mteTriggerComment,
-                                       &StorageTmp->mteTriggerCommentLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->mteTriggerTest,
-                                       &StorageTmp->mteTriggerTestLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->mteTriggerSampleType,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_OBJECT_ID, cptr,
-                                       &StorageTmp->mteTriggerValueID,
-                                       &StorageTmp->mteTriggerValueIDLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       mteTriggerValueIDWildcard, NULL);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->mteTriggerTargetTag,
-                                       &StorageTmp->
-                                       mteTriggerTargetTagLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->mteTriggerContextName,
-                                       &StorageTmp->
-                                       mteTriggerContextNameLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       mteTriggerContextNameWildcard,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->mteTriggerFrequency,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->mteTriggerObjectsOwner,
-                                       &StorageTmp->
-                                       mteTriggerObjectsOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->mteTriggerObjects,
-                                       &StorageTmp->mteTriggerObjectsLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->mteTriggerEnabled,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->mteTriggerEntryStatus,
-                                       NULL);
-
-            /*
-             * delta table 
-             */
-            cptr =
-                read_config_store_data(ASN_OBJECT_ID, cptr,
-                                       &StorageTmp->
-                                       mteTriggerDeltaDiscontinuityID,
-                                       &StorageTmp->
-                                       mteTriggerDeltaDiscontinuityIDLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       mteTriggerDeltaDiscontinuityIDWildcard,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       mteTriggerDeltaDiscontinuityIDType,
-                                       NULL);
-
-            /*
-             * existence table 
-             */
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerExistenceTest,
-                                       &StorageTmp->
-                                       mteTriggerExistenceTestLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerExistenceStartup,
-                                       &StorageTmp->
-                                       mteTriggerExistenceStartupLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerExistenceObjectsOwner,
-                                       &StorageTmp->
-                                       mteTriggerExistenceObjectsOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerExistenceObjects,
-                                       &StorageTmp->
-                                       mteTriggerExistenceObjectsLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerExistenceEventOwner,
-                                       &StorageTmp->
-                                       mteTriggerExistenceEventOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerExistenceEvent,
-                                       &StorageTmp->
-                                       mteTriggerExistenceEventLen);
-
-            /*
-             * boolean table 
-             */
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       mteTriggerBooleanComparison,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->mteTriggerBooleanValue,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       mteTriggerBooleanStartup, NULL);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerBooleanObjectsOwner,
-                                       &StorageTmp->
-                                       mteTriggerBooleanObjectsOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerBooleanObjects,
-                                       &StorageTmp->
-                                       mteTriggerBooleanObjectsLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerBooleanEventOwner,
-                                       &StorageTmp->
-                                       mteTriggerBooleanEventOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->mteTriggerBooleanEvent,
-                                       &StorageTmp->
-                                       mteTriggerBooleanEventLen);
-
-            /*
-             * threshold table 
-             */
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdStartup,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdRising, NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdFalling,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdDeltaRising,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdDeltaFalling,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdObjectsOwner,
-                                       &StorageTmp->
-                                       mteTriggerThresholdObjectsOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdObjects,
-                                       &StorageTmp->
-                                       mteTriggerThresholdObjectsLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdRisingEventOwner,
-                                       &StorageTmp->
-                                       mteTriggerThresholdRisingEventOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdRisingEvent,
-                                       &StorageTmp->
-                                       mteTriggerThresholdRisingEventLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdFallingEventOwner,
-                                       &StorageTmp->
-                                       mteTriggerThresholdFallingEventOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdFallingEvent,
-                                       &StorageTmp->
-                                       mteTriggerThresholdFallingEventLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdDeltaRisingEventOwner,
-                                       &StorageTmp->
-                                       mteTriggerThresholdDeltaRisingEventOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdDeltaRisingEvent,
-                                       &StorageTmp->
-                                       mteTriggerThresholdDeltaRisingEventLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdDeltaFallingEventOwner,
-                                       &StorageTmp->
-                                       mteTriggerThresholdDeltaFallingEventOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       mteTriggerThresholdDeltaFallingEvent,
-                                       &StorageTmp->
-                                       mteTriggerThresholdDeltaFallingEventLen);
-
-            /*
-             * local internal variables 
-             */
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->have_copied_auth_info,
-                                       NULL);
-            if (StorageTmp->have_copied_auth_info) {
-                cptr =
-                    read_config_store_data(ASN_INTEGER, cptr,
-                                           &StorageTmp->pdu_version,
-                                           NULL);
-                cptr =
-                    read_config_store_data(ASN_INTEGER, cptr,
-                                           &StorageTmp->pdu_securityModel,
-                                           NULL);
-                cptr =
-                    read_config_store_data(ASN_INTEGER, cptr,
-                                           &StorageTmp->pdu_securityLevel,
-                                           NULL);
-                cptr =
-                    read_config_store_data(ASN_OBJECT_ID, cptr,
-                                           (void *)(&StorageTmp->pdu_tDomain),
-                                           &StorageTmp->pdu_tDomainLen);
-                cptr =
-                    read_config_store_data(ASN_OCTET_STR, cptr,
-                                           &StorageTmp->pdu_transport,
-                                           &StorageTmp->pdu_transportLen);
-                cptr =
-                    read_config_store_data(ASN_OCTET_STR, cptr,
-                                           &StorageTmp->pdu_community,
-                                           &StorageTmp->pdu_community_len);
-                cptr =
-                    read_config_store_data(ASN_OCTET_STR, cptr,
-                                           &StorageTmp->pdu_securityName,
-                                           &StorageTmp->
-                                           pdu_securityNameLen);
-            }
-
-            snmpd_store_config(line);
-        }
+        if (StorageTmp->storageType == ST_NONVOLATILE)
+            snmpd_store_config_formatted("store_mteTriggerTable",
+                                         format_mteTriggerTable, StorageTmp);
     }
     DEBUGMSGTL(("mteTriggerTable", "done.\n"));
     return SNMPERR_SUCCESS;

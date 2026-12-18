@@ -239,6 +239,9 @@ run_t126(void)
 #if defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && defined(USING_DISMAN_EVENT_MTEEVENTCONF_MODULE)
     netsnmp_tdata_row *erow = NULL;
 #endif
+#if defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && defined(USING_DISMAN_EVENT_MTETRIGGERCONF_MODULE)
+    netsnmp_tdata_row *trow = NULL;
+#endif
 #if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
     netsnmp_tdata_row *srow = NULL;
 #endif
@@ -604,6 +607,62 @@ run_t126(void)
     store_mteETable(0, 0, NULL, NULL);
 #endif
 
+#if defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && defined(USING_DISMAN_EVENT_MTETRIGGERCONF_MODULE)
+    init_trigger_table_data();
+    {
+        char            tname[] = "t126tr";
+
+        trow = mteTrigger_createEntry("o126", tname, 0);
+    }
+    if (trow && trow->data) {
+        struct mteTrigger *t = (struct mteTrigger *)trow->data;
+        size_t             i;
+
+        strlcpy(t->mteTriggerComment, "tr\ncmt", sizeof(t->mteTriggerComment));
+        for (i = 0; i < MAX_OID_LEN; i++) {
+            t->mteTriggerValueID[i] = MAX_SUBID;
+            t->mteDeltaDiscontID[i] = MAX_SUBID;
+        }
+        t->mteTriggerValueID_len = MAX_OID_LEN;
+        t->mteDeltaDiscontID_len = MAX_OID_LEN;
+        t->mteTriggerFrequency = 0x80000001UL;
+        t->mteDeltaDiscontIDType = MTE_DELTAD_TSTAMP;
+        t->mteTriggerTest =
+            MTE_TRIGGER_EXISTENCE | MTE_TRIGGER_BOOLEAN | MTE_TRIGGER_THRESHOLD;
+        t->mteTExTest = MTE_EXIST_PRESENT | MTE_EXIST_ABSENT;
+        t->mteTExStartup = MTE_EXIST_PRESENT;
+        strlcpy(t->mteTExObjOwner, "o126", sizeof(t->mteTExObjOwner));
+        strlcpy(t->mteTExObjects, "exo", sizeof(t->mteTExObjects));
+        strlcpy(t->mteTExEvOwner, "o126", sizeof(t->mteTExEvOwner));
+        strlcpy(t->mteTExEvent, "exe", sizeof(t->mteTExEvent));
+        t->mteTBoolComparison = MTE_BOOL_GREATER;
+        t->mteTBoolValue = -17;
+        strlcpy(t->mteTBoolObjOwner, "o126", sizeof(t->mteTBoolObjOwner));
+        strlcpy(t->mteTBoolObjects, "blo", sizeof(t->mteTBoolObjects));
+        strlcpy(t->mteTBoolEvOwner, "o126", sizeof(t->mteTBoolEvOwner));
+        strlcpy(t->mteTBoolEvent, "ble", sizeof(t->mteTBoolEvent));
+        t->mteTThStartup = MTE_THRESH_START_RISEFALL;
+        t->mteTThRiseValue = -100;
+        t->mteTThFallValue = -200;
+        t->mteTThDRiseValue = -300;
+        t->mteTThDFallValue = -400;
+        strlcpy(t->mteTThObjOwner, "o126", sizeof(t->mteTThObjOwner));
+        strlcpy(t->mteTThObjects, "tho", sizeof(t->mteTThObjects));
+        strlcpy(t->mteTThRiseOwner, "o126", sizeof(t->mteTThRiseOwner));
+        strlcpy(t->mteTThRiseEvent, "thre", sizeof(t->mteTThRiseEvent));
+        strlcpy(t->mteTThFallOwner, "o126", sizeof(t->mteTThFallOwner));
+        strlcpy(t->mteTThFallEvent, "thfe", sizeof(t->mteTThFallEvent));
+        strlcpy(t->mteTThDRiseOwner, "o126", sizeof(t->mteTThDRiseOwner));
+        strlcpy(t->mteTThDRiseEvent, "thdre", sizeof(t->mteTThDRiseEvent));
+        strlcpy(t->mteTThDFallOwner, "o126", sizeof(t->mteTThDFallOwner));
+        strlcpy(t->mteTThDFallEvent, "thdfe", sizeof(t->mteTThDFallEvent));
+        t->flags = MTE_TRIGGER_FLAG_BSTART | MTE_TRIGGER_FLAG_DELTA |
+                   MTE_TRIGGER_FLAG_ENABLED | MTE_TRIGGER_FLAG_ACTIVE |
+                   MTE_TRIGGER_FLAG_VALID;
+    }
+    store_mteTTable(0, 0, NULL, NULL);
+#endif
+
 #if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
     init_schedule_container();
     srow = schedTable_createEntry("o126", "schok");
@@ -780,6 +839,76 @@ run_t126(void)
                "mteEventConf cold-reloads >2-subid OIDs and negative mteSetValue");
         }
 #endif
+#if defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && defined(USING_DISMAN_EVENT_MTETRIGGERCONF_MODULE)
+        {
+            char           *tpayload = t126_find_line_payload(content,
+                                                              "_mteTTable ",
+                                                              NULL, NULL);
+            char           *tdpayload = t126_find_line_payload(content,
+                                                               "_mteTDTable ",
+                                                               NULL, NULL);
+            char           *texpayload = t126_find_line_payload(content,
+                                                                "_mteTExTable ",
+                                                                NULL, NULL);
+            char           *tblpayload = t126_find_line_payload(content,
+                                                                "_mteTBlTable ",
+                                                                NULL, NULL);
+            char           *tthpayload = t126_find_line_payload(content,
+                                                                "_mteTThTable ",
+                                                                NULL, NULL);
+
+            OK(tpayload != NULL && tdpayload != NULL && texpayload != NULL &&
+               tblpayload != NULL && tthpayload != NULL,
+               "store_mteTTable persists all _mteT* subtables");
+            if (trow) {
+                struct mteTrigger *t =
+                    (struct mteTrigger *)
+                    netsnmp_tdata_remove_and_delete_row(trigger_table_data,
+                                                        trow);
+                free(t);
+                trow = NULL;
+            }
+            if (tpayload && tdpayload && texpayload && tblpayload && tthpayload) {
+                netsnmp_tdata_row *reloaded;
+                struct mteTrigger *rt;
+
+                parse_mteTTable("_mteTTable", tpayload);
+                parse_mteTDTable("_mteTDTable", tdpayload);
+                parse_mteTExTable("_mteTExTable", texpayload);
+                parse_mteTBlTable("_mteTBlTable", tblpayload);
+                parse_mteTThTable("_mteTThTable", tthpayload);
+                reloaded = netsnmp_tdata_row_first(trigger_table_data);
+                rt = reloaded ? (struct mteTrigger *)reloaded->data : NULL;
+                OK(rt != NULL &&
+                   strcmp(rt->mteTriggerComment, "tr\ncmt") == 0 &&
+                   rt->mteTriggerValueID_len == MAX_OID_LEN &&
+                   rt->mteTriggerValueID[MAX_OID_LEN - 1] == MAX_SUBID &&
+                   rt->mteTriggerFrequency == 0x80000001UL &&
+                   rt->mteDeltaDiscontID_len == MAX_OID_LEN &&
+                   rt->mteDeltaDiscontID[MAX_OID_LEN - 1] == MAX_SUBID &&
+                   rt->mteDeltaDiscontIDType == MTE_DELTAD_TSTAMP &&
+                   rt->mteTExTest == (MTE_EXIST_PRESENT | MTE_EXIST_ABSENT) &&
+                   rt->mteTExStartup == MTE_EXIST_PRESENT &&
+                   strcmp(rt->mteTExEvent, "exe") == 0 &&
+                   rt->mteTBoolComparison == MTE_BOOL_GREATER &&
+                   rt->mteTBoolValue == -17 &&
+                   (rt->flags & MTE_TRIGGER_FLAG_BSTART) ==
+                   MTE_TRIGGER_FLAG_BSTART &&
+                   rt->mteTThStartup == MTE_THRESH_START_RISEFALL &&
+                   rt->mteTThRiseValue == -100 &&
+                   rt->mteTThFallValue == -200 &&
+                   rt->mteTThDRiseValue == -300 &&
+                   rt->mteTThDFallValue == -400 &&
+                   strcmp(rt->mteTThDFallEvent, "thdfe") == 0,
+                   "parse_mteT*Table cold-reloads all trigger subtables intact");
+            }
+            free(tpayload);
+            free(tdpayload);
+            free(texpayload);
+            free(tblpayload);
+            free(tthpayload);
+        }
+#endif
 #if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
         OK(strstr(content, "_schedTable  \"o126\" \"schok\" 0x7363680a64 2147483649 0x00000000000000000000005a000000000000000000a5 0x .1.3.6.1 -99 1 3") != NULL,
            "store_schedTable persists valid _schedTable row");
@@ -842,6 +971,19 @@ run_t126(void)
     if (event_table_data) {
         netsnmp_tdata_delete_table(event_table_data);
         event_table_data = NULL;
+    }
+#endif
+#if defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && defined(USING_DISMAN_EVENT_MTETRIGGERCONF_MODULE)
+    while (trigger_table_data &&
+           (trow = netsnmp_tdata_row_first(trigger_table_data)) != NULL) {
+        struct mteTrigger *t =
+            (struct mteTrigger *)
+            netsnmp_tdata_remove_and_delete_row(trigger_table_data, trow);
+        free(t);
+    }
+    if (trigger_table_data) {
+        netsnmp_tdata_delete_table(trigger_table_data);
+        trigger_table_data = NULL;
     }
 #endif
 
