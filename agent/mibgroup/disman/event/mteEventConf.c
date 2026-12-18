@@ -342,7 +342,7 @@ parse_mteETable(const char *token, char *line )
     char   owner[MTE_STR1_LEN+1];
     char   ename[MTE_STR1_LEN+1];
     void  *vp;
-    size_t tmp;
+    unsigned int tmp = 0;
     size_t len;
     struct mteEvent  *entry;
 
@@ -359,6 +359,8 @@ parse_mteETable(const char *token, char *line )
     len   = MTE_STR1_LEN; vp = ename;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteEvent_entry( owner, ename );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, ename));
     
@@ -371,9 +373,11 @@ parse_mteETable(const char *token, char *line )
      * Skip the mteEventAction field, and note that the
      *   boolean values are combined into a single field.
      */
-    line  = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-    entry->flags |= (tmp &
-        (MTE_EVENT_FLAG_ENABLED|MTE_EVENT_FLAG_ACTIVE));
+    if (line) {
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->flags |= (tmp &
+            (MTE_EVENT_FLAG_ENABLED|MTE_EVENT_FLAG_ACTIVE));
+    }
     /*
      * XXX - Will need to read in the 'iquery' access information
      */
@@ -405,15 +409,20 @@ parse_mteENotTable(const char *token, char *line)
     len   = MTE_STR1_LEN; vp = ename;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteEvent_entry( owner, ename );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, ename));
 
     /*
      * Read in the accessible column values.
      */
-    vp = entry->mteNotification;
-    line  = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                 &entry->mteNotification_len);
+    if (line) {
+        entry->mteNotification_len = MAX_OID_LEN;
+        vp = entry->mteNotification;
+        line  = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                     &entry->mteNotification_len);
+    }
     len   = MTE_STR1_LEN; vp = entry->mteNotifyOwner;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     len   = MTE_STR1_LEN; vp = entry->mteNotifyObjects;
@@ -448,15 +457,20 @@ parse_mteESetTable(const char *token, char *line)
     len   = MTE_STR1_LEN; vp = ename;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteEvent_entry( owner, ename );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, ename));
 
     /*
      * Read in the accessible column values.
      */
-    vp = entry->mteSetOID;
-    line  = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                 &entry->mteSetOID_len);
+    if (line) {
+        entry->mteSetOID_len = MAX_OID_LEN;
+        vp = entry->mteSetOID;
+        line  = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                     &entry->mteSetOID_len);
+    }
     line  = read_config_read_data(ASN_UNSIGNED,  line,
                                  &entry->mteSetValue, &len);
     len   = MTE_STR2_LEN; vp = entry->mteSetTarget;
