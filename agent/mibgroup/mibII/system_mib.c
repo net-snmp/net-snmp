@@ -212,7 +212,7 @@ int             system_module_count = 0;
 static int
 system_store(int a, int b, void *c, void *d)
 {
-    char            line[SNMP_MAXBUF_SMALL];
+    char            line[SNMP_MAXBUF_MEDIUM];
     char           *cur;
 
     if (sysLocationSet > 0) {
