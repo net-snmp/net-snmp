@@ -247,7 +247,6 @@ lookupCtlTable_cleaner(struct header_complex_index *thestuff)
 void
 parse_lookupCtlTable(const char *token, char *line)
 {
-    size_t          tmpint;
     struct lookupTable_data *StorageTmp = SNMP_MALLOC_STRUCT(lookupTable_data);
 
     DEBUGMSGTL(("lookupCtlTable", "parsing config...  "));
@@ -280,9 +279,8 @@ parse_lookupCtlTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->lookupCtlTargetAddressType,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->lookupCtlTargetAddressType);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -295,20 +293,17 @@ parse_lookupCtlTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->lookupCtlOperStatus, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->lookupCtlOperStatus);
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->lookupCtlTime, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->lookupCtlTime);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->lookupCtlRc, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->lookupCtlRc);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->lookupCtlRowStatus, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->lookupCtlRowStatus);
 
 
     StorageTmp->storagetype = ST_NONVOLATILE;
@@ -329,6 +324,7 @@ store_lookupCtlTable(int majorID, int minorID, void *serverarg,
                      void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
     struct lookupTable_data *StorageTmp;
     struct header_complex_index *hcindex;
@@ -345,42 +341,45 @@ store_lookupCtlTable(int majorID, int minorID, void *serverarg,
             cptr = line + strlen(line);
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->lookupCtlOwnerIndex,
-                                       &StorageTmp->
-                                       lookupCtlOwnerIndexLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                        &StorageTmp->lookupCtlOwnerIndex,
+                                        &StorageTmp->
+                                        lookupCtlOwnerIndexLen);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->lookupCtlOperationName,
-                                       &StorageTmp->
-                                       lookupCtlOperationNameLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->lookupCtlOperationName,
+                                        &StorageTmp->
+                                        lookupCtlOperationNameLen);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       lookupCtlTargetAddressType,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             lookupCtlTargetAddressType);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->lookupCtlTargetAddress,
-                                       &StorageTmp->
-                                       lookupCtlTargetAddressLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->lookupCtlTargetAddress,
+                                        &StorageTmp->
+                                        lookupCtlTargetAddressLen);
 
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->lookupCtlOperStatus,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->lookupCtlOperStatus);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->lookupCtlTime,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->lookupCtlTime);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->lookupCtlRc, NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->lookupCtlRc);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->lookupCtlRowStatus,
-                                       NULL);
-            snmpd_store_config(line);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->lookupCtlRowStatus);
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR,
+                         "store_lookupCtlTable: line buffer too small\n");
         }
     }
     DEBUGMSGTL(("lookupCtlTable", "done.\n"));

@@ -109,6 +109,16 @@ t126_fmt_cb(void *ctx, char *buf, size_t len)
 #include "disman/expr/expObjectConf.h"
 #endif
 
+#if defined(USING_DISMAN_NSLOOKUP_LOOKUPCTLTABLE_MODULE) || \
+    defined(USING_DISMAN_NSLOOKUP_LOOKUPRESULTSTABLE_MODULE)
+#include "header_complex.h"
+#include "disman/nslookup/lookupCtlTable.h"
+#endif
+
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPRESULTSTABLE_MODULE
+#include "disman/nslookup/lookupResultsTable.h"
+#endif
+
 static char *
 t126_find_line_payload(const char *content, const char *prefix,
                        const char *must_contain, size_t *line_len_out)
@@ -142,6 +152,47 @@ t126_find_line_payload(const char *content, const char *prefix,
     }
     return NULL;
 }
+
+static char *
+t126_fmt_with_hex(const char *prefix, size_t nbytes, const char *suffix)
+{
+    size_t          plen = strlen(prefix);
+    size_t          slen = strlen(suffix);
+    size_t          need = plen + 2 + nbytes * 2 + slen + 1;
+    char           *buf = malloc(need);
+    size_t          i;
+
+    if (!buf)
+        return NULL;
+    memcpy(buf, prefix, plen);
+    buf[plen] = '0';
+    buf[plen + 1] = 'x';
+    for (i = 0; i < nbytes; i++) {
+        buf[plen + 2 + i * 2] = '0';
+        buf[plen + 3 + i * 2] = 'a';
+    }
+    memcpy(buf + plen + 2 + nbytes * 2, suffix, slen + 1);
+    return buf;
+}
+
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPRESULTSTABLE_MODULE
+static void
+t126_clear_lookup_results(void)
+{
+    while (lookupResultsTableStorage) {
+        struct lookupResultsTable_data *d =
+            (struct lookupResultsTable_data *)
+            header_complex_extract_entry(&lookupResultsTableStorage,
+                                         lookupResultsTableStorage);
+        if (d) {
+            free(d->lookupCtlOwnerIndex);
+            free(d->lookupCtlOperationName);
+            free(d->lookupResultsAddress);
+            free(d);
+        }
+    }
+}
+#endif
 
 static char *
 t126_read_file(const char *path)
@@ -250,6 +301,10 @@ run_t126(void)
 #endif
 #if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
     netsnmp_tdata_row *orow = NULL;
+#endif
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPCTLTABLE_MODULE
+    struct lookupTable_data *l_ok = NULL;
+    struct lookupTable_data *l_big = NULL;
 #endif
 
     SOCK_STARTUP;
@@ -742,6 +797,78 @@ run_t126(void)
     store_expOTable(0, 0, NULL, NULL);
 #endif
 
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPCTLTABLE_MODULE
+    l_ok = SNMP_MALLOC_TYPEDEF(struct lookupTable_data);
+    if (l_ok) {
+        netsnmp_variable_list *vars = NULL;
+
+        l_ok->lookupCtlOwnerIndex = strdup("lo");
+        l_ok->lookupCtlOwnerIndexLen = 2;
+        l_ok->lookupCtlOperationName = strdup("lnok");
+        l_ok->lookupCtlOperationNameLen = 4;
+        l_ok->lookupCtlTargetAddressType = 1;
+        l_ok->lookupCtlTargetAddress = strdup("addr\n1");
+        l_ok->lookupCtlTargetAddressLen = strlen("addr\n1");
+        l_ok->lookupCtlOperStatus = 2;
+        l_ok->lookupCtlTime = 5;
+        l_ok->lookupCtlRc = 0;
+        l_ok->lookupCtlRowStatus = RS_ACTIVE;
+        l_ok->storagetype = ST_NONVOLATILE;
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                                  l_ok->lookupCtlOwnerIndex,
+                                  l_ok->lookupCtlOwnerIndexLen);
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                                  l_ok->lookupCtlOperationName,
+                                  l_ok->lookupCtlOperationNameLen);
+        if (header_complex_add_data(&lookupCtlTableStorage, vars, l_ok) == NULL)
+            snmp_free_varbind(vars);
+    }
+    l_big = SNMP_MALLOC_TYPEDEF(struct lookupTable_data);
+    if (l_big) {
+        netsnmp_variable_list *vars = NULL;
+
+        l_big->lookupCtlOwnerIndex = strdup("lo");
+        l_big->lookupCtlOwnerIndexLen = 2;
+        l_big->lookupCtlOperationName = strdup("lnover");
+        l_big->lookupCtlOperationNameLen = 6;
+        l_big->lookupCtlTargetAddressType = 1;
+        l_big->lookupCtlTargetAddressLen = 2100;
+        l_big->lookupCtlTargetAddress = malloc(l_big->lookupCtlTargetAddressLen);
+        memset(l_big->lookupCtlTargetAddress, '\x0a',
+               l_big->lookupCtlTargetAddressLen);
+        l_big->lookupCtlOperStatus = 2;
+        l_big->lookupCtlTime = 5;
+        l_big->lookupCtlRc = 0;
+        l_big->lookupCtlRowStatus = RS_ACTIVE;
+        l_big->storagetype = ST_NONVOLATILE;
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                                  l_big->lookupCtlOwnerIndex,
+                                  l_big->lookupCtlOwnerIndexLen);
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                                  l_big->lookupCtlOperationName,
+                                  l_big->lookupCtlOperationNameLen);
+        if (header_complex_add_data(&lookupCtlTableStorage, vars, l_big) == NULL)
+            snmp_free_varbind(vars);
+    }
+    store_lookupCtlTable(0, 0, NULL, NULL);
+#endif
+
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPRESULTSTABLE_MODULE
+    {
+        char            ok[] = "\"lo\" \"lrok\" 2 -5 0x61620a63";
+        char           *over = t126_fmt_with_hex("\"lo\" \"lrover\" 1 1 ",
+                                                 2100, "");
+
+        parse_lookupResultsTable("lookupResultsTable", ok);
+        if (over) {
+            parse_lookupResultsTable("lookupResultsTable", over);
+            free(over);
+        }
+        store_lookupResultsTable(0, 0, NULL, NULL);
+        t126_clear_lookup_results();
+    }
+#endif
+
     snmp_call_callbacks(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA, NULL);
     vacm_save("vacm", "t126");
 
@@ -1087,8 +1214,53 @@ run_t126(void)
             }
         }
 #endif
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPCTLTABLE_MODULE
+        OK(strstr(content, "lookupCtlTable  \"lo\" \"lnok\" 1 0x616464720a31 2 5 0 1") != NULL,
+           "store_lookupCtlTable persists valid row via read_config_store_data2()");
+        OK(strstr(content, "0x6c6e6f766572") == NULL &&
+           strstr(content, "lnover") == NULL,
+           "store_lookupCtlTable drops >4096-byte row cleanly");
+#endif
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPRESULTSTABLE_MODULE
+        {
+            char           *line = t126_find_line_payload(content,
+                                                          "lookupResultsTable ",
+                                                          NULL, NULL);
+            struct lookupResultsTable_data *ld;
+
+            OK(line != NULL && strstr(line, "\"lrok\"") != NULL &&
+               strstr(content, "lrover") == NULL,
+               "store_lookupResultsTable persists valid row and drops oversized row");
+            if (line) {
+                parse_lookupResultsTable("lookupResultsTable", line);
+                free(line);
+            }
+            ld = lookupResultsTableStorage ?
+                 (struct lookupResultsTable_data *)lookupResultsTableStorage->data :
+                 NULL;
+            OK(ld != NULL && ld->lookupResultsIndex == 2 &&
+               ld->lookupResultsAddressType == -5,
+               "parse_lookupResultsTable reloads index and negative AddressType");
+            t126_clear_lookup_results();
+        }
+#endif
         free(content);
     }
+
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPCTLTABLE_MODULE
+    while (lookupCtlTableStorage) {
+        struct lookupTable_data *ld =
+            (struct lookupTable_data *)
+            header_complex_extract_entry(&lookupCtlTableStorage,
+                                         lookupCtlTableStorage);
+        if (ld) {
+            free(ld->lookupCtlOwnerIndex);
+            free(ld->lookupCtlOperationName);
+            free(ld->lookupCtlTargetAddress);
+            free(ld);
+        }
+    }
+#endif
 
 #if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
     while (expObject_table_data &&
