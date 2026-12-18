@@ -302,26 +302,48 @@ store_snmpTargetParamsEntry(int majorID, int minorID, void *serverarg,
                 &&
                 (curr_struct->rowStatus == SNMP_ROW_ACTIVE ||
                  curr_struct->rowStatus == SNMP_ROW_NOTINSERVICE)) {
-                char *cur;
+                char           *cur;
+                const char     *const ep = line + sizeof(line);
+                int             len;
 
-                cur = line + snprintf(line, sizeof(line), "targetParams ");
-                cur = read_config_save_octet_string(
-                    cur, (const u_char *)curr_struct->paramNameData,
+                len = snprintf(line, sizeof(line), "targetParams ");
+                if (len < 0 || (size_t)len >= sizeof(line))
+                    goto truncated;
+                cur = read_config_save_octet_string2(
+                    line + len, sizeof(line) - len,
+                    (const u_char *)curr_struct->paramNameData,
                     curr_struct->paramNameLen);
-                cur += snprintf(cur, sizeof(line) - (cur - line), " %i %i ",
-                                curr_struct->mpModel, curr_struct->secModel);
-                cur = read_config_save_octet_string(
-                    cur, (const u_char *)curr_struct->secNameData,
+                if (!cur)
+                    goto truncated;
+                len = snprintf(cur, ep - cur, " %i %i ",
+                               curr_struct->mpModel, curr_struct->secModel);
+                if (len < 0 || len >= ep - cur)
+                    goto truncated;
+                cur += len;
+                cur = read_config_save_octet_string2(
+                    cur, ep - cur,
+                    (const u_char *)curr_struct->secNameData,
                     curr_struct->secNameLen);
-                snprintf(cur, sizeof(line) - (cur - line), " %i %i %i",
-                         curr_struct->secLevel, curr_struct->storageType,
-                         curr_struct->rowStatus);
+                if (!cur)
+                    goto truncated;
+                len = snprintf(cur, ep - cur, " %i %i %i",
+                               curr_struct->secLevel,
+                               curr_struct->storageType,
+                               curr_struct->rowStatus);
+                if (len < 0 || len >= ep - cur)
+                    goto truncated;
 
                 /*
                  * store to file 
                  */
                 snmpd_store_config(line);
+                goto next;
+
+            truncated:
+                snmp_log(LOG_ERR,
+                         "store_snmpTargetParamsEntry: line buffer too small\n");
             }
+        next:
             curr_struct = curr_struct->next;
         }
     }

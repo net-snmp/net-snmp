@@ -323,45 +323,65 @@ store_snmpTargetAddrEntry(int majorID, int minorID, void *serverarg,
              curr_struct->storageType == SNMP_STORAGE_PERMANENT) &&
             (curr_struct->rowStatus == SNMP_ROW_ACTIVE ||
              curr_struct->rowStatus == SNMP_ROW_NOTINSERVICE)) {
-            char *cur;
+            char           *cur;
+            int             len;
 
-            cur = line + snprintf(line, sizeof(line), "targetAddr ");
-            cur = read_config_save_octet_string(
-                 cur, (const u_char*)curr_struct->nameData,
-                 curr_struct->nameLen);
+            len = snprintf(line, sizeof(line), "targetAddr ");
+            if (len < 0 || (size_t)len >= sizeof(line))
+                goto truncated;
+            cur = read_config_save_octet_string2(line + len,
+                                                 sizeof(line) - len,
+                                                 (const u_char *)curr_struct->nameData,
+                                                 curr_struct->nameLen);
+            if (!cur || cur >= ep - 1)
+                goto truncated;
             *cur++ = ' ';
             cur = read_config_save_objid2(cur, ep - cur,
                                           curr_struct->tDomain,
                                           curr_struct->tDomainLen);
-            if (!cur || cur >= ep - 1) {
-                snmp_log(LOG_ERR,
-                         "store_snmpTargetAddrEntry: line buffer too small\n");
-                curr_struct = curr_struct->next;
-                continue;
-            }
+            if (!cur || cur >= ep - 1)
+                goto truncated;
             *cur++ = ' ';
-            cur = read_config_save_octet_string(
-                cur, curr_struct->tAddress, curr_struct->tAddressLen);
-            cur += snprintf(cur, ep - cur, " %i %i ",
-                            curr_struct->timeout,
-                            curr_struct->retryCount);
-            cur = read_config_save_octet_string(
-                cur, (const u_char *)curr_struct->tagListData,
-                curr_struct->tagListLen);
+            cur = read_config_save_octet_string2(cur, ep - cur,
+                                                 curr_struct->tAddress,
+                                                 curr_struct->tAddressLen);
+            if (!cur)
+                goto truncated;
+            len = snprintf(cur, ep - cur, " %i %i ",
+                           curr_struct->timeout,
+                           curr_struct->retryCount);
+            if (len < 0 || len >= ep - cur)
+                goto truncated;
+            cur += len;
+            cur = read_config_save_octet_string2(cur, ep - cur,
+                                                 (const u_char *)curr_struct->tagListData,
+                                                 curr_struct->tagListLen);
+            if (!cur || cur >= ep - 1)
+                goto truncated;
             *cur++ = ' ';
-            cur = read_config_save_octet_string(
-                cur, (const u_char *)curr_struct->paramsData,
-                curr_struct->paramsLen);
-            snprintf(cur, ep - cur, " %i %i",
-                     curr_struct->storageType,
-                     curr_struct->rowStatus);
+            cur = read_config_save_octet_string2(cur, ep - cur,
+                                                 (const u_char *)curr_struct->paramsData,
+                                                 curr_struct->paramsLen);
+            if (!cur)
+                goto truncated;
+            len = snprintf(cur, ep - cur, " %i %i",
+                           curr_struct->storageType,
+                           curr_struct->rowStatus);
+            if (len < 0 || len >= ep - cur)
+                goto truncated;
 
             /*
              * store to file
              */
             snmpd_store_config(line);
+            goto next;
+
+        truncated:
+            snmp_log(LOG_ERR,
+                     "store_snmpTargetAddrEntry: line buffer too small\n");
         }
 
+    next:
         curr_struct = curr_struct->next;
     }
 
@@ -610,23 +630,37 @@ snmpd_parse_config_targetAddr(const char *token, char *char_ptr)
         return;
     }
     bptr = buff;
-    bptr += snprintf(bptr, buff + sizeof(buff) - bptr, "snmp_parse_config_targetAddr, read: ");
-    bptr = read_config_save_octet_string(bptr, (u_char*)newEntry->nameData,
-                                         newEntry->nameLen);
-    *bptr++ = '\n';
-    for (i = 0; i < newEntry->tDomainLen; i++) {
-        bptr += snprintf(bptr, buff + sizeof(buff) - bptr,
-                         ".%" NETSNMP_PRIo "u", newEntry->tDomain[i]);
+    bptr += snprintf(bptr, sizeof(buff), "snmp_parse_config_targetAddr, read: ");
+    bptr = read_config_save_octet_string2(bptr, buff + sizeof(buff) - bptr,
+                                          (u_char *)newEntry->nameData,
+                                          newEntry->nameLen);
+    if (bptr && bptr < buff + sizeof(buff) - 1) {
+        const char     *const ep = buff + sizeof(buff);
+        int             len;
+
+        *bptr++ = '\n';
+        for (i = 0; i < newEntry->tDomainLen; i++) {
+            len = snprintf(bptr, ep - bptr, ".%" NETSNMP_PRIo "u",
+                           newEntry->tDomain[i]);
+            if (len < 0 || len >= ep - bptr)
+                goto done;
+            bptr += len;
+        }
+        for (i = 0; i < newEntry->tAddressLen; i++) {
+            len = snprintf(bptr, ep - bptr, " %02x",
+                           ((u_char *)newEntry->tAddress)[i]);
+            if (len < 0 || len >= ep - bptr)
+                goto done;
+            bptr += len;
+        }
+        snprintf(bptr, ep - bptr,
+                 " %d %d %s %s %d %d\n", newEntry->timeout,
+                 newEntry->retryCount, newEntry->tagListData,
+                 newEntry->paramsData, newEntry->storageType,
+                 newEntry->rowStatus);
+    done:
+        DEBUGMSGTL(("snmpTargetAddrEntry", "%s", buff));
     }
-    for (i = 0; i < newEntry->tAddressLen; i++)
-        bptr += snprintf(bptr, buff + sizeof(buff) - bptr, " %02x",
-                         ((u_char *)newEntry->tAddress)[i]);
-    bptr += snprintf(bptr, buff + sizeof(buff) - bptr,
-                     " %d %d %s %s %d %d\n", newEntry->timeout,
-                     newEntry->retryCount, newEntry->tagListData,
-                     newEntry->paramsData, newEntry->storageType,
-                     newEntry->rowStatus);
-    DEBUGMSGTL(("snmpTargetAddrEntry", "%s", buff));
 
     snmpTargetAddrTable_addToList(newEntry, &aAddrTable);
 }                               /* snmpd_parse_config_target */

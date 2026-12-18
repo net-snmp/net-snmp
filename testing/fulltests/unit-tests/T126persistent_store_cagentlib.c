@@ -11,6 +11,15 @@
 #include <net-snmp/agent/mib_module_config.h>
 #include <net-snmp/library/vacm.h>
 
+#ifdef USING_TARGET_SNMPTARGETADDRENTRY_MODULE
+#include "target/snmpTargetAddrEntry_data.h"
+#endif
+
+#ifdef USING_TARGET_SNMPTARGETPARAMSENTRY_MODULE
+#include "target/snmpTargetParamsEntry.h"
+#include "target/snmpTargetParamsEntry_data.h"
+#endif
+
 static int
 t126_save_data_cb(char *buf, size_t buf_len, void *data)
 {
@@ -70,6 +79,18 @@ t126_read_file(const char *path)
     return content;
 }
 
+static int
+t126_shutdown_cb(int majorID, int minorID, void *serve, void *client)
+{
+#ifdef USING_TARGET_SNMPTARGETADDRENTRY_MODULE
+    shutdown_snmpTargetAddrEntry_data();
+#endif
+#ifdef USING_TARGET_SNMPTARGETPARAMSENTRY_MODULE
+    shutdown_snmpTargetParamsEntry();
+#endif
+    return SNMPERR_SUCCESS;
+}
+
 int
 run_t126(void)
 {
@@ -85,6 +106,15 @@ run_t126(void)
 #endif
 #endif
 
+#ifdef USING_TARGET_SNMPTARGETADDRENTRY_MODULE
+    struct targetAddrTable_struct *ta_ok = NULL;
+    struct targetAddrTable_struct *ta_big = NULL;
+#endif
+#ifdef USING_TARGET_SNMPTARGETPARAMSENTRY_MODULE
+    struct targetParamTable_struct *tp_ok = NULL;
+    struct targetParamTable_struct *tp_big = NULL;
+#endif
+
     SOCK_STARTUP;
 
     snprintf(pdir, sizeof(pdir), "/tmp/netsnmp_t126_%d", (int)getpid());
@@ -98,6 +128,8 @@ run_t126(void)
 
     init_agent("t126");
     init_snmp("t126");
+    snmp_register_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_SHUTDOWN,
+                           t126_shutdown_cb, NULL);
 
 #ifndef NETSNMP_DISABLE_SNMPV3
     /*
@@ -233,6 +265,86 @@ run_t126(void)
     }
 #endif
 
+#ifdef USING_TARGET_SNMPTARGETADDRENTRY_MODULE
+    /*
+     * 4a. snmpTargetAddrEntry: valid row persisted, >4096-byte row rejected.
+     */
+    init_snmpTargetAddrEntry_data();
+
+    ta_ok = snmpTargetAddrTable_create();
+    if (ta_ok) {
+        static const u_char ta_addr[] = { 0x7f, 0x00, 0x00, 0x01, 0x00, 0xa1 };
+
+        ta_ok->nameData = strdup("ta_ok");
+        ta_ok->nameLen = strlen("ta_ok");
+        ta_ok->tDomain[0] = 1;
+        ta_ok->tDomain[1] = 3;
+        ta_ok->tDomain[2] = 6;
+        ta_ok->tDomain[3] = 1;
+        ta_ok->tDomainLen = 4;
+        ta_ok->tAddress = netsnmp_memdup(ta_addr, sizeof(ta_addr));
+        ta_ok->tAddressLen = sizeof(ta_addr);
+        ta_ok->paramsData = strdup("p1");
+        ta_ok->paramsLen = 2;
+        ta_ok->storageType = SNMP_STORAGE_NONVOLATILE;
+        ta_ok->rowStatus = SNMP_ROW_ACTIVE;
+        snmpTargetAddrTable_add(ta_ok);
+    }
+
+    ta_big = snmpTargetAddrTable_create();
+    if (ta_big) {
+        ta_big->nameData = strdup("ta_long");
+        ta_big->nameLen = strlen("ta_long");
+        ta_big->tDomain[0] = 1;
+        ta_big->tDomain[1] = 3;
+        ta_big->tDomain[2] = 6;
+        ta_big->tDomain[3] = 1;
+        ta_big->tDomainLen = 4;
+        ta_big->tAddressLen = 2100;
+        ta_big->tAddress = malloc(ta_big->tAddressLen);
+        if (ta_big->tAddress)
+            memset(ta_big->tAddress, '\x80', ta_big->tAddressLen);
+        ta_big->paramsData = strdup("p1");
+        ta_big->paramsLen = 2;
+        ta_big->storageType = SNMP_STORAGE_NONVOLATILE;
+        ta_big->rowStatus = SNMP_ROW_ACTIVE;
+        snmpTargetAddrTable_add(ta_big);
+    }
+#endif
+
+#ifdef USING_TARGET_SNMPTARGETPARAMSENTRY_MODULE
+    /*
+     * 4. snmpTargetParamsEntry: valid row persisted, >1024-byte row rejected.
+     */
+    init_snmpTargetParamsEntry();
+
+    tp_ok = snmpTargetParamTable_create();
+    tp_ok->paramNameData = strdup("tp_ok");
+    tp_ok->paramNameLen = strlen("tp_ok");
+    tp_ok->mpModel = 3;
+    tp_ok->secModel = 3;
+    tp_ok->secNameData = strdup("sec\n1");
+    tp_ok->secNameLen = strlen("sec\n1");
+    tp_ok->secLevel = 1;
+    tp_ok->storageType = SNMP_STORAGE_NONVOLATILE;
+    tp_ok->rowStatus = SNMP_ROW_ACTIVE;
+    snmpTargetParamTable_add(tp_ok);
+
+    tp_big = snmpTargetParamTable_create();
+    tp_big->paramNameData = strdup("tp_long");
+    tp_big->paramNameLen = strlen("tp_long");
+    tp_big->mpModel = 3;
+    tp_big->secModel = 3;
+    tp_big->secNameLen = 600;
+    tp_big->secNameData = malloc(tp_big->secNameLen + 1);
+    memset(tp_big->secNameData, '\x80', tp_big->secNameLen);
+    tp_big->secNameData[tp_big->secNameLen] = '\0';
+    tp_big->secLevel = 1;
+    tp_big->storageType = SNMP_STORAGE_NONVOLATILE;
+    tp_big->rowStatus = SNMP_ROW_ACTIVE;
+    snmpTargetParamTable_add(tp_big);
+#endif
+
     snmp_call_callbacks(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA, NULL);
     vacm_save("vacm", "t126");
 
@@ -300,9 +412,36 @@ run_t126(void)
            "ifXTable aborts oversized row without writing a partial line");
 #endif
 #endif
+#ifdef USING_TARGET_SNMPTARGETADDRENTRY_MODULE
+        OK(strstr(content,
+                  "targetAddr 0x74615f6f6b .1.3.6.1 0x7f00000100a1 1500 3 0x \"p1\" 3 1") != NULL,
+           "store_snmpTargetAddrEntry persists valid row");
+        OK(strstr(content, "ta_long") == NULL &&
+           strstr(content, "0x74615f6c6f6e67") == NULL,
+           "store_snmpTargetAddrEntry drops >4096-byte row cleanly");
+#endif
+#ifdef USING_TARGET_SNMPTARGETPARAMSENTRY_MODULE
+        OK(strstr(content, "targetParams 0x74705f6f6b 3 3 0x7365630a31 1 3 1") != NULL,
+           "store_snmpTargetParamsEntry persists valid row");
+        OK(strstr(content, "tp_long") == NULL &&
+           strstr(content, "0x74705f6c6f6e67") == NULL,
+           "store_snmpTargetParamsEntry drops >1024-byte row cleanly");
+#endif
         free(content);
     }
 
+#ifdef USING_TARGET_SNMPTARGETPARAMSENTRY_MODULE
+    if (tp_ok)
+        snmpTargetParamTable_remove(tp_ok);
+    if (tp_big)
+        snmpTargetParamTable_remove(tp_big);
+#endif
+#ifdef USING_TARGET_SNMPTARGETADDRENTRY_MODULE
+    if (ta_ok)
+        snmpTargetAddrTable_remove(ta_ok);
+    if (ta_big)
+        snmpTargetAddrTable_remove(ta_big);
+#endif
 #if defined(USING_IF_MIB_IFXTABLE_IFXTABLE_MODULE) && !defined(NETSNMP_NO_WRITE_SUPPORT)
 #ifndef EIGHTBIT_SUBIDS
     if (ifx_big) {
