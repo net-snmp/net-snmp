@@ -304,9 +304,9 @@ parse_schedTable( const char *token, char *line )
 {
     char   owner[SCHED_STR1_LEN+1];
     char   name[ SCHED_STR1_LEN+1];
-    char   time_bits[22];  /* schedWeekDay..schedMinute */
+    char   time_bits[23] = {0};  /* schedWeekDay..schedMinute + NUL */
     void  *vp;
-    size_t len;
+    size_t len = 0;
     netsnmp_tdata_row       *row;
     struct schedTable_entry *entry;
 
@@ -338,22 +338,28 @@ parse_schedTable( const char *token, char *line )
     line = read_config_read_data(ASN_UNSIGNED,  line,
                                      &entry->schedInterval, NULL);
         /* Unpick the various timed bits */
-    len  = 22; vp = time_bits;
-    line = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
-    entry->schedWeekDay[0] = time_bits[0];
-    entry->schedMonth[0] = time_bits[1];
-    entry->schedMonth[1] = time_bits[2];
-    entry->schedHour[0]  = time_bits[11];
-    entry->schedHour[1]  = time_bits[12];
-    entry->schedHour[2]  = time_bits[13];
-    memcpy(entry->schedDay,    time_bits+3,  8);
-    memcpy(entry->schedMinute, time_bits+14, 8);
+    len  = sizeof(time_bits); vp = time_bits;
+    if (line) {
+        line = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
+        if (len == 22) {
+            entry->schedWeekDay[0] = time_bits[0];
+            entry->schedMonth[0] = time_bits[1];
+            entry->schedMonth[1] = time_bits[2];
+            entry->schedHour[0]  = time_bits[11];
+            entry->schedHour[1]  = time_bits[12];
+            entry->schedHour[2]  = time_bits[13];
+            memcpy(entry->schedDay,    time_bits+3,  8);
+            memcpy(entry->schedMinute, time_bits+14, 8);
+        }
+    }
 
     len  = SCHED_STR1_LEN; vp = entry->schedContextName;
     line = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
-    len  = MAX_OID_LEN;    vp = entry->schedVariable;
-    line = read_config_read_data(ASN_OBJECT_ID, line, &vp,  &len);
-    entry->schedVariable_len = len;
+    if (line) {
+        len  = MAX_OID_LEN;    vp = entry->schedVariable;
+        line = read_config_read_data(ASN_OBJECT_ID, line, &vp,  &len);
+        entry->schedVariable_len = len;
+    }
     line = read_config_read_data(ASN_INTEGER,  line,
                                      &entry->schedValue, NULL);
     line = read_config_read_data(ASN_UNSIGNED, line,

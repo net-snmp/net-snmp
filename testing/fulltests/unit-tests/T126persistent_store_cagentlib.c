@@ -93,6 +93,11 @@ t126_fmt_cb(void *ctx, char *buf, size_t len)
 #include "disman/event/mteTriggerConf.h"
 #endif
 
+#if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
+#include "disman/schedule/schedCore.h"
+#include "disman/schedule/schedConf.h"
+#endif
+
 static char *
 t126_read_file(const char *path)
 {
@@ -881,6 +886,70 @@ run_t126(void)
         }
         netsnmp_tdata_delete_table(trigger_table_data);
         trigger_table_data = NULL;
+    }
+#endif
+
+#if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
+    /*
+     * 12. parse_schedTable() handles 22-byte time_bits and truncated lines.
+     */
+    {
+        char            sbuf[] =
+            "\"o126\" \"schbits\" \"desc\" 5 "
+            "0x0102030405060708090a0b0c0d0e0f10111213141516 "
+            "\"ctx\" .1.3.6.1 7 1 3";
+        char            tbuf[] = "\"o126\" \"schtrunc\" \"desc\" 5";
+        netsnmp_variable_list ovar, nvar;
+        netsnmp_tdata_row *crow;
+
+        init_schedule_container();
+        parse_schedTable("_schedTable", sbuf);
+        parse_schedTable("_schedTable", tbuf);
+
+        memset(&ovar, 0, sizeof(ovar));
+        memset(&nvar, 0, sizeof(nvar));
+        snmp_set_var_typed_value(&ovar, ASN_OCTET_STR, "o126", 4);
+        snmp_set_var_typed_value(&nvar, ASN_OCTET_STR, "schbits", 7);
+        ovar.next_variable = &nvar;
+        crow = netsnmp_tdata_row_get_byidx(schedule_table, &ovar);
+        if (crow && crow->data) {
+            struct schedTable_entry *se =
+                (struct schedTable_entry *)crow->data;
+
+            OK(se->schedWeekDay[0] == 0x01 &&
+               se->schedMonth[1] == 0x03 &&
+               se->schedDay[0] == 0x04 &&
+               se->schedHour[0] == 0x0c &&
+               se->schedMinute[0] == 0x0f &&
+               se->schedMinute[7] == 0x16 &&
+               se->schedVariable_len == 4,
+               "parse_schedTable reloads 22-byte time_bits and schedVariable");
+        } else {
+            OK(0, "parse_schedTable created schbits entry");
+        }
+
+        snmp_set_var_typed_value(&nvar, ASN_OCTET_STR, "schtrunc", 8);
+        crow = netsnmp_tdata_row_get_byidx(schedule_table, &ovar);
+        if (crow && crow->data) {
+            struct schedTable_entry *te =
+                (struct schedTable_entry *)crow->data;
+
+            OK(te->schedWeekDay[0] == 0 &&
+               te->schedMinute[7] == 0 &&
+               te->schedVariable_len == 2,
+               "parse_schedTable preserves defaults on truncated line");
+        } else {
+            OK(0, "parse_schedTable created schtrunc entry");
+        }
+
+        while ((crow = netsnmp_tdata_row_first(schedule_table)) != NULL) {
+            struct schedTable_entry *se =
+                (struct schedTable_entry *)
+                netsnmp_tdata_remove_and_delete_row(schedule_table, crow);
+            free(se);
+        }
+        netsnmp_tdata_delete_table(schedule_table);
+        schedule_table = NULL;
     }
 #endif
 
