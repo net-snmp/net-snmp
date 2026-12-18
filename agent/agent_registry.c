@@ -616,10 +616,15 @@ netsnmp_subtree_join(netsnmp_subtree *root)
             DEBUGMSGTL(("subtree", "  JOINING to "));
             DEBUGMSGOID(("subtree", s->start_a, s->start_len));
 
-	    SNMP_FREE(root->end_a);
-	    root->end_a   = s->end_a;
-            root->end_len = s->end_len;
-	    s->end_a      = NULL;
+            {
+                oid *old_end = root->end_a;
+
+                root->end_a   = s->end_a;
+                root->end_len = s->end_len;
+                s->end_a      = NULL;
+                netsnmp_agent_replace_subtree(s, old_end, root);
+                SNMP_FREE(old_end);
+            }
 
             for (c = root; c != NULL; c = c->children) {
                 netsnmp_subtree_change_next(c, s->next);
@@ -665,7 +670,7 @@ netsnmp_subtree_split(netsnmp_subtree *current, oid name[], int name_len)
     int i = 0, rc = 0, rc2 = 0;
     size_t common_len = 0;
     char *cp;
-    oid *tmp_a, *tmp_b;
+    oid *tmp_a, *tmp_b, *old_end;
 
     if (snmp_oid_compare(name, name_len, current->end_a, current->end_len)>0) {
 	/* Split comes after the end of this subtree */
@@ -690,7 +695,7 @@ netsnmp_subtree_split(netsnmp_subtree *current, oid name[], int name_len)
 	return NULL;
     }
 
-    SNMP_FREE(current->end_a);
+    old_end = current->end_a;
     current->end_a = tmp_a;
     current->end_len = name_len;
     if (new_sub->start_a != NULL) {
@@ -757,6 +762,9 @@ netsnmp_subtree_split(netsnmp_subtree *current, oid name[], int name_len)
     for (ptr = new_sub->next; ptr != NULL; ptr=ptr->children) {
         netsnmp_subtree_change_prev(ptr, new_sub);
     }
+
+    netsnmp_agent_update_subtree_end(current, old_end, new_sub);
+    SNMP_FREE(old_end);
 
     return new_sub;
 }

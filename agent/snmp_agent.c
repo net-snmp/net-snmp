@@ -1683,6 +1683,19 @@ err:
     return NULL;
 }
 
+static void
+_remove_from_live_list(netsnmp_agent_session *asp)
+{
+    if (asp->live_prev)
+        asp->live_prev->live_next = asp->live_next;
+    else if (agent_live_list == asp)
+        agent_live_list = asp->live_next;
+    if (asp->live_next)
+        asp->live_next->live_prev = asp->live_prev;
+    asp->live_prev = NULL;
+    asp->live_next = NULL;
+}
+
 void
 free_agent_snmp_session(netsnmp_agent_session *asp)
 {
@@ -1691,17 +1704,12 @@ free_agent_snmp_session(netsnmp_agent_session *asp)
 
     DEBUGMSGTL(("snmp_agent","agent_session %8p released\n", asp));
 
+    _remove_from_live_list(asp);
+
     snmp_call_callbacks(SNMP_CALLBACK_APPLICATION, SNMP_CALLBACK_FREE_SESSION,
                         asp);
 
     netsnmp_remove_from_delegated(asp);
-
-    if (asp->live_prev)
-        asp->live_prev->live_next = asp->live_next;
-    else if (agent_live_list == asp)
-        agent_live_list = asp->live_next;
-    if (asp->live_next)
-        asp->live_next->live_prev = asp->live_prev;
     
     DEBUGMSGTL(("verbose:asp", "asp %p reqinfo %p freed\n",
                 asp, asp->reqinfo));
@@ -1914,6 +1922,175 @@ netsnmp_agent_session_closed(netsnmp_session *sess)
     return count;
 }
 
+static void
+_update_request_subtree_end(netsnmp_request_info *request,
+                            struct netsnmp_subtree_s *tp,
+                            const oid *old_end,
+                            struct netsnmp_subtree_s *new_tp)
+{
+    if (request->subtree != tp &&
+        (!old_end || request->range_end != old_end))
+        return;
+
+    if (request->requestvb && tp->end_a &&
+        snmp_oid_compare(request->requestvb->name,
+                         request->requestvb->name_length,
+                         tp->end_a, tp->end_len) >= 0) {
+        if (new_tp && new_tp->end_a) {
+            if (request->subtree == tp)
+                request->subtree = new_tp;
+            if (request->range_end != NULL) {
+                request->range_end = new_tp->end_a;
+                request->range_end_len = new_tp->end_len;
+            }
+        } else {
+            request->range_end = NULL;
+            request->range_end_len = 0;
+        }
+    } else if (request->range_end != NULL) {
+        request->range_end = tp->end_a;
+        request->range_end_len = tp->end_a ? tp->end_len : 0;
+    }
+}
+
+static void
+_update_treecache_subtree_end(netsnmp_tree_cache *treecache,
+                              int treecache_num,
+                              netsnmp_request_info *requests,
+                              int vbcount,
+                              struct netsnmp_subtree_s *tp,
+                              const oid *old_end,
+                              struct netsnmp_subtree_s *new_tp)
+{
+    netsnmp_request_info *request;
+    int i;
+
+    if (treecache) {
+        for (i = 0; i <= treecache_num; i++) {
+            int has_tp = 0;
+            int has_new = 0;
+
+            for (request = treecache[i].requests_begin; request;
+                 request = request->next) {
+                _update_request_subtree_end(request, tp, old_end, new_tp);
+                if (request->subtree == tp)
+                    has_tp = 1;
+                else if (new_tp && request->subtree == new_tp)
+                    has_new = 1;
+            }
+            if (!has_tp && has_new && treecache[i].subtree == tp)
+                treecache[i].subtree = new_tp;
+        }
+    }
+    if (requests) {
+        for (i = 0; i < vbcount; i++) {
+            _update_request_subtree_end(&requests[i], tp, old_end, new_tp);
+        }
+    }
+}
+
+void
+netsnmp_agent_update_subtree_end(struct netsnmp_subtree_s *tp,
+                                 const oid *old_end,
+                                 struct netsnmp_subtree_s *new_tp)
+{
+    netsnmp_agent_session *asp;
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    agent_set_cache *set_ptr;
+#endif
+
+    if (!tp)
+        return;
+
+    for (asp = agent_live_list; asp; asp = asp->live_next) {
+        _update_treecache_subtree_end(asp->treecache, asp->treecache_num,
+                                      asp->requests, asp->vbcount,
+                                      tp, old_end, new_tp);
+    }
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    for (set_ptr = Sets; set_ptr; set_ptr = set_ptr->next) {
+        _update_treecache_subtree_end(set_ptr->treecache,
+                                      set_ptr->treecache_num,
+                                      set_ptr->requests, set_ptr->vbcount,
+                                      tp, old_end, new_tp);
+    }
+#endif
+}
+
+static void
+_replace_request_subtree(netsnmp_request_info *request,
+                         struct netsnmp_subtree_s *old_tp,
+                         const oid *old_end,
+                         struct netsnmp_subtree_s *new_tp)
+{
+    if (request->subtree == old_tp) {
+        request->subtree = new_tp;
+        if (request->range_end != NULL) {
+            request->range_end = new_tp->end_a;
+            request->range_end_len = new_tp->end_len;
+        }
+    } else if (old_end && request->range_end == old_end) {
+        request->range_end = new_tp->end_a;
+        request->range_end_len = new_tp->end_len;
+    }
+}
+
+static void
+_replace_treecache_subtree(netsnmp_tree_cache *treecache,
+                           int treecache_num,
+                           netsnmp_request_info *requests,
+                           int vbcount,
+                           struct netsnmp_subtree_s *old_tp,
+                           const oid *old_end,
+                           struct netsnmp_subtree_s *new_tp)
+{
+    netsnmp_request_info *request;
+    int i;
+
+    if (treecache) {
+        for (i = 0; i <= treecache_num; i++) {
+            if (treecache[i].subtree == old_tp)
+                treecache[i].subtree = new_tp;
+            for (request = treecache[i].requests_begin; request;
+                 request = request->next) {
+                _replace_request_subtree(request, old_tp, old_end, new_tp);
+            }
+        }
+    }
+    if (requests) {
+        for (i = 0; i < vbcount; i++) {
+            _replace_request_subtree(&requests[i], old_tp, old_end, new_tp);
+        }
+    }
+}
+
+void
+netsnmp_agent_replace_subtree(struct netsnmp_subtree_s *old_tp,
+                              const oid *old_end,
+                              struct netsnmp_subtree_s *new_tp)
+{
+    netsnmp_agent_session *asp;
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    agent_set_cache *set_ptr;
+#endif
+
+    if (!old_tp || !new_tp)
+        return;
+
+    for (asp = agent_live_list; asp; asp = asp->live_next) {
+        _replace_treecache_subtree(asp->treecache, asp->treecache_num,
+                                   asp->requests, asp->vbcount,
+                                   old_tp, old_end, new_tp);
+    }
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    for (set_ptr = Sets; set_ptr; set_ptr = set_ptr->next) {
+        _replace_treecache_subtree(set_ptr->treecache, set_ptr->treecache_num,
+                                   set_ptr->requests, set_ptr->vbcount,
+                                   old_tp, old_end, new_tp);
+    }
+#endif
+}
+
 #if 0
 int
 netsnmp_check_queued_chain_for(netsnmp_agent_session *asp)
@@ -2064,6 +2241,12 @@ netsnmp_wrap_up_request(netsnmp_agent_session *asp, int status)
         free_agent_snmp_session(asp);
         return 1;
     }
+
+    /*
+     * Unlink before response finalization frees asp->pdu varbinds so subtree
+     * split/free callbacks cannot dereference dangling requestvb pointers.
+     */
+    _remove_from_live_list(asp);
 
     if (asp->pdu) {
 #ifndef NETSNMP_NO_WRITE_SUPPORT
@@ -3662,7 +3845,8 @@ check_getnext_results(netsnmp_agent_session *asp)
             /*
              * out of range? 
              */
-            if (snmp_oid_compare(request->requestvb->name,
+            if (request->range_end &&
+                snmp_oid_compare(request->requestvb->name,
                                  request->requestvb->name_length,
                                  request->range_end,
                                  request->range_end_len) >= 0) {

@@ -103,6 +103,7 @@ netsnmp_bulk_to_next_fix_requests(netsnmp_request_info *requests)
             request->requestvb->type != ASN_NULL &&
             request->requestvb->type != ASN_PRIV_RETRY &&
             request->requestvb->type != SNMP_ENDOFMIBVIEW &&
+            NULL != request->range_end &&
             (snmp_oid_compare(request->requestvb->name,
                               request->requestvb->name_length,
                               request->range_end,
