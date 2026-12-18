@@ -4006,7 +4006,8 @@ netsnmp_handle_request(netsnmp_agent_session *asp, int status)
         /*
          * add to delegated request chain 
          */
-        asp->status = status;
+        if (!asp->status)
+            asp->status = status;
     } else {
         /*
          * if we don't have anything outstanding (delegated), wrap up
