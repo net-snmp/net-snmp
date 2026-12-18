@@ -90,7 +90,14 @@ extern          "C" {
     NETSNMP_IMPORT
     char           *read_config_save_octet_string(char *saveto,
                                                   const u_char * str,
-                                                  size_t len);
+                                                  size_t len)
+        NETSNMP_NONNULL(1);
+    NETSNMP_IMPORT
+    char           *read_config_save_octet_string2(char *saveto,
+                                                   size_t olen,
+                                                   const u_char * str,
+                                                   size_t len)
+        NETSNMP_NONNULL(1);
     NETSNMP_IMPORT
     char           *read_config_read_octet_string(const char *readfrom,
                                                   u_char ** str,
@@ -108,6 +115,10 @@ extern          "C" {
     NETSNMP_IMPORT
     char           *read_config_save_objid(char *saveto, const oid * objid,
                                            size_t len) NETSNMP_NONNULL(1);
+    NETSNMP_IMPORT
+    char           *read_config_save_objid2(char *saveto, size_t olen,
+                                            const oid * objid,
+                                            size_t len) NETSNMP_NONNULL(1);
     NETSNMP_IMPORT
     char           *read_config_read_data(int type, char *readfrom,
                                           void *dataptr, size_t * len);

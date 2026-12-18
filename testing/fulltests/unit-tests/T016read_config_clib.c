@@ -149,3 +149,146 @@ for (i = 0; i < sizeof(test_input) / sizeof(test_input[0]); i++) {
                            NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
     unregister_all_config_handlers();
 }
+
+{
+    const u_char    non_nul[] = { 'a', 'b', ' ' };
+    const u_char    bin[] = { 0x01, 0xab, 0xff };
+    const u_char    first_non_alnum[] = { 0xff };
+    const oid       sample_oid[] = { 1, 3, 6, 1 };
+    char            buf[32];
+    char           *end;
+
+    buf[0] = 'X';
+    end = read_config_save_octet_string2(buf, 0, non_nul, sizeof(non_nul));
+    OK(end == NULL && buf[0] == 'X',
+       "read_config_save_octet_string2 handles olen == 0");
+
+    buf[2] = 'C';
+    end = read_config_save_octet_string2(buf, 2, NULL, 4);
+    OK(end == NULL && buf[0] == '\0' && buf[2] == 'C',
+       "read_config_save_octet_string2 rejects truncated NULL string");
+
+    buf[3] = 'C';
+    end = read_config_save_octet_string2(buf, 3, NULL, 0);
+    OK(end == buf + 2 && strcmp(buf, "\"\"") == 0 && buf[3] == 'C',
+       "read_config_save_octet_string2 encodes NULL string on exact fit");
+
+    buf[2] = 'C';
+    end = read_config_save_octet_string2(buf, 2, non_nul, 0);
+    OK(end == NULL && buf[0] == '\0' && buf[2] == 'C',
+       "read_config_save_octet_string2 rejects truncated empty octet string");
+
+    buf[3] = 'C';
+    end = read_config_save_octet_string2(buf, 3, non_nul, 0);
+    OK(end == buf + 2 && strcmp(buf, "0x") == 0 && buf[3] == 'C',
+       "read_config_save_octet_string2 encodes empty octet string on exact fit");
+
+    buf[5] = 'C';
+    end = read_config_save_octet_string2(buf, 5, non_nul, sizeof(non_nul));
+    OK(end == NULL && buf[0] == '\0' && buf[5] == 'C',
+       "read_config_save_octet_string2 rejects truncated quoted string");
+
+    buf[6] = 'C';
+    end = read_config_save_octet_string2(buf, 6, non_nul, sizeof(non_nul));
+    OK(end == buf + 5 && strcmp(buf, "\"ab \"") == 0 && buf[6] == 'C',
+       "read_config_save_octet_string2 encodes non-NUL printable string on exact fit");
+
+    buf[8] = 'C';
+    end = read_config_save_octet_string2(buf, 8, bin, sizeof(bin));
+    OK(end == NULL && buf[0] == '\0' && buf[8] == 'C',
+       "read_config_save_octet_string2 rejects truncated hex string");
+
+    buf[9] = 'C';
+    end = read_config_save_octet_string2(buf, 9, bin, sizeof(bin));
+    OK(end == buf + 8 && strcmp(buf, "0x01abff") == 0 && buf[9] == 'C',
+       "read_config_save_octet_string2 encodes hex string on exact fit");
+
+    buf[8] = 'C';
+    end = read_config_save_octet_string2(buf, 8, first_non_alnum, (size_t)-1);
+    OK(end == NULL && buf[0] == '\0' && buf[8] == 'C',
+       "read_config_save_octet_string2 avoids size arithmetic overflow");
+
+    buf[0] = 'X';
+    end = read_config_save_objid2(buf, 0, sample_oid,
+                                  sizeof(sample_oid) / sizeof(sample_oid[0]));
+    OK(end == NULL && buf[0] == 'X',
+       "read_config_save_objid2 handles olen == 0");
+
+    buf[4] = 'C';
+    end = read_config_save_objid2(buf, 4, sample_oid, 0);
+    OK(end == NULL && buf[0] == '\0' && buf[4] == 'C',
+       "read_config_save_objid2 rejects truncated NULL OID");
+
+    buf[5] = 'C';
+    end = read_config_save_objid2(buf, 5, sample_oid, 0);
+    OK(end == buf + 4 && strcmp(buf, "NULL") == 0 && buf[5] == 'C',
+       "read_config_save_objid2 encodes NULL OID on exact fit");
+
+    buf[5] = 'C';
+    end = read_config_save_objid2(buf, 5, NULL, 0);
+    OK(end == buf + 4 && strcmp(buf, "NULL") == 0 && buf[5] == 'C',
+       "read_config_save_objid2 encodes NULL pointer with zero length as NULL");
+
+    strcpy(buf, "dirty");
+    end = read_config_save_objid2(buf, sizeof(buf), NULL, 3);
+    OK(end == NULL && buf[0] == '\0',
+       "read_config_save_objid2 rejects NULL objid with non-zero length");
+
+    buf[8] = 'C';
+    end = read_config_save_objid2(buf, 8, sample_oid,
+                                  sizeof(sample_oid) / sizeof(sample_oid[0]));
+    OK(end == NULL && buf[0] == '\0' && buf[8] == 'C',
+       "read_config_save_objid2 rejects truncated multi-subid OID");
+
+    buf[9] = 'C';
+    end = read_config_save_objid2(buf, 9, sample_oid,
+                                  sizeof(sample_oid) / sizeof(sample_oid[0]));
+    OK(end == buf + 8 && strcmp(buf, ".1.3.6.1") == 0 && buf[9] == 'C',
+       "read_config_save_objid2 encodes multi-subid OID on exact fit");
+
+    buf[0] = '\0';
+    end = read_config_save_octet_string(buf, non_nul, sizeof(non_nul));
+    OK(end == buf + 5 && strcmp(buf, "\"ab \"") == 0,
+       "read_config_save_octet_string wrapper matches bounded helper");
+
+    buf[0] = '\0';
+    end = read_config_save_objid(buf, sample_oid,
+                                 sizeof(sample_oid) / sizeof(sample_oid[0]));
+    OK(end == buf + 8 && strcmp(buf, ".1.3.6.1") == 0,
+       "read_config_save_objid wrapper matches bounded helper");
+
+#ifndef EIGHTBIT_SUBIDS
+    {
+        const oid       high_oid[] = { 1, 0x80000001UL, 0xffffffffUL };
+        char            buf2[40];
+        oid             decoded[4];
+        oid            *decoded_ptr = decoded;
+        size_t          decoded_len = sizeof(decoded) / sizeof(decoded[0]);
+#ifndef NETSNMP_DISABLE_MIB_LOADING
+        char            mibdir[1024];
+
+        snprintf(mibdir, sizeof(mibdir), "%s/%s", ABS_SRCDIR, "mibs");
+        netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_MIBDIRS,
+                              mibdir);
+        netsnmp_init_mib();
+#endif
+
+        end = read_config_save_objid2(buf, sizeof(buf), high_oid,
+                                      sizeof(high_oid) / sizeof(high_oid[0]));
+        OK(end != NULL && strcmp(buf, ".1.2147483649.4294967295") == 0,
+           "read_config_save_objid2 formats high-bit subids as unsigned");
+        snprintf(buf2, sizeof(buf2), "%s 0", buf);
+        OK(read_config_read_objid_const(buf2, &decoded_ptr, &decoded_len) ==
+           buf2 + (end - buf) + 1 &&
+           decoded_len == 3 &&
+           memcmp(decoded, high_oid, sizeof(high_oid)) == 0,
+           "read_config_read_objid_const round-trips high-bit unsigned subids");
+
+#ifndef NETSNMP_DISABLE_MIB_LOADING
+        unload_all_mibs();
+        shutdown_mib();
+        netsnmp_ds_shutdown();
+#endif
+    }
+#endif
+}

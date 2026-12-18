@@ -1960,6 +1960,72 @@ copy_word(char *from, char *to)
  * quotation is to prepend the string 0x and then add the hex representation
  * of all characters from str (0x737472)
  *
+ * @param[in] saveto pointer to output stream.
+ * @param[in] olen length of saveto buffer.
+ * @param[in] str pointer of the data that is to be stored.
+ * @param[in] len length of the data that is to be stored.
+ * @return A pointer to the terminating '\0' byte in saveto on success, or
+ *   NULL if olen is insufficient (with saveto[0] = '\0' when olen > 0).
+ */
+char           *
+read_config_save_octet_string2(char *saveto, size_t olen,
+                               const u_char * str, size_t len)
+{
+    static const char hex[] = "0123456789abcdef";
+    char           *const start = saveto;
+    size_t          i;
+    const u_char   *cp;
+
+    if (olen == 0)
+        return NULL;
+
+    /*
+     * is everything easily printable
+     */
+    for (i = 0, cp = str;
+         i < len && cp && (isalpha(*cp) || isdigit(*cp) || *cp == ' ');
+         cp++, i++)
+        ;
+
+    if (str == NULL) {
+        if (olen < 3)
+            goto err;
+        memcpy(saveto, "\"\"", 3);
+        saveto += 2;
+    } else if (len != 0 && i == len) {
+        if (olen < 3 || len > olen - 3)
+            goto err;
+        *saveto++ = '"';
+        memcpy(saveto, str, len);
+        saveto += len;
+        *saveto++ = '"';
+        *saveto = '\0';
+    } else {
+        if (olen < 3 || len > (olen - 3) / 2)
+            goto err;
+        *saveto++ = '0';
+        *saveto++ = 'x';
+        for (i = 0; i < len; i++) {
+            *saveto++ = hex[str[i] >> 4];
+            *saveto++ = hex[str[i] & 0x0f];
+        }
+        *saveto = '\0';
+    }
+    return saveto;
+
+err:
+    start[0] = '\0';
+    return NULL;
+}
+
+/**
+ * Stores an quoted version of the first len bytes from str into saveto.
+ *
+ * If all octets in str are in the set [[:alnum:] ] then the quotation
+ * is to enclose the string in quotation marks ("str") otherwise the
+ * quotation is to prepend the string 0x and then add the hex representation
+ * of all characters from str (0x737472)
+ *
  * @param[in] saveto pointer to output stream, is assumed to be big enough.
  * @param[in] str pointer of the data that is to be stored.
  * @param[in] len length of the data that is to be stored.
@@ -1968,35 +2034,7 @@ copy_word(char *from, char *to)
 char           *
 read_config_save_octet_string(char *saveto, const u_char * str, size_t len)
 {
-    size_t          i;
-    const u_char   *cp;
-
-    /*
-     * is everything easily printable
-     */
-    for (i = 0, cp = str; i < len && cp &&
-         (isalpha(*cp) || isdigit(*cp) || *cp == ' '); cp++, i++);
-
-    if (len != 0 && i == len) {
-        *saveto++ = '"';
-        memcpy(saveto, str, len);
-        saveto += len;
-        *saveto++ = '"';
-        *saveto = '\0';
-    } else {
-        if (str != NULL) {
-            sprintf(saveto, "0x");
-            saveto += 2;
-            for (i = 0; i < len; i++) {
-                sprintf(saveto, "%02x", str[i]);
-                saveto = saveto + 2;
-            }
-        } else {
-            sprintf(saveto, "\"\"");
-            saveto += 2;
-        }
-    }
-    return saveto;
+    return read_config_save_octet_string2(saveto, 65536, str, len);
 }
 
 /**
@@ -2138,26 +2176,59 @@ err:
 }
 
 /*
- * read_config_save_objid(): saves an objid as a numerical string 
+ * read_config_save_objid2(): saves an objid as a numerical string into a
+ * buffer of olen bytes. Returns a pointer to the terminating '\0' byte on
+ * success, or NULL if olen is insufficient (with saveto[0] = '\0' when
+ * olen > 0).
+ */
+char           *
+read_config_save_objid2(char *saveto, size_t olen, const oid *objid,
+                        size_t len)
+{
+    char           *const start = saveto;
+    size_t          i;
+
+    if (olen == 0)
+        return NULL;
+
+    if (len == 0) {
+        if (olen < sizeof("NULL")) {
+            start[0] = '\0';
+            return NULL;
+        }
+        memcpy(saveto, "NULL", sizeof("NULL"));
+        return saveto + sizeof("NULL") - 1;
+    }
+
+    if (objid == NULL) {
+        start[0] = '\0';
+        return NULL;
+    }
+
+    for (i = 0; i < len; i++) {
+        char            sub[32];
+        int             n;
+
+        n = snprintf(sub, sizeof(sub), ".%" NETSNMP_PRIo "u", objid[i]);
+        if (n <= 0 || (size_t)n >= sizeof(sub) || (size_t)n >= olen) {
+            start[0] = '\0';
+            return NULL;
+        }
+        memcpy(saveto, sub, (size_t)n + 1);
+        saveto += n;
+        olen -= n;
+    }
+
+    return saveto;
+}
+
+/*
+ * read_config_save_objid(): saves an objid as a numerical string
  */
 char           *
 read_config_save_objid(char *saveto, const oid *objid, size_t len)
 {
-    int             i;
-
-    if (len == 0) {
-        strcat(saveto, "NULL");
-        saveto += strlen(saveto);
-        return saveto;
-    }
-
-    /*
-     * in case len=0, this makes it easier to read it back in 
-     */
-    for (i = 0; i < len; i++)
-        saveto += sprintf(saveto, ".%" NETSNMP_PRIo "d", objid[i]);
-
-    return saveto;
+    return read_config_save_objid2(saveto, 65536, objid, len);
 }
 
 /*
