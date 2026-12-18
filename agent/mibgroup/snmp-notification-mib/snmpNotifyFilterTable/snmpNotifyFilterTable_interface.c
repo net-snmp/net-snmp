@@ -2435,11 +2435,11 @@ _snmpNotifyFilterTable_container_col_save(snmpNotifyFilterTable_rowreq_ctx
             2 * rowreq_ctx->data.snmpNotifyFilterMask_len + 2)
             return NULL;
         buf =
-            read_config_save_octet_string(buf,
-                                          (u_char *) rowreq_ctx->data.
-                                          snmpNotifyFilterMask,
-                                          rowreq_ctx->data.
-                                          snmpNotifyFilterMask_len);
+            read_config_save_octet_string2(buf, end - buf,
+                                           (u_char *) rowreq_ctx->data.
+                                           snmpNotifyFilterMask,
+                                           rowreq_ctx->data.
+                                           snmpNotifyFilterMask_len);
         break;
 
     case COLUMN_SNMPNOTIFYFILTERTYPE:   /** INTEGER = ASN_INTEGER */
