@@ -309,7 +309,8 @@ proxy_free_config(void)
 
         DEBUGMSGTL(( "proxy_free_config", "freeing "));
         DEBUGMSGOID(("proxy_free_config", rm->name, rm->name_len));
-        DEBUGMSG((   "proxy_free_config", " (%s)\n", rm->context));
+        DEBUGMSG((   "proxy_free_config", " (%s)\n",
+                     rm->context ? rm->context : ""));
         unregister_mib_context(rm->name, rm->name_len,
                                DEFAULT_MIB_PRIORITY, 0, 0,
                                rm->context);
