@@ -3219,10 +3219,12 @@ _snmp_build(u_char ** pkt, size_t * pkt_len, size_t * offset,
 {
 #if !defined(NETSNMP_DISABLE_SNMPV1) || !defined(NETSNMP_DISABLE_SNMPV2C)
     u_char         *h0e = NULL;
-    size_t          start_offset = *offset;
     long            version;
-    int             rc = 0;
     size_t          length;
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+    size_t          start_offset = *offset;
+    int             rc = 0;
+#endif /* NETSNMP_USE_REVERSE_ASNENCODING */
 #endif /* support for community based SNMP */
 
     u_char         *cp;
