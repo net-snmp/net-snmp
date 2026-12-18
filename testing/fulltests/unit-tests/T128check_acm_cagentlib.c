@@ -7,11 +7,20 @@
 int test_main(void);
 
 #include <limits.h>
+#ifdef HAVE_FCNTL_H
+#include <fcntl.h>
+#endif
 #ifdef HAVE_NETINET_IN_H
 #include <netinet/in.h>
 #endif
+#ifdef HAVE_PROCESS_H
+#include <process.h>
+#endif
 #ifdef HAVE_SYS_SOCKET_H
 #include <sys/socket.h>
+#endif
+#ifdef HAVE_SYS_UN_H
+#include <sys/un.h>
 #endif
 #include <net-snmp/agent/agent_callbacks.h>
 #ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
@@ -20,6 +29,26 @@ int test_main(void);
 #ifdef USING_UCD_SNMP_PROXY_MODULE
 #include "ucd-snmp/proxy.h"
 extern void     proxy_free_config(void);
+#endif
+#ifdef USING_AGENTX_MASTER_MODULE
+extern void real_init_master(void);
+extern void agentx_register_session(netsnmp_session *session);
+extern void agentx_unregister_session(netsnmp_session *session);
+extern int close_agentx_session(netsnmp_session *session, int sessid);
+extern int agentx_got_response(int operation, netsnmp_session *session,
+                               int reqid, netsnmp_pdu *pdu, void *magic);
+extern int agentx_master_handler(netsnmp_mib_handler *handler,
+                                 netsnmp_handler_registration *reginfo,
+                                 netsnmp_agent_request_info *reqinfo,
+                                 netsnmp_request_info *requests);
+#endif
+#ifdef USING_AGENTX_SUBAGENT_MODULE
+extern int      subagent_init(void);
+extern int      subagent_startup(int majorID, int minorID,
+                                 void *serverarg, void *clientarg);
+extern int      handle_agentx_packet(int operation, netsnmp_session *session,
+                                     int reqid, netsnmp_pdu *pdu, void *magic);
+extern netsnmp_session *agentx_callback_sess;
 #endif
 extern netsnmp_agent_session *agent_delegated_list;
 
@@ -65,7 +94,10 @@ _t128_init_single_req(netsnmp_agent_session *asp,
 }
 
 #if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
-    (!defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM))
+    (!defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM) || \
+     defined(USING_AGENTX_MASTER_MODULE) || \
+     (defined(USING_AGENTX_SUBAGENT_MODULE) && \
+      !defined(NETSNMP_FEATURE_REMOVE_AGENT_CHECK_AND_PROCESS)))
 static int
 _t128_capture_cb(int op, netsnmp_session *sess, int reqid,
                  netsnmp_pdu *pdu, void *magic)
@@ -79,7 +111,62 @@ _t128_capture_cb(int op, netsnmp_session *sess, int reqid,
         *out = snmp_clone_pdu(pdu);
     return 1;
 }
+#endif
 
+#if defined(USING_AGENTX_SUBAGENT_MODULE) && \
+    defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    !defined(NETSNMP_FEATURE_REMOVE_AGENT_CHECK_AND_PROCESS)
+static const oid _t128_sa_root[] = { 1, 3, 6, 1, 99, 95 };
+
+static int
+_t128_sa_bulk_handler(netsnmp_mib_handler *handler,
+                      netsnmp_handler_registration *reginfo,
+                      netsnmp_agent_request_info *reqinfo,
+                      netsnmp_request_info *requests)
+{
+    static const char val_str[] = "0123456789abcdefghijklmn";
+    netsnmp_request_info *r;
+
+    (void)handler;
+    (void)reginfo;
+
+    for (r = requests; r; r = r->next) {
+        oid cand[OID_LENGTH(_t128_sa_root) + 2];
+        size_t clen = OID_LENGTH(cand);
+        int i, found = 0;
+
+        if (reqinfo->mode != MODE_GETNEXT && reqinfo->mode != MODE_GET)
+            continue;
+        memcpy(cand, _t128_sa_root, sizeof(_t128_sa_root));
+        cand[OID_LENGTH(_t128_sa_root) + 1] = 0;
+        for (i = 1; i <= 45; i++) {
+            int cmp;
+
+            cand[OID_LENGTH(_t128_sa_root)] = (oid)i;
+            cmp = snmp_oid_compare(cand, clen, r->requestvb->name,
+                                   r->requestvb->name_length);
+            if (reqinfo->mode == MODE_GET ? (cmp == 0)
+                    : (cmp > 0 || (cmp == 0 && r->inclusive))) {
+                snmp_set_var_objid(r->requestvb, cand, clen);
+                snmp_set_var_typed_value(r->requestvb, ASN_OCTET_STR,
+                                         val_str, sizeof(val_str) - 1);
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            snmp_set_var_typed_value(r->requestvb,
+                                     reqinfo->mode == MODE_GET ?
+                                     SNMP_NOSUCHINSTANCE : SNMP_ENDOFMIBVIEW,
+                                     NULL, 0);
+        }
+    }
+    return SNMP_ERR_NOERROR;
+}
+#endif
+
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    (!defined(NETSNMP_DISABLE_SNMPV2C) || defined(NETSNMP_SECMOD_USM))
 #if defined(USING_UCD_SNMP_PROXY_MODULE) && defined(NETSNMP_SECMOD_USM)
 static int
 _t128_drop_cb(int op, netsnmp_session *sess, int reqid,
@@ -734,7 +821,7 @@ _fill_long_oid(oid *dst, size_t *len_out, oid group_subid)
 }
 
 
-#ifdef USING_UCD_SNMP_PROXY_MODULE
+#if defined(USING_UCD_SNMP_PROXY_MODULE) || defined(USING_AGENTX_MASTER_MODULE)
 static const oid _t128_batch_range_end[] = { 1, 3, 6, 1, 99, 99 };
 
 static netsnmp_agent_session *
@@ -2716,7 +2803,7 @@ test_main(void)
     }
 
 
-#ifdef USING_UCD_SNMP_PROXY_MODULE
+#if defined(USING_UCD_SNMP_PROXY_MODULE) || defined(USING_AGENTX_MASTER_MODULE)
     /*
      * 3. Batched proxy_got_response() and agentx_got_response() error-index,
      *    varbind-count mismatch, and OID-length overflow delegated cleanup.
@@ -2732,6 +2819,7 @@ test_main(void)
 
         memset(&d_sess, 0, sizeof(d_sess));
 
+#ifdef USING_UCD_SNMP_PROXY_MODULE
         {
             static const oid p_base[] = { 1, 3, 6, 1, 99, 90 };
             static const oid r_base[] = { 1, 3, 6, 1, 99, 91 };
@@ -7661,8 +7749,3217 @@ test_main(void)
                 }
             }
         }
-    }
 #endif /* USING_UCD_SNMP_PROXY_MODULE */
+
+#ifdef USING_AGENTX_MASTER_MODULE
+        {
+            netsnmp_refcnt_void *cache_box;
+
+            /* 3d. AgentX out-of-bounds errindex clears all delegated flags. */
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GET, 9004);
+            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+            if (asp && resp_pdu) {
+                resp_pdu->errstat = AGENTX_ERR_PROCESSING_ERROR;
+                resp_pdu->errindex = 99;
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], NULL);
+                cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                if (cache && cache_box) {
+                    cache_box->refcnt = 1;
+                    cache_box->val = cache;
+                    agentx_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, 4, resp_pdu, cache_box);
+                } else {
+                    netsnmp_free_delegated_cache(cache);
+                    SNMP_FREE(cache_box);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_GENERR,
+                   "agentx_got_response clears all delegated on bad errindex");
+            } else {
+                OK(0, "setup failed");
+            }
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+            free_agent_snmp_session(asp);
+
+            /*
+             * 3e. AgentX mismatched varbind count (1 vb vs 2 requests,
+             *     GETBULK).
+             */
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GETBULK, 9005);
+            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+            if (asp && resp_pdu) {
+                resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                resp_pdu->errindex = 0;
+                snmp_pdu_add_variable(resp_pdu, p_oid1, OID_LENGTH(p_oid1),
+                                      ASN_INTEGER, &v, sizeof(v));
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], NULL);
+                cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                if (cache && cache_box) {
+                    cache_box->refcnt = 1;
+                    cache_box->val = cache;
+                    agentx_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, 5, resp_pdu, cache_box);
+                } else {
+                    netsnmp_free_delegated_cache(cache);
+                    SNMP_FREE(cache_box);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_GENERR &&
+                   asp->requests[1].status == SNMP_ERR_GENERR &&
+                   asp->requests[0].requestvb->next_variable->type ==
+                   ASN_NULL &&
+                   asp->requests[1].requestvb->next_variable->type ==
+                   ASN_NULL,
+                   "agentx_got_response clears all delegated on vb mismatch");
+            } else {
+                OK(0, "setup failed");
+            }
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+            free_agent_snmp_session(asp);
+
+            /*
+             * 3j. AgentX SNMP_ENDOFMIBVIEW preserves previous OID in GETBULK.
+             */
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GETBULK, 9016);
+            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+            if (asp && resp_pdu) {
+                static const oid eom_oid[] = { 1, 3, 6, 1, 99, 90, 99, 0 };
+                static const oid p_oid2_next[] = { 1, 3, 6, 1, 99, 90, 2, 1 };
+
+                resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                snmp_pdu_add_variable(resp_pdu, eom_oid, OID_LENGTH(eom_oid),
+                                      SNMP_ENDOFMIBVIEW, NULL, 0);
+                snmp_pdu_add_variable(resp_pdu, p_oid2_next,
+                                      OID_LENGTH(p_oid2_next),
+                                      ASN_INTEGER, &v, sizeof(v));
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], NULL);
+                cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                if (cache && cache_box) {
+                    cache_box->refcnt = 1;
+                    cache_box->val = cache;
+                    agentx_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, 16, resp_pdu, cache_box);
+                } else {
+                    netsnmp_free_delegated_cache(cache);
+                    SNMP_FREE(cache_box);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].repeat == 1 &&
+                   snmp_oid_compare(asp->requests[0].requestvb->name,
+                                    asp->requests[0].requestvb->name_length,
+                                    p_oid1, OID_LENGTH(p_oid1)) == 0 &&
+                   asp->requests[1].repeat == 0 &&
+                   asp->requests[1].requestvb->type == ASN_PRIV_RETRY,
+                   "agentx_got_response preserves OID on SNMP_ENDOFMIBVIEW");
+            } else {
+                OK(0, "setup failed");
+            }
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+            free_agent_snmp_session(asp);
+
+            /* 3k. AgentX default: unknown op & late response raw_cache free. */
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GET, 9017);
+            if (asp) {
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], NULL);
+                cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                if (cache && cache_box) {
+                    cache_box->refcnt = 1;
+                    cache_box->val = cache;
+                    agentx_got_response(999, &d_sess, 17, NULL, cache_box);
+                } else {
+                    netsnmp_free_delegated_cache(cache);
+                    SNMP_FREE(cache_box);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_GENERR &&
+                   asp->requests[1].status == SNMP_ERR_GENERR,
+                   "agentx_got_response clears delegated on unknown op");
+            } else {
+                OK(0, "setup failed");
+            }
+            free_agent_snmp_session(asp);
+
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             NULL, 0, MODE_GET, 9018);
+            if (asp) {
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], NULL);
+                cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                if (cache && cache_box) {
+                    cache->transaction_id = 999999;
+                    cache_box->refcnt = 2;
+                    cache_box->val = cache;
+                    agentx_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, 18, NULL, cache_box);
+                    OKF(cache_box->val == NULL && cache_box->refcnt == 1,
+                        ("agentx_got_response frees raw_cache and clears "
+                         "cache_box->val (refcnt=%" NETSNMP_PRIz "u)",
+                         cache_box->refcnt));
+                    agentx_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, 18, NULL, cache_box);
+                } else {
+                    netsnmp_free_delegated_cache(cache);
+                    SNMP_FREE(cache_box);
+                    OK(0, "allocated late-response cache/box");
+                }
+            } else {
+                OK(0, "setup failed");
+            }
+            free_agent_snmp_session(asp);
+
+            /* 3l. AgentX bad val_len, MODE_GET mismatch, and send fail. */
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GET, 9019);
+            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+            if (asp && resp_pdu) {
+                static const u_char bad_int[7] = { 1, 2, 3, 4, 5, 6, 7 };
+
+                resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                snmp_pdu_add_variable(resp_pdu, p_oid1, OID_LENGTH(p_oid1),
+                                      ASN_INTEGER, bad_int, sizeof(bad_int));
+                snmp_pdu_add_variable(resp_pdu, p_oid2, OID_LENGTH(p_oid2),
+                                      ASN_INTEGER, &v, sizeof(v));
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], NULL);
+                cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                if (cache && cache_box) {
+                    cache_box->refcnt = 1;
+                    cache_box->val = cache;
+                    agentx_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, 19, resp_pdu, cache_box);
+                } else {
+                    netsnmp_free_delegated_cache(cache);
+                    SNMP_FREE(cache_box);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_GENERR &&
+                   asp->requests[1].status == SNMP_ERR_GENERR &&
+                   asp->requests[0].requestvb->type == ASN_NULL,
+                   "agentx_got_response fails safely on bad int val_len");
+            } else {
+                OK(0, "setup failed");
+            }
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+            free_agent_snmp_session(asp);
+
+            asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                             p_oid2, OID_LENGTH(p_oid2),
+                                             MODE_GET, 9020);
+            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+            if (asp && resp_pdu) {
+                static const oid a_wrong[] = { 1, 3, 6, 1, 99, 90, 9, 0 };
+
+                resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                snmp_pdu_add_variable(resp_pdu, a_wrong, OID_LENGTH(a_wrong),
+                                      ASN_INTEGER, &v, sizeof(v));
+                snmp_pdu_add_variable(resp_pdu, p_oid2, OID_LENGTH(p_oid2),
+                                      ASN_INTEGER, &v, sizeof(v));
+                cache = netsnmp_create_delegated_cache(NULL, NULL, asp->reqinfo,
+                                                       &asp->requests[0], NULL);
+                cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                if (cache && cache_box) {
+                    cache_box->refcnt = 1;
+                    cache_box->val = cache;
+                    agentx_got_response(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, 20, resp_pdu, cache_box);
+                } else {
+                    netsnmp_free_delegated_cache(cache);
+                    SNMP_FREE(cache_box);
+                }
+                OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                   asp->requests[0].status == SNMP_ERR_GENERR &&
+                   asp->requests[1].status == SNMP_ERR_GENERR &&
+                   snmp_oid_compare(asp->requests[0].requestvb->name,
+                                    asp->requests[0].requestvb->name_length,
+                                    p_oid1, OID_LENGTH(p_oid1)) == 0,
+                   "agentx_got_response rejects MODE_GET OID mismatch");
+            } else {
+                OK(0, "setup failed");
+            }
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+            free_agent_snmp_session(asp);
+
+            {
+                netsnmp_mib_handler ah;
+                netsnmp_handler_registration ar;
+                netsnmp_session d_subsess;
+
+                memset(&d_sess, 0, sizeof(d_sess));
+                memset(&d_subsess, 0, sizeof(d_subsess));
+                d_subsess.sessid = 1;
+                d_sess.version = AGENTX_VERSION_1;
+                d_sess.subsession = &d_subsess;
+                memset(&ah, 0, sizeof(ah));
+                memset(&ar, 0, sizeof(ar));
+                ah.myvoid = &d_sess;
+                asp = _t128_init_delegated_batch(p_oid1, OID_LENGTH(p_oid1),
+                                                 p_oid2, OID_LENGTH(p_oid2),
+                                                 MODE_GET, 9021);
+                if (asp) {
+                    asp->requests[0].delegated = REQUEST_IS_NOT_DELEGATED;
+                    asp->requests[1].delegated = REQUEST_IS_NOT_DELEGATED;
+                    agentx_master_handler(&ah, &ar, asp->reqinfo,
+                                          asp->requests);
+                    OK(asp->requests[0].delegated == REQUEST_IS_NOT_DELEGATED &&
+                       asp->requests[1].delegated == REQUEST_IS_NOT_DELEGATED &&
+                       asp->requests[0].status == SNMP_ERR_GENERR &&
+                       asp->requests[1].status == SNMP_ERR_GENERR,
+                       "agentx_master_handler cleans up on send failure");
+                } else {
+                    OK(0, "setup failed");
+                }
+                free_agent_snmp_session(asp);
+
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+                {
+                    netsnmp_session *gone_srv, *ax_cb_ss;
+
+                    gone_srv = netsnmp_callback_open(0, NULL, NULL, NULL);
+                    ax_cb_ss = gone_srv ?
+                        netsnmp_callback_open(gone_srv->local_port, NULL, NULL,
+                                              NULL) : NULL;
+                    if (gone_srv)
+                        snmp_close(gone_srv);
+                    if (ax_cb_ss) {
+                        ax_cb_ss->version = AGENTX_VERSION_1;
+                        ax_cb_ss->subsession = &d_subsess;
+                        ah.myvoid = ax_cb_ss;
+                        asp = _t128_init_delegated_batch(
+                            p_oid1, OID_LENGTH(p_oid1),
+                            p_oid2, OID_LENGTH(p_oid2), MODE_GET, 9025);
+                        if (asp) {
+                            asp->requests[0].delegated =
+                                REQUEST_IS_NOT_DELEGATED;
+                            asp->requests[1].delegated =
+                                REQUEST_IS_NOT_DELEGATED;
+                            agentx_master_handler(&ah, &ar, asp->reqinfo,
+                                                  asp->requests);
+                            OK(asp->requests[0].delegated ==
+                                   REQUEST_IS_NOT_DELEGATED &&
+                               asp->requests[1].delegated ==
+                                   REQUEST_IS_NOT_DELEGATED &&
+                               asp->requests[0].status == SNMP_ERR_GENERR &&
+                               asp->requests[1].status == SNMP_ERR_GENERR,
+                               "agentx_master_handler cleans up on sync send "
+                               "failure");
+                        } else {
+                            OK(0, "setup failed");
+                        }
+                        free_agent_snmp_session(asp);
+                        ax_cb_ss->subsession = NULL;
+                        snmp_close(ax_cb_ss);
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                }
+#endif /* NETSNMP_TRANSPORT_CALLBACK_DOMAIN */
+
+                /*
+                 * 3r-3. AgentX ignores OP_RESEND when cache already expired.
+                 */
+                {
+                    int rc1 = -1, rc2 = -1;
+
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GET, 9050);
+                    if (asp) {
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], NULL);
+                        cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                        if (cache && cache_box) {
+                            cache->transaction_id = 999999;
+                            cache_box->refcnt = 1;
+                            cache_box->val = cache;
+                            rc1 = agentx_got_response(
+                                NETSNMP_CALLBACK_OP_RESEND, &d_sess, 50, NULL,
+                                cache_box);
+                            OK(rc1 == 0 && cache_box->val == cache &&
+                               cache_box->refcnt == 1,
+                               "agentx_got_response keeps box on expired "
+                               "OP_RESEND");
+                            rc2 = agentx_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                &d_sess, 50, NULL, cache_box);
+                            OK(rc2 == 1,
+                               "agentx_got_response frees expired box on late "
+                               "reply");
+                        } else {
+                            netsnmp_free_delegated_cache(cache);
+                            SNMP_FREE(cache_box);
+                        }
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    free_agent_snmp_session(asp);
+                }
+
+                /*
+                 * 3s. AgentX GETNEXT/GETBULK OID bounds, progress, and
+                 *     inclusive state handling.
+                 */
+                {
+                    static const oid ax_base[] = { 1, 3, 6, 1, 99, 90 };
+                    static const oid ax_low[] = { 1, 3, 6, 1, 99, 89, 1, 0 };
+                    static const oid p1_next[] = { 1, 3, 6, 1, 99, 90, 1, 1 };
+                    static const oid p2_next[] = { 1, 3, 6, 1, 99, 90, 2, 1 };
+                    netsnmp_subtree sub;
+
+                    memset(&sub, 0, sizeof(sub));
+                    sub.start_a = NETSNMP_REMOVE_CONST(oid *, ax_base);
+                    sub.start_len = OID_LENGTH(ax_base);
+
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GETNEXT, 9051);
+                    resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        asp->requests[0].subtree = &sub;
+                        asp->requests[1].subtree = &sub;
+                        snmp_pdu_add_variable(resp_pdu, ax_low,
+                                              OID_LENGTH(ax_low), ASN_INTEGER,
+                                              &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, p2_next,
+                                              OID_LENGTH(p2_next), ASN_INTEGER,
+                                              &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], NULL);
+                        cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                        if (cache && cache_box) {
+                            cache_box->refcnt = 1;
+                            cache_box->val = cache;
+                            agentx_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                &d_sess, 51, resp_pdu, cache_box);
+                        } else {
+                            netsnmp_free_delegated_cache(cache);
+                            SNMP_FREE(cache_box);
+                        }
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR,
+                           "agentx rejects GETNEXT OID below subtree->start_a");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GETBULK, 9052);
+                    resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        snmp_pdu_add_variable(resp_pdu, p_oid1,
+                                              OID_LENGTH(p_oid1), ASN_INTEGER,
+                                              &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, p2_next,
+                                              OID_LENGTH(p2_next), ASN_INTEGER,
+                                              &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], NULL);
+                        cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                        if (cache && cache_box) {
+                            cache_box->refcnt = 1;
+                            cache_box->val = cache;
+                            agentx_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                &d_sess, 52, resp_pdu, cache_box);
+                        } else {
+                            netsnmp_free_delegated_cache(cache);
+                            SNMP_FREE(cache_box);
+                        }
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_GENERR &&
+                           asp->requests[1].status == SNMP_ERR_GENERR,
+                           "agentx rejects non-inclusive GETBULK equal OID");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), p_oid2, OID_LENGTH(p_oid2),
+                        MODE_GETBULK, 9053);
+                    resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                        resp_pdu->errindex = 0;
+                        asp->requests[0].inclusive = 1;
+                        asp->requests[0].subtree = &sub;
+                        asp->requests[1].subtree = &sub;
+                        snmp_pdu_add_variable(resp_pdu, p_oid1,
+                                              OID_LENGTH(p_oid1), ASN_INTEGER,
+                                              &v, sizeof(v));
+                        snmp_pdu_add_variable(resp_pdu, p2_next,
+                                              OID_LENGTH(p2_next), ASN_INTEGER,
+                                              &v, sizeof(v));
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp->reqinfo, &asp->requests[0], NULL);
+                        cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                        if (cache && cache_box) {
+                            cache_box->refcnt = 1;
+                            cache_box->val = cache;
+                            agentx_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                &d_sess, 53, resp_pdu, cache_box);
+                        } else {
+                            netsnmp_free_delegated_cache(cache);
+                            SNMP_FREE(cache_box);
+                        }
+                        OK(asp->requests[0].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[1].delegated ==
+                               REQUEST_IS_NOT_DELEGATED &&
+                           asp->requests[0].status == SNMP_ERR_NOERROR &&
+                           asp->requests[1].status == SNMP_ERR_NOERROR &&
+                           asp->requests[0].inclusive == 0 &&
+                           asp->requests[1].inclusive == 0 &&
+                           asp->requests[0].repeat == 0 &&
+                           asp->requests[1].repeat == 0,
+                           "agentx accepts equal OID when inclusive and "
+                           "clears inclusive");
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+                    /*
+                     * AgentX Pass-1 inclusive MODE_GET must preserve
+                     * request->inclusive so check_getnext_results() keeps the
+                     * exact match and advances GETBULK cleanly.
+                     */
+                    asp = _t128_init_delegated_batch(
+                        p_oid1, OID_LENGTH(p_oid1), NULL, 0,
+                        MODE_GETBULK, 9055);
+                    resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                    if (asp && resp_pdu) {
+                        asp->treecache = calloc(1, sizeof(netsnmp_tree_cache));
+                        if (asp->treecache) {
+                            int incl_ok = 0;
+
+                            asp->treecache_len = 1;
+                            asp->treecache_num = 0;
+                            asp->treecache[0].subtree = &sub;
+                            asp->treecache[0].requests_begin =
+                                &asp->requests[0];
+                            asp->treecache[0].requests_end = &asp->requests[0];
+                            asp->mode = SNMP_MSG_GET;
+                            asp->oldmode = SNMP_MSG_GETBULK;
+                            asp->reqinfo->mode = MODE_GET;
+                            asp->requests[0].inclusive = 1;
+                            asp->requests[0].subtree = &sub;
+                            resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                            resp_pdu->errindex = 0;
+                            snmp_pdu_add_variable(resp_pdu, p_oid1,
+                                                  OID_LENGTH(p_oid1),
+                                                  ASN_INTEGER, &v, sizeof(v));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo,
+                                &asp->requests[0], NULL);
+                            cache_box =
+                                SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                            if (cache && cache_box) {
+                                cache_box->refcnt = 1;
+                                cache_box->val = cache;
+                                agentx_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, 55, resp_pdu, cache_box);
+                                incl_ok = (asp->requests[0].inclusive == 1);
+                                check_getnext_results(asp);
+                            } else {
+                                netsnmp_free_delegated_cache(cache);
+                                SNMP_FREE(cache_box);
+                            }
+                            OK(incl_ok &&
+                               asp->mode == SNMP_MSG_GETBULK &&
+                               asp->reqinfo->mode == MODE_GETBULK &&
+                               asp->requests[0].requestvb_start &&
+                               asp->requests[0].requestvb_start->type ==
+                                   ASN_INTEGER &&
+                               asp->requests[0].requestvb ==
+                                   asp->requests[0].
+                                       requestvb_start->next_variable &&
+                               asp->requests[0].requestvb->type ==
+                                   ASN_PRIV_RETRY &&
+                               asp->requests[0].inclusive == 0 &&
+                               asp->requests[0].repeat == 0,
+                               "agentx preserves Pass-1 inclusive GETBULK "
+                               "match");
+                        } else {
+                            OK(0, "allocated AgentX Pass-1 treecache");
+                        }
+                    } else {
+                        OK(0, "setup failed");
+                    }
+                    if (resp_pdu)
+                        snmp_free_pdu(resp_pdu);
+                    free_agent_snmp_session(asp);
+
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+                    {
+                        static const oid ax_end[] = { 1, 3, 6, 1, 99, 91 };
+                        netsnmp_session *gone_srv, *ax_cb_ss;
+
+                        gone_srv = netsnmp_callback_open(0, NULL, NULL, NULL);
+                        ax_cb_ss = gone_srv ?
+                            netsnmp_callback_open(gone_srv->local_port, NULL,
+                                                  NULL, NULL) : NULL;
+                        if (gone_srv)
+                            snmp_close(gone_srv);
+                        if (ax_cb_ss) {
+                            ax_cb_ss->version = AGENTX_VERSION_1;
+                            ax_cb_ss->subsession = &d_subsess;
+                            ah.myvoid = ax_cb_ss;
+                            asp = _t128_init_delegated_batch(
+                                p_oid1, OID_LENGTH(p_oid1),
+                                p_oid2, OID_LENGTH(p_oid2),
+                                MODE_GETNEXT, 9054);
+                            if (asp) {
+                                asp->requests[0].inclusive = 1;
+                                asp->requests[0].subtree = &sub;
+                                asp->requests[0].range_end =
+                                    NETSNMP_REMOVE_CONST(oid *, ax_end);
+                                asp->requests[0].range_end_len =
+                                    OID_LENGTH(ax_end);
+                                asp->requests[1].subtree = &sub;
+                                asp->requests[1].range_end =
+                                    NETSNMP_REMOVE_CONST(oid *, ax_end);
+                                asp->requests[1].range_end_len =
+                                    OID_LENGTH(ax_end);
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                asp->requests[1].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                agentx_master_handler(&ah, &ar, asp->reqinfo,
+                                                      asp->requests);
+                                OK(asp->requests[0].delegated ==
+                                       REQUEST_IS_NOT_DELEGATED &&
+                                   asp->requests[1].delegated ==
+                                       REQUEST_IS_NOT_DELEGATED &&
+                                   asp->requests[0].status == SNMP_ERR_GENERR &&
+                                   asp->requests[1].status == SNMP_ERR_GENERR &&
+                                   asp->requests[0].inclusive == 0,
+                                   "agentx_master_handler clears inclusive on "
+                                   "sync send failure");
+                                asp->requests[0].range_end = NULL;
+                                asp->requests[0].range_end_len = 0;
+                                asp->requests[1].range_end = NULL;
+                                asp->requests[1].range_end_len = 0;
+                            } else {
+                                OK(0, "setup failed");
+                            }
+                            free_agent_snmp_session(asp);
+                            ax_cb_ss->subsession = NULL;
+                            snmp_close(ax_cb_ss);
+                        } else {
+                            OK(0, "setup failed");
+                        }
+                    }
+
+                    /*
+                     * agentx_master_handler() encodes ASN_PRIV_INCL_RANGE when
+                     * clamping requestvb < start_a or request->inclusive == 1,
+                     * ASN_PRIV_EXCL_RANGE when requestvb >= start_a && !inc,
+                     * and skips < start_a on Pass-1 inclusive oldmode=GETNEXT.
+                     */
+                    {
+                        static const oid ax_end[] = { 1, 3, 6, 1, 99, 91 };
+                        netsnmp_session *ax_srv, *ax_cli, *ax_to_cli;
+                        netsnmp_pdu *ax_cap = NULL;
+                        size_t step;
+
+                        ax_srv = netsnmp_callback_open(0, _t128_capture_cb,
+                                                       NULL, NULL);
+                        if (ax_srv)
+                            ax_srv->callback_magic = &ax_cap;
+                        ax_cli = ax_srv ?
+                            netsnmp_callback_open(ax_srv->local_port, NULL,
+                                                  NULL, NULL) : NULL;
+                        ax_to_cli = ax_cli ?
+                            netsnmp_callback_open(ax_cli->local_port, NULL,
+                                                  NULL, NULL) : NULL;
+                        if (ax_srv && ax_cli && ax_to_cli) {
+                            static const oid r_before[] = {
+                                1, 3, 6, 1, 99, 89, 1, 0
+                            };
+                            ax_cli->version = AGENTX_VERSION_1;
+                            ax_cli->retries = 0;
+                            ax_cli->timeout = 1000000;
+                            ax_cli->subsession = &d_subsess;
+                            ax_to_cli->version = AGENTX_VERSION_1;
+                            ah.myvoid = ax_cli;
+
+                            for (step = 0; step < 3; step++) {
+                                const oid *r0_o = (step == 0) ? r_before :
+                                                                p_oid1;
+                                size_t r0_l = (step == 0) ?
+                                    OID_LENGTH(r_before) : OID_LENGTH(p_oid1);
+                                int req_m = (step == 2) ? MODE_GETBULK :
+                                                          MODE_GETNEXT;
+                                int init_inc = (step == 1) ? 1 : 0;
+                                u_char exp_t = (step == 2) ?
+                                    ASN_PRIV_EXCL_RANGE : ASN_PRIV_INCL_RANGE;
+                                const oid *exp_n = (step == 0) ? ax_base :
+                                                                 p_oid1;
+                                size_t exp_nl = (step == 0) ?
+                                    OID_LENGTH(ax_base) : OID_LENGTH(p_oid1);
+
+                                ax_cap = NULL;
+                                asp = _t128_init_delegated_batch(
+                                    r0_o, r0_l, NULL, 0, req_m,
+                                    (long)(9296 + step));
+                                if (asp) {
+                                    size_t w;
+
+                                    asp->requests[0].subtree = &sub;
+                                    asp->requests[0].inclusive = init_inc;
+                                    asp->requests[0].range_end =
+                                        NETSNMP_REMOVE_CONST(oid *, ax_end);
+                                    asp->requests[0].range_end_len =
+                                        OID_LENGTH(ax_end);
+                                    asp->requests[0].delegated =
+                                        REQUEST_IS_NOT_DELEGATED;
+                                    agentx_master_handler(&ah, &ar,
+                                                          asp->reqinfo,
+                                                          asp->requests);
+                                    for (w = 0; w < 4 && !ax_cap; w++) {
+                                        fd_set fdset;
+                                        struct timeval tv;
+                                        int numfds = 0, block = 1;
+
+                                        FD_ZERO(&fdset);
+                                        snmp_select_info(&numfds, &fdset, &tv,
+                                                         &block);
+                                        tv.tv_sec = 0;
+                                        tv.tv_usec = 50000;
+                                        if (select(numfds, &fdset, NULL, NULL,
+                                                   &tv) > 0)
+                                            snmp_read(&fdset);
+                                    }
+                                    OKF(ax_cap && ax_cap->variables &&
+                                        ax_cap->variables->type == exp_t &&
+                                        snmp_oid_compare(
+                                            ax_cap->variables->name,
+                                            ax_cap->variables->name_length,
+                                            exp_n, exp_nl) == 0,
+                                        ("agentx range encoding case=%lu",
+                                         (unsigned long)step));
+                                    if (ax_cap) {
+                                        snmp_free_pdu(ax_cap);
+                                        ax_cap = NULL;
+                                    }
+                                    asp->requests[0].range_end = NULL;
+                                    asp->requests[0].range_end_len = 0;
+                                    free_agent_snmp_session(asp);
+                                } else {
+                                    OK(0, "setup AgentX range encoding test");
+                                }
+                            }
+
+                            /* Pass-1 oldmode=GETNEXT skips < start_a. */
+                            ax_cap = NULL;
+                            asp = _t128_init_delegated_batch(
+                                r_before, OID_LENGTH(r_before),
+                                p_oid1, OID_LENGTH(p_oid1), MODE_GET, 9299);
+                            if (asp) {
+                                size_t w;
+
+                                asp->oldmode = SNMP_MSG_GETNEXT;
+                                asp->requests[0].subtree = &sub;
+                                asp->requests[0].inclusive = 1;
+                                asp->requests[1].subtree = &sub;
+                                asp->requests[1].inclusive = 1;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                asp->requests[1].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                agentx_master_handler(&ah, &ar, asp->reqinfo,
+                                                      asp->requests);
+                                for (w = 0; w < 4 && !ax_cap; w++) {
+                                    fd_set fdset;
+                                    struct timeval tv;
+                                    int numfds = 0, block = 1;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &tv,
+                                                     &block);
+                                    tv.tv_sec = 0;
+                                    tv.tv_usec = 50000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &tv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                                OK(asp->requests[0].delegated ==
+                                       REQUEST_IS_NOT_DELEGATED &&
+                                   asp->requests[0].requestvb->type ==
+                                       SNMP_NOSUCHOBJECT &&
+                                   asp->requests[1].delegated ==
+                                       REQUEST_IS_DELEGATED &&
+                                   ax_cap && ax_cap->variables &&
+                                   ax_cap->variables->next_variable == NULL &&
+                                   snmp_oid_compare(
+                                       ax_cap->variables->name,
+                                       ax_cap->variables->name_length,
+                                       p_oid1, OID_LENGTH(p_oid1)) == 0,
+                                   "agentx Pass-1 oldmode=GETNEXT skips "
+                                   "< start_a");
+                                if (ax_cap) {
+                                    snmp_free_pdu(ax_cap);
+                                    ax_cap = NULL;
+                                }
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup AgentX Pass-1 GETNEXT test");
+                            }
+                            ax_cli->subsession = NULL;
+                        } else {
+                            OK(0, "opened callback sessions for AgentX 3s");
+                        }
+                        if (ax_to_cli)
+                            snmp_close(ax_to_cli);
+                        if (ax_cli)
+                            snmp_close(ax_cli);
+                        if (ax_srv)
+                            snmp_close(ax_srv);
+                    }
+#endif /* NETSNMP_TRANSPORT_CALLBACK_DOMAIN */
+
+                    {
+                        static const oid ax_mid[] = {
+                            1, 3, 6, 1, 99, 89, 5, 0
+                        };
+                        static const int bn_modes[2] = {
+                            MODE_GETNEXT, MODE_GETBULK
+                        };
+                        size_t bi;
+
+                        /*
+                         * requestvb < var->name < start_a exercises the
+                         * independent < start_a check without cmp < 0.
+                         */
+                        for (bi = 0; bi < 2; bi++) {
+                            asp = _t128_init_delegated_batch(
+                                ax_low, OID_LENGTH(ax_low), NULL, 0,
+                                bn_modes[bi], (long)(9300 + bi));
+                            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                asp->requests[0].subtree = &sub;
+                                resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(
+                                    resp_pdu, ax_mid, OID_LENGTH(ax_mid),
+                                    ASN_INTEGER, &v, sizeof(v));
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo,
+                                    &asp->requests[0], NULL);
+                                cache_box =
+                                    SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                                if (cache && cache_box) {
+                                    cache_box->refcnt = 1;
+                                    cache_box->val = cache;
+                                    agentx_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, (int)(300 + bi), resp_pdu,
+                                        cache_box);
+                                } else {
+                                    netsnmp_free_delegated_cache(cache);
+                                    SNMP_FREE(cache_box);
+                                }
+                                OKF(asp->requests[0].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[0].status == SNMP_ERR_GENERR,
+                                    ("agentx rejects requestvb < var < start_a"
+                                     " mode=%d", bn_modes[bi]));
+                            } else {
+                                OK(0, "setup AgentX < start_a test");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+                        }
+
+                        /* GETNEXT cmp == 0: !inclusive fails, inc passes. */
+                        for (bi = 0; bi < 2; bi++) {
+                            int inc = (int)bi;
+
+                            asp = _t128_init_delegated_batch(
+                                p_oid1, OID_LENGTH(p_oid1), NULL, 0,
+                                MODE_GETNEXT, (long)(9302 + bi));
+                            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                asp->requests[0].inclusive = inc;
+                                asp->requests[0].subtree = &sub;
+                                resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(
+                                    resp_pdu, p_oid1, OID_LENGTH(p_oid1),
+                                    ASN_INTEGER, &v, sizeof(v));
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo,
+                                    &asp->requests[0], NULL);
+                                cache_box =
+                                    SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                                if (cache && cache_box) {
+                                    cache_box->refcnt = 1;
+                                    cache_box->val = cache;
+                                    agentx_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, (int)(302 + bi), resp_pdu,
+                                        cache_box);
+                                } else {
+                                    netsnmp_free_delegated_cache(cache);
+                                    SNMP_FREE(cache_box);
+                                }
+                                OKF(asp->requests[0].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[0].inclusive == 0 &&
+                                    asp->requests[0].status ==
+                                        (inc ? SNMP_ERR_NOERROR :
+                                               SNMP_ERR_GENERR),
+                                    ("agentx GETNEXT cmp==0 inc=%d st=%d",
+                                     inc, asp->requests[0].status));
+                            } else {
+                                OK(0, "setup AgentX GETNEXT cmp==0 test");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+                        }
+
+                        /* ENDOFMIBVIEW skips OID bounds (< req / < start). */
+                        for (bi = 0; bi < 2; bi++) {
+                            asp = _t128_init_delegated_batch(
+                                p_oid1, OID_LENGTH(p_oid1), NULL, 0,
+                                bn_modes[bi], (long)(9304 + bi));
+                            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                asp->requests[0].subtree = &sub;
+                                asp->requests[0].inclusive = 1;
+                                resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(
+                                    resp_pdu, ax_low, OID_LENGTH(ax_low),
+                                    SNMP_ENDOFMIBVIEW, NULL, 0);
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo,
+                                    &asp->requests[0], NULL);
+                                cache_box =
+                                    SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                                if (cache && cache_box) {
+                                    cache_box->refcnt = 1;
+                                    cache_box->val = cache;
+                                    agentx_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, (int)(304 + bi), resp_pdu,
+                                        cache_box);
+                                } else {
+                                    netsnmp_free_delegated_cache(cache);
+                                    SNMP_FREE(cache_box);
+                                }
+                                OKF(asp->requests[0].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[0].status ==
+                                        SNMP_ERR_NOERROR &&
+                                    asp->requests[0].inclusive == 0 &&
+                                    asp->requests[0].requestvb->type ==
+                                        ASN_NULL &&
+                                    snmp_oid_compare(
+                                        asp->requests[0].requestvb->name,
+                                        asp->requests[0].requestvb->name_length,
+                                        p_oid1, OID_LENGTH(p_oid1)) == 0,
+                                    ("agentx ENDOFMIBVIEW with var < start_a "
+                                     "succeeds mode=%d", bn_modes[bi]));
+                            } else {
+                                OK(0, "setup AgentX ENDOFMIBVIEW bounds test");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+                        }
+
+                        /* Pass-1 oldmode=GETNEXT keeps inclusive == 1. */
+                        asp = _t128_init_delegated_batch(
+                            p_oid1, OID_LENGTH(p_oid1), NULL, 0, MODE_GET,
+                            9306);
+                        resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                        if (asp && resp_pdu) {
+                            asp->oldmode = SNMP_MSG_GETNEXT;
+                            asp->requests[0].inclusive = 1;
+                            asp->requests[0].subtree = &sub;
+                            resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                            resp_pdu->errindex = 0;
+                            snmp_pdu_add_variable(
+                                resp_pdu, p_oid1, OID_LENGTH(p_oid1),
+                                ASN_INTEGER, &v, sizeof(v));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                NULL);
+                            cache_box =
+                                SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                            if (cache && cache_box) {
+                                cache_box->refcnt = 1;
+                                cache_box->val = cache;
+                                agentx_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, 306, resp_pdu, cache_box);
+                            } else {
+                                netsnmp_free_delegated_cache(cache);
+                                SNMP_FREE(cache_box);
+                            }
+                            OK(asp->requests[0].delegated ==
+                                   REQUEST_IS_NOT_DELEGATED &&
+                               asp->requests[0].status == SNMP_ERR_NOERROR &&
+                               asp->requests[0].inclusive == 1 &&
+                               asp->requests[0].requestvb->type == ASN_INTEGER,
+                               "agentx preserves Pass-1 inclusive on "
+                               "oldmode=GETNEXT");
+                        } else {
+                            OK(0, "setup AgentX Pass-1 GETNEXT reply test");
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+
+                    /*
+                     * 3t. AgentX rejects invalid response varbind types and
+                     *     IpAddress length.
+                     */
+                    {
+                        static const u_char bad_ip[2] = { 127, 1 };
+                        static const u_char bad_int5[5] = { 1, 2, 3, 4, 5 };
+                        static const struct {
+                            int         mode;
+                            u_char      type;
+                            const char *label;
+                        } ax_bad[] = {
+                            { MODE_GET, ASN_IPADDRESS, "bad IpAddress len" },
+                            { MODE_GET, ASN_INTEGER, "bad int val_len" },
+                            { MODE_GET, ASN_NULL, "ASN_NULL on success" },
+                            { MODE_GET, ASN_PRIV_INCL_RANGE,
+                              "ASN_PRIV_INCL_RANGE" },
+                            { MODE_GET, SNMP_ENDOFMIBVIEW,
+                              "ENDOFMIBVIEW on GET" },
+                            { MODE_GETBULK, SNMP_NOSUCHOBJECT,
+                              "NOSUCHOBJECT on GETBULK" },
+                            { MODE_GETNEXT, SNMP_NOSUCHINSTANCE,
+                              "NOSUCHINSTANCE on GETNEXT" }
+                        };
+                        size_t ci;
+
+                        for (ci = 0; ci < sizeof(ax_bad) / sizeof(ax_bad[0]);
+                             ci++) {
+                            asp = _t128_init_delegated_batch(
+                                p_oid1, OID_LENGTH(p_oid1),
+                                p_oid2, OID_LENGTH(p_oid2),
+                                ax_bad[ci].mode, (int)(9060 + ci));
+                            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                const oid *o0 =
+                                    (ax_bad[ci].mode == MODE_GET) ? p_oid1 :
+                                                                    p1_next;
+                                const oid *o1 =
+                                    (ax_bad[ci].mode == MODE_GET) ? p_oid2 :
+                                                                    p2_next;
+
+                                if (ax_bad[ci].type == ASN_IPADDRESS) {
+                                    resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                                    resp_pdu->errindex = 0;
+                                    snmp_pdu_add_variable(resp_pdu, o0, 8,
+                                                          ASN_OCTET_STR,
+                                                          bad_ip,
+                                                          sizeof(bad_ip));
+                                    resp_pdu->variables->type = ASN_IPADDRESS;
+                                } else if (ax_bad[ci].type == ASN_INTEGER) {
+                                    resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                                    resp_pdu->errindex = 0;
+                                    snmp_pdu_add_variable(resp_pdu, o0, 8,
+                                                          ASN_OCTET_STR,
+                                                          bad_int5,
+                                                          sizeof(bad_int5));
+                                    resp_pdu->variables->type = ASN_INTEGER;
+                                } else if (ax_bad[ci].type ==
+                                           ASN_PRIV_INCL_RANGE) {
+                                    resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                                    resp_pdu->errindex = 0;
+                                    snmp_pdu_add_variable(resp_pdu, o0, 8,
+                                                          ASN_PRIV_INCL_RANGE,
+                                                          NULL, 0);
+                                } else {
+                                    resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                                    resp_pdu->errindex = 0;
+                                    snmp_pdu_add_variable(resp_pdu, o0, 8,
+                                                          ax_bad[ci].type,
+                                                          NULL, 0);
+                                }
+                                snmp_pdu_add_variable(resp_pdu, o1, 8,
+                                                      ASN_INTEGER, &v,
+                                                      sizeof(v));
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo,
+                                    &asp->requests[0], NULL);
+                                cache_box =
+                                    SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                                if (cache && cache_box) {
+                                    cache_box->refcnt = 1;
+                                    cache_box->val = cache;
+                                    agentx_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, (int)(60 + ci), resp_pdu,
+                                        cache_box);
+                                } else {
+                                    netsnmp_free_delegated_cache(cache);
+                                    SNMP_FREE(cache_box);
+                                }
+                                OKF(asp->requests[0].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[1].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[0].status ==
+                                        SNMP_ERR_GENERR &&
+                                    asp->requests[1].status ==
+                                        SNMP_ERR_GENERR,
+                                    ("agentx rejects invalid response (%s)",
+                                     ax_bad[ci].label));
+                            } else {
+                                OK(0, "setup failed");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+                        }
+
+                        {
+                            static const u_char good_ip[4] = { 127, 0, 0, 1 };
+                            static const struct {
+                                int         mode;
+                                u_char      type;
+                                const char *label;
+                            } ax_ok[] = {
+                                { MODE_GET, ASN_IPADDRESS, "4-byte IpAddress" },
+                                { MODE_GET, SNMP_NOSUCHOBJECT,
+                                  "NOSUCHOBJECT on GET" },
+                                { MODE_GET, SNMP_NOSUCHINSTANCE,
+                                  "NOSUCHINSTANCE on GET" },
+                                { MODE_GETNEXT, SNMP_ENDOFMIBVIEW,
+                                  "ENDOFMIBVIEW on GETNEXT" }
+                            };
+                            size_t ai;
+                            static const int rx_op =
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE;
+
+                            for (ai = 0; ai < sizeof(ax_ok) / sizeof(ax_ok[0]);
+                                 ai++) {
+                                const oid *ro = (ax_ok[ai].mode == MODE_GET) ?
+                                    p_oid1 : p1_next;
+
+                                asp = _t128_init_delegated_batch(
+                                    p_oid1, OID_LENGTH(p_oid1), NULL, 0,
+                                    ax_ok[ai].mode, (long)(9310 + ai));
+                                resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                                if (asp && resp_pdu) {
+                                    resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                                    resp_pdu->errindex = 0;
+                                    if (ax_ok[ai].type == ASN_IPADDRESS)
+                                        snmp_pdu_add_variable(
+                                            resp_pdu, ro, 8, ASN_IPADDRESS,
+                                            good_ip, sizeof(good_ip));
+                                    else
+                                        snmp_pdu_add_variable(
+                                            resp_pdu, ro, 8, ax_ok[ai].type,
+                                            NULL, 0);
+                                    cache = netsnmp_create_delegated_cache(
+                                        NULL, NULL, asp->reqinfo,
+                                        &asp->requests[0], NULL);
+                                    cache_box = SNMP_MALLOC_TYPEDEF(
+                                        netsnmp_refcnt_void);
+                                    if (cache && cache_box) {
+                                        cache_box->refcnt = 1;
+                                        cache_box->val = cache;
+                                        agentx_got_response(
+                                            rx_op, &d_sess, (int)(310 + ai),
+                                            resp_pdu, cache_box);
+                                    } else {
+                                        netsnmp_free_delegated_cache(cache);
+                                        SNMP_FREE(cache_box);
+                                    }
+                                    OKF(asp->requests[0].delegated ==
+                                            REQUEST_IS_NOT_DELEGATED &&
+                                        asp->requests[0].status ==
+                                            SNMP_ERR_NOERROR &&
+                                        asp->requests[0].inclusive == 0 &&
+                                        asp->requests[0].requestvb->type ==
+                                            ((ax_ok[ai].type ==
+                                              SNMP_ENDOFMIBVIEW) ?
+                                             ASN_NULL : ax_ok[ai].type) &&
+                                        (ax_ok[ai].type != SNMP_ENDOFMIBVIEW ||
+                                         snmp_oid_compare(
+                                             asp->requests[0].requestvb->name,
+                                             asp->requests[0].
+                                                 requestvb->name_length,
+                                             p_oid1,
+                                             OID_LENGTH(p_oid1)) == 0) &&
+                                        (ax_ok[ai].type != ASN_IPADDRESS ||
+                                         (asp->requests[0].
+                                              requestvb->val_len == 4 &&
+                                          asp->requests[0].
+                                              requestvb->val.string &&
+                                          memcmp(asp->requests[0].
+                                                     requestvb->val.string,
+                                                 good_ip, 4) == 0)),
+                                        ("agentx accepts valid %s",
+                                         ax_ok[ai].label));
+                                } else {
+                                    OK(0, "setup AgentX positive type test");
+                                }
+                                if (resp_pdu)
+                                    snmp_free_pdu(resp_pdu);
+                                free_agent_snmp_session(asp);
+                            }
+                        }
+                    }
+
+                    /*
+                     * 3u. Unregistering or splitting a subtree updates/clears
+                     *     live delegated request subtree & range_end pointers.
+                     */
+                    {
+                        static const oid r91[] = { 1, 3, 6, 1, 99, 91 };
+                        static const oid r91_next[] = {
+                            1, 3, 6, 1, 99, 91, 1, 0
+                        };
+                        static const oid r92[] = { 1, 3, 6, 1, 99, 92 };
+                        static const oid r92_child[] = {
+                            1, 3, 6, 1, 99, 92, 5
+                        };
+                        static const oid r92_next[] = {
+                            1, 3, 6, 1, 99, 92, 1, 0
+                        };
+                        netsnmp_handler_registration *reg91, *reg92, *reg92c;
+                        netsnmp_subtree *tp91, *tp92;
+
+                        reg91 = netsnmp_create_handler_registration(
+                            "t128_91", _t128_mib_handler, r91,
+                            OID_LENGTH(r91), HANDLER_CAN_RONLY);
+                        OK(netsnmp_register_handler(reg91) == MIB_REGISTERED_OK,
+                           "registered .99.91 for unregister UAF test");
+                        tp91 = netsnmp_subtree_find(r91, OID_LENGTH(r91), NULL,
+                                                    "");
+                        asp = _t128_init_delegated_batch(
+                            r91, OID_LENGTH(r91), NULL, 0, MODE_GETNEXT, 9070);
+                        resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                        if (asp && resp_pdu && tp91) {
+                            asp->requests[0].subtree = tp91;
+                            asp->requests[0].range_end = tp91->end_a;
+                            asp->requests[0].range_end_len = tp91->end_len;
+                            unregister_mib(NETSNMP_REMOVE_CONST(oid *, r91),
+                                           OID_LENGTH(r91));
+                            resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                            resp_pdu->errindex = 0;
+                            snmp_pdu_add_variable(resp_pdu, r91_next,
+                                                  OID_LENGTH(r91_next),
+                                                  ASN_INTEGER, &v, sizeof(v));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo,
+                                &asp->requests[0], NULL);
+                            cache_box =
+                                SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                            if (cache && cache_box) {
+                                cache_box->refcnt = 1;
+                                cache_box->val = cache;
+                                agentx_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, 70, resp_pdu, cache_box);
+                            } else {
+                                netsnmp_free_delegated_cache(cache);
+                                SNMP_FREE(cache_box);
+                            }
+                            OK(asp->requests[0].subtree == NULL &&
+                               asp->requests[0].range_end == NULL &&
+                               asp->requests[0].status == SNMP_ERR_GENERR,
+                               "unregister invalidates live delegated "
+                               "subtree");
+                        } else {
+                            unregister_mib(NETSNMP_REMOVE_CONST(oid *, r91),
+                                           OID_LENGTH(r91));
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+
+                        reg92 = netsnmp_create_handler_registration(
+                            "t128_92", _t128_mib_handler, r92,
+                            OID_LENGTH(r92), HANDLER_CAN_RONLY);
+                        reg92c = netsnmp_create_handler_registration(
+                            "t128_92c", _t128_mib_handler, r92_child,
+                            OID_LENGTH(r92_child), HANDLER_CAN_RONLY);
+                        OK(netsnmp_register_handler(reg92) == MIB_REGISTERED_OK,
+                           "registered .99.92 for subtree split test");
+                        tp92 = netsnmp_subtree_find(r92, OID_LENGTH(r92), NULL,
+                                                    "");
+                        asp = _t128_init_delegated_batch(
+                            r92, OID_LENGTH(r92), NULL, 0, MODE_GETNEXT, 9071);
+                        resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                        if (asp && resp_pdu && tp92) {
+                            asp->treecache =
+                                calloc(1, sizeof(netsnmp_tree_cache));
+                            if (asp->treecache) {
+                                asp->treecache_len = 1;
+                                asp->treecache_num = 0;
+                                asp->treecache[0].subtree = tp92;
+                                asp->treecache[0].requests_begin =
+                                    &asp->requests[0];
+                                asp->treecache[0].requests_end =
+                                    &asp->requests[0];
+                                asp->requests[0].subtree = tp92;
+                                asp->requests[0].range_end = tp92->end_a;
+                                asp->requests[0].range_end_len = tp92->end_len;
+                                OK(netsnmp_register_handler(reg92c) ==
+                                       MIB_REGISTERED_OK,
+                                   "registered child splitting .99.92");
+                                reg92c = NULL;
+                                resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(
+                                    resp_pdu, r92_next, OID_LENGTH(r92_next),
+                                    ASN_INTEGER, &v, sizeof(v));
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo,
+                                    &asp->requests[0], NULL);
+                                cache_box =
+                                    SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                                if (cache && cache_box) {
+                                    cache_box->refcnt = 1;
+                                    cache_box->val = cache;
+                                    agentx_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        &d_sess, 71, resp_pdu, cache_box);
+                                    check_getnext_results(asp);
+                                } else {
+                                    netsnmp_free_delegated_cache(cache);
+                                    SNMP_FREE(cache_box);
+                                }
+                                OK(asp->requests[0].range_end == tp92->end_a &&
+                                   asp->requests[0].status == SNMP_ERR_NOERROR,
+                                   "subtree split updates delegated range_end");
+                            } else {
+                                OK(0, "allocated AgentX split treecache");
+                            }
+                        } else {
+                            OK(0, "setup failed");
+                        }
+                        if (reg92c)
+                            netsnmp_handler_registration_free(reg92c);
+                        else
+                            unregister_mib(
+                                NETSNMP_REMOVE_CONST(oid *, r92_child),
+                                OID_LENGTH(r92_child));
+                        unregister_mib(NETSNMP_REMOVE_CONST(oid *, r92),
+                                       OID_LENGTH(r92));
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+                    /*
+                     * 3v. AgentX OP_TIMED_OUT must unregister closed sessions
+                     *     from master_sessions before snmp_select_info() frees
+                     *     them so shutdown_master_callback() does not UAF.
+                     */
+                    {
+                        static const oid r93[] = { 1, 3, 6, 1, 99, 93 };
+                        netsnmp_transport *ct = netsnmp_callback_transport(0);
+                        netsnmp_session to_init, *to_sess = NULL;
+                        int orig_role = netsnmp_ds_get_boolean(
+                            NETSNMP_DS_APPLICATION_ID, NETSNMP_DS_AGENT_ROLE);
+                        int orig_noroot = netsnmp_ds_get_boolean(
+                            NETSNMP_DS_APPLICATION_ID,
+                            NETSNMP_DS_AGENT_NO_ROOT_ACCESS);
+                        const char *xsock = netsnmp_ds_get_string(
+                            NETSNMP_DS_APPLICATION_ID,
+                            NETSNMP_DS_AGENT_X_SOCKET);
+                        char *orig_xsock = xsock ? strdup(xsock) : NULL;
+                        const char *tmpdir = getenv("SNMP_TMPDIR");
+                        char ax_sock[256];
+
+                        if (!tmpdir || !tmpdir[0])
+                            tmpdir = getenv("TMPDIR");
+                        if (!tmpdir || !tmpdir[0])
+                            tmpdir = getenv("TEMP");
+                        if (!tmpdir || !tmpdir[0])
+                            tmpdir = "/tmp";
+                        snprintf(ax_sock, sizeof(ax_sock),
+                                 "%s/t128_ax_%ld", tmpdir, (long)getpid());
+#if defined(AF_UNIX) && defined(HAVE_SYS_UN_H)
+                        if (strlen(ax_sock) >=
+                            sizeof(((struct sockaddr_un *)0)->sun_path))
+                            snprintf(ax_sock, sizeof(ax_sock),
+                                     "/tmp/t128_ax_%ld", (long)getpid());
+#endif
+                        netsnmp_ds_set_boolean(NETSNMP_DS_APPLICATION_ID,
+                                               NETSNMP_DS_AGENT_ROLE, 0);
+                        netsnmp_ds_set_boolean(NETSNMP_DS_APPLICATION_ID,
+                                               NETSNMP_DS_AGENT_NO_ROOT_ACCESS,
+                                               1);
+                        netsnmp_ds_set_string(NETSNMP_DS_APPLICATION_ID,
+                                              NETSNMP_DS_AGENT_X_SOCKET,
+                                              ax_sock);
+                        real_init_master();
+                        remove(ax_sock);
+                        netsnmp_ds_set_boolean(NETSNMP_DS_APPLICATION_ID,
+                                               NETSNMP_DS_AGENT_ROLE,
+                                               orig_role);
+                        netsnmp_ds_set_boolean(NETSNMP_DS_APPLICATION_ID,
+                                               NETSNMP_DS_AGENT_NO_ROOT_ACCESS,
+                                               orig_noroot);
+                        netsnmp_ds_set_string(NETSNMP_DS_APPLICATION_ID,
+                                              NETSNMP_DS_AGENT_X_SOCKET,
+                                              orig_xsock);
+                        free(orig_xsock);
+
+                        snmp_sess_init(&to_init);
+                        to_init.version = AGENTX_VERSION_1;
+                        if (ct)
+                            to_sess = snmp_add(&to_init, ct, NULL, NULL);
+                        OK(to_sess != NULL,
+                           "created callback AgentX session for timeout test");
+                        if (to_sess) {
+                            asp = _t128_init_delegated_batch(
+                                r93, OID_LENGTH(r93), NULL, 0, MODE_GET, 9072);
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp ? asp->reqinfo : NULL,
+                                asp ? &asp->requests[0] : NULL, to_sess);
+                            cache_box =
+                                SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                            if (asp && cache && cache_box) {
+                                struct session_list *slp;
+                                fd_set fdset;
+                                struct timeval tv;
+                                int numfds = 0, block = 1;
+
+                                agentx_register_session(to_sess);
+                                cache_box->refcnt = 1;
+                                cache_box->val = cache;
+                                agentx_got_response(
+                                    NETSNMP_CALLBACK_OP_TIMED_OUT,
+                                    to_sess, 72, NULL, cache_box);
+                                slp = snmp_sess_pointer(to_sess);
+                                if (slp) {
+                                    netsnmp_transport *t =
+                                        snmp_sess_transport(slp);
+                                    if (t)
+                                        t->sock = NETSNMP_INVALID_SOCKET;
+                                }
+                                FD_ZERO(&fdset);
+                                timerclear(&tv);
+                                snmp_select_info(&numfds, &fdset, &tv, &block);
+                                OK(snmp_sess_pointer(to_sess) == NULL &&
+                                   asp->requests[0].status == SNMP_ERR_GENERR,
+                                   "OP_TIMED_OUT unregisters session before "
+                                   "select teardown");
+                            } else {
+                                netsnmp_free_delegated_cache(cache);
+                                SNMP_FREE(cache_box);
+                                if (to_sess)
+                                    snmp_close(to_sess);
+                            }
+                            free_agent_snmp_session(asp);
+                        }
+                    }
+#endif /* NETSNMP_TRANSPORT_CALLBACK_DOMAIN */
+
+                    /*
+                     * 3w. AgentX response error codes outside 1..MAX_SNMP_ERR
+                     *     (128..130 exceptions, 19, 257, <0) must map to
+                     *     SNMP_ERR_GENERR instead of mutating varbinds or
+                     *     forwarding non-SNMP errors.
+                     */
+                    {
+                        static const oid r94[] = { 1, 3, 6, 1, 99, 94 };
+                        static const long bad_errs[] = {
+                            SNMP_NOSUCHOBJECT,
+                            SNMP_NOSUCHINSTANCE,
+                            SNMP_ENDOFMIBVIEW,
+                            MAX_SNMP_ERR + 1,
+                            AGENTX_ERR_NOT_OPEN,
+                            -1
+                        };
+                        size_t ei;
+
+                        for (ei = 0;
+                             ei < sizeof(bad_errs) / sizeof(bad_errs[0]);
+                             ei++) {
+                            asp = _t128_init_delegated_batch(
+                                r94, OID_LENGTH(r94), NULL, 0, MODE_GET,
+                                (int)(9080 + ei));
+                            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp ? asp->reqinfo : NULL,
+                                asp ? &asp->requests[0] : NULL, NULL);
+                            cache_box =
+                                SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                            if (asp && resp_pdu && cache && cache_box) {
+                                resp_pdu->errstat = bad_errs[ei];
+                                resp_pdu->errindex = 1;
+                                cache_box->refcnt = 1;
+                                cache_box->val = cache;
+                                agentx_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, (int)(80 + ei), resp_pdu,
+                                    cache_box);
+                            } else {
+                                netsnmp_free_delegated_cache(cache);
+                                SNMP_FREE(cache_box);
+                            }
+                            OK(asp &&
+                               asp->requests[0].status == SNMP_ERR_GENERR &&
+                               asp->requests[0].requestvb->type == ASN_NULL,
+                               "agentx maps invalid errstat to GENERR");
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+                        }
+
+                        asp = _t128_init_delegated_batch(
+                            r94, OID_LENGTH(r94), NULL, 0, MODE_GET, 9089);
+                        resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp ? asp->reqinfo : NULL,
+                            asp ? &asp->requests[0] : NULL, NULL);
+                        cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                        if (asp && resp_pdu && cache && cache_box) {
+                            resp_pdu->errstat = SNMP_ERR_RESOURCEUNAVAILABLE;
+                            resp_pdu->errindex = 1;
+                            cache_box->refcnt = 1;
+                            cache_box->val = cache;
+                            agentx_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                &d_sess, 89, resp_pdu, cache_box);
+                        } else {
+                            netsnmp_free_delegated_cache(cache);
+                            SNMP_FREE(cache_box);
+                        }
+                        OK(asp &&
+                           asp->requests[0].status ==
+                           SNMP_ERR_RESOURCEUNAVAILABLE,
+                           "agentx preserves valid SNMP errstat <= MAX");
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+
+                        asp = _t128_init_delegated_batch(
+                            r94, OID_LENGTH(r94), NULL, 0, MODE_GET, 9088);
+                        resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp ? asp->reqinfo : NULL,
+                            asp ? &asp->requests[0] : NULL, NULL);
+                        cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                        if (asp && resp_pdu && cache && cache_box) {
+                            resp_pdu->errstat = SNMP_ERR_NOTWRITABLE;
+                            resp_pdu->errindex = 0;
+                            cache_box->refcnt = 1;
+                            cache_box->val = cache;
+                            agentx_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                &d_sess, 88, resp_pdu, cache_box);
+                        } else {
+                            netsnmp_free_delegated_cache(cache);
+                            SNMP_FREE(cache_box);
+                        }
+                        OK(asp &&
+                           asp->requests[0].status == SNMP_ERR_NOTWRITABLE,
+                           "agentx preserves validated errstat when "
+                           "errindex == 0");
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                    /*
+                     * 3x. AgentX MODE_SET_UNDO error paths must set
+                     *     SNMP_ERR_UNDOFAILED instead of SNMP_ERR_GENERR.
+                     */
+                    {
+                        static const oid r95[] = { 1, 3, 6, 1, 99, 95 };
+                        netsnmp_mib_handler null_handler;
+
+                        memset(&null_handler, 0, sizeof(null_handler));
+                        asp = _t128_init_delegated_batch(
+                            r95, OID_LENGTH(r95), NULL, 0, MODE_SET_UNDO, 9090);
+                        if (asp) {
+                            netsnmp_handler_registration reg95;
+
+                            memset(&reg95, 0, sizeof(reg95));
+                            agentx_master_handler(&null_handler, &reg95,
+                                                  asp->reqinfo, asp->requests);
+                        }
+                        OK(asp &&
+                           asp->requests[0].status == SNMP_ERR_UNDOFAILED,
+                           "agentx_master_handler !ax_session UNDOFAILED");
+                        free_agent_snmp_session(asp);
+
+                        asp = _t128_init_delegated_batch(
+                            r95, OID_LENGTH(r95), NULL, 0, MODE_SET_UNDO, 9091);
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp ? asp->reqinfo : NULL,
+                            asp ? &asp->requests[0] : NULL, NULL);
+                        cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                        if (asp && cache && cache_box) {
+                            cache_box->refcnt = 1;
+                            cache_box->val = cache;
+                            agentx_got_response(
+                                NETSNMP_CALLBACK_OP_TIMED_OUT,
+                                &d_sess, 91, NULL, cache_box);
+                        } else {
+                            netsnmp_free_delegated_cache(cache);
+                            SNMP_FREE(cache_box);
+                        }
+                        OK(asp &&
+                           asp->requests[0].status == SNMP_ERR_UNDOFAILED,
+                           "agentx OP_TIMED_OUT sets UNDOFAILED in UNDO");
+                        free_agent_snmp_session(asp);
+
+                        asp = _t128_init_delegated_batch(
+                            r95, OID_LENGTH(r95), NULL, 0, MODE_SET_UNDO, 9092);
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp ? asp->reqinfo : NULL,
+                            asp ? &asp->requests[0] : NULL, NULL);
+                        cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                        if (asp && cache && cache_box) {
+                            cache_box->refcnt = 1;
+                            cache_box->val = cache;
+                            agentx_got_response(
+                                NETSNMP_CALLBACK_OP_SEND_FAILED,
+                                &d_sess, 92, NULL, cache_box);
+                        } else {
+                            netsnmp_free_delegated_cache(cache);
+                            SNMP_FREE(cache_box);
+                        }
+                        OK(asp &&
+                           asp->requests[0].status == SNMP_ERR_UNDOFAILED,
+                           "agentx OP_SEND_FAILED sets UNDOFAILED in UNDO");
+                        free_agent_snmp_session(asp);
+
+                        asp = _t128_init_delegated_batch(
+                            r95, OID_LENGTH(r95), NULL, 0, MODE_SET_UNDO, 9093);
+                        resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp ? asp->reqinfo : NULL,
+                            asp ? &asp->requests[0] : NULL, NULL);
+                        cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                        if (asp && resp_pdu && cache && cache_box) {
+                            resp_pdu->errstat = AGENTX_ERR_PROCESSING_ERROR;
+                            resp_pdu->errindex = 1;
+                            cache_box->refcnt = 1;
+                            cache_box->val = cache;
+                            agentx_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                &d_sess, 93, resp_pdu, cache_box);
+                        } else {
+                            netsnmp_free_delegated_cache(cache);
+                            SNMP_FREE(cache_box);
+                        }
+                        OK(asp &&
+                           asp->requests[0].status == SNMP_ERR_UNDOFAILED,
+                           "agentx UNDOSET errstat maps to UNDOFAILED");
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+
+                        asp = _t128_init_delegated_batch(
+                            r95, OID_LENGTH(r95), NULL, 0, MODE_SET_UNDO, 9094);
+                        resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                        cache = netsnmp_create_delegated_cache(
+                            NULL, NULL, asp ? asp->reqinfo : NULL,
+                            asp ? &asp->requests[0] : NULL, NULL);
+                        cache_box = SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                        if (asp && resp_pdu && cache && cache_box) {
+                            resp_pdu->errstat = SNMP_ERR_GENERR;
+                            resp_pdu->errindex = 0;
+                            cache_box->refcnt = 1;
+                            cache_box->val = cache;
+                            agentx_got_response(
+                                NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                &d_sess, 94, resp_pdu, cache_box);
+                        } else {
+                            netsnmp_free_delegated_cache(cache);
+                            SNMP_FREE(cache_box);
+                        }
+                        OK(asp &&
+                           asp->requests[0].status == SNMP_ERR_UNDOFAILED,
+                           "agentx UNDOSET errindex 0 maps to UNDOFAILED");
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+                    }
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
+
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+                    /*
+                     * 3y. AgentX OP_DISCONNECT and OP_SEND_FAILED unregister
+                     *     master_sessions, OP_SEND_FAILED closes the
+                     *     transport, and a live session registered before
+                     *     exit exercises shutdown_master_callback().
+                     */
+                    {
+                        static const oid r95d[] = { 1, 3, 6, 1, 99, 95, 1 };
+                        static const int test_modes[] = {
+                            MODE_GET,
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                            MODE_SET_UNDO,
+#endif
+                        };
+                        static const int exp_errs[] = {
+                            SNMP_ERR_GENERR,
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                            SNMP_ERR_UNDOFAILED,
+#endif
+                        };
+                        size_t mi;
+
+                        for (mi = 0;
+                             mi < sizeof(test_modes) / sizeof(test_modes[0]);
+                             mi++) {
+                            netsnmp_transport *ct =
+                                netsnmp_callback_transport(0);
+                            netsnmp_session s_init, *s_live = NULL;
+
+                            snmp_sess_init(&s_init);
+                            s_init.version = AGENTX_VERSION_1;
+                            if (ct)
+                                s_live = snmp_add(&s_init, ct, NULL, NULL);
+                            asp = _t128_init_delegated_batch(
+                                r95d, OID_LENGTH(r95d), NULL, 0,
+                                test_modes[mi], (long)(9140 + mi));
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp ? asp->reqinfo : NULL,
+                                asp ? &asp->requests[0] : NULL, s_live);
+                            cache_box =
+                                SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                            if (s_live && asp && cache && cache_box) {
+                                struct session_list *slp;
+                                fd_set fdset;
+                                struct timeval tv;
+                                int numfds = 0, block = 1, closed_ok = 0;
+
+                                agentx_register_session(s_live);
+                                cache_box->refcnt = 1;
+                                cache_box->val = cache;
+                                agentx_got_response(
+                                    NETSNMP_CALLBACK_OP_SEND_FAILED,
+                                    s_live, (int)(140 + mi), NULL, cache_box);
+                                slp = snmp_sess_pointer(s_live);
+                                if (slp) {
+                                    netsnmp_transport *t =
+                                        snmp_sess_transport(slp);
+                                    if (t) {
+#if defined(HAVE_FCNTL_H) && !defined(WIN32)
+                                        closed_ok =
+                                            (fcntl(t->sock, F_GETFD) == -1);
+#else
+                                        closed_ok = 1;
+#endif
+                                        t->sock = NETSNMP_INVALID_SOCKET;
+                                    }
+                                }
+                                FD_ZERO(&fdset);
+                                timerclear(&tv);
+                                snmp_select_info(&numfds, &fdset, &tv, &block);
+                                OKF(closed_ok &&
+                                    snmp_sess_pointer(s_live) == NULL &&
+                                    asp->requests[0].status == exp_errs[mi],
+                                    ("OP_SEND_FAILED closes transport and maps "
+                                     "mode %d", test_modes[mi]));
+                            } else {
+                                netsnmp_free_delegated_cache(cache);
+                                SNMP_FREE(cache_box);
+                                if (s_live)
+                                    snmp_close(s_live);
+                            }
+                            free_agent_snmp_session(asp);
+                        }
+
+                        {
+                            netsnmp_transport *ct =
+                                netsnmp_callback_transport(0);
+                            netsnmp_session d_init, *d_live = NULL;
+
+                            snmp_sess_init(&d_init);
+                            d_init.version = AGENTX_VERSION_1;
+                            if (ct)
+                                d_live = snmp_add(&d_init, ct, NULL, NULL);
+                            asp = _t128_init_delegated_batch(
+                                r95d, OID_LENGTH(r95d), NULL, 0, MODE_GET,
+                                9145);
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp ? asp->reqinfo : NULL,
+                                asp ? &asp->requests[0] : NULL, d_live);
+                            cache_box =
+                                SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                            if (d_live && asp && cache && cache_box) {
+                                struct session_list *slp;
+                                fd_set fdset;
+                                struct timeval tv;
+                                int numfds = 0, block = 1;
+
+                                agentx_register_session(d_live);
+                                cache_box->refcnt = 1;
+                                cache_box->val = cache;
+                                agentx_got_response(
+                                    NETSNMP_CALLBACK_OP_DISCONNECT,
+                                    d_live, 145, NULL, cache_box);
+                                slp = snmp_sess_pointer(d_live);
+                                if (slp) {
+                                    netsnmp_transport *t =
+                                        snmp_sess_transport(slp);
+                                    if (t)
+                                        t->sock = NETSNMP_INVALID_SOCKET;
+                                }
+                                FD_ZERO(&fdset);
+                                timerclear(&tv);
+                                snmp_select_info(&numfds, &fdset, &tv, &block);
+                                OK(snmp_sess_pointer(d_live) == NULL &&
+                                   asp->requests[0].status == SNMP_ERR_GENERR,
+                                   "OP_DISCONNECT unregisters session cleanly");
+                            } else {
+                                netsnmp_free_delegated_cache(cache);
+                                SNMP_FREE(cache_box);
+                                if (d_live)
+                                    snmp_close(d_live);
+                            }
+                            free_agent_snmp_session(asp);
+                        }
+
+                        {
+                            netsnmp_transport *ct =
+                                netsnmp_callback_transport(0);
+                            netsnmp_session k_init, *k_live = NULL;
+
+                            snmp_sess_init(&k_init);
+                            k_init.version = AGENTX_VERSION_1;
+                            if (ct)
+                                k_live = snmp_add(&k_init, ct, NULL, NULL);
+                            OK(k_live != NULL,
+                               "registered live AgentX session for shutdown "
+                               "teardown");
+                            if (k_live)
+                                agentx_register_session(k_live);
+                        }
+                    }
+
+                    /*
+                     * 3z. AgentX contextName, CLEANUPSET / MODE_SET_COMMIT
+                     *     errors, and deferred teardown on sync send fail.
+                     */
+                    {
+                        static const oid r95z[] = { 1, 3, 6, 1, 99, 95, 40 };
+                        netsnmp_session z_subsess;
+                        netsnmp_mib_handler z_h;
+                        netsnmp_handler_registration z_r;
+                        netsnmp_session *srv_ss, *cli_ss, *to_cli_ss;
+                        netsnmp_pdu *cap = NULL;
+                        struct timeval tv;
+
+                        memset(&z_subsess, 0, sizeof(z_subsess));
+                        z_subsess.sessid = 1;
+
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                        memset(&z_h, 0, sizeof(z_h));
+                        memset(&z_r, 0, sizeof(z_r));
+                        asp = _t128_init_delegated_batch(
+                            r95z, OID_LENGTH(r95z), NULL, 0, MODE_SET_COMMIT,
+                            9150);
+                        if (asp) {
+                            agentx_master_handler(&z_h, &z_r, asp->reqinfo,
+                                                  asp->requests);
+                        }
+                        OK(asp &&
+                           asp->requests[0].status == SNMP_ERR_COMMITFAILED,
+                           "agentx_master_handler !ax_session COMMITFAILED");
+                        free_agent_snmp_session(asp);
+
+                        asp = _t128_init_delegated_batch(
+                            r95z, OID_LENGTH(r95z), NULL, 0, MODE_SET_FREE,
+                            9150);
+                        if (asp) {
+                            asp->requests[0].delegated =
+                                REQUEST_IS_NOT_DELEGATED;
+                            agentx_master_handler(&z_h, &z_r, asp->reqinfo,
+                                                  asp->requests);
+                        }
+                        OK(asp && asp->requests[0].status == SNMP_ERR_NOERROR,
+                           "agentx_master_handler !ax_session preserves "
+                           "MODE_SET_FREE");
+                        free_agent_snmp_session(asp);
+
+                        asp = _t128_init_delegated_batch(
+                            r95z, OID_LENGTH(r95z), NULL, 0, MODE_SET_FREE,
+                            9150);
+                        if (asp) {
+                            asp->requests[0].delegated =
+                                REQUEST_IS_NOT_DELEGATED;
+                            asp->requests[0].status = SNMP_ERR_WRONGVALUE;
+                            agentx_master_handler(&z_h, &z_r, asp->reqinfo,
+                                                  asp->requests);
+                        }
+                        OK(asp &&
+                           asp->requests[0].status == SNMP_ERR_WRONGVALUE,
+                           "agentx_master_handler !ax_session preserves prior "
+                           "RESERVE error in MODE_SET_FREE");
+                        free_agent_snmp_session(asp);
+
+                        /*
+                         * agentx_got_response() maps errors and timeouts in
+                         * MODE_SET_COMMIT to SNMP_ERR_COMMITFAILED.
+                         */
+                        asp = _t128_init_delegated_batch(
+                            r95z, OID_LENGTH(r95z), NULL, 0, MODE_SET_COMMIT,
+                            9315);
+                        resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                        if (asp && resp_pdu) {
+                            resp_pdu->errstat = AGENTX_ERR_PROCESSING_ERROR;
+                            resp_pdu->errindex = 1;
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                NULL);
+                            cache_box =
+                                SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                            if (cache && cache_box) {
+                                cache_box->refcnt = 1;
+                                cache_box->val = cache;
+                                agentx_got_response(
+                                    NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                    &d_sess, 315, resp_pdu, cache_box);
+                            } else {
+                                netsnmp_free_delegated_cache(cache);
+                                SNMP_FREE(cache_box);
+                            }
+                            OK(asp->requests[0].delegated ==
+                                   REQUEST_IS_NOT_DELEGATED &&
+                               asp->requests[0].status ==
+                                   SNMP_ERR_COMMITFAILED,
+                               "agentx_got_response maps MODE_SET_COMMIT "
+                               "error to COMMITFAILED");
+                        } else {
+                            OK(0, "setup AgentX COMMIT error test");
+                        }
+                        if (resp_pdu)
+                            snmp_free_pdu(resp_pdu);
+                        free_agent_snmp_session(asp);
+
+                        asp = _t128_init_delegated_batch(
+                            r95z, OID_LENGTH(r95z), NULL, 0, MODE_SET_COMMIT,
+                            9316);
+                        if (asp) {
+                            cache = netsnmp_create_delegated_cache(
+                                NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                NULL);
+                            cache_box =
+                                SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void);
+                            if (cache && cache_box) {
+                                cache_box->refcnt = 1;
+                                cache_box->val = cache;
+                                agentx_got_response(
+                                    NETSNMP_CALLBACK_OP_TIMED_OUT, &d_sess,
+                                    316, NULL, cache_box);
+                            } else {
+                                netsnmp_free_delegated_cache(cache);
+                                SNMP_FREE(cache_box);
+                            }
+                            OK(asp->requests[0].delegated ==
+                                   REQUEST_IS_NOT_DELEGATED &&
+                               asp->requests[0].status ==
+                                   SNMP_ERR_COMMITFAILED,
+                               "agentx_got_response maps MODE_SET_COMMIT "
+                               "timeout to COMMITFAILED");
+                        } else {
+                            OK(0, "setup AgentX COMMIT timeout test");
+                        }
+                        free_agent_snmp_session(asp);
+
+                        {
+                            netsnmp_session *gone_srv, *c_cb_ss;
+
+                            gone_srv = netsnmp_callback_open(0, NULL, NULL,
+                                                             NULL);
+                            c_cb_ss = gone_srv ?
+                                netsnmp_callback_open(gone_srv->local_port,
+                                                      NULL, NULL, NULL) : NULL;
+                            if (gone_srv)
+                                snmp_close(gone_srv);
+                            if (c_cb_ss) {
+                                static const int cm_modes[3] = {
+                                    MODE_SET_COMMIT, MODE_SET_FREE,
+                                    MODE_SET_FREE
+                                };
+                                size_t cmi;
+
+                                c_cb_ss->version = AGENTX_VERSION_1;
+                                c_cb_ss->subsession = &z_subsess;
+                                z_h.myvoid = c_cb_ss;
+                                for (cmi = 0; cmi < 3; cmi++) {
+                                    int prior = (cmi == 2) ?
+                                        SNMP_ERR_WRONGVALUE : SNMP_ERR_NOERROR;
+                                    int exp_s = (cmi == 0) ?
+                                        SNMP_ERR_COMMITFAILED : prior;
+
+                                    asp = _t128_init_delegated_batch(
+                                        r95z, OID_LENGTH(r95z), NULL, 0,
+                                        cm_modes[cmi], (long)(9151 + cmi));
+                                    if (asp) {
+                                        asp->requests[0].delegated =
+                                            REQUEST_IS_NOT_DELEGATED;
+                                        asp->requests[0].status = prior;
+                                        agentx_master_handler(
+                                            &z_h, &z_r, asp->reqinfo,
+                                            asp->requests);
+                                        OKF(asp->requests[0].delegated ==
+                                                REQUEST_IS_NOT_DELEGATED &&
+                                            asp->requests[0].status == exp_s,
+                                            ("agentx CLEANUPSET sync fail "
+                                             "mode=%d prior=%d",
+                                             cm_modes[cmi], prior));
+                                    } else {
+                                        OK(0, "setup failed");
+                                    }
+                                    free_agent_snmp_session(asp);
+                                }
+                                c_cb_ss->subsession = NULL;
+                                snmp_close(c_cb_ss);
+                            } else {
+                                OK(0, "setup failed");
+                            }
+                        }
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
+
+                        srv_ss = netsnmp_callback_open(0, _t128_capture_cb,
+                                                       NULL, NULL);
+                        if (srv_ss)
+                            srv_ss->callback_magic = &cap;
+                        cli_ss = netsnmp_callback_open(
+                            srv_ss ? srv_ss->local_port : 1, NULL, NULL, NULL);
+                        to_cli_ss = netsnmp_callback_open(
+                            cli_ss ? cli_ss->local_port : 2, NULL, NULL, NULL);
+                        if (srv_ss && cli_ss && to_cli_ss) {
+                            int step;
+
+                            cli_ss->version = AGENTX_VERSION_1;
+                            cli_ss->retries = 0;
+                            cli_ss->timeout = 1000000;
+                            cli_ss->subsession = &z_subsess;
+                            to_cli_ss->version = AGENTX_VERSION_1;
+                            memset(&z_h, 0, sizeof(z_h));
+                            memset(&z_r, 0, sizeof(z_r));
+                            z_h.myvoid = cli_ss;
+                            z_r.contextName = NETSNMP_REMOVE_CONST(char *,
+                                                                     "ctx1");
+                            cap = NULL;
+                            asp = _t128_init_delegated_batch(
+                                r95z, OID_LENGTH(r95z), NULL, 0, MODE_GET,
+                                9153);
+                            if (asp) {
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                agentx_master_handler(&z_h, &z_r, asp->reqinfo,
+                                                      asp->requests);
+                                for (step = 0; step < 4 && !cap; step++) {
+                                    fd_set fdset;
+                                    int numfds = 0, block = 1;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &tv,
+                                                     &block);
+                                    tv.tv_sec = 0;
+                                    tv.tv_usec = 100000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &tv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                                OK(cap != NULL &&
+                                   (cap->flags &
+                                    AGENTX_MSG_FLAG_NON_DEFAULT_CONTEXT) &&
+                                   cap->community_len == 4 &&
+                                   cap->community &&
+                                   memcmp(cap->community, "ctx1", 4) == 0,
+                                   "agentx_master_handler encodes contextName");
+                                resp_pdu =
+                                    snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                                if (cap && resp_pdu) {
+                                    resp_pdu->version = AGENTX_VERSION_1;
+                                    resp_pdu->flags &=
+                                        ~UCD_MSG_FLAG_EXPECT_RESPONSE;
+                                    resp_pdu->reqid = cap->reqid;
+                                    resp_pdu->msgid = cap->msgid;
+                                    resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                                    snmp_pdu_add_variable(
+                                        resp_pdu, r95z, OID_LENGTH(r95z),
+                                        ASN_INTEGER, &v, sizeof(v));
+                                    if (snmp_send(to_cli_ss, resp_pdu)) {
+                                        resp_pdu = NULL;
+                                        for (step = 0;
+                                             step < 4 &&
+                                                 asp->requests[0].delegated;
+                                             step++) {
+                                            fd_set fdset;
+                                            int numfds = 0, block = 1;
+
+                                            FD_ZERO(&fdset);
+                                            snmp_select_info(&numfds, &fdset,
+                                                             &tv, &block);
+                                            tv.tv_sec = 0;
+                                            tv.tv_usec = 50000;
+                                            if (select(numfds, &fdset, NULL,
+                                                       NULL, &tv) > 0)
+                                                snmp_read(&fdset);
+                                        }
+                                    }
+                                }
+                                if (resp_pdu)
+                                    snmp_free_pdu(resp_pdu);
+                                if (cap) {
+                                    snmp_free_pdu(cap);
+                                    cap = NULL;
+                                }
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup failed");
+                            }
+
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                            {
+                                static const int cu_modes[4] = {
+                                    MODE_SET_COMMIT, MODE_SET_FREE,
+                                    MODE_SET_ACTION, MODE_SET_UNDO
+                                };
+                                static const int cu_cmds[4] = {
+                                    AGENTX_MSG_CLEANUPSET,
+                                    AGENTX_MSG_CLEANUPSET,
+                                    AGENTX_MSG_COMMITSET,
+                                    AGENTX_MSG_UNDOSET
+                                };
+                                size_t cui;
+
+                                for (cui = 0; cui < 4; cui++) {
+                                    int want_del =
+                                        (cu_cmds[cui] !=
+                                         AGENTX_MSG_CLEANUPSET) ?
+                                        REQUEST_IS_DELEGATED :
+                                        REQUEST_IS_NOT_DELEGATED;
+
+                                    z_r.contextName = cui ?
+                                        NETSNMP_REMOVE_CONST(char *, "ctx1") :
+                                        NULL;
+                                    cap = NULL;
+                                    asp = _t128_init_delegated_batch(
+                                        r95z, OID_LENGTH(r95z), NULL, 0,
+                                        cu_modes[cui], (long)(9154 + cui));
+                                    if (asp) {
+                                        asp->requests[0].delegated = 1;
+                                        agentx_master_handler(
+                                            &z_h, &z_r, asp->reqinfo,
+                                            asp->requests);
+                                        for (step = 0; step < 4 && !cap;
+                                             step++) {
+                                            fd_set fdset;
+                                            int numfds = 0, block = 1;
+
+                                            FD_ZERO(&fdset);
+                                            snmp_select_info(&numfds, &fdset,
+                                                             &tv, &block);
+                                            tv.tv_sec = 0;
+                                            tv.tv_usec = 100000;
+                                            if (select(numfds, &fdset, NULL,
+                                                       NULL, &tv) > 0)
+                                                snmp_read(&fdset);
+                                        }
+                                        OKF(cap != NULL &&
+                                            cap->command == cu_cmds[cui] &&
+                                            cap->community == NULL &&
+                                            cap->community_len == 0 &&
+                                            !(cap->flags &
+                                        AGENTX_MSG_FLAG_NON_DEFAULT_CONTEXT) &&
+                                            cap->variables == NULL &&
+                                            asp->requests[0].delegated ==
+                                                want_del &&
+                                            asp->requests[0].status ==
+                                                SNMP_ERR_NOERROR,
+                                            ("agentx sends empty SET PDU "
+                                             "mode=%d cmd=%d",
+                                             cu_modes[cui], cu_cmds[cui]));
+                                        if (cap &&
+                                            want_del == REQUEST_IS_DELEGATED) {
+                                            resp_pdu = snmp_pdu_create(
+                                                AGENTX_MSG_RESPONSE);
+                                            if (resp_pdu) {
+                                                resp_pdu->version =
+                                                    AGENTX_VERSION_1;
+                                                resp_pdu->flags &= ~((unsigned)
+                                                    UCD_MSG_FLAG_EXPECT_RESPONSE
+                                                    );
+                                                resp_pdu->reqid = cap->reqid;
+                                                resp_pdu->msgid = cap->msgid;
+                                                resp_pdu->errstat =
+                                                    AGENTX_ERR_NOERROR;
+                                                if (snmp_send(to_cli_ss,
+                                                              resp_pdu)) {
+                                                    resp_pdu = NULL;
+                                                    for (step = 0;
+                                                         step < 4 &&
+                                                             asp->requests[0].
+                                                                 delegated;
+                                                         step++) {
+                                                        fd_set fdset;
+                                                        int numfds = 0;
+                                                        int block = 1;
+
+                                                        FD_ZERO(&fdset);
+                                                        snmp_select_info(
+                                                            &numfds, &fdset,
+                                                            &tv, &block);
+                                                        tv.tv_sec = 0;
+                                                        tv.tv_usec = 50000;
+                                                        if (select(numfds,
+                                                                   &fdset, NULL,
+                                                                   NULL, &tv) >
+                                                            0)
+                                                            snmp_read(&fdset);
+                                                    }
+                                                }
+                                                if (resp_pdu)
+                                                    snmp_free_pdu(resp_pdu);
+                                            }
+                                        }
+                                        if (cap) {
+                                            snmp_free_pdu(cap);
+                                            cap = NULL;
+                                        }
+                                        free_agent_snmp_session(asp);
+                                    } else {
+                                        OK(0, "setup failed");
+                                    }
+                                }
+                            }
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
+                            cli_ss->subsession = NULL;
+                        } else {
+                            OK(0, "setup failed");
+                        }
+                        if (to_cli_ss)
+                            snmp_close(to_cli_ss);
+                        if (cli_ss)
+                            snmp_close(cli_ss);
+                        if (srv_ss)
+                            snmp_close(srv_ss);
+
+                        /*
+                         * Deferred teardown of registered master_sessions on
+                         * synchronous send failure (both non-delegated !cache
+                         * and live delegated asp on agent_delegated_list).
+                         */
+                        {
+                            int sync_i;
+
+                            for (sync_i = 0; sync_i < 2; sync_i++) {
+                                oid r_ax[7];
+                                netsnmp_session *sub_ax;
+                                netsnmp_session *gone_srv, *reg_ss;
+                                netsnmp_handler_registration *reg_ax;
+                                netsnmp_subtree *tp_ax;
+
+                                memcpy(r_ax, r95z, sizeof(r_ax));
+                                r_ax[6] = (oid)(50 + sync_i);
+                                gone_srv = netsnmp_callback_open(0, NULL, NULL,
+                                                                 NULL);
+                                reg_ss = gone_srv ?
+                                    netsnmp_callback_open(gone_srv->local_port,
+                                                          NULL, NULL, NULL) :
+                                    NULL;
+                                if (gone_srv)
+                                    snmp_close(gone_srv);
+                                sub_ax = calloc(1, sizeof(*sub_ax));
+                                reg_ax = netsnmp_create_handler_registration(
+                                    "t128_ax_sync", agentx_master_handler,
+                                    r_ax, OID_LENGTH(r_ax),
+                                    HANDLER_CAN_RWRITE | HANDLER_CAN_GETBULK);
+                                if (reg_ss && reg_ax && sub_ax) {
+                                    sub_ax->sessid = 1;
+                                    sub_ax->flags = SNMP_FLAGS_SUBSESSION;
+                                    sub_ax->subsession = reg_ss;
+                                    reg_ss->version = AGENTX_VERSION_1;
+                                    reg_ss->subsession = sub_ax;
+                                    reg_ax->handler->myvoid = reg_ss;
+                                }
+                                if (reg_ss && reg_ax && sub_ax &&
+                                    netsnmp_register_handler(reg_ax) ==
+                                        MIB_REGISTERED_OK) {
+                                    tp_ax = netsnmp_subtree_find(
+                                        r_ax, OID_LENGTH(r_ax), NULL, "");
+                                    if (tp_ax &&
+                                        snmp_oid_compare(tp_ax->name_a,
+                                                         tp_ax->namelen,
+                                                         r_ax,
+                                                         OID_LENGTH(r_ax)) ==
+                                            0) {
+                                        tp_ax->session = sub_ax;
+                                    }
+                                    agentx_register_session(reg_ss);
+                                    asp = _t128_init_delegated_batch(
+                                        r_ax, OID_LENGTH(r_ax), NULL, 0,
+                                        MODE_GET, (long)(9158 + sync_i));
+                                    if (asp) {
+                                        if (sync_i == 0) {
+                                            netsnmp_remove_from_delegated(asp);
+                                            asp->next = NULL;
+                                        }
+                                        asp->requests[0].delegated =
+                                            REQUEST_IS_NOT_DELEGATED;
+                                        netsnmp_call_handlers(
+                                            reg_ax, asp->reqinfo,
+                                            asp->requests);
+                                        OKF(asp->requests[0].status ==
+                                                SNMP_ERR_GENERR &&
+                                            asp->requests[0].delegated ==
+                                                REQUEST_IS_NOT_DELEGATED &&
+                                            snmp_sess_pointer(reg_ss) != NULL,
+                                            ("agentx sync send failure "
+                                             "defers close (%s)",
+                                             sync_i ? "delegated" :
+                                                      "non-delegated"));
+                                        {
+                                            int step;
+
+                                            for (step = 0;
+                                                 step < 5 &&
+                                                 snmp_sess_pointer(reg_ss) !=
+                                                     NULL;
+                                                 step++) {
+#ifdef WIN32
+                                                Sleep(1);
+#else
+                                                struct timeval dt_tv;
+
+                                                dt_tv.tv_sec = 0;
+                                                dt_tv.tv_usec = 1000;
+                                                select(0, NULL, NULL, NULL,
+                                                       &dt_tv);
+#endif
+                                                run_alarms();
+                                            }
+                                        }
+                                        tp_ax = netsnmp_subtree_find(
+                                            r_ax, OID_LENGTH(r_ax), NULL, "");
+                                        OKF(snmp_sess_pointer(reg_ss) == NULL &&
+                                            (tp_ax == NULL ||
+                                             snmp_oid_compare(
+                                                 tp_ax->name_a,
+                                                 tp_ax->namelen, r_ax,
+                                                 OID_LENGTH(r_ax)) != 0),
+                                            ("agentx deferred close cleans "
+                                             "session and MIBs (%s)",
+                                             sync_i ? "delegated" :
+                                                      "non-delegated"));
+                                        free_agent_snmp_session(asp);
+                                    } else {
+                                        agentx_unregister_session(reg_ss);
+                                        unregister_mib(r_ax, OID_LENGTH(r_ax));
+                                        snmp_close(reg_ss);
+                                    }
+                                } else {
+                                    if (!reg_ss || reg_ss->subsession != sub_ax)
+                                        free(sub_ax);
+                                    if (reg_ax && (!reg_ss || !sub_ax))
+                                        netsnmp_handler_registration_free(
+                                            reg_ax);
+                                    if (reg_ss)
+                                        snmp_close(reg_ss);
+                                }
+                            }
+
+                            /*
+                             * Synchronous build failure (e.g., SET with
+                             * ASN_BIT_STR or ASN_NSAP unsupported by AgentX)
+                             * must NOT close or unregister a healthy AgentX
+                             * master session.
+                             */
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+                            {
+                                oid r_ax[7];
+                                netsnmp_session *alive_srv, *reg_ss = NULL;
+                                netsnmp_session sess_tmpl;
+                                netsnmp_session *sub_ax;
+                                netsnmp_transport *ax_tr = NULL;
+                                netsnmp_handler_registration *reg_ax;
+                                netsnmp_subtree *tp_ax;
+                                static const u_char bs_val[] = { 0x00, 0x80 };
+                                static const u_char nsap_val[] = { 0x01 };
+                                int ti;
+
+                                memcpy(r_ax, r95z, sizeof(r_ax));
+                                r_ax[6] = 52;
+                                alive_srv = netsnmp_callback_open(0, NULL, NULL,
+                                                                  NULL);
+                                if (alive_srv) {
+                                    ax_tr = netsnmp_callback_transport(
+                                        alive_srv->local_port);
+                                    if (ax_tr) {
+                                        snmp_sess_init(&sess_tmpl);
+                                        sess_tmpl.version = AGENTX_VERSION_1;
+                                        reg_ss = snmp_add_full(
+                                            &sess_tmpl, ax_tr, NULL,
+                                            agentx_parse, NULL, NULL,
+                                            agentx_realloc_build,
+                                            agentx_check_packet, NULL);
+                                    }
+                                }
+                                sub_ax = calloc(1, sizeof(*sub_ax));
+                                reg_ax = netsnmp_create_handler_registration(
+                                    "t128_ax_build_err", agentx_master_handler,
+                                    r_ax, OID_LENGTH(r_ax),
+                                    HANDLER_CAN_RWRITE | HANDLER_CAN_GETBULK);
+                                if (reg_ss && reg_ax && sub_ax) {
+                                    sub_ax->sessid = 1;
+                                    sub_ax->flags = SNMP_FLAGS_SUBSESSION;
+                                    sub_ax->subsession = reg_ss;
+                                    reg_ss->version = AGENTX_VERSION_1;
+                                    reg_ss->subsession = sub_ax;
+                                    reg_ax->handler->myvoid = reg_ss;
+                                }
+                                if (reg_ss && reg_ax && sub_ax &&
+                                    netsnmp_register_handler(reg_ax) ==
+                                        MIB_REGISTERED_OK) {
+                                    tp_ax = netsnmp_subtree_find(
+                                        r_ax, OID_LENGTH(r_ax), NULL, "");
+                                    if (tp_ax &&
+                                        snmp_oid_compare(tp_ax->name_a,
+                                                         tp_ax->namelen,
+                                                         r_ax,
+                                                         OID_LENGTH(r_ax)) ==
+                                            0) {
+                                        tp_ax->session = sub_ax;
+                                    }
+                                    agentx_register_session(reg_ss);
+                                    for (ti = 0; ti < 2; ti++) {
+                                        u_char bad_type = ti == 0 ?
+                                            ASN_BIT_STR : ASN_NSAP;
+                                        const u_char *bad_val = ti == 0 ?
+                                            bs_val : nsap_val;
+                                        size_t bad_len = ti == 0 ?
+                                            sizeof(bs_val) : sizeof(nsap_val);
+
+                                        asp = _t128_init_delegated_batch(
+                                            r_ax, OID_LENGTH(r_ax), NULL, 0,
+                                            MODE_SET_RESERVE1,
+                                            (long)(9160 + ti));
+                                        if (asp) {
+                                            int step;
+
+                                            netsnmp_remove_from_delegated(asp);
+                                            asp->next = NULL;
+                                            asp->requests[0].delegated =
+                                                REQUEST_IS_NOT_DELEGATED;
+                                            snmp_set_var_typed_value(
+                                                asp->requests[0].requestvb,
+                                                bad_type, bad_val, bad_len);
+                                            netsnmp_call_handlers(
+                                                reg_ax, asp->reqinfo,
+                                                asp->requests);
+                                            for (step = 0; step < 3; step++) {
+#ifdef WIN32
+                                                Sleep(1);
+#else
+                                                struct timeval dt_tv;
+
+                                                dt_tv.tv_sec = 0;
+                                                dt_tv.tv_usec = 1000;
+                                                select(0, NULL, NULL, NULL,
+                                                       &dt_tv);
+#endif
+                                                run_alarms();
+                                            }
+                                            tp_ax = netsnmp_subtree_find(
+                                                r_ax, OID_LENGTH(r_ax), NULL,
+                                                "");
+                                            OKF(asp->requests[0].status ==
+                                                    SNMP_ERR_GENERR &&
+                                                asp->requests[0].delegated ==
+                                                    REQUEST_IS_NOT_DELEGATED &&
+                                                snmp_sess_pointer(reg_ss) !=
+                                                    NULL &&
+                                                tp_ax != NULL &&
+                                                snmp_oid_compare(
+                                                    tp_ax->name_a,
+                                                    tp_ax->namelen, r_ax,
+                                                    OID_LENGTH(r_ax)) == 0,
+                                                ("agentx SET %s build error "
+                                                 "keeps healthy session alive",
+                                                 ti == 0 ? "ASN_BIT_STR" :
+                                                           "ASN_NSAP"));
+                                            free_agent_snmp_session(asp);
+                                        } else {
+                                            OK(0, "allocated AgentX SET build "
+                                                  "error asp");
+                                        }
+                                    }
+                                    agentx_unregister_session(reg_ss);
+                                    close_agentx_session(reg_ss, -1);
+                                    snmp_close(reg_ss);
+                                } else {
+                                    if (!reg_ss || reg_ss->subsession != sub_ax)
+                                        free(sub_ax);
+                                    if (reg_ax && (!reg_ss || !sub_ax))
+                                        netsnmp_handler_registration_free(
+                                            reg_ax);
+                                    if (reg_ss)
+                                        snmp_close(reg_ss);
+                                }
+                                if (alive_srv)
+                                    snmp_close(alive_srv);
+                            }
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
+
+                            /*
+                             * Cancelling deferred-close alarm cleanly via
+                             * agentx_unregister_session() before run_alarms(),
+                             * and via shutdown_master_callback() at exit.
+                             */
+                            {
+                                int sh_i;
+
+                                for (sh_i = 0; sh_i < 2; sh_i++) {
+                                    oid r_ax[7];
+                                    char reg_nm[24];
+                                    netsnmp_session *sub_ax;
+                                    netsnmp_session *gone_srv, *reg_ss;
+                                    netsnmp_handler_registration *reg_ax;
+                                    netsnmp_subtree *tp_ax;
+
+                                    memcpy(r_ax, r95z, sizeof(r_ax));
+                                    r_ax[6] = (oid)(53 + sh_i);
+                                    snprintf(reg_nm, sizeof(reg_nm),
+                                             "t128_ax_c_%d", sh_i);
+                                    gone_srv = netsnmp_callback_open(
+                                        0, NULL, NULL, NULL);
+                                    reg_ss = gone_srv ?
+                                        netsnmp_callback_open(
+                                            gone_srv->local_port, NULL, NULL,
+                                            NULL) :
+                                        NULL;
+                                    if (gone_srv)
+                                        snmp_close(gone_srv);
+                                    sub_ax = calloc(1, sizeof(*sub_ax));
+                                    reg_ax =
+                                        netsnmp_create_handler_registration(
+                                            reg_nm, agentx_master_handler,
+                                            r_ax, OID_LENGTH(r_ax),
+                                            HANDLER_CAN_RWRITE |
+                                                HANDLER_CAN_GETBULK);
+                                    if (reg_ss && reg_ax && sub_ax) {
+                                        sub_ax->sessid = 1;
+                                        sub_ax->flags = SNMP_FLAGS_SUBSESSION;
+                                        sub_ax->subsession = reg_ss;
+                                        reg_ss->version = AGENTX_VERSION_1;
+                                        reg_ss->subsession = sub_ax;
+                                        reg_ax->handler->myvoid = reg_ss;
+                                    }
+                                    if (reg_ss && reg_ax && sub_ax &&
+                                        netsnmp_register_handler(reg_ax) ==
+                                            MIB_REGISTERED_OK) {
+                                        tp_ax = netsnmp_subtree_find(
+                                            r_ax, OID_LENGTH(r_ax), NULL, "");
+                                        if (tp_ax &&
+                                            snmp_oid_compare(tp_ax->name_a,
+                                                             tp_ax->namelen,
+                                                             r_ax,
+                                                             OID_LENGTH(r_ax))
+                                                == 0) {
+                                            tp_ax->session = sub_ax;
+                                        }
+                                        agentx_register_session(reg_ss);
+                                        asp = _t128_init_delegated_batch(
+                                            r_ax, OID_LENGTH(r_ax), NULL, 0,
+                                            MODE_GET, (long)(9162 + sh_i));
+                                        if (asp) {
+                                            netsnmp_remove_from_delegated(asp);
+                                            asp->next = NULL;
+                                            asp->requests[0].delegated =
+                                                REQUEST_IS_NOT_DELEGATED;
+                                            netsnmp_call_handlers(
+                                                reg_ax, asp->reqinfo,
+                                                asp->requests);
+                                            if (sh_i == 0) {
+                                                int step;
+
+                                                /* Cancel before run_alarms. */
+                                                agentx_unregister_session(
+                                                    reg_ss);
+                                                close_agentx_session(reg_ss,
+                                                                     -1);
+                                                snmp_close(reg_ss);
+                                                for (step = 0; step < 3;
+                                                     step++) {
+#ifdef WIN32
+                                                    Sleep(1);
+#else
+                                                    struct timeval dt_tv;
+
+                                                    dt_tv.tv_sec = 0;
+                                                    dt_tv.tv_usec = 1000;
+                                                    select(0, NULL, NULL, NULL,
+                                                           &dt_tv);
+#endif
+                                                    run_alarms();
+                                                }
+                                                OK(snmp_sess_pointer(reg_ss) ==
+                                                       NULL,
+                                                   "agentx_unregister_session "
+                                                   "cancels deferred close "
+                                                   "alarm cleanly");
+                                            } else {
+                                                OK(snmp_sess_pointer(reg_ss) !=
+                                                       NULL,
+                                                   "queued deferred close "
+                                                   "alarm for shutdown "
+                                                   "teardown");
+                                            }
+                                            free_agent_snmp_session(asp);
+                                        } else {
+                                            OK(0, "setup AgentX alarm test");
+                                            agentx_unregister_session(reg_ss);
+                                            close_agentx_session(reg_ss, -1);
+                                            snmp_close(reg_ss);
+                                        }
+                                    } else {
+                                        OK(0, "registered AgentX alarm test");
+                                        if (!reg_ss ||
+                                            reg_ss->subsession != sub_ax)
+                                            free(sub_ax);
+                                        if (reg_ax && (!reg_ss || !sub_ax))
+                                            netsnmp_handler_registration_free(
+                                                reg_ax);
+                                        if (reg_ss)
+                                            snmp_close(reg_ss);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    /*
+                     * 3aa. AgentX Pass-1 inclusive MODE_GET skips < start_a
+                     *      with SNMP_NOSUCHOBJECT, keeps errindex aligned on
+                     *      batched requests, and rejects MODE_GET responses
+                     *      below start_a.
+                     */
+                    {
+                        static const oid ax_pre[] = {
+                            1, 3, 6, 1, 99, 94, 0
+                        };
+                        static const oid ax_st[] = {
+                            1, 3, 6, 1, 99, 95
+                        };
+                        static const oid ax_in[] = {
+                            1, 3, 6, 1, 99, 95, 1, 0
+                        };
+                        netsnmp_session *p_srv, *p_cli = NULL;
+                        netsnmp_session p_subsess;
+                        netsnmp_pdu *p_cap = NULL;
+                        netsnmp_subtree p_st;
+                        netsnmp_mib_handler p_h;
+                        netsnmp_handler_registration p_r;
+                        int step;
+
+                        memset(&p_subsess, 0, sizeof(p_subsess));
+                        memset(&p_st, 0, sizeof(p_st));
+                        memset(&p_h, 0, sizeof(p_h));
+                        memset(&p_r, 0, sizeof(p_r));
+                        p_subsess.sessid = 1;
+                        p_st.start_a = NETSNMP_REMOVE_CONST(oid *, ax_st);
+                        p_st.start_len = OID_LENGTH(ax_st);
+                        p_st.name_a = p_st.start_a;
+                        p_st.namelen = p_st.start_len;
+                        p_srv = netsnmp_callback_open(0, _t128_capture_cb,
+                                                      NULL, NULL);
+                        if (p_srv) {
+                            p_srv->callback_magic = &p_cap;
+                            p_srv->version = AGENTX_VERSION_1;
+                            p_cli = netsnmp_callback_open(
+                                p_srv->local_port, NULL, NULL, NULL);
+                        }
+                        if (p_cli) {
+                            p_cli->version = AGENTX_VERSION_1;
+                            p_cli->timeout = 1000000;
+                            p_cli->subsession = &p_subsess;
+                            p_h.myvoid = p_cli;
+
+                            /* Single < start_a request: skipped */
+                            asp = _t128_init_delegated_batch(
+                                ax_pre, OID_LENGTH(ax_pre), NULL, 0, MODE_GET,
+                                9180);
+                            if (asp) {
+                                asp->oldmode = SNMP_MSG_GETBULK;
+                                asp->requests[0].subtree = &p_st;
+                                asp->requests[0].inclusive = 1;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                agentx_master_handler(&p_h, &p_r, asp->reqinfo,
+                                                      asp->requests);
+                                {
+                                    fd_set fdset;
+                                    struct timeval ptv;
+                                    int numfds = 0, block = 1;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &ptv,
+                                                     &block);
+                                    ptv.tv_sec = 0;
+                                    ptv.tv_usec = 10000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &ptv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                                OK(p_cap == NULL &&
+                                   asp->requests[0].delegated ==
+                                       REQUEST_IS_NOT_DELEGATED &&
+                                   asp->requests[0].requestvb->type ==
+                                       SNMP_NOSUCHOBJECT,
+                                   "agentx skips single inclusive MODE_GET "
+                                   "OID < start_a");
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup failed");
+                            }
+
+                            /* Batched [< start_a, >= start_a]: sends only r1 */
+                            asp = _t128_init_delegated_batch(
+                                ax_pre, OID_LENGTH(ax_pre), ax_in,
+                                OID_LENGTH(ax_in), MODE_GET, 9181);
+                            if (asp) {
+                                asp->oldmode = SNMP_MSG_GETBULK;
+                                asp->requests[0].subtree = &p_st;
+                                asp->requests[0].inclusive = 1;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                asp->requests[1].subtree = &p_st;
+                                asp->requests[1].inclusive = 1;
+                                asp->requests[1].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                agentx_master_handler(&p_h, &p_r, asp->reqinfo,
+                                                      asp->requests);
+                                for (step = 0; step < 4 && !p_cap; step++) {
+                                    fd_set fdset;
+                                    struct timeval ptv;
+                                    int numfds = 0, block = 1;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &ptv,
+                                                     &block);
+                                    ptv.tv_sec = 0;
+                                    ptv.tv_usec = 50000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &ptv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                                OK(p_cap != NULL &&
+                                   count_varbinds(p_cap->variables) == 1 &&
+                                   snmp_oid_compare(
+                                       p_cap->variables->name,
+                                       p_cap->variables->name_length,
+                                       ax_in, OID_LENGTH(ax_in)) == 0 &&
+                                   asp->requests[0].requestvb->type ==
+                                       SNMP_NOSUCHOBJECT &&
+                                   asp->requests[0].delegated ==
+                                       REQUEST_IS_NOT_DELEGATED &&
+                                   asp->requests[1].delegated ==
+                                       REQUEST_IS_DELEGATED,
+                                   "agentx sends only >= start_a in batched "
+                                   "inclusive MODE_GET");
+                                if (p_cap) {
+                                    snmp_free_pdu(p_cap);
+                                    p_cap = NULL;
+                                }
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup failed");
+                            }
+
+                            /* [< start_a, >= start_a]: errindex=1 -> r1 */
+                            asp = _t128_init_delegated_batch(
+                                ax_pre, OID_LENGTH(ax_pre), ax_in,
+                                OID_LENGTH(ax_in), MODE_GET, 9183);
+                            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                asp->oldmode = SNMP_MSG_GETBULK;
+                                asp->requests[0].subtree = &p_st;
+                                asp->requests[0].inclusive = 1;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                snmp_set_var_typed_value(
+                                    asp->requests[0].requestvb,
+                                    SNMP_NOSUCHOBJECT, NULL, 0);
+                                asp->requests[1].subtree = &p_st;
+                                asp->requests[1].inclusive = 1;
+                                asp->requests[1].delegated =
+                                    REQUEST_IS_DELEGATED;
+                                resp_pdu->errstat = SNMP_ERR_GENERR;
+                                resp_pdu->errindex = 1;
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                    p_cli);
+                                cache_box = cache ?
+                                    SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void) :
+                                    NULL;
+                                if (cache_box) {
+                                    cache_box->refcnt = 1;
+                                    cache_box->val = cache;
+                                    agentx_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        p_cli, 83, resp_pdu, cache_box);
+                                } else {
+                                    netsnmp_free_delegated_cache(cache);
+                                }
+                                OKF(asp->requests[1].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[1].status ==
+                                        SNMP_ERR_GENERR &&
+                                    asp->requests[0].status ==
+                                        SNMP_ERR_NOERROR,
+                                    ("agentx aligns errindex after skipped "
+                                     "inclusive MODE_GET OID "
+                                     "(d1=%d s0=%d s1=%d)",
+                                     asp->requests[1].delegated,
+                                     asp->requests[0].status,
+                                     asp->requests[1].status));
+                            } else {
+                                OK(0, "setup failed");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+
+                            /* Batched timeout blames first sent r1, not r0 */
+                            asp = _t128_init_delegated_batch(
+                                ax_pre, OID_LENGTH(ax_pre), ax_in,
+                                OID_LENGTH(ax_in), MODE_GET, 9184);
+                            if (asp) {
+                                asp->oldmode = SNMP_MSG_GETBULK;
+                                asp->requests[0].subtree = &p_st;
+                                asp->requests[0].inclusive = 1;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                snmp_set_var_typed_value(
+                                    asp->requests[0].requestvb,
+                                    SNMP_NOSUCHOBJECT, NULL, 0);
+                                asp->requests[1].subtree = &p_st;
+                                asp->requests[1].inclusive = 1;
+                                asp->requests[1].delegated =
+                                    REQUEST_IS_DELEGATED;
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                    p_cli);
+                                cache_box = cache ?
+                                    SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void) :
+                                    NULL;
+                                if (cache_box) {
+                                    cache_box->refcnt = 1;
+                                    cache_box->val = cache;
+                                    agentx_got_response(
+                                        NETSNMP_CALLBACK_OP_TIMED_OUT,
+                                        &d_sess, 84, NULL, cache_box);
+                                } else {
+                                    netsnmp_free_delegated_cache(cache);
+                                }
+                                OKF(asp->requests[1].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[1].status ==
+                                        SNMP_ERR_GENERR &&
+                                    asp->requests[0].status ==
+                                        SNMP_ERR_NOERROR,
+                                    ("agentx timeout blames first sent "
+                                     "inclusive MODE_GET OID "
+                                     "(d1=%d s0=%d s1=%d)",
+                                     asp->requests[1].delegated,
+                                     asp->requests[0].status,
+                                     asp->requests[1].status));
+                                free_agent_snmp_session(asp);
+                            } else {
+                                OK(0, "setup failed");
+                            }
+
+                            /* MODE_GET response OID < start_a rejected */
+                            asp = _t128_init_delegated_batch(
+                                ax_pre, OID_LENGTH(ax_pre), NULL, 0, MODE_GET,
+                                9182);
+                            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                long iv = 5;
+
+                                asp->requests[0].subtree = &p_st;
+                                snmp_pdu_add_variable(
+                                    resp_pdu, ax_pre, OID_LENGTH(ax_pre),
+                                    ASN_INTEGER, &iv, sizeof(iv));
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                    p_cli);
+                                cache_box = cache ?
+                                    SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void) :
+                                    NULL;
+                                if (cache_box) {
+                                    cache_box->refcnt = 1;
+                                    cache_box->val = cache;
+                                    agentx_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        p_cli, 82, resp_pdu, cache_box);
+                                } else {
+                                    netsnmp_free_delegated_cache(cache);
+                                }
+                                OK(asp->requests[0].status == SNMP_ERR_GENERR,
+                                   "agentx_got_response rejects MODE_GET OID "
+                                   "< start_a");
+                            } else {
+                                OK(0, "setup failed");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+
+                            /* Mixed batch vb mismatch skips unsent vb0 */
+                            asp = _t128_init_delegated_batch(
+                                ax_pre, OID_LENGTH(ax_pre), ax_in,
+                                OID_LENGTH(ax_in), MODE_GET, 9185);
+                            resp_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                            if (asp && resp_pdu) {
+                                long iv = 6;
+
+                                asp->oldmode = SNMP_MSG_GETBULK;
+                                asp->requests[0].subtree = &p_st;
+                                asp->requests[0].inclusive = 1;
+                                asp->requests[0].delegated =
+                                    REQUEST_IS_NOT_DELEGATED;
+                                snmp_set_var_typed_value(
+                                    asp->requests[0].requestvb,
+                                    SNMP_NOSUCHOBJECT, NULL, 0);
+                                asp->requests[1].subtree = &p_st;
+                                asp->requests[1].inclusive = 1;
+                                asp->requests[1].delegated =
+                                    REQUEST_IS_DELEGATED;
+                                resp_pdu->errstat = AGENTX_ERR_NOERROR;
+                                resp_pdu->errindex = 0;
+                                snmp_pdu_add_variable(
+                                    resp_pdu, ax_in, OID_LENGTH(ax_in),
+                                    ASN_INTEGER, &iv, sizeof(iv));
+                                snmp_pdu_add_variable(
+                                    resp_pdu, ax_in, OID_LENGTH(ax_in),
+                                    ASN_INTEGER, &iv, sizeof(iv));
+                                cache = netsnmp_create_delegated_cache(
+                                    NULL, NULL, asp->reqinfo, &asp->requests[0],
+                                    p_cli);
+                                cache_box = cache ?
+                                    SNMP_MALLOC_TYPEDEF(netsnmp_refcnt_void) :
+                                    NULL;
+                                if (cache_box) {
+                                    cache_box->refcnt = 1;
+                                    cache_box->val = cache;
+                                    agentx_got_response(
+                                        NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                        p_cli, 85, resp_pdu, cache_box);
+                                } else {
+                                    netsnmp_free_delegated_cache(cache);
+                                }
+                                OKF(asp->requests[0].requestvb->type ==
+                                        SNMP_NOSUCHOBJECT &&
+                                    asp->requests[0].status ==
+                                        SNMP_ERR_NOERROR &&
+                                    asp->requests[0].inclusive == 1 &&
+                                    asp->requests[1].delegated ==
+                                        REQUEST_IS_NOT_DELEGATED &&
+                                    asp->requests[1].status == SNMP_ERR_GENERR,
+                                    ("agentx_got_response vb mismatch skips "
+                                     "unsent Pass-1 MODE_GET OID "
+                                     "(t0=%u s0=%d s1=%d)",
+                                     (unsigned)asp->requests[0].requestvb->type,
+                                     asp->requests[0].status,
+                                     asp->requests[1].status));
+                            } else {
+                                OK(0, "allocated agentx Pass-1 mismatch test");
+                            }
+                            if (resp_pdu)
+                                snmp_free_pdu(resp_pdu);
+                            free_agent_snmp_session(asp);
+                            p_cli->subsession = NULL;
+                        } else {
+                            OK(0, "setup agentx inclusive MODE_GET test");
+                        }
+                        if (p_cli)
+                            snmp_close(p_cli);
+                        if (p_srv)
+                            snmp_close(p_srv);
+                    }
+                    {
+                        netsnmp_session ax_sess;
+                        netsnmp_session *ax_srv = NULL;
+                        netsnmp_session *ax_cli = NULL;
+                        netsnmp_session *ax_cli2 = NULL;
+                        netsnmp_transport *ax_t = NULL, *ax_t2 = NULL;
+                        netsnmp_pdu *ax_cap = NULL;
+                        netsnmp_pdu *ax_pdu = NULL;
+                        int old_max;
+
+                        old_max = netsnmp_ds_get_int(
+                            NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_MSG_SEND_MAX);
+                        netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID,
+                                           NETSNMP_DS_LIB_MSG_SEND_MAX, 600);
+                        ax_srv = netsnmp_callback_open(0, _t128_capture_cb,
+                                                       NULL, NULL);
+                        if (ax_srv) {
+                            ax_srv->callback_magic = &ax_cap;
+                            ax_srv->version = AGENTX_VERSION_1;
+                            ax_t = netsnmp_callback_transport(
+                                ax_srv->local_port);
+                            ax_t2 = netsnmp_callback_transport(
+                                ax_srv->local_port);
+                        }
+                        if (ax_t) {
+                            snmp_sess_init(&ax_sess);
+                            ax_sess.version = AGENTX_VERSION_1;
+                            ax_sess.timeout = 1000000;
+                            ax_cli = snmp_add_full(
+                                &ax_sess, ax_t, NULL,
+                                netsnmp_callback_hook_parse, NULL,
+                                netsnmp_callback_hook_build, NULL,
+                                netsnmp_callback_check_packet, NULL);
+                        }
+                        OKF(ax_cli != NULL &&
+                            ax_cli->sndMsgMaxSize == SNMP_MAX_PACKET_LEN &&
+                            ax_cli->rcvMsgMaxSize == SNMP_MAX_PACKET_LEN,
+                            ("AGENTX_VERSION_1 ignores default "
+                             "sendMessageMaxSize (snd=%" NETSNMP_PRIz "u "
+                             "rcv=%" NETSNMP_PRIz "u)",
+                             ax_cli ? ax_cli->sndMsgMaxSize : (size_t)0,
+                             ax_cli ? ax_cli->rcvMsgMaxSize : (size_t)0));
+                        if (ax_cli) {
+                            static const oid ax_mo[] = {
+                                1, 3, 6, 1, 99, 96, 0
+                            };
+                            u_char big_str[700];
+                            int step;
+
+                            memset(big_str, 'x', sizeof(big_str));
+                            ax_pdu = snmp_pdu_create(AGENTX_MSG_RESPONSE);
+                            if (ax_pdu) {
+                                ax_pdu->version = AGENTX_VERSION_1;
+                                ax_pdu->reqid = 1;
+                                ax_pdu->transid = 1;
+                                snmp_pdu_add_variable(
+                                    ax_pdu, ax_mo, OID_LENGTH(ax_mo),
+                                    ASN_OCTET_STR, big_str, sizeof(big_str));
+                                if (!snmp_send(ax_cli, ax_pdu))
+                                    snmp_free_pdu(ax_pdu);
+                                ax_pdu = NULL;
+                                for (step = 0; step < 4 && !ax_cap; step++) {
+                                    fd_set fdset;
+                                    struct timeval ptv;
+                                    int numfds = 0, block = 1;
+
+                                    FD_ZERO(&fdset);
+                                    snmp_select_info(&numfds, &fdset, &ptv,
+                                                     &block);
+                                    ptv.tv_sec = 0;
+                                    ptv.tv_usec = 50000;
+                                    if (select(numfds, &fdset, NULL, NULL,
+                                               &ptv) > 0)
+                                        snmp_read(&fdset);
+                                }
+                                OKF(ax_cap != NULL &&
+                                    ax_cap->msgMaxSize == SNMP_MAX_PACKET_LEN,
+                                    ("AGENTX_VERSION_1 sends >600B PDU with "
+                                     "transport msgMaxSize (msgMaxSize=%ld)",
+                                     ax_cap ? ax_cap->msgMaxSize : -1L));
+                            } else {
+                                OK(0, "allocated AgentX maxsize PDU");
+                            }
+                        } else {
+                            OK(0, "setup AGENTX_VERSION_1 default maxsize");
+                        }
+                        if (ax_t2) {
+                            snmp_sess_init(&ax_sess);
+                            ax_sess.version = AGENTX_VERSION_1;
+                            ax_sess.sndMsgMaxSize = 1200;
+                            ax_sess.rcvMsgMaxSize = 1200;
+                            ax_cli2 = snmp_add_full(
+                                &ax_sess, ax_t2, NULL,
+                                netsnmp_callback_hook_parse, NULL,
+                                netsnmp_callback_hook_build, NULL,
+                                netsnmp_callback_check_packet, NULL);
+                        }
+                        OKF(ax_cli2 != NULL &&
+                            ax_cli2->sndMsgMaxSize == 1200 &&
+                            ax_cli2->rcvMsgMaxSize == 1200,
+                            ("AGENTX_VERSION_1 keeps explicit "
+                             "snd/rcvMsgMaxSize (snd=%" NETSNMP_PRIz "u "
+                             "rcv=%" NETSNMP_PRIz "u)",
+                             ax_cli2 ? ax_cli2->sndMsgMaxSize : (size_t)0,
+                             ax_cli2 ? ax_cli2->rcvMsgMaxSize : (size_t)0));
+                        netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID,
+                                           NETSNMP_DS_LIB_MSG_SEND_MAX,
+                                           old_max);
+                        if (ax_cap)
+                            snmp_free_pdu(ax_cap);
+                        if (ax_cli2)
+                            snmp_close(ax_cli2);
+                        if (ax_cli)
+                            snmp_close(ax_cli);
+                        if (ax_srv)
+                            snmp_close(ax_srv);
+                    }
+#endif /* NETSNMP_TRANSPORT_CALLBACK_DOMAIN */
+                }
+            }
+        }
+#endif /* USING_AGENTX_MASTER_MODULE */
+    }
+#endif /* USING_UCD_SNMP_PROXY_MODULE || USING_AGENTX_MASTER_MODULE */
+
+#if defined(USING_AGENTX_SUBAGENT_MODULE) && \
+    defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    !defined(NETSNMP_FEATURE_REMOVE_AGENT_CHECK_AND_PROCESS)
+    /*
+     * 3ab. AgentX subagent callback session and handle_agentx_packet() ignore
+     *      [snmp] sendMessageMaxSize so incoming AGENTX_MSG_GETBULK responses
+     *      are not capped at 600 bytes.
+     */
+    {
+        netsnmp_handler_registration *sa_reg;
+        netsnmp_session *sa_srv = NULL, *sa_cli = NULL;
+        netsnmp_pdu *sa_req, *sa_cap = NULL;
+        int orig_role, orig_max, init_rc, step, vb_cnt = 0;
+
+        orig_role = netsnmp_ds_get_boolean(NETSNMP_DS_APPLICATION_ID,
+                                           NETSNMP_DS_AGENT_ROLE);
+        orig_max = netsnmp_ds_get_int(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_MSG_SEND_MAX);
+        sa_reg = netsnmp_create_handler_registration(
+            "t128_sa_bulk", _t128_sa_bulk_handler,
+            _t128_sa_root, OID_LENGTH(_t128_sa_root), HANDLER_CAN_RONLY);
+        if (sa_reg)
+            netsnmp_register_handler(sa_reg);
+
+        netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_MSG_SEND_MAX,
+                           600);
+        netsnmp_ds_set_boolean(NETSNMP_DS_APPLICATION_ID,
+                               NETSNMP_DS_AGENT_ROLE, 1 /* SUB_AGENT */);
+        init_rc = subagent_init();
+        netsnmp_ds_set_boolean(NETSNMP_DS_APPLICATION_ID,
+                               NETSNMP_DS_AGENT_ROLE, orig_role);
+        OKF(init_rc == 0 && agentx_callback_sess != NULL &&
+            agentx_callback_sess->sndMsgMaxSize == SNMP_MAX_PACKET_LEN &&
+            agentx_callback_sess->rcvMsgMaxSize == SNMP_MAX_PACKET_LEN,
+            ("subagent_init_callback_session ignores sendMessageMaxSize "
+             "(rc=%d snd=%" NETSNMP_PRIz "u rcv=%" NETSNMP_PRIz "u)",
+             init_rc,
+             agentx_callback_sess ?
+                 agentx_callback_sess->sndMsgMaxSize : (size_t)0,
+             agentx_callback_sess ?
+                 agentx_callback_sess->rcvMsgMaxSize : (size_t)0));
+
+        sa_srv = netsnmp_callback_open(0, _t128_capture_cb, NULL, NULL);
+        if (sa_srv) {
+            sa_srv->callback_magic = &sa_cap;
+            sa_srv->version = AGENTX_VERSION_1;
+            sa_cli = netsnmp_callback_open(sa_srv->local_port, NULL, NULL,
+                                           NULL);
+        }
+        if (sa_cli && agentx_callback_sess) {
+            sa_cli->version = AGENTX_VERSION_1;
+            sa_req = snmp_pdu_create(AGENTX_MSG_GETBULK);
+            if (sa_req) {
+                sa_req->version = AGENTX_VERSION_1;
+                sa_req->reqid = 1;
+                sa_req->transid = 1;
+                sa_req->non_repeaters = 0;
+                sa_req->max_repetitions = 45;
+                snmp_pdu_add_variable(sa_req, _t128_sa_root,
+                                      OID_LENGTH(_t128_sa_root), ASN_NULL,
+                                      NULL, 0);
+                handle_agentx_packet(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
+                                     sa_cli, sa_req->reqid, sa_req, NULL);
+                snmp_free_pdu(sa_req);
+                for (step = 0; step < 16 && !sa_cap; step++)
+                    agent_check_and_process(0);
+                vb_cnt = sa_cap ? count_varbinds(sa_cap->variables) : 0;
+                OKF(sa_cap != NULL && sa_cap->errstat == SNMP_ERR_NOERROR &&
+                    vb_cnt == 45,
+                    ("handle_agentx_packet(AGENTX_MSG_GETBULK) returns all "
+                     "45 rows with sendMessageMaxSize=600 (cap=%p err=%ld "
+                     "vb=%d)",
+                     (const void *)sa_cap, sa_cap ? sa_cap->errstat : -1L,
+                     vb_cnt));
+            } else {
+                OK(0, "allocated AGENTX_MSG_GETBULK PDU");
+            }
+        } else {
+            OK(0, "setup AGENTX_MSG_GETBULK subagent test");
+        }
+        snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                                 SNMP_CALLBACK_POST_READ_CONFIG,
+                                 subagent_startup, NULL, 0);
+        if (sa_cap)
+            snmp_free_pdu(sa_cap);
+        if (sa_cli)
+            snmp_close(sa_cli);
+        if (sa_srv)
+            snmp_close(sa_srv);
+        if (agentx_callback_sess) {
+            snmp_close(agentx_callback_sess);
+            agentx_callback_sess = NULL;
+        }
+        netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_MSG_SEND_MAX,
+                           orig_max);
+        unregister_mib(NETSNMP_REMOVE_CONST(oid *, _t128_sa_root),
+                       OID_LENGTH(_t128_sa_root));
+    }
+#endif /* AGENTX_SUBAGENT && CALLBACK && AGENT_CHECK_AND_PROCESS */
 
     snmp_unregister_callback(SNMP_CALLBACK_APPLICATION,
                              SNMPD_CALLBACK_ACM_CHECK,
