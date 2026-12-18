@@ -372,3 +372,48 @@ snmpd_store_config(const char *line)
 {
     read_app_config_store(line);
 }
+
+/**
+ * Format and store a persistent configuration line, growing dynamically if
+ * SNMP_MAXBUF is too small for the encoded row.
+ */
+int
+snmpd_store_config_formatted(const char *caller,
+                             char *(*format)(void *ctx, char *buf, size_t len),
+                             void *ctx)
+{
+    char            stack_buf[SNMP_MAXBUF];
+    char           *heap_buf = NULL;
+    size_t          size;
+
+    if (!format)
+        return SNMPERR_GENERR;
+
+    if (format(ctx, stack_buf, sizeof(stack_buf))) {
+        snmpd_store_config(stack_buf);
+        return SNMPERR_SUCCESS;
+    }
+
+    for (size = sizeof(stack_buf) * 2; size <= 262144; size *= 2) {
+        char *tmp = realloc(heap_buf, size);
+
+        if (!tmp) {
+            free(heap_buf);
+            snmp_log(LOG_ERR, "%s: out of memory (%lu bytes)\n",
+                     caller ? caller : "snmpd_store_config_formatted",
+                     (unsigned long) size);
+            return SNMPERR_GENERR;
+        }
+        heap_buf = tmp;
+        if (format(ctx, heap_buf, size)) {
+            snmpd_store_config(heap_buf);
+            free(heap_buf);
+            return SNMPERR_SUCCESS;
+        }
+    }
+
+    free(heap_buf);
+    snmp_log(LOG_ERR, "%s: line buffer too small\n",
+             caller ? caller : "snmpd_store_config_formatted");
+    return SNMPERR_GENERR;
+}

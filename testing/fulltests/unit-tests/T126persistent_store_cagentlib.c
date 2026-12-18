@@ -19,6 +19,27 @@ t126_save_data_cb(char *buf, size_t buf_len, void *data)
     return (n < 0 || (size_t)n >= buf_len) ? 1 : 0;
 }
 
+struct t126_fmt_ctx {
+    const char     *tag;
+    size_t          payload_len;
+};
+
+static char *
+t126_fmt_cb(void *ctx, char *buf, size_t len)
+{
+    const struct t126_fmt_ctx *c = ctx;
+    size_t                     tlen = strlen(c->tag);
+    size_t                     need = tlen + 1 + c->payload_len + 1;
+
+    if (len < need)
+        return NULL;
+    memcpy(buf, c->tag, tlen);
+    buf[tlen] = ' ';
+    memset(buf + tlen + 1, 'X', c->payload_len);
+    buf[need - 1] = '\0';
+    return buf + need - 1;
+}
+
 static char *
 t126_read_file(const char *path)
 {
@@ -175,6 +196,20 @@ run_t126(void)
         }
     }
 
+    {
+        struct t126_fmt_ctx ok_ctx = { "fmt_big", 6000 };
+        struct t126_fmt_ctx over_ctx = { "fmt_over", 300000 };
+
+        OK(snmpd_store_config_formatted("t126", NULL, NULL) == SNMPERR_GENERR,
+           "snmpd_store_config_formatted rejects NULL formatter");
+        OK(snmpd_store_config_formatted("t126", t126_fmt_cb, &ok_ctx) ==
+           SNMPERR_SUCCESS,
+           "snmpd_store_config_formatted stores >4096-byte row via heap growth");
+        OK(snmpd_store_config_formatted("t126", t126_fmt_cb, &over_ctx) ==
+           SNMPERR_GENERR,
+           "snmpd_store_config_formatted rejects row exceeding 262144-byte cap");
+    }
+
     content = t126_read_file(pfile);
     OK(content != NULL, "read persistent file contents");
     if (content) {
@@ -199,6 +234,9 @@ run_t126(void)
            "netsnmp_save_all_data persists valid node");
         OK(strstr(content, "val2") == NULL,
            "netsnmp_save_all_data drops oversized node cleanly");
+        OK(strstr(content, "fmt_big ") != NULL &&
+           strstr(content, "fmt_over ") == NULL,
+           "snmpd_store_config_formatted persists fmt_big and drops fmt_over");
         free(content);
     }
 
