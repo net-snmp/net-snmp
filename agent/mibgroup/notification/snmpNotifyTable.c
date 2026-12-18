@@ -153,7 +153,6 @@ shutdown_snmpNotifyTable(void)
 void
 parse_snmpNotifyTable(const char *token, char *line)
 {
-    size_t          tmpint;
     struct snmpNotifyTable_data *StorageTmp =
         SNMP_MALLOC_STRUCT(snmpNotifyTable_data);
 
@@ -187,18 +186,16 @@ parse_snmpNotifyTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->snmpNotifyType, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->snmpNotifyType);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->snmpNotifyStorageType, &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->snmpNotifyStorageType);
     if (!StorageTmp->snmpNotifyStorageType)
         StorageTmp->snmpNotifyStorageType = ST_READONLY;
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->snmpNotifyRowStatus, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->snmpNotifyRowStatus);
     if (!StorageTmp->snmpNotifyRowStatus)
         StorageTmp->snmpNotifyRowStatus = RS_ACTIVE;
 

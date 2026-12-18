@@ -761,6 +761,7 @@ store_snmpNotifyTable(int majorID, int minorID, void *serverarg,
                       void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
     struct snmpNotifyTable_data *StorageTmp;
     struct header_complex_index *hcindex;
@@ -785,27 +786,29 @@ store_snmpNotifyTable(int majorID, int minorID, void *serverarg,
             cptr = line + strlen(line);
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->snmpNotifyName,
-                                       &StorageTmp->snmpNotifyNameLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                        &StorageTmp->snmpNotifyName,
+                                        &StorageTmp->snmpNotifyNameLen);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->snmpNotifyTag,
-                                       &StorageTmp->snmpNotifyTagLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->snmpNotifyTag,
+                                        &StorageTmp->snmpNotifyTagLen);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->snmpNotifyType,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->snmpNotifyType);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->snmpNotifyStorageType,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->snmpNotifyStorageType);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->snmpNotifyRowStatus,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->snmpNotifyRowStatus);
 
-            snmpd_store_config(line);
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR,
+                         "store_snmpNotifyTable: line buffer too small\n");
         }
     }
     DEBUGMSGTL(("snmpNotifyTable", "done.\n"));

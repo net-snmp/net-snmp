@@ -67,6 +67,14 @@ t126_fmt_cb(void *ctx, char *buf, size_t len)
 #include "tlstm-mib/snmpTlstmParamsTable/snmpTlstmParamsTable.h"
 #endif
 
+#ifdef USING_NOTIFICATION_SNMPNOTIFYTABLE_DATA_MODULE
+#include "notification/snmpNotifyTable_data.h"
+#endif
+
+#ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
+#include "notification/snmpNotifyFilterProfileTable_data.h"
+#endif
+
 static char *
 t126_read_file(const char *path)
 {
@@ -95,6 +103,12 @@ t126_read_file(const char *path)
 static int
 t126_shutdown_cb(int majorID, int minorID, void *serve, void *client)
 {
+#ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
+    shutdown_snmpNotifyFilterProfileTable_data();
+#endif
+#ifdef USING_NOTIFICATION_SNMPNOTIFYTABLE_DATA_MODULE
+    shutdown_snmpNotifyTable_data();
+#endif
 #ifdef USING_TLSTM_MIB_SNMPTLSTMPARAMSTABLE_MODULE
     shutdown_snmpTlstmParamsTable();
 #endif
@@ -146,6 +160,13 @@ run_t126(void)
 #endif
 #ifdef USING_TLSTM_MIB_SNMPTLSTMPARAMSTABLE_MODULE
     snmpTlstmParams *p_ok = NULL;
+#endif
+#ifdef USING_NOTIFICATION_SNMPNOTIFYTABLE_DATA_MODULE
+    struct snmpNotifyTable_data *sn_ok = NULL;
+    struct snmpNotifyTable_data *sn_big = NULL;
+#endif
+#ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
+    struct snmpNotifyFilterProfileTable_data *fp_ok = NULL;
 #endif
 
     SOCK_STARTUP;
@@ -445,6 +466,47 @@ run_t126(void)
     }
 #endif
 
+#ifdef USING_NOTIFICATION_SNMPNOTIFYTABLE_DATA_MODULE
+    /*
+     * 8. notification/: valid rows saved via read_config_store_data2(),
+     *    oversized row dropped cleanly.
+     */
+    init_snmpNotifyTable_data();
+    sn_ok = SNMP_MALLOC_TYPEDEF(struct snmpNotifyTable_data);
+    if (sn_ok) {
+        sn_ok->snmpNotifyName = strdup("snok");
+        sn_ok->snmpNotifyNameLen = strlen("snok");
+        sn_ok->snmpNotifyTag = strdup("tag\n1");
+        sn_ok->snmpNotifyTagLen = strlen("tag\n1");
+        sn_ok->snmpNotifyType = SNMPNOTIFYTYPE_TRAP;
+        sn_ok->snmpNotifyStorageType = ST_NONVOLATILE;
+        sn_ok->snmpNotifyRowStatus = RS_ACTIVE;
+        snmpNotifyTable_add(sn_ok);
+    }
+    sn_big = SNMP_MALLOC_TYPEDEF(struct snmpNotifyTable_data);
+    if (sn_big) {
+        sn_big->snmpNotifyName = strdup("snover");
+        sn_big->snmpNotifyNameLen = strlen("snover");
+        sn_big->snmpNotifyTagLen = 2100;
+        sn_big->snmpNotifyTag = malloc(sn_big->snmpNotifyTagLen);
+        memset(sn_big->snmpNotifyTag, '\x0a', sn_big->snmpNotifyTagLen);
+        sn_big->snmpNotifyType = SNMPNOTIFYTYPE_TRAP;
+        sn_big->snmpNotifyStorageType = ST_NONVOLATILE;
+        sn_big->snmpNotifyRowStatus = RS_ACTIVE;
+        snmpNotifyTable_add(sn_big);
+    }
+#endif
+
+#ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
+    init_snmpNotifyFilterProfileTable_data();
+    fp_ok = snmpNotifyFilterProfileTable_create("t126fp", 6, "prof\n1", 6);
+    if (fp_ok) {
+        fp_ok->snmpNotifyFilterProfileStorType = ST_NONVOLATILE;
+        fp_ok->snmpNotifyFilterProfileRowStatus = RS_ACTIVE;
+        snmpNotifyFilterProfileTable_add(fp_ok);
+    }
+#endif
+
     snmp_call_callbacks(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA, NULL);
     vacm_save("vacm", "t126");
 
@@ -544,8 +606,30 @@ run_t126(void)
         OK(strstr(content, "snmpTlstmParamsEntry 0x746c705f6f6b --sha1 01020304 1") != NULL,
            "snmpTlstmParamsTable persists valid _save_params entry");
 #endif
+#ifdef USING_NOTIFICATION_SNMPNOTIFYTABLE_DATA_MODULE
+        OK(strstr(content, "snmpNotifyTable  \"snok\" 0x7461670a31 1 3 1") != NULL,
+           "snmpNotifyTable persists valid row via read_config_store_data2()");
+        OK(strstr(content, "0x736e6f766572") == NULL &&
+           strstr(content, "snover") == NULL,
+           "snmpNotifyTable drops >4096-byte row cleanly");
+#endif
+#ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
+        OK(strstr(content, "snmpNotifyFilterProfileTable  \"t126fp\" 0x70726f660a31 3 1") != NULL,
+           "snmpNotifyFilterProfileTable persists valid row via read_config_store_data2()");
+#endif
         free(content);
     }
+
+#ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
+    if (fp_ok)
+        snmpNotifyFilterProfileTable_remove(fp_ok);
+#endif
+#ifdef USING_NOTIFICATION_SNMPNOTIFYTABLE_DATA_MODULE
+    if (sn_big)
+        snmpNotifyTable_remove(sn_big);
+    if (sn_ok)
+        snmpNotifyTable_remove(sn_ok);
+#endif
 
 #ifdef USING_TLSTM_MIB_SNMPTLSTMPARAMSTABLE_MODULE
     if (p_ok) {
