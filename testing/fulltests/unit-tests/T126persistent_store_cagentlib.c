@@ -40,6 +40,11 @@ t126_fmt_cb(void *ctx, char *buf, size_t len)
     return buf + need - 1;
 }
 
+#if defined(USING_IF_MIB_IFXTABLE_IFXTABLE_MODULE) && !defined(NETSNMP_NO_WRITE_SUPPORT)
+#include "if-mib/ifTable/ifTable.h"
+#include "if-mib/ifXTable/ifXTable.h"
+#endif
+
 static char *
 t126_read_file(const char *path)
 {
@@ -71,6 +76,14 @@ run_t126(void)
     char            pfile[256];
     char            pdir[256];
     char           *content;
+#if defined(USING_IF_MIB_IFXTABLE_IFXTABLE_MODULE) && !defined(NETSNMP_NO_WRITE_SUPPORT)
+    netsnmp_container *ifx_c = NULL;
+    ifXTable_rowreq_ctx *ifx_ok = NULL;
+#ifndef EIGHTBIT_SUBIDS
+    ifXTable_rowreq_ctx *ifx_big = NULL;
+    oid             big_idx[40];
+#endif
+#endif
 
     SOCK_STARTUP;
 
@@ -178,6 +191,48 @@ run_t126(void)
         }
     }
 
+#if defined(USING_IF_MIB_IFXTABLE_IFXTABLE_MODULE) && !defined(NETSNMP_NO_WRITE_SUPPORT)
+    /*
+     * 3. ifXTable persistence: valid row saved, oversized index aborted.
+     */
+    {
+        ifx_c = netsnmp_container_find("table_container");
+        OK(ifx_c != NULL, "created ifXTable test container");
+        if (ifx_c)
+            ifXTable_container_init_persistence(ifx_c);
+
+        ifx_ok = ifTable_allocate_rowreq_ctx(NULL);
+        OK(ifx_ok != NULL, "ifTable_allocate_rowreq_ctx succeeds for valid row");
+        if (ifx_ok && ifx_c) {
+            ifXTable_indexes_set(ifx_ok, 999999);
+            ifx_ok->data.ifLinkUpDownTrapEnable = 1;
+            memcpy(ifx_ok->data.ifAlias, "ok\nalias", 8);
+            ifx_ok->data.ifAlias_len = 8;
+            CONTAINER_INSERT(ifx_c, ifx_ok);
+        }
+
+#ifndef EIGHTBIT_SUBIDS
+        {
+            size_t          i;
+
+            ifx_big = ifTable_allocate_rowreq_ctx(NULL);
+            OK(ifx_big != NULL,
+               "ifTable_allocate_rowreq_ctx succeeds for oversized row");
+            big_idx[0] = 999998;
+            for (i = 1; i < sizeof(big_idx) / sizeof(big_idx[0]); i++)
+                big_idx[i] = 1000000000UL + (oid)i;
+            if (ifx_big && ifx_c) {
+                ifXTable_indexes_set(ifx_big, 999998);
+                ifx_big->oid_idx.oids = big_idx;
+                ifx_big->oid_idx.len = sizeof(big_idx) / sizeof(big_idx[0]);
+                ifx_big->data.ifLinkUpDownTrapEnable = 1;
+                CONTAINER_INSERT(ifx_c, ifx_big);
+            }
+        }
+#endif
+    }
+#endif
+
     snmp_call_callbacks(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA, NULL);
     vacm_save("vacm", "t126");
 
@@ -237,8 +292,33 @@ run_t126(void)
         OK(strstr(content, "fmt_big ") != NULL &&
            strstr(content, "fmt_over ") == NULL,
            "snmpd_store_config_formatted persists fmt_big and drops fmt_over");
+#if defined(USING_IF_MIB_IFXTABLE_IFXTABLE_MODULE) && !defined(NETSNMP_NO_WRITE_SUPPORT)
+        OK(strstr(content, "ifXTable .999999 14:1 18:0x6f6b0a616c696173 $") != NULL,
+           "ifXTable persists valid row with newline-containing ifAlias");
+#ifndef EIGHTBIT_SUBIDS
+        OK(strstr(content, "ifXTable .999998.") == NULL,
+           "ifXTable aborts oversized row without writing a partial line");
+#endif
+#endif
         free(content);
     }
+
+#if defined(USING_IF_MIB_IFXTABLE_IFXTABLE_MODULE) && !defined(NETSNMP_NO_WRITE_SUPPORT)
+#ifndef EIGHTBIT_SUBIDS
+    if (ifx_big) {
+        if (ifx_c)
+            CONTAINER_REMOVE(ifx_c, ifx_big);
+        ifx_big->oid_idx.oids = ifx_big->oid_tmp;
+        ifx_big->oid_idx.len = 1;
+        ifTable_release_rowreq_ctx(ifx_big);
+    }
+#endif
+    if (ifx_ok) {
+        if (ifx_c)
+            CONTAINER_REMOVE(ifx_c, ifx_ok);
+        ifTable_release_rowreq_ctx(ifx_ok);
+    }
+#endif
 
     vacm_destroyAllViewEntries();
     vacm_destroyAllGroupEntries();
@@ -249,4 +329,8 @@ run_t126(void)
     shutdown_agent();
     unlink(pfile);
     rmdir(pdir);
+#if defined(USING_IF_MIB_IFXTABLE_IFXTABLE_MODULE) && !defined(NETSNMP_NO_WRITE_SUPPORT)
+    if (ifx_c)
+        CONTAINER_FREE(ifx_c);
+#endif
     SOCK_CLEANUP;

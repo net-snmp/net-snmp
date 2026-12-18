@@ -66,7 +66,7 @@ static char * _${context}_container_col_restore(
             u_int col, char* buf);
 static char * _${context}_container_col_save(
             ${context}_rowreq_ctx *rowreq_ctx,
-            u_int col, char* buf);
+            u_int col, char* buf, size_t buf_len);
 
 static char row_token[] = "${context}";
 
@@ -185,8 +185,7 @@ _${context}_container_row_save(void *p, void *type)
     2 /* LINE_TERM_CHAR + \n */ )
 
     char buf[MAX_ROW_SIZE], *pos = buf, *max = &buf[MAX_ROW_SIZE-1];
-    char *tmp;
-    int i;
+    int i, written;
 
     if (${context}_container_should_save(rowreq_ctx) == 0) {
         return SNMP_ERR_NOERROR;
@@ -195,20 +194,22 @@ _${context}_container_row_save(void *p, void *type)
     /*
      * build the line
      */
-    pos += sprintf(pos, "%s ", row_token);
-    pos = read_config_save_objid(pos, rowreq_ctx->oid_idx.oids,
-                                 rowreq_ctx->oid_idx.len);
-    if(NULL == pos) {
+    written = snprintf(pos, max + 1 - pos, "%s ", row_token);
+    if (written < 0 || written >= max + 1 - pos) {
+        snmp_log(LOG_ERR,"error saving ${context} row "
+                 "to persistent file\n");
+        return SNMP_ERR_GENERR;
+    }
+    pos += written;
+    pos = read_config_save_objid2(pos, max + 1 - pos,
+                                  rowreq_ctx->oid_idx.oids,
+                                  rowreq_ctx->oid_idx.len);
+    if (NULL == pos || pos >= max) {
         snmp_log(LOG_ERR,"error saving ${context} row "
                  "to persistent file\n");
         return SNMP_ERR_GENERR;
     }
     *pos++ = ' ';
-    if(pos > max) {
-        snmp_log(LOG_ERR,"error saving ${context} row "
-                 "to persistent file (too long)\n");
-        return SNMP_ERR_GENERR;
-    }
 
     /*
      * add each column
@@ -218,17 +219,13 @@ _${context}_container_row_save(void *p, void *type)
         if ((0x1 << (i-1)) & ~$context.uc_SETTABLE_COLS)
            continue;
 
-        tmp = pos;
-        pos = _${context}_container_col_save(rowreq_ctx, i, pos);
-        if(NULL == pos)
-            pos = tmp;
-        else
-            *pos++ = ' ';        
-        if(pos > max) {
+        pos = _${context}_container_col_save(rowreq_ctx, i, pos, max + 1 - pos);
+        if (NULL == pos || pos >= max) {
             snmp_log(LOG_ERR,"error saving ${context} row "
                      "to persistent file (too long)\n");
             return SNMP_ERR_GENERR;
         }
+        *pos++ = ' ';
     }
 
     /*
@@ -239,8 +236,8 @@ _${context}_container_row_save(void *p, void *type)
     /*
      * store the line
      */
-    pos += sprintf(pos, "%c", LINE_TERM_CHAR);
-    if(pos > max) {
+    written = snprintf(pos, max + 1 - pos, "%c", LINE_TERM_CHAR);
+    if (written < 0 || written >= max + 1 - pos) {
         snmp_log(LOG_ERR,"error saving ${context} row "
                  "to persistent file (too long)\n");
         return SNMP_ERR_GENERR;
@@ -355,13 +352,18 @@ _${context}_container_row_restore(const char *token, char *buf)
 static char *
 _${context}_container_col_save(
             ${context}_rowreq_ctx *rowreq_ctx,
-            u_int col, char* buf)
+            u_int col, char* buf, size_t buf_len)
 {
-    if( ( NULL == rowreq_ctx ) || ( NULL == buf )) {
+    const char *end;
+    int written;
+
+    if( ( NULL == rowreq_ctx ) || ( NULL == buf ) || ( 0 == buf_len )) {
         snmp_log(LOG_ERR, "bad parameter in "
                  "_${context}_container_col_save\n");
         return NULL;
     }
+
+    end = buf + buf_len;
 
     DEBUGMSGTL(("internal:${context}:_${context}_container_col_save",
                 "processing column %d\n", col));
@@ -370,7 +372,10 @@ _${context}_container_col_save(
      * prefix with column number, so we don't ever depend on
      * order saved.
      */
-    buf += sprintf(buf, "%u:", col);
+    written = snprintf(buf, end - buf, "%u:", col);
+    if (written < 0 || written >= end - buf)
+        return NULL;
+    buf += written;
 
     /*
      * save data for the column
@@ -382,16 +387,22 @@ _${context}_container_col_save(
         case COLUMN_$node.uc: /** $node.syntax = $node.type */
 @      if $m2c_node_needlength == 1@
 @         if "$node.type" eq "ASN_OBJECT_ID"@
-            buf = read_config_save_objid(buf, ${m2c_ctx_rh},
-                                         ${m2c_ctx_rhs} );
+            buf = read_config_save_objid2(buf, end - buf, ${m2c_ctx_rh},
+                                          ${m2c_ctx_rhs} );
 @         else@ # "$node.type" eq "ASN_OCTET_STR"@
-            buf = read_config_save_octet_string(buf, ${m2c_ctx_rh},
-                                                ${m2c_ctx_rhs} );
+            buf = read_config_save_octet_string2(buf, end - buf, ${m2c_ctx_rh},
+                                                 ${m2c_ctx_rhs} );
 @         end@
 @      elsif "$node.type" eq "ASN_INTEGER"@
-            buf += sprintf(buf,"%ld",${m2c_ctx_rh});
+            written = snprintf(buf, end - buf, "%ld", ${m2c_ctx_rh});
+            if (written < 0 || written >= end - buf)
+                return NULL;
+            buf += written;
 @      else@
-            buf += sprintf(buf,"%lu",${m2c_ctx_rh});
+            written = snprintf(buf, end - buf, "%lu", ${m2c_ctx_rh});
+            if (written < 0 || written >= end - buf)
+                return NULL;
+            buf += written;
 @      end@
         break;
     
