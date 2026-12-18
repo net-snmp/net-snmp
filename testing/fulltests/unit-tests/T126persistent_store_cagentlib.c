@@ -7,6 +7,7 @@
     return rc;
 }
 
+#include <ctype.h>
 #include <net-snmp/net-snmp-features.h>
 #include <net-snmp/agent/mib_module_config.h>
 #include <net-snmp/library/vacm.h>
@@ -109,6 +110,40 @@ t126_fmt_cb(void *ctx, char *buf, size_t len)
 #endif
 
 static char *
+t126_find_line_payload(const char *content, const char *prefix,
+                       const char *must_contain, size_t *line_len_out)
+{
+    const char     *p = content;
+    size_t          plen = strlen(prefix);
+
+    while (p && *p) {
+        const char     *eol = strchr(p, '\n');
+        size_t          llen = eol ? (size_t)(eol - p) : strlen(p);
+
+        if (llen > plen && strncmp(p, prefix, plen) == 0) {
+            size_t off = plen;
+            char  *copy;
+
+            while (off < llen && isspace((unsigned char)p[off]))
+                off++;
+            copy = malloc(llen - off + 1);
+            if (!copy)
+                return NULL;
+            memcpy(copy, p + off, llen - off);
+            copy[llen - off] = '\0';
+            if (!must_contain || strstr(copy, must_contain) != NULL) {
+                if (line_len_out)
+                    *line_len_out = llen;
+                return copy;
+            }
+            free(copy);
+        }
+        p = eol ? eol + 1 : NULL;
+    }
+    return NULL;
+}
+
+static char *
 t126_read_file(const char *path)
 {
     FILE           *fp;
@@ -200,6 +235,9 @@ run_t126(void)
 #endif
 #ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
     struct snmpNotifyFilterProfileTable_data *fp_ok = NULL;
+#endif
+#if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
+    netsnmp_tdata_row *srow = NULL;
 #endif
 
     SOCK_STARTUP;
@@ -540,6 +578,27 @@ run_t126(void)
     }
 #endif
 
+#if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
+    init_schedule_container();
+    srow = schedTable_createEntry("o126", "schok");
+    if (srow && srow->data) {
+        static const oid sc_oid[] = { 1, 3, 6, 1 };
+        struct schedTable_entry *s = (struct schedTable_entry *)srow->data;
+
+        strlcpy(s->schedDescr, "sch\nd", sizeof(s->schedDescr));
+        s->schedInterval = 0x80000001UL;
+        s->schedHour[0] = 0x5a;
+        s->schedMinute[7] = 0xa5;
+        memcpy(s->schedVariable, sc_oid, sizeof(sc_oid));
+        s->schedVariable_len = OID_LENGTH(sc_oid);
+        s->schedValue = -99;
+        s->schedType = SCHED_TYPE_PERIODIC;
+        s->schedStorageType = ST_NONVOLATILE;
+        s->flags = SCHEDULE_FLAG_ENABLED | SCHEDULE_FLAG_ACTIVE;
+    }
+    store_schedTable(0, 0, NULL, NULL);
+#endif
+
     snmp_call_callbacks(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA, NULL);
     vacm_save("vacm", "t126");
 
@@ -650,8 +709,58 @@ run_t126(void)
         OK(strstr(content, "snmpNotifyFilterProfileTable  \"t126fp\" 0x70726f660a31 3 1") != NULL,
            "snmpNotifyFilterProfileTable persists valid row via read_config_store_data2()");
 #endif
+#if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
+        OK(strstr(content, "_schedTable  \"o126\" \"schok\" 0x7363680a64 2147483649 0x00000000000000000000005a000000000000000000a5 0x .1.3.6.1 -99 1 3") != NULL,
+           "store_schedTable persists valid _schedTable row");
+        {
+            char           *scpy = t126_find_line_payload(content,
+                                                          "_schedTable ",
+                                                          NULL, NULL);
+            struct schedTable_entry *rs;
+
+            if (scpy) {
+                if (srow) {
+                    struct schedTable_entry *s =
+                        (struct schedTable_entry *)
+                        netsnmp_tdata_remove_and_delete_row(schedule_table,
+                                                            srow);
+                    free(s);
+                    srow = NULL;
+                }
+                parse_schedTable("_schedTable", scpy);
+                srow = netsnmp_tdata_row_first(schedule_table);
+                free(scpy);
+            }
+            rs = (srow && srow->data) ?
+                 (struct schedTable_entry *)srow->data : NULL;
+            OK(rs != NULL &&
+               rs->schedInterval == 0x80000001UL &&
+               rs->schedHour[0] == 0x5a &&
+               rs->schedMinute[7] == 0xa5 &&
+               rs->schedValue == -99 &&
+               rs->schedType == SCHED_TYPE_PERIODIC &&
+               (rs->flags & (SCHEDULE_FLAG_ENABLED | SCHEDULE_FLAG_ACTIVE |
+                             SCHEDULE_FLAG_VALID)) ==
+               (SCHEDULE_FLAG_ENABLED | SCHEDULE_FLAG_ACTIVE |
+                SCHEDULE_FLAG_VALID),
+               "parse_schedTable reloads _schedTable time_bits, flags, and scalars intact");
+        }
+#endif
         free(content);
     }
+
+#if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
+    if (srow) {
+        struct schedTable_entry *s =
+            (struct schedTable_entry *)
+            netsnmp_tdata_remove_and_delete_row(schedule_table, srow);
+        free(s);
+    }
+    if (schedule_table) {
+        netsnmp_tdata_delete_table(schedule_table);
+        schedule_table = NULL;
+    }
+#endif
 
 #ifdef USING_DISMAN_EVENT_MTEOBJECTS_MODULE
     /*

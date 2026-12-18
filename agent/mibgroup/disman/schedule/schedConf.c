@@ -57,8 +57,7 @@ parse_sched_periodic( const char *token, char *line )
     struct schedTable_entry *entry;
     char   buf[24], tmpbuf[SPRINT_MAX_LEN];
     long   frequency;
-    long   value;
-    size_t tmpint;
+    long   value = 0;
     oid    variable[ MAX_OID_LEN], *var_ptr = variable;
     size_t var_len = MAX_OID_LEN;
     
@@ -92,7 +91,7 @@ parse_sched_periodic( const char *token, char *line )
             line++;
         }
     }
-    line = read_config_read_data(ASN_INTEGER,   line, &value, &tmpint);
+    line = read_config_read_data_long(line, &value);
     
     /*
      * Create an entry in the schedTable
@@ -201,8 +200,7 @@ parse_sched_timed( const char *token, char *line )
     char  monConf[512];  size_t  mon_len = sizeof(monConf);  char  monVal[2];
     char  dayConf[512];  size_t  day_len = sizeof(dayConf);  char  dayVal;
 
-    long   value;
-    size_t tmpint;
+    long   value = 0;
     oid    variable[ MAX_OID_LEN], *var_ptr = variable;
     size_t var_len = MAX_OID_LEN;
     
@@ -244,7 +242,7 @@ parse_sched_timed( const char *token, char *line )
             line++;
         }
     }
-    line = read_config_read_data(ASN_INTEGER,   line, &value, &tmpint);
+    line = read_config_read_data_long(line, &value);
 
     /*
      * Convert from cron-style specifications into bits
@@ -307,6 +305,7 @@ parse_schedTable( const char *token, char *line )
     char   time_bits[23] = {0};  /* schedWeekDay..schedMinute + NUL */
     void  *vp;
     size_t len = 0;
+    unsigned int tmp = 0;
     netsnmp_tdata_row       *row;
     struct schedTable_entry *entry;
 
@@ -335,8 +334,8 @@ parse_schedTable( const char *token, char *line )
      */
     len  = SCHED_STR2_LEN; vp = entry->schedDescr;
     line = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
-    line = read_config_read_data(ASN_UNSIGNED,  line,
-                                     &entry->schedInterval, NULL);
+    line = read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                       &entry->schedInterval);
         /* Unpick the various timed bits */
     len  = sizeof(time_bits); vp = time_bits;
     if (line) {
@@ -360,12 +359,17 @@ parse_schedTable( const char *token, char *line )
         line = read_config_read_data(ASN_OBJECT_ID, line, &vp,  &len);
         entry->schedVariable_len = len;
     }
-    line = read_config_read_data(ASN_INTEGER,  line,
-                                     &entry->schedValue, NULL);
-    line = read_config_read_data(ASN_UNSIGNED, line,
-                                     &entry->schedType,  NULL);
-    line = read_config_read_data(ASN_UNSIGNED, line, &len, NULL);
-    entry->flags |= (len /* & WHAT ?? */);
+    line = read_config_read_data_long(line, &entry->schedValue);
+    if (line) {
+        tmp = 0;
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->schedType = tmp;
+    }
+    if (line) {
+        tmp = 0;
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->flags |= (tmp /* & WHAT ?? */);
+    }
     /* XXX - Will need to read in the 'iquery' access information */
     entry->flags |= SCHEDULE_FLAG_VALID;
 
@@ -379,6 +383,7 @@ int
 store_schedTable(int majorID, int minorID, void *serverarg, void *clientarg)
 {
     char              line[SNMP_MAXBUF];
+    const char       *const end = line + sizeof(line);
     char              time_bits[22];  /* schedWeekDay..schedMinute */
     char             *cptr, *cp;
     void             *vp;
@@ -411,13 +416,17 @@ store_schedTable(int majorID, int minorID, void *serverarg, void *clientarg)
         cptr = line + strlen(line);
 
         cp   = entry->schedOwner;     tint = strlen( cp );
-        cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp,  &tint );
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                       &cp, &tint);
         cp   = entry->schedName;      tint = strlen( cp );
-        cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp,  &tint );
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                       cptr ? end - cptr : 0, &cp, &tint);
         cp   = entry->schedDescr;     tint = strlen( cp );
-        cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp,  &tint );
-        tint = entry->schedInterval;
-        cptr = read_config_store_data(ASN_UNSIGNED,  cptr, &tint, NULL );
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                       cptr ? end - cptr : 0, &cp, &tint);
+        cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                             cptr ? end - cptr : 0,
+                                             entry->schedInterval);
 
         /* Combine all the timed bits into a single field */
         time_bits[0]  = entry->schedWeekDay[0];
@@ -429,21 +438,29 @@ store_schedTable(int majorID, int minorID, void *serverarg, void *clientarg)
         memcpy(time_bits+3,  entry->schedDay,    8);
         memcpy(time_bits+14, entry->schedMinute, 8);
         vp   = time_bits;    tint = 22;
-        cptr = read_config_store_data(ASN_OCTET_STR, cptr, &vp, &tint );
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                       cptr ? end - cptr : 0, &vp, &tint);
 
         cp   = entry->schedContextName; tint = strlen( cp );
-        cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp,  &tint );
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                       cptr ? end - cptr : 0, &cp, &tint);
         vp   = entry->schedVariable;
         tint = entry->schedVariable_len;
-        cptr = read_config_store_data(ASN_OBJECT_ID, cptr, &vp,  &tint );
-        tint = entry->schedValue;
-        cptr = read_config_store_data(ASN_INTEGER,   cptr, &tint, NULL );
-        tint = entry->schedType;
-        cptr = read_config_store_data(ASN_UNSIGNED,  cptr, &tint, NULL );
-        tint = entry->flags /* & WHAT ?? */;
-        cptr = read_config_store_data(ASN_UNSIGNED,  cptr, &tint, NULL );
+        cptr = read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                       cptr ? end - cptr : 0, &vp, &tint);
+        cptr = read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                            entry->schedValue);
+        cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                             cptr ? end - cptr : 0,
+                                             (u_long)entry->schedType);
+        cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                             cptr ? end - cptr : 0,
+                                             (u_long)entry->flags /* & WHAT ?? */);
         /* XXX - Need to store the 'iquery' access information */
-        snmpd_store_config(line);
+        if (cptr)
+            snmpd_store_config(line);
+        else
+            snmp_log(LOG_ERR, "store_schedTable: line buffer too small\n");
     }
     DEBUGMSGTL(( "disman:schedule:conf", "  done.\n"));
     return SNMPERR_SUCCESS;
