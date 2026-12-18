@@ -315,7 +315,8 @@ store_snmpTargetAddrEntry(int majorID, int minorID, void *serverarg,
                           void *clientarg)
 {
     const struct targetAddrTable_struct *curr_struct;
-    char            line[1024], *ep = line + sizeof(line);
+    char           *line, *ep;
+    size_t          linelen;
     int             i;
 
     curr_struct = aAddrTable;
@@ -326,7 +327,28 @@ store_snmpTargetAddrEntry(int majorID, int minorID, void *serverarg,
              curr_struct->rowStatus == SNMP_ROW_NOTINSERVICE)) {
             char *cur;
 
-            cur = line + snprintf(line, sizeof(line), "targetAddr ");
+            /*
+             * Size the line from this row's real lengths. The tDomain
+             * part is up to 12 bytes per sub-identifier (a dot plus an
+             * int); the octet strings are at most 2 bytes per byte plus
+             * quoting; the rest is the fixed text and four ints.
+             */
+            linelen = 128 +
+                12 * (size_t) curr_struct->tDomainLen +
+                2 * ((size_t) curr_struct->nameLen +
+                     (size_t) curr_struct->tAddressLen +
+                     (size_t) curr_struct->tagListLen +
+                     (size_t) curr_struct->paramsLen);
+            line = malloc(linelen);
+            if (!line) {
+                snmp_log(LOG_ERR,
+                         "store_snmpTargetAddrEntry: out of memory storing row\n");
+                return SNMPERR_GENERR;
+            }
+            memset(line, 0, linelen);
+            ep = line + linelen;
+
+            cur = line + snprintf(line, linelen, "targetAddr ");
             cur = read_config_save_octet_string(
                  cur, (const u_char*)curr_struct->nameData,
                  curr_struct->nameLen);
@@ -356,6 +378,7 @@ store_snmpTargetAddrEntry(int majorID, int minorID, void *serverarg,
              * store to file
              */
             snmpd_store_config(line);
+            free(line);
         }
 
         curr_struct = curr_struct->next;
