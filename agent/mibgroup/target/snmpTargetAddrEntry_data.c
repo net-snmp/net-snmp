@@ -559,7 +559,7 @@ snmpd_parse_config_targetAddr(const char *token, char *char_ptr)
                                       (u_char **) & newEntry->tAddress,
                                       &newEntry->tAddressLen);
     if (!cptr || !newEntry->tAddress || (newEntry->tAddressLen < 1) ||
-        (newEntry->tAddressLen > 32)) {
+        (newEntry->tAddressLen > 255)) {
         DEBUGMSGTL(("snmpTargetAddrEntry",
                     "ERROR snmpTargetAddrEntry: no/bd TAddress in config string\n"));
         snmpTargetAddrTable_dispose(newEntry);
