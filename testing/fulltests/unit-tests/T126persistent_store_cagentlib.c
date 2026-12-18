@@ -245,6 +245,12 @@ run_t126(void)
 #if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
     netsnmp_tdata_row *srow = NULL;
 #endif
+#if defined(USING_DISMAN_EXPR_EXPEXPRESSION_MODULE) && defined(USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE)
+    netsnmp_tdata_row *exprow = NULL;
+#endif
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+    netsnmp_tdata_row *orow = NULL;
+#endif
 
     SOCK_STARTUP;
 
@@ -684,6 +690,58 @@ run_t126(void)
     store_schedTable(0, 0, NULL, NULL);
 #endif
 
+#if defined(USING_DISMAN_EXPR_EXPEXPRESSION_MODULE) && defined(USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE)
+    init_expr_table_data();
+    {
+        char            eowner[EXP_STR1_LEN];
+        char            ename[EXP_STR1_LEN];
+
+        memset(eowner, '\x0a', sizeof(eowner) - 1);
+        eowner[sizeof(eowner) - 1] = '\0';
+        memset(ename, '\x0a', sizeof(ename) - 1);
+        ename[sizeof(ename) - 1] = '\0';
+        exprow = expExpression_createRow(eowner, ename, 0);
+    }
+    if (exprow && exprow->data) {
+        struct expExpression *ex = (struct expExpression *)exprow->data;
+        size_t                i;
+
+        memset(ex->expExpression, '\x0a', EXP_STR3_LEN - 1);
+        ex->expExpression[EXP_STR3_LEN - 1] = '\0';
+        memset(ex->expComment, '\x0a', EXP_STR2_LEN - 1);
+        ex->expComment[EXP_STR2_LEN - 1] = '\0';
+        for (i = 0; i < MAX_OID_LEN; i++)
+            ex->expPrefix[i] = MAX_SUBID;
+        ex->expPrefix_len = MAX_OID_LEN;
+        ex->expValueType = EXPVALTYPE_TIMETICKS;
+        ex->expDeltaInterval = 42;
+        ex->flags = EXP_FLAG_ACTIVE | EXP_FLAG_VALID;
+    }
+    store_expETable(0, 0, NULL, NULL);
+#endif
+
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+    init_expObject_table_data();
+    orow = expObject_createRow("o126", "objbig", 1, 0);
+    if (orow && orow->data) {
+        struct expObject *o = (struct expObject *)orow->data;
+        size_t          i;
+
+        for (i = 0; i < MAX_OID_LEN; i++) {
+            o->expObjectID[i] = MAX_SUBID;
+            o->expObjDeltaD[i] = MAX_SUBID;
+            o->expObjCond[i] = MAX_SUBID;
+        }
+        o->expObjectID_len = MAX_OID_LEN;
+        o->expObjDeltaD_len = MAX_OID_LEN;
+        o->expObjCond_len = MAX_OID_LEN;
+        o->expObjectSampleType = 1;
+        o->expObjDiscontinuityType = 2;
+        o->flags = EXP_OBJ_FLAG_ACTIVE | EXP_OBJ_FLAG_VALID;
+    }
+    store_expOTable(0, 0, NULL, NULL);
+#endif
+
     snmp_call_callbacks(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA, NULL);
     vacm_save("vacm", "t126");
 
@@ -946,8 +1004,118 @@ run_t126(void)
                "parse_schedTable reloads _schedTable time_bits, flags, and scalars intact");
         }
 #endif
+#if defined(USING_DISMAN_EXPR_EXPEXPRESSION_MODULE) && defined(USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE)
+        {
+            size_t          llen = 0;
+            char           *payload = t126_find_line_payload(content,
+                                                             "_expETable ",
+                                                             NULL, &llen);
+
+#ifndef EIGHTBIT_SUBIDS
+            OK(payload != NULL && llen > SNMP_MAXBUF,
+               "store_expETable persists >4096-byte row cleanly");
+#else
+            OK(payload != NULL && llen > 0,
+               "store_expETable persists long expPrefix row cleanly");
+#endif
+            if (exprow) {
+                struct expExpression *ex =
+                    (struct expExpression *)
+                    netsnmp_tdata_remove_and_delete_row(expr_table_data,
+                                                        exprow);
+                free(ex);
+                exprow = NULL;
+            }
+            if (payload) {
+                netsnmp_tdata_row    *reloaded;
+                struct expExpression *re;
+
+                parse_expETable("_expETable", payload);
+                reloaded = netsnmp_tdata_row_first(expr_table_data);
+                re = reloaded ? (struct expExpression *)reloaded->data : NULL;
+                OK(re != NULL &&
+                   strlen(re->expExpression) == EXP_STR3_LEN - 1 &&
+                   (unsigned char)re->expExpression[0] == '\x0a' &&
+                   (unsigned char)re->expExpression[EXP_STR3_LEN - 2] == '\x0a' &&
+                   strlen(re->expComment) == EXP_STR2_LEN - 1 &&
+                   re->expValueType == EXPVALTYPE_TIMETICKS &&
+                   re->expDeltaInterval == 42 &&
+                   re->expPrefix_len == MAX_OID_LEN &&
+                   re->expPrefix[MAX_OID_LEN - 1] == MAX_SUBID &&
+                   (re->flags & EXP_FLAG_ACTIVE) == EXP_FLAG_ACTIVE,
+                   "parse_expETable reloads >4096-byte row intact");
+                free(payload);
+            }
+        }
+#endif
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+        {
+            size_t          llen = 0;
+            char           *payload = t126_find_line_payload(content,
+                                                             "_expOTable ",
+                                                             NULL, &llen);
+
+#ifndef EIGHTBIT_SUBIDS
+            OK(payload != NULL && llen > SNMP_MAXBUF,
+               "store_expOTable persists >4096-byte row cleanly");
+#else
+            OK(payload != NULL && llen > 0,
+               "store_expOTable persists long OIDs row cleanly");
+#endif
+            if (orow) {
+                struct expObject *o =
+                    (struct expObject *)
+                    netsnmp_tdata_remove_and_delete_row(expObject_table_data,
+                                                        orow);
+                free(o);
+                orow = NULL;
+            }
+            if (payload) {
+                netsnmp_tdata_row *reloaded;
+                struct expObject  *ro;
+
+                parse_expOTable("_expOTable", payload);
+                reloaded = netsnmp_tdata_row_first(expObject_table_data);
+                ro = reloaded ? (struct expObject *)reloaded->data : NULL;
+                OK(ro != NULL &&
+                   ro->expObjectID_len == MAX_OID_LEN &&
+                   ro->expObjDeltaD_len == MAX_OID_LEN &&
+                   ro->expObjCond_len == MAX_OID_LEN &&
+                   ro->expObjectID[MAX_OID_LEN - 1] == MAX_SUBID,
+                   "parse_expOTable reloads >4096-byte row intact");
+                free(payload);
+            }
+        }
+#endif
         free(content);
     }
+
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+    while (expObject_table_data &&
+           (orow = netsnmp_tdata_row_first(expObject_table_data)) != NULL) {
+        struct expObject *o =
+            (struct expObject *)
+            netsnmp_tdata_remove_and_delete_row(expObject_table_data, orow);
+        free(o);
+    }
+    if (expObject_table_data) {
+        netsnmp_tdata_delete_table(expObject_table_data);
+        expObject_table_data = NULL;
+    }
+#endif
+#if defined(USING_DISMAN_EXPR_EXPEXPRESSION_MODULE) && defined(USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE)
+    while (expr_table_data &&
+           (exprow = netsnmp_tdata_row_first(expr_table_data)) != NULL) {
+        struct expExpression *ex =
+            (struct expExpression *)
+            netsnmp_tdata_remove_and_delete_row(expr_table_data, exprow);
+        free(ex);
+    }
+    if (expr_table_data) {
+        netsnmp_tdata_delete_table(expr_table_data);
+        expr_table_data = NULL;
+    }
+#endif
 
 #if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
     if (srow) {

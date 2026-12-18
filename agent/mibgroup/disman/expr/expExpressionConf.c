@@ -241,13 +241,56 @@ parse_expETable(const char *token, char *line)
 }
 
 
-int
-store_expETable(int majorID, int minorID, void *serverarg, void *clientarg)
+static char *
+_format_expETable(void *ctx, char *buf, size_t len)
 {
-    char                  line[SNMP_MAXBUF];
+    struct expExpression *entry = ctx;
+    const char           *const end = buf + len;
     char                 *cptr, *cp;
     void                 *vp;
     size_t                tint;
+    int                   n;
+
+    n = snprintf(buf, len, "_expETable ");
+    if (n < 0 || (size_t) n >= len)
+        return NULL;
+    cptr = buf + n;
+
+    cp   = entry->expOwner;          tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                   &cp, &tint);
+    cp   = entry->expName;           tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+
+    cp   = entry->expExpression;     tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         (u_long)entry->expValueType);
+    cp   = entry->expComment;        tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         (u_long)entry->expDeltaInterval);
+
+    vp   = entry->expPrefix;
+    tint = entry->expPrefix_len;
+    cptr = read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                   cptr ? end - cptr : 0, &vp, &tint);
+
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         (u_long)entry->flags);
+
+    return cptr;
+}
+
+int
+store_expETable(int majorID, int minorID, void *serverarg, void *clientarg)
+{
     netsnmp_tdata_row    *row;
     struct expExpression *entry;
 
@@ -271,33 +314,9 @@ store_expETable(int majorID, int minorID, void *serverarg, void *clientarg)
         /*
          * Save the basic expExpression entry
          */
-        memset(line, 0, sizeof(line));
-        strcat(line, "_expETable ");
-        cptr = line + strlen(line);
-
-        cp   = entry->expOwner;          tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        cp   = entry->expName;           tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-
-        cp   = entry->expExpression;     tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        tint = entry->expValueType;
-        cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-        cp   = entry->expComment;        tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        tint = entry->expDeltaInterval;
-        cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-
-        vp   = entry->expPrefix;
-        tint = entry->expPrefix_len;
-        cptr = read_config_store_data(   ASN_OBJECT_ID, cptr, &vp,  &tint );
-
-        tint = entry->flags;
-        cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-
         /* XXX - Need to store the 'iquery' access information */
-        snmpd_store_config(line);
+        snmpd_store_config_formatted("store_expETable",
+                                     _format_expETable, entry);
     }
 
     DEBUGMSGTL(("disman:expr:conf", "  done.\n"));

@@ -131,13 +131,65 @@ parse_expOTable(const char *token, char *line)
 }
 
 
+static char *
+_format_expOTable(void *ctx, char *buf, size_t len)
+{
+    struct expObject *entry = ctx;
+    const char       *const end = buf + len;
+    char             *cptr, *cp;
+    void             *vp;
+    size_t            tint;
+    int               n;
+
+    n = snprintf(buf, len, "_expOTable ");
+    if (n < 0 || (size_t) n >= len)
+        return NULL;
+    cptr = buf + n;
+
+    cp   = entry->expOwner;          tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                   &cp, &tint);
+    cp   = entry->expName;           tint = strlen( cp );
+    cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                   cptr ? end - cptr : 0, &cp, &tint);
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         entry->expObjectIndex);
+
+    /*
+     * ... and column values.
+     */
+    vp   = entry->expObjectID;
+    tint = entry->expObjectID_len;
+    cptr = read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                   cptr ? end - cptr : 0, &vp, &tint);
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         (u_long)entry->expObjectSampleType);
+
+    vp   = entry->expObjDeltaD;
+    tint = entry->expObjDeltaD_len;
+    cptr = read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                   cptr ? end - cptr : 0, &vp, &tint);
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         (u_long)entry->expObjDiscontinuityType);
+
+    vp   = entry->expObjCond;
+    tint = entry->expObjCond_len;
+    cptr = read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                   cptr ? end - cptr : 0, &vp, &tint);
+
+    cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                         cptr ? end - cptr : 0,
+                                         (u_long)entry->flags);
+
+    return cptr;
+}
+
 int
 store_expOTable(int majorID, int minorID, void *serverarg, void *clientarg)
 {
-    char                  line[SNMP_MAXBUF];
-    char                 *cptr, *cp;
-    void                 *vp;
-    size_t                tint;
     netsnmp_tdata_row    *row;
     struct expObject *entry;
 
@@ -159,42 +211,10 @@ store_expOTable(int majorID, int minorID, void *serverarg, void *clientarg)
                     entry->expOwner, entry->expName, entry->expObjectIndex));
 
         /*
-         * Save the basic expObject entry, indexes...
+         * Save the basic expObject entry
          */
-        memset(line, 0, sizeof(line));
-        strcat(line, "_expOTable ");
-        cptr = line + strlen(line);
-
-        cp   = entry->expOwner;          tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        cp   = entry->expName;           tint = strlen( cp );
-        cptr = read_config_store_data(   ASN_OCTET_STR, cptr, &cp,  &tint );
-        tint = entry->expObjectIndex;
-        cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-
-        /*
-         * ... and column values.
-         */
-        vp   = entry->expObjectID;
-        tint = entry->expObjectID_len;
-        cptr = read_config_store_data(   ASN_OBJECT_ID, cptr, &vp,  &tint );
-        tint = entry->expObjectSampleType;
-        cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-
-        vp   = entry->expObjDeltaD;
-        tint = entry->expObjDeltaD_len;
-        cptr = read_config_store_data(   ASN_OBJECT_ID, cptr, &vp,  &tint );
-        tint = entry->expObjDiscontinuityType;
-        cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-
-        vp   = entry->expObjCond;
-        tint = entry->expObjCond_len;
-        cptr = read_config_store_data(   ASN_OBJECT_ID, cptr, &vp,  &tint );
-
-        tint = entry->flags;
-        cptr = read_config_store_data(   ASN_UNSIGNED,  cptr, &tint, NULL );
-
-        snmpd_store_config(line);
+        snmpd_store_config_formatted("store_expOTable",
+                                     _format_expOTable, entry);
     }
 
     DEBUGMSGTL(("disman:expr:conf", "  done.\n"));

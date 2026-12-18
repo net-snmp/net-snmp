@@ -223,9 +223,8 @@ parse_expExpressionTable(const char *token, char *line)
                               &StorageTmp->expExpressionLen);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->expExpressionValueType,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->expExpressionValueType);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -233,9 +232,8 @@ parse_expExpressionTable(const char *token, char *line)
                               &StorageTmp->expExpressionCommentLen);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->expExpressionDeltaInterval,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->expExpressionDeltaInterval);
 
     line =
         read_config_read_data(ASN_OBJECT_ID, line,
@@ -243,27 +241,22 @@ parse_expExpressionTable(const char *token, char *line)
                               &StorageTmp->expExpressionPrefixLen);
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->expExpressionErrors, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->expExpressionErrors);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->expExpressionEntryStatus,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->expExpressionEntryStatus);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->have_copied_auth_info, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->have_copied_auth_info);
     if (StorageTmp->have_copied_auth_info) {
         line =
-            read_config_read_data(ASN_INTEGER, line,
-                                  &StorageTmp->pdu_version, &tmpint);
+            read_config_read_data_long(line, &StorageTmp->pdu_version);
         line =
-            read_config_read_data(ASN_INTEGER, line,
-                                  &StorageTmp->pdu_securityModel, &tmpint);
+            read_config_read_data_long(line, &StorageTmp->pdu_securityModel);
         line =
-            read_config_read_data(ASN_INTEGER, line,
-                                  &StorageTmp->pdu_securityLevel, &tmpint);
+            read_config_read_data_long(line, &StorageTmp->pdu_securityLevel);
         line =
             read_config_read_data(ASN_OBJECT_ID, line, &tmpoid, &tmpint);
         if (!netsnmp_tdomain_support
@@ -309,6 +302,97 @@ parse_expExpressionTable(const char *token, char *line)
 }
 
 
+static char    *
+format_expExpressionTable(void *ctx, char *buf, size_t len)
+{
+    struct expExpressionTable_data *StorageTmp = ctx;
+    const char     *const end = buf + len;
+    char           *cptr;
+    int             n;
+
+    n = snprintf(buf, len, "expExpressionTable ");
+    if (n < 0 || (size_t) n >= len)
+        return NULL;
+    cptr = buf + n;
+    /*
+     * expExpressionTable
+     */
+
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                &StorageTmp->expExpressionOwner,
+                                &StorageTmp->expExpressionOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->expExpressionName,
+                                &StorageTmp->expExpressionNameLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->expExpression,
+                                &StorageTmp->expExpressionLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->expExpressionValueType);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->expExpressionComment,
+                                &StorageTmp->expExpressionCommentLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->expExpressionDeltaInterval);
+    cptr =
+        read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->expExpressionPrefix,
+                                &StorageTmp->expExpressionPrefixLen);
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->expExpressionErrors);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->expExpressionEntryStatus);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->have_copied_auth_info);
+    if (StorageTmp->have_copied_auth_info) {
+        cptr =
+            read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                         StorageTmp->pdu_version);
+        cptr =
+            read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                         StorageTmp->pdu_securityModel);
+        cptr =
+            read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                         StorageTmp->pdu_securityLevel);
+        cptr =
+            read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                    cptr ? end - cptr : 0,
+                                    (void *) (&StorageTmp->pdu_tDomain),
+                                    &StorageTmp->pdu_tDomainLen);
+        cptr =
+            read_config_store_data2(ASN_OCTET_STR, cptr,
+                                    cptr ? end - cptr : 0,
+                                    &StorageTmp->pdu_transport,
+                                    &StorageTmp->pdu_transportLen);
+        cptr =
+            read_config_store_data2(ASN_OCTET_STR, cptr,
+                                    cptr ? end - cptr : 0,
+                                    &StorageTmp->pdu_community,
+                                    &StorageTmp->pdu_community_len);
+        cptr =
+            read_config_store_data2(ASN_OCTET_STR, cptr,
+                                    cptr ? end - cptr : 0,
+                                    &StorageTmp->pdu_securityName,
+                                    &StorageTmp->pdu_securityNameLen);
+    }
+
+    return cptr;
+}
+
 /*
  * store_expExpressionTable():
  *   stores .conf file entries needed to configure the mib.
@@ -317,8 +401,6 @@ int
 store_expExpressionTable(int majorID, int minorID, void *serverarg,
                          void *clientarg)
 {
-    char            line[SNMP_MAXBUF];
-    char           *cptr;
     struct expExpressionTable_data *StorageTmp;
     struct header_complex_index *hcindex;
 
@@ -328,96 +410,10 @@ store_expExpressionTable(int majorID, int minorID, void *serverarg,
          hcindex = hcindex->next) {
         StorageTmp = (struct expExpressionTable_data *) hcindex->data;
 
-
-        if (StorageTmp->storageType == ST_NONVOLATILE) {
-
-            memset(line, 0, sizeof(line));
-            strcat(line, "expExpressionTable ");
-            cptr = line + strlen(line);
-            /*
-             * expExpressionTable
-             */
-
-
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->expExpressionOwner,
-                                       &StorageTmp->expExpressionOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->expExpressionName,
-                                       &StorageTmp->expExpressionNameLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->expExpression,
-                                       &StorageTmp->expExpressionLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->expExpressionValueType,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->expExpressionComment,
-                                       &StorageTmp->
-                                       expExpressionCommentLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       expExpressionDeltaInterval,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_OBJECT_ID, cptr,
-                                       &StorageTmp->expExpressionPrefix,
-                                       &StorageTmp->
-                                       expExpressionPrefixLen);
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->expExpressionErrors,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       expExpressionEntryStatus, NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->have_copied_auth_info,
-                                       NULL);
-            if (StorageTmp->have_copied_auth_info) {
-                cptr =
-                    read_config_store_data(ASN_INTEGER, cptr,
-                                           &StorageTmp->pdu_version,
-                                           NULL);
-                cptr =
-                    read_config_store_data(ASN_INTEGER, cptr,
-                                           &StorageTmp->pdu_securityModel,
-                                           NULL);
-                cptr =
-                    read_config_store_data(ASN_INTEGER, cptr,
-                                           &StorageTmp->pdu_securityLevel,
-                                           NULL);
-                cptr =
-                    read_config_store_data(ASN_OBJECT_ID, cptr,
-                                           (void *) (&StorageTmp->
-                                                     pdu_tDomain),
-                                           &StorageTmp->pdu_tDomainLen);
-                cptr =
-                    read_config_store_data(ASN_OCTET_STR, cptr,
-                                           &StorageTmp->pdu_transport,
-                                           &StorageTmp->pdu_transportLen);
-                cptr =
-                    read_config_store_data(ASN_OCTET_STR, cptr,
-                                           &StorageTmp->pdu_community,
-                                           &StorageTmp->pdu_community_len);
-                cptr =
-                    read_config_store_data(ASN_OCTET_STR, cptr,
-                                           &StorageTmp->pdu_securityName,
-                                           &StorageTmp->
-                                           pdu_securityNameLen);
-            }
-
-
-            snmpd_store_config(line);
-        }
+        if (StorageTmp->storageType == ST_NONVOLATILE)
+            snmpd_store_config_formatted("store_expExpressionTable",
+                                         format_expExpressionTable,
+                                         StorageTmp);
     }
     DEBUGMSGTL(("expExpressionTable", "storage done.\n"));
     return SNMPERR_SUCCESS;
