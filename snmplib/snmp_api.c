@@ -5496,12 +5496,245 @@ _forward_pktbuf_len(const netsnmp_pdu *pdu, size_t min_len)
     return len;
 }
 
+static int
+_count_active_varbinds(const netsnmp_variable_list *vp)
+{
+    int count = 0;
+
+    for (; vp && vp->type != ASN_PRIV_STOP; vp = vp->next_variable)
+        count++;
+    return count;
+}
+
+/*
+ * Verify every active varbind encodes validly in forward mode when given
+ * sufficient buffer space, distinguishing size exhaustion from malformed
+ * varbinds (bad type, OID, or length).
+ */
+static int
+_forward_all_varbinds_valid(const netsnmp_pdu *pdu)
+{
+    u_char stack_buf[2048];
+    u_char *heap_buf = NULL;
+    size_t heap_len = 0;
+    const netsnmp_variable_list *vp;
+
+    for (vp = pdu->variables; vp && vp->type != ASN_PRIV_STOP;
+         vp = vp->next_variable) {
+        size_t nlen = vp->name_length;
+        size_t need, avail;
+        u_char *buf = stack_buf;
+
+        if ((vp->type == ASN_OCTET_STR || vp->type == ASN_IPADDRESS ||
+             vp->type == ASN_OPAQUE || vp->type == ASN_NSAP ||
+             vp->type == ASN_BIT_STR) && vp->val_len > 64000) {
+            avail = sizeof(stack_buf);
+            if (asn_build_objid(stack_buf, &avail,
+                                (u_char)(ASN_UNIVERSAL | ASN_PRIMITIVE |
+                                         ASN_OBJECT_ID),
+                                vp->name, nlen) == NULL) {
+                free(heap_buf);
+                return 0;
+            }
+            if (vp->type == ASN_BIT_STR &&
+                (!vp->val.bitstring || vp->val.bitstring[0] >= 8)) {
+                free(heap_buf);
+                return 0;
+            }
+            continue;
+        }
+
+        if (vp->val_len > 64000) {
+            free(heap_buf);
+            return 0;
+        }
+        need = 4 + 650 + vp->val_len + 32;
+        if (need > sizeof(stack_buf)) {
+            if (need > heap_len) {
+                u_char *nbuf = realloc(heap_buf, need);
+
+                if (!nbuf) {
+                    free(heap_buf);
+                    return 0;
+                }
+                heap_buf = nbuf;
+                heap_len = need;
+            }
+            buf = heap_buf;
+            avail = heap_len;
+        } else {
+            avail = sizeof(stack_buf);
+        }
+
+        if (snmp_build_var_op(buf, vp->name, &nlen, vp->type,
+                              vp->val_len, vp->val.string, &avail) == NULL) {
+            free(heap_buf);
+            return 0;
+        }
+    }
+
+    free(heap_buf);
+    return 1;
+}
+
+static int
+_restore_saved_sec_state(struct snmp_secmod_def *sptr,
+                         netsnmp_pdu *saved_sec_pdu,
+                         netsnmp_pdu *pdu, netsnmp_session *session)
+{
+    if (!saved_sec_pdu->securityStateRef || pdu->securityStateRef)
+        return SNMPERR_SUCCESS;
+    if (!sptr || !sptr->pdu_clone)
+        return SNMPERR_GENERR;
+    if (sptr->pdu_clone(saved_sec_pdu, pdu) != SNMPERR_SUCCESS) {
+        session->s_snmp_errno = SNMPERR_MALLOC;
+        return SNMPERR_MALLOC;
+    }
+    if (pdu->securityModel == NETSNMP_TSM_SECURITY_MODEL) {
+        SNMP_FREE(pdu->transport_data);
+        pdu->transport_data_length = 0;
+    }
+    return SNMPERR_SUCCESS;
+}
+
+/*
+ * Trim trailing varbinds from an oversized GETBULK response via binary
+ * search so the serialized message fits within pdu->msgMaxSize (subject to
+ * the underlying encoder's supported security models and buffer limits).
+ */
+static int
+_build_bulk_trimmed_packet(struct snmp_internal_session *isp,
+                           netsnmp_session *session, netsnmp_pdu *pdu,
+                           struct snmp_secmod_def *sptr,
+                           netsnmp_pdu *saved_sec_pdu,
+                           u_char **pktbuf_p, size_t *pktbuf_len_p,
+                           u_char **packet_p, size_t *length_p,
+                           int orig_count, int *curr_count_p,
+                           int use_forward, int orig_errno)
+{
+    int lo = 1, hi = orig_count - 1, best = 0, last_built = 0, result = 0;
+    int last_errno = orig_errno;
+    unsigned long saved_flags = pdu->flags;
+    netsnmp_variable_list *cut_vp, *saved_next;
+    int i;
+
+    if (orig_count <= 1) {
+        session->s_snmp_errno = SNMPERR_TOO_LONG;
+        return -1;
+    }
+
+    /*
+     * Keep snmp_pdu_build() from freeing varbinds mid-search in forward mode.
+     */
+    pdu->flags &= ~UCD_MSG_FLAG_BULK_TOOBIG;
+
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+
+        cut_vp = pdu->variables;
+        for (i = 1; i < mid && cut_vp; i++)
+            cut_vp = cut_vp->next_variable;
+        if (!cut_vp)
+            break;
+
+        if (_restore_saved_sec_state(sptr, saved_sec_pdu, pdu,
+                                     session) != SNMPERR_SUCCESS) {
+            *length_p = 0;
+            pdu->flags = saved_flags;
+            return -1;
+        }
+
+        saved_next = cut_vp->next_variable;
+        cut_vp->next_variable = NULL;
+        *packet_p = NULL;
+        *length_p = 0;
+        result = netsnmp_build_packet(isp, session, pdu, pktbuf_p,
+                                      pktbuf_len_p, packet_p, length_p);
+        cut_vp->next_variable = saved_next;
+
+        if (0 != result) {
+            if (use_forward &&
+                (session->s_snmp_errno == SNMPERR_TOO_LONG ||
+                 session->s_snmp_errno == SNMPERR_BAD_ASN1_BUILD)) {
+                last_errno = (session->s_snmp_errno == SNMPERR_BAD_ASN1_BUILD) ?
+                    SNMPERR_TOO_LONG : session->s_snmp_errno;
+                session->s_snmp_errno = 0;
+                last_built = 0;
+                hi = mid - 1;
+                result = 0;
+                continue;
+            }
+            *length_p = 0;
+            pdu->flags = saved_flags;
+            return result;
+        }
+
+        last_built = mid;
+        if (*length_p <= (size_t)pdu->msgMaxSize) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            last_errno = SNMPERR_TOO_LONG;
+            hi = mid - 1;
+        }
+    }
+
+    if (best <= 0) {
+        pdu->flags = saved_flags;
+        session->s_snmp_errno = last_errno ? last_errno : SNMPERR_TOO_LONG;
+        *length_p = 0;
+        return -1;
+    }
+
+    cut_vp = pdu->variables;
+    for (i = 1; i < best && cut_vp; i++)
+        cut_vp = cut_vp->next_variable;
+    if (!cut_vp) {
+        pdu->flags = saved_flags;
+        session->s_snmp_errno = SNMPERR_GENERR;
+        *length_p = 0;
+        return -1;
+    }
+    saved_next = cut_vp->next_variable;
+    cut_vp->next_variable = NULL;
+    snmp_free_varbind(saved_next);
+
+    if (last_built != best) {
+        if (_restore_saved_sec_state(sptr, saved_sec_pdu, pdu,
+                                     session) != SNMPERR_SUCCESS) {
+            *length_p = 0;
+            pdu->flags = saved_flags;
+            return -1;
+        }
+        *packet_p = NULL;
+        *length_p = 0;
+        result = netsnmp_build_packet(isp, session, pdu, pktbuf_p,
+                                      pktbuf_len_p, packet_p, length_p);
+        if (0 != result) {
+            *length_p = 0;
+            pdu->flags = saved_flags;
+            return result;
+        }
+        if (*length_p > (size_t)pdu->msgMaxSize) {
+            pdu->flags = saved_flags;
+            session->s_snmp_errno = SNMPERR_TOO_LONG;
+            return -1;
+        }
+    }
+
+    pdu->flags = saved_flags;
+    *curr_count_p = best;
+    return 0;
+}
+
 int
 _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
 {
     netsnmp_session *session;
     struct snmp_internal_session *isp;
     netsnmp_transport *transport = NULL;
+    struct snmp_secmod_def *sptr = NULL;
+    netsnmp_pdu     saved_sec_pdu;
     u_char         *pktbuf = NULL, *packet = NULL;
     size_t          pktbuf_len = 0, length = 0, orig_length = 0;
     int             result, orig_count = 0, curr_count = 0;
@@ -5623,6 +5856,30 @@ _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
         return SNMPERR_MALLOC;
     }
 
+    memset(&saved_sec_pdu, 0, sizeof(saved_sec_pdu));
+    if (pdu->version == SNMP_VERSION_3) {
+        int sec_model = (pdu->securityModel != SNMP_DEFAULT_SECMODEL) ?
+            pdu->securityModel : session->securityModel;
+
+        if (sec_model == SNMP_DEFAULT_SECMODEL)
+            sec_model = netsnmp_default_secmodel();
+
+        sptr = find_sec_mod(sec_model);
+        /*
+         * TSM consumes and frees pdu->securityStateRef on the first
+         * encode attempt; keep a clone so GETBULK trimming can rebuild.
+         */
+        if (bulk && sec_model == NETSNMP_TSM_SECURITY_MODEL &&
+            pdu->securityStateRef && sptr && sptr->pdu_clone) {
+            saved_sec_pdu.securityModel = sec_model;
+            if (sptr->pdu_clone(pdu, &saved_sec_pdu) != SNMPERR_SUCCESS) {
+                SNMP_FREE(pktbuf);
+                session->s_snmp_errno = SNMPERR_MALLOC;
+                return SNMPERR_MALLOC;
+            }
+        }
+    }
+
 #ifdef TEMPORARILY_DISABLED
     /*
      *  NULL variable are allowed in certain PDU types.
@@ -5654,49 +5911,73 @@ _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
 
 
     /*
-     * Build the message to send. If a bulk response is too big, switch to
-     * forward encoding and set a flag to drop varbinds to make it fit.
+     * Build the message to send. If a bulk response exceeds msgMaxSize,
+     * trim trailing varbinds until it fits.
      */
-    do {
-        packet = NULL;
-        length = 0;
-        result = netsnmp_build_packet(isp, session, pdu, &pktbuf, &pktbuf_len,
-                                      &packet, &length);
-        if (0 != result)
-            break;
+    packet = NULL;
+    length = 0;
+    result = netsnmp_build_packet(isp, session, pdu, &pktbuf, &pktbuf_len,
+                                  &packet, &length);
 
-        if (orig_count) { /* 2nd pass, see how many varbinds remain */
-            curr_count = count_varbinds(pdu->variables);
-            DEBUGMSGTL(("sess_async_send", " vb count: %d -> %d\n", orig_count,
-                        curr_count));
-            DEBUGMSGTL(("sess_async_send", " pdu_len: %" NETSNMP_PRIz "d -> %" NETSNMP_PRIz "d (max %ld)\n",
-                        orig_length, length, pdu->msgMaxSize));
-        }
+    if (!sptr && pdu->version == SNMP_VERSION_3)
+        sptr = find_sec_mod(pdu->securityModel);
 
-        /** if length is less than max size, we're done (success). */
-        if (length <= pdu->msgMaxSize)
-            break;
-
-        DEBUGMSGTL(("sess_async_send", "length %" NETSNMP_PRIz "d exceeds maximum %ld\n",
+    if (0 == result && length > (size_t)pdu->msgMaxSize) {
+        DEBUGMSGTL(("sess_async_send",
+                    "length %" NETSNMP_PRIz "d exceeds maximum %ld\n",
                     length, pdu->msgMaxSize));
-
-        /** packet too big. if this is not a bulk request, we're done (err). */
         if (!bulk) {
-           session->s_snmp_errno = SNMPERR_TOO_LONG;
-           break;
-        }
-
-        /** rebuild bulk response with truncation and fixed size */
-        pdu->flags |= UCD_MSG_FLAG_FORWARD_ENCODE | UCD_MSG_FLAG_BULK_TOOBIG;
-        pktbuf_len = pdu->msgMaxSize;
-
-        /** save original number of varbinds & length */
-        if (0 == orig_count) {
-            curr_count = orig_count = count_varbinds(pdu->variables);
+            session->s_snmp_errno = SNMPERR_TOO_LONG;
+        } else {
+            orig_count = _count_active_varbinds(pdu->variables);
+            curr_count = orig_count;
             orig_length = length;
+            result = _build_bulk_trimmed_packet(isp, session, pdu, sptr,
+                                                &saved_sec_pdu, &pktbuf,
+                                                &pktbuf_len, &packet, &length,
+                                                orig_count, &curr_count,
+                                                use_forward, 0);
+            if (0 == result) {
+                DEBUGMSGTL(("sess_async_send", " vb count: %d -> %d\n",
+                            orig_count, curr_count));
+                DEBUGMSGTL(("sess_async_send",
+                            " pdu_len: %" NETSNMP_PRIz "d -> %"
+                            NETSNMP_PRIz "d (max %ld)\n",
+                            orig_length, length, pdu->msgMaxSize));
+            }
         }
+    } else if (0 != result && use_forward &&
+               (pdu->version != SNMP_VERSION_3 ||
+                (sptr && sptr->encode_forward)) &&
+               (session->s_snmp_errno == SNMPERR_TOO_LONG ||
+                session->s_snmp_errno == SNMPERR_BAD_ASN1_BUILD)) {
+        orig_count = _count_active_varbinds(pdu->variables);
+        curr_count = orig_count;
+        if (session->s_snmp_errno == SNMPERR_TOO_LONG ||
+            _forward_all_varbinds_valid(pdu)) {
+            if (!bulk || orig_count <= 1) {
+                session->s_snmp_errno = SNMPERR_TOO_LONG;
+            } else {
+                session->s_snmp_errno = 0;
+                result = _build_bulk_trimmed_packet(isp, session, pdu, sptr,
+                                                    &saved_sec_pdu, &pktbuf,
+                                                    &pktbuf_len, &packet,
+                                                    &length, orig_count,
+                                                    &curr_count, use_forward,
+                                                    SNMPERR_TOO_LONG);
+                if (0 == result) {
+                    DEBUGMSGTL(("sess_async_send", " vb count: %d -> %d\n",
+                                orig_count, curr_count));
+                    DEBUGMSGTL(("sess_async_send",
+                                " pdu_len: (forward overflow) -> %"
+                                NETSNMP_PRIz "d (max %ld)\n",
+                                length, pdu->msgMaxSize));
+                }
+            }
+        }
+    }
 
-    } while(1);
+    free_securityStateRef(&saved_sec_pdu);
 
     DEBUGMSGTL(("sess_async_send",
                 "final pktbuf_len after building packet %" NETSNMP_PRIz "u\n",
