@@ -60,6 +60,13 @@ _unregister_notification_cb(int major, int minor,
 static struct header_complex_index *snmpNotifyTableStorage = NULL;
 static int _active = 0;
 
+struct snmpNotifyTable_iter {
+    struct header_complex_index *next;
+    struct snmpNotifyTable_iter *prev;
+};
+
+static struct snmpNotifyTable_iter *_active_notify_iters = NULL;
+
 static int
 _checkFilter(const char* paramName, netsnmp_pdu *pdu)
 {
@@ -213,56 +220,61 @@ int
 send_notifications(int major, int minor, void *serverarg, void *clientarg)
 {
     struct header_complex_index *hptr;
+    struct snmpNotifyTable_iter iter;
     struct snmpNotifyTable_data *nptr;
-    netsnmp_session *sess, *sptr;
+    netsnmp_session *sess, *sptr, *next_sptr;
     netsnmp_pdu    *template_pdu = (netsnmp_pdu *) serverarg;
     int             count = 0;
 
     DEBUGMSGTL(("send_notifications", "starting: pdu=%p, vars=%p\n",
                 template_pdu, template_pdu->variables));
 
-    for (hptr = snmpNotifyTableStorage; hptr; hptr = hptr->next) {
+    iter.prev = _active_notify_iters;
+    _active_notify_iters = &iter;
+    for (hptr = snmpNotifyTableStorage; hptr; hptr = iter.next) {
+        int notify_type;
+
+        iter.next = hptr->next;
         nptr = (struct snmpNotifyTable_data *) hptr->data;
-        if (nptr->snmpNotifyRowStatus != RS_ACTIVE)
-            continue;
-        if (!nptr->snmpNotifyTag)
-            continue;
+        if (nptr->snmpNotifyRowStatus == RS_ACTIVE && nptr->snmpNotifyTag) {
+            notify_type = nptr->snmpNotifyType;
+            sess = get_target_sessions(nptr->snmpNotifyTag, NULL, NULL);
 
-        sess = get_target_sessions(nptr->snmpNotifyTag, NULL, NULL);
-
-        /*
-         * filter appropriately, per section 6 of RFC 3413
-         */
-
-        for (sptr = sess; sptr; sptr = sptr->next) {
+            /*
+             * filter appropriately, per section 6 of RFC 3413
+             */
+            for (sptr = sess; sptr; sptr = next_sptr) {
+                next_sptr = sptr->next;
 #ifndef NETSNMP_DISABLE_SNMPV1
-            if (sptr->version == SNMP_VERSION_1 &&
-                minor != SNMPD_CALLBACK_SEND_TRAP1) {
-                continue;
-            } else
+                if (sptr->version == SNMP_VERSION_1 &&
+                    minor != SNMPD_CALLBACK_SEND_TRAP1) {
+                    continue;
+                } else
 #endif
-            if (sptr->version == SNMP_VERSION_3
+                if (sptr->version == SNMP_VERSION_3
 #ifndef NETSNMP_DISABLE_SNMPV2C
-                 || sptr->version == SNMP_VERSION_2c
+                     || sptr->version == SNMP_VERSION_2c
 #endif
-                    ) {
-                if(minor != SNMPD_CALLBACK_SEND_TRAP2)
-                    continue;
-                if (nptr->snmpNotifyType == SNMPNOTIFYTYPE_INFORM) {
-                    template_pdu->command = SNMP_MSG_INFORM;
-                } else {
-                    template_pdu->command = SNMP_MSG_TRAP2;
+                        ) {
+                    if (minor != SNMPD_CALLBACK_SEND_TRAP2)
+                        continue;
+                    if (notify_type == SNMPNOTIFYTYPE_INFORM) {
+                        template_pdu->command = SNMP_MSG_INFORM;
+                    } else {
+                        template_pdu->command = SNMP_MSG_TRAP2;
+                    }
                 }
-            }
-            if (sess->paramName) {
-                int filter = _checkFilter(sess->paramName, template_pdu);
-                if (filter)
-                    continue;
-            }
-            send_trap_to_sess(sptr, template_pdu);
-            ++count;
-        } /* for(sptr) */
+                if (sptr->paramName) {
+                    int filter = _checkFilter(sptr->paramName, template_pdu);
+                    if (filter)
+                        continue;
+                }
+                send_trap_to_sess(sptr, template_pdu);
+                ++count;
+            } /* for(sptr) */
+        }
     } /* for(hptr) */
+    _active_notify_iters = iter.prev;
 
     DEBUGMSGTL(("send_notifications", "sent %d notifications\n", count));
 
@@ -368,6 +380,12 @@ notifyTable_register_notifications(int major, int minor,
     ptr->paramsData = netsnmp_memdup_nt(name, nameLen, &ptr->paramsLen);
     if (!ptr->paramsData || !ptr->tagListData || !ptr->nameData)
         goto bail;
+    if (!ss->paramName) {
+        ss->paramName = netsnmp_memdup_nt(ptr->paramsData, ptr->paramsLen,
+                                          NULL);
+        if (!ss->paramName)
+            goto bail;
+    }
     ptr->storageType = ST_READONLY;
     ptr->rowStatus = RS_ACTIVE;
     ptr->sess = ss;
@@ -668,10 +686,16 @@ struct snmpNotifyTable_data *
 snmpNotifyTable_extract(struct snmpNotifyTable_data *thedata)
 {
     struct header_complex_index *hptr;
+    struct snmpNotifyTable_iter *it;
 
     hptr = header_complex_find_entry(snmpNotifyTableStorage, thedata);
     if (NULL == hptr)
         return NULL;
+
+    for (it = _active_notify_iters; it; it = it->prev) {
+        if (it->next == hptr)
+            it->next = hptr->next;
+    }
 
     return header_complex_extract_entry((struct header_complex_index**)
                                         &snmpNotifyTableStorage, hptr);

@@ -92,6 +92,30 @@ struct trap_sink {
 
 struct trap_sink *sinks = NULL;
 
+struct trap_sink_iter {
+    struct trap_sink *next;
+    struct trap_sink_iter *prev;
+};
+
+static struct trap_sink_iter *_active_trap_sink_iters = NULL;
+
+static struct trap_sink *
+_trap_sink_unlink(struct trap_sink *sp, struct trap_sink *prev)
+{
+    struct trap_sink_iter *it;
+    struct trap_sink *next = sp->next;
+
+    for (it = _active_trap_sink_iters; it; it = it->prev) {
+        if (it->next == sp)
+            it->next = next;
+    }
+    if (prev)
+        prev->next = next;
+    else
+        sinks = next;
+    return next;
+}
+
 const oid       objid_enterprisetrap[] = { NETSNMP_NOTIFICATION_MIB };
 const oid       trap_version_id[] = { NETSNMP_SYSTEM_MIB };
 const int       enterprisetrap_len = OID_LENGTH(objid_enterprisetrap);
@@ -293,7 +317,24 @@ handle_disconnect_packet(int operation, netsnmp_session *session, int reqid,
         snmp_log(LOG_WARNING,
                     "send_trap: re-opening of TCP connection is not supported.\n");
 
-        netsnmp_unregister_notification(session->paramName, strlen(session->paramName));
+        if (session->paramName)
+            netsnmp_unregister_notification(session->paramName,
+                                            strlen(session->paramName));
+        {
+            struct trap_sink *sp = sinks, *prev = NULL;
+
+            while (sp) {
+                if (sp->sesp == session) {
+                    struct trap_sink *next = _trap_sink_unlink(sp, prev);
+
+                    free(sp);
+                    sp = next;
+                    continue;
+                }
+                prev = sp;
+                sp = sp->next;
+            }
+        }
     }
     return 1;
 }
@@ -315,11 +356,7 @@ remove_trap_session(netsnmp_session * ss)
     DEBUGMSGTL(("trap", "removing trap sessions\n"));
     while (sp) {
         if (sp->sesp == ss) {
-            if (prev) {
-                prev->next = sp->next;
-            } else {
-                sinks = sp->next;
-            }
+            _trap_sink_unlink(sp, prev);
             /*
              * I don't believe you *really* want to close the session here;
              * it may still be in use for other purposes.  In particular this
@@ -476,12 +513,11 @@ create_trap_session(char *sink, u_short sinkport,
 void
 snmpd_free_trapsinks(void)
 {
-    struct trap_sink *sp = sinks;
+    struct trap_sink *sp;
     DEBUGMSGTL(("trap", "freeing trap sessions\n"));
-    while (sp) {
-        sinks = sinks->next;
+    while ((sp = sinks) != NULL) {
+        _trap_sink_unlink(sp, NULL);
         free_trap_session(sp);
-        sp = sinks;
     }
 }
 
@@ -853,6 +889,7 @@ netsnmp_send_traps(int trap, int specific,
     in_addr_t             *pdu_in_addr_t;
     u_long                 uptime;
     struct trap_sink *sink;
+    struct trap_sink_iter sink_iter;
     const char            *v1trapaddress;
     int                    res = 0;
 
@@ -1041,7 +1078,10 @@ netsnmp_send_traps(int trap, int specific,
      *   and call the trap callback routines,
      *   providing an appropriately formatted PDU in each case
      */
-    for (sink = sinks; sink; sink = sink->next) {
+    sink_iter.prev = _active_trap_sink_iters;
+    _active_trap_sink_iters = &sink_iter;
+    for (sink = sinks; sink; sink = sink_iter.next) {
+        sink_iter.next = sink->next;
 #ifndef NETSNMP_DISABLE_SNMPV1
         if (sink->version == SNMP_VERSION_1) {
             if (template_v1pdu &&
@@ -1056,6 +1096,7 @@ netsnmp_send_traps(int trap, int specific,
             send_trap_to_sess(sink->sesp, template_v2pdu);
         }
     }
+    _active_trap_sink_iters = sink_iter.prev;
 #ifndef NETSNMP_DISABLE_SNMPV1
     if (template_v1pdu)
         snmp_call_callbacks(SNMP_CALLBACK_APPLICATION,
@@ -1253,7 +1294,7 @@ send_trap_to_sess(netsnmp_session * sess, netsnmp_pdu *template_pdu)
     }
     DEBUGIF("trap") {
         struct session_list *sessp = snmp_sess_pointer(sess);
-        netsnmp_transport *t = sessp->transport;
+        netsnmp_transport *t = sessp ? sessp->transport : NULL;
         const void *dst = template_pdu->transport_data;
         const int dst_len = template_pdu->transport_data_length;
         char *peer = NULL;
@@ -1328,14 +1369,17 @@ send_trap_to_sess(netsnmp_session * sess, netsnmp_pdu *template_pdu)
     }
 
     if (result == 0) {
-        snmp_sess_perror("snmpd: send_trap", sess);
+        if (snmp_sess_pointer(sess) != NULL)
+            snmp_sess_perror("snmpd: send_trap", sess);
+        else
+            snmp_log(LOG_ERR, "snmpd: send_trap: session closed\n");
         snmp_free_pdu(pdu);
         /** trap stats for failure handled in callback */
     } else {
         snmp_increment_statistic(STAT_SNMPOUTTRAPS);
         snmp_increment_statistic(STAT_SNMPOUTPKTS);
 #ifndef NETSNMP_NO_TRAP_STATS
-        if (sess->trap_stats) {
+        if (snmp_sess_pointer(sess) != NULL && sess->trap_stats) {
             sess->trap_stats->sent_last_sent = netsnmp_get_agent_uptime();
             ++sess->trap_stats->sent_count;
             _dump_trap_stats(sess);
