@@ -4845,6 +4845,8 @@ handle_pdu(netsnmp_agent_session *asp)
         asp->requests =
             calloc(asp->vbcount ? asp->vbcount : 1,
                    sizeof(netsnmp_request_info));
+        if (NULL == asp->requests)
+            return SNMP_ERR_GENERR;
         /*
          * collect varbinds 
          */
