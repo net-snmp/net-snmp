@@ -60,7 +60,7 @@ parse_mteOTable(const char *token, char *line)
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,    &len);
     len   = MTE_STR1_LEN; vp = oname;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,    &len);
-    line  = read_config_read_data(ASN_UNSIGNED,  line, &index, &len);
+    line  = read_config_read_data_ulong(ASN_UNSIGNED, line, &index);
 
     DEBUGMSG(("disman:event:conf", "(%s, %s, %lu) ", owner, oname, index));
 
@@ -124,6 +124,7 @@ int
 store_mteOTable(int majorID, int minorID, void *serverarg, void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr, *cp;
     void           *vp;
     size_t          tint;
@@ -151,17 +152,27 @@ store_mteOTable(int majorID, int minorID, void *serverarg, void *clientarg)
         cptr = line + strlen(line);
 
         cp = entry->mteOwner; tint = strlen( cp );
-        cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                       &cp, &tint);
         cp = entry->mteOName; tint = strlen( cp );
-        cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
-        cptr = read_config_store_data(ASN_UNSIGNED,  cptr,
-                                      &entry->mteOIndex, NULL);
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                       cptr ? end - cptr : 0, &cp, &tint);
+        cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                             cptr ? end - cptr : 0,
+                                             (u_long)entry->mteOIndex);
         vp   = entry->mteObjectID;
-        cptr = read_config_store_data(ASN_OBJECT_ID, cptr, &vp,
-                                      &entry->mteObjectID_len);
-        tint = entry->flags & (MTE_OBJECT_FLAG_WILD|MTE_OBJECT_FLAG_ACTIVE); 
-        cptr = read_config_store_data(ASN_UNSIGNED,  cptr, &tint, NULL);
-        snmpd_store_config(line);
+        cptr = read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                       cptr ? end - cptr : 0, &vp,
+                                       &entry->mteObjectID_len);
+        cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                             cptr ? end - cptr : 0,
+                                             entry->flags &
+                                             (MTE_OBJECT_FLAG_WILD |
+                                              MTE_OBJECT_FLAG_ACTIVE));
+        if (cptr)
+            snmpd_store_config(line);
+        else
+            snmp_log(LOG_ERR, "store_mteOTable: line buffer too small\n");
     }
 
     DEBUGMSGTL(("disman:event:conf", "  done.\n"));

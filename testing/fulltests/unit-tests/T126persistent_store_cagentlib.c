@@ -236,6 +236,9 @@ run_t126(void)
 #ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
     struct snmpNotifyFilterProfileTable_data *fp_ok = NULL;
 #endif
+#if defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && defined(USING_DISMAN_EVENT_MTEEVENTCONF_MODULE)
+    netsnmp_tdata_row *erow = NULL;
+#endif
 #if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
     netsnmp_tdata_row *srow = NULL;
 #endif
@@ -578,6 +581,29 @@ run_t126(void)
     }
 #endif
 
+#if defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && defined(USING_DISMAN_EVENT_MTEEVENTCONF_MODULE)
+    init_event_table_data();
+    erow = mteEvent_createEntry("o126", "evok", 0);
+    if (erow && erow->data) {
+        static const oid ev_oid[] = { 1, 3, 6, 1, 2, 1 };
+        struct mteEvent *e = (struct mteEvent *)erow->data;
+
+        strlcpy(e->mteEventComment, "ev\ncmt", sizeof(e->mteEventComment));
+        e->mteEventActions = MTE_EVENT_NOTIFICATION | MTE_EVENT_SET;
+        memcpy(e->mteNotification, ev_oid, sizeof(ev_oid));
+        e->mteNotification_len = OID_LENGTH(ev_oid);
+        strlcpy(e->mteNotifyOwner, "o126", sizeof(e->mteNotifyOwner));
+        strlcpy(e->mteNotifyObjects, "obj1", sizeof(e->mteNotifyObjects));
+        memcpy(e->mteSetOID, ev_oid, sizeof(ev_oid));
+        e->mteSetOID_len = OID_LENGTH(ev_oid);
+        e->mteSetValue = -42;
+        strlcpy(e->mteSetTarget, "tgt", sizeof(e->mteSetTarget));
+        strlcpy(e->mteSetContext, "ctx", sizeof(e->mteSetContext));
+        e->flags = MTE_EVENT_FLAG_ENABLED | MTE_EVENT_FLAG_ACTIVE;
+    }
+    store_mteETable(0, 0, NULL, NULL);
+#endif
+
 #if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
     init_schedule_container();
     srow = schedTable_createEntry("o126", "schok");
@@ -709,6 +735,51 @@ run_t126(void)
         OK(strstr(content, "snmpNotifyFilterProfileTable  \"t126fp\" 0x70726f660a31 3 1") != NULL,
            "snmpNotifyFilterProfileTable persists valid row via read_config_store_data2()");
 #endif
+#if defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && defined(USING_DISMAN_EVENT_MTEEVENTCONF_MODULE)
+        OK(strstr(content, "_mteETable  \"o126\" \"evok\" 0x65760a636d74 3") != NULL &&
+           strstr(content, "_mteENotTable  \"o126\" \"evok\" .1.3.6.1.2.1 \"o126\" \"obj1\"") != NULL &&
+           strstr(content, "_mteESetTable  \"o126\" \"evok\" .1.3.6.1.2.1 -42 \"tgt\" \"ctx\" 0") != NULL,
+           "store_mteETable persists _mteETable, _mteENotTable, and _mteESetTable");
+        {
+            char           *eline = t126_find_line_payload(content,
+                                                           "_mteETable ",
+                                                           NULL, NULL);
+            char           *nline = t126_find_line_payload(content,
+                                                           "_mteENotTable ",
+                                                           NULL, NULL);
+            char           *sline = t126_find_line_payload(content,
+                                                           "_mteESetTable ",
+                                                           NULL, NULL);
+            struct mteEvent *e = NULL;
+
+            if (erow) {
+                e = (struct mteEvent *)
+                    netsnmp_tdata_remove_and_delete_row(event_table_data,
+                                                        erow);
+                free(e);
+                erow = NULL;
+            }
+            if (eline && nline && sline) {
+                parse_mteETable("_mteETable", eline);
+                parse_mteENotTable("_mteENotTable", nline);
+                parse_mteESetTable("_mteESetTable", sline);
+            }
+            free(eline);
+            free(nline);
+            free(sline);
+            erow = netsnmp_tdata_row_first(event_table_data);
+            e = (erow && erow->data) ? (struct mteEvent *)erow->data : NULL;
+            OK(e != NULL &&
+               e->mteNotification_len == 6 &&
+               e->mteSetOID_len == 6 &&
+               e->mteSetValue == -42 &&
+               (e->flags & (MTE_EVENT_FLAG_ENABLED | MTE_EVENT_FLAG_ACTIVE |
+                            MTE_EVENT_FLAG_VALID)) ==
+               (MTE_EVENT_FLAG_ENABLED | MTE_EVENT_FLAG_ACTIVE |
+                MTE_EVENT_FLAG_VALID),
+               "mteEventConf cold-reloads >2-subid OIDs and negative mteSetValue");
+        }
+#endif
 #if defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE) && defined(USING_DISMAN_SCHEDULE_SCHEDCONF_MODULE)
         OK(strstr(content, "_schedTable  \"o126\" \"schok\" 0x7363680a64 2147483649 0x00000000000000000000005a000000000000000000a5 0x .1.3.6.1 -99 1 3") != NULL,
            "store_schedTable persists valid _schedTable row");
@@ -761,6 +832,18 @@ run_t126(void)
         schedule_table = NULL;
     }
 #endif
+#if defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && defined(USING_DISMAN_EVENT_MTEEVENTCONF_MODULE)
+    if (erow) {
+        struct mteEvent *e =
+            (struct mteEvent *)
+            netsnmp_tdata_remove_and_delete_row(event_table_data, erow);
+        free(e);
+    }
+    if (event_table_data) {
+        netsnmp_tdata_delete_table(event_table_data);
+        event_table_data = NULL;
+    }
+#endif
 
 #ifdef USING_DISMAN_EVENT_MTEOBJECTS_MODULE
     /*
@@ -801,14 +884,9 @@ run_t126(void)
 
 #if defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && defined(USING_DISMAN_EVENT_MTEEVENTCONF_MODULE)
     /*
-     * 9. Cold reload of _mteETable, _mteENotTable (>2 sub-ID OID), _mteESetTable.
+     * 9b. Truncated _mteETable/_mteENotTable/_mteESetTable lines on cold reload.
      */
     {
-        char            ebuf[] = "\"o126\" \"evcold\" \"cmt\" 3";
-        char            nbuf[] =
-            "\"o126\" \"evcold\" .1.3.6.1.4.1.8072.2.1.1 \"o126\" \"obj1\"";
-        char            sbuf[] =
-            "\"o126\" \"evcold\" .1.3.6.1.4.1.8072.2.1.2 7 \"tgt\" \"ctx\" 0";
         char            tbuf[] = "\"o126\" \"evtrunc\" \"cmt\"";
         char            tnot[] = "\"o126\" \"evtrunc\"";
         char            tset[] = "\"o126\" \"evtrunc\"";
@@ -816,9 +894,6 @@ run_t126(void)
         netsnmp_tdata_row *crow;
 
         init_event_table_data();
-        parse_mteETable("_mteETable", ebuf);
-        parse_mteENotTable("_mteENotTable", nbuf);
-        parse_mteESetTable("_mteESetTable", sbuf);
         parse_mteETable("_mteETable", tbuf);
         parse_mteENotTable("_mteENotTable", tnot);
         parse_mteESetTable("_mteESetTable", tset);
@@ -827,21 +902,18 @@ run_t126(void)
         memset(&nvar, 0, sizeof(nvar));
         snmp_set_var_typed_value(&ovar, ASN_OCTET_STR, "o126", 4);
         snmp_set_var_typed_value(&nvar, ASN_PRIV_IMPLIED_OCTET_STR,
-                                 "evcold", 6);
+                                 "evtrunc", 7);
         ovar.next_variable = &nvar;
         crow = netsnmp_tdata_row_get_byidx(event_table_data, &ovar);
         if (crow && crow->data) {
             struct mteEvent *ce = (struct mteEvent *)crow->data;
 
-            OK(ce->mteNotification_len == 10 &&
-               ce->mteSetOID_len == 10 &&
-               ce->mteSetValue == 7 &&
-               (ce->flags & (MTE_EVENT_FLAG_ENABLED |
-                             MTE_EVENT_FLAG_ACTIVE)) ==
-               (MTE_EVENT_FLAG_ENABLED | MTE_EVENT_FLAG_ACTIVE),
-               "mteEventConf cold-reloads >2-subid Notification and Set OIDs");
+            OK(ce->mteNotification_len != MAX_OID_LEN &&
+               ce->mteSetOID_len != MAX_OID_LEN &&
+               !(ce->flags & (MTE_EVENT_FLAG_ENABLED | MTE_EVENT_FLAG_ACTIVE)),
+               "mteEventConf preserves defaults on truncated lines");
         } else {
-            OK(0, "mteEventConf cold-reload created event entry");
+            OK(0, "mteEventConf created truncated entry");
         }
         while ((crow = netsnmp_tdata_row_first(event_table_data)) != NULL) {
             struct mteEvent *ce =

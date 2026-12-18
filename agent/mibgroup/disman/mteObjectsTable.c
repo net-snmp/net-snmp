@@ -178,7 +178,6 @@ mteObjectsTable_add(struct mteObjectsTable_data *thedata)
 void
 parse_mteObjectsTable(const char *token, char *line)
 {
-    size_t          tmpint;
     struct mteObjectsTable_data *StorageTmp =
         SNMP_MALLOC_STRUCT(mteObjectsTable_data);
 
@@ -209,8 +208,8 @@ parse_mteObjectsTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->mteObjectsIndex, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->mteObjectsIndex);
 
     line =
         read_config_read_data(ASN_OBJECT_ID, line,
@@ -222,12 +221,10 @@ parse_mteObjectsTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteObjectsIDWildcard, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->mteObjectsIDWildcard);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->mteObjectsEntryStatus, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->mteObjectsEntryStatus);
 
 
 
@@ -250,6 +247,7 @@ store_mteObjectsTable(int majorID, int minorID, void *serverarg,
                       void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
     struct mteObjectsTable_data *StorageTmp;
     struct header_complex_index *hcindex;
@@ -269,33 +267,38 @@ store_mteObjectsTable(int majorID, int minorID, void *serverarg,
 
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->mteOwner,
-                                       &StorageTmp->mteOwnerLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                        &StorageTmp->mteOwner,
+                                        &StorageTmp->mteOwnerLen);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->mteObjectsName,
-                                       &StorageTmp->mteObjectsNameLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->mteObjectsName,
+                                        &StorageTmp->mteObjectsNameLen);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->mteObjectsIndex,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->mteObjectsIndex);
             cptr =
-                read_config_store_data(ASN_OBJECT_ID, cptr,
-                                       &StorageTmp->mteObjectsID,
-                                       &StorageTmp->mteObjectsIDLen);
+                read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->mteObjectsID,
+                                        &StorageTmp->mteObjectsIDLen);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->mteObjectsIDWildcard,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->mteObjectsIDWildcard);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->mteObjectsEntryStatus,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             mteObjectsEntryStatus);
 
 
 
-            snmpd_store_config(line);
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR,
+                         "store_mteObjectsTable: line buffer too small\n");
         }
     }
     DEBUGMSGTL(("mteObjectsTable", "done.\n"));
