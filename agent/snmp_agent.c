@@ -4912,12 +4912,8 @@ handle_pdu(netsnmp_agent_session *asp)
          * first pass 
          */
         status = handle_var_requests(asp);
-        if (status != SNMP_ERR_NOERROR) {
-            if (!inclusives)
-                return status;  /* should never really happen */
-            else
-                asp->status = SNMP_ERR_NOERROR;
-        }
+        if (status != SNMP_ERR_NOERROR)
+            return status;      /* should never really happen */
 
         /*
          * loop through our mib tree till we find an
