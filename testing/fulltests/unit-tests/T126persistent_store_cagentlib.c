@@ -79,9 +79,18 @@ t126_fmt_cb(void *ctx, char *buf, size_t len)
 #include "disman/event/mteObjects.h"
 #endif
 
+#ifdef USING_DISMAN_EVENT_MTEOBJECTSCONF_MODULE
+#include "disman/event/mteObjectsConf.h"
+#endif
+
 #if defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && defined(USING_DISMAN_EVENT_MTEEVENTCONF_MODULE)
 #include "disman/event/mteEvent.h"
 #include "disman/event/mteEventConf.h"
+#endif
+
+#if defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && defined(USING_DISMAN_EVENT_MTETRIGGERCONF_MODULE)
+#include "disman/event/mteTrigger.h"
+#include "disman/event/mteTriggerConf.h"
 #endif
 
 static char *
@@ -718,6 +727,160 @@ run_t126(void)
         }
         netsnmp_tdata_delete_table(event_table_data);
         event_table_data = NULL;
+    }
+#endif
+
+#if defined(USING_DISMAN_EVENT_MTEOBJECTS_MODULE) && defined(USING_DISMAN_EVENT_MTEOBJECTSCONF_MODULE)
+    /*
+     * 10. parse_mteOTable() handles duplicate failure and truncated lines.
+     */
+    {
+        char            obuf1[] = "\"o126\" \"ob1\" 1 .1.3.6.1.2.1 3";
+        char            obuf2[] = "\"o126\" \"ob1\" 1 .1.3.6.1.9.9 3";
+        char            otrunc[] = "\"o126\" \"obtrunc\" 2";
+        char            ostrunc[] = "\"o126\" \"objtrunc\" 1 .1.3.6.1 1";
+        netsnmp_variable_list ovar, nvar, ivar;
+        netsnmp_tdata_row *crow;
+        long            idx = 2;
+
+        init_objects_table_data();
+        parse_mteOTable("_mteOTable", obuf1);
+        parse_mteOTable("_mteOTable", obuf2);
+        parse_mteOTable("_mteOTable", otrunc);
+        parse_mteOTable("mteObjectsTable", ostrunc);
+
+        memset(&ovar, 0, sizeof(ovar));
+        memset(&nvar, 0, sizeof(nvar));
+        memset(&ivar, 0, sizeof(ivar));
+        snmp_set_var_typed_value(&ovar, ASN_OCTET_STR, "o126", 4);
+        snmp_set_var_typed_value(&nvar, ASN_OCTET_STR, "obtrunc", 7);
+        snmp_set_var_typed_value(&ivar, ASN_INTEGER, &idx, sizeof(idx));
+        ovar.next_variable = &nvar;
+        nvar.next_variable = &ivar;
+        crow = netsnmp_tdata_row_get_byidx(objects_table_data, &ovar);
+        OK(crow && crow->data &&
+           ((struct mteObject *)crow->data)->mteObjectID_len != MAX_OID_LEN,
+           "parse_mteOTable avoids MAX_OID_LEN on truncated line");
+
+        idx = 1;
+        snmp_set_var_typed_value(&nvar, ASN_OCTET_STR, "ob1", 3);
+        snmp_set_var_typed_value(&ivar, ASN_INTEGER, &idx, sizeof(idx));
+        crow = netsnmp_tdata_row_get_byidx(objects_table_data, &ovar);
+        OK(crow && crow->data &&
+           ((struct mteObject *)crow->data)->mteObjectID_len == 6 &&
+           ((struct mteObject *)crow->data)->mteObjectID[4] == 2,
+           "parse_mteOTable preserves original entry when duplicate index fails");
+
+        snmp_set_var_typed_value(&nvar, ASN_OCTET_STR, "objtrunc", 8);
+        crow = netsnmp_tdata_row_get_byidx(objects_table_data, &ovar);
+        OK(crow && crow->data &&
+           (((struct mteObject *)crow->data)->flags &
+            MTE_OBJECT_FLAG_WILD) != 0 &&
+           (((struct mteObject *)crow->data)->flags &
+            MTE_OBJECT_FLAG_ACTIVE) == 0,
+           "parse_mteOTable drops missing status column on truncated line");
+
+        while ((crow = netsnmp_tdata_row_first(objects_table_data)) != NULL) {
+            struct mteObject *oe =
+                (struct mteObject *)
+                netsnmp_tdata_remove_and_delete_row(objects_table_data, crow);
+            free(oe);
+        }
+        netsnmp_tdata_delete_table(objects_table_data);
+        objects_table_data = NULL;
+    }
+#endif
+
+#if defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && defined(USING_DISMAN_EVENT_MTETRIGGERCONF_MODULE)
+    /*
+     * 11. parse_mteT*Table() guard OID lengths and reused temporaries.
+     */
+    {
+        char            ttrunc[] = "\"o126\" \"trtrunc\" \"cmt\"";
+        char            tdtrunc[] = "\"o126\" \"trtrunc\"";
+        char            ltrunc[] =
+            "\"o126\" \"trleg\" \"c\" 0x40 2 .1.3.6.1 1 \"t\" \"x\" 1 600 \"o\" \"ob\" 1";
+        char            td_strunc[] = "\"o126\" \"tdstr\" .1.3.6.1 8";
+        char            ex_strunc[] = "\"o126\" \"exstr\"";
+        char            bl_strunc[] = "\"o126\" \"blstr\"";
+        netsnmp_variable_list ovar, nvar;
+        netsnmp_tdata_row *crow;
+
+        init_trigger_table_data();
+        parse_mteTTable("_mteTTable", ttrunc);
+        parse_mteTDTable("_mteTDTable", tdtrunc);
+        parse_mteTriggerTable("mteTriggerTable", ltrunc);
+        parse_mteTDTable("_mteTDTable", td_strunc);
+        parse_mteTExTable("_mteTExTable", ex_strunc);
+        parse_mteTBlTable("_mteTBlTable", bl_strunc);
+
+        memset(&ovar, 0, sizeof(ovar));
+        memset(&nvar, 0, sizeof(nvar));
+        snmp_set_var_typed_value(&ovar, ASN_OCTET_STR, "o126", 4);
+        snmp_set_var_typed_value(&nvar, ASN_PRIV_IMPLIED_OCTET_STR,
+                                 "trtrunc", 7);
+        ovar.next_variable = &nvar;
+        crow = netsnmp_tdata_row_get_byidx(trigger_table_data, &ovar);
+        if (crow && crow->data) {
+            struct mteTrigger *te = (struct mteTrigger *)crow->data;
+
+            OK(te->mteTriggerValueID_len != MAX_OID_LEN &&
+               te->mteDeltaDiscontID_len != MAX_OID_LEN,
+               "parse_mteT*Table avoids MAX_OID_LEN on truncated lines");
+        } else {
+            OK(0, "parse_mteT*Table created truncated entry");
+        }
+
+        snmp_set_var_typed_value(&nvar, ASN_PRIV_IMPLIED_OCTET_STR,
+                                 "trleg", 5);
+        crow = netsnmp_tdata_row_get_byidx(trigger_table_data, &ovar);
+        if (crow && crow->data) {
+            struct mteTrigger *rt_trunc = (struct mteTrigger *)crow->data;
+
+            OK((rt_trunc->flags & MTE_TRIGGER_FLAG_ENABLED) != 0 &&
+               (rt_trunc->flags & MTE_TRIGGER_FLAG_ACTIVE) == 0 &&
+               (rt_trunc->flags & MTE_TRIGGER_FLAG_DWILD) == 0,
+               "parse_mteTriggerTable ignores stale tmp on truncated line");
+        } else {
+            OK(0, "parse_mteTriggerTable created truncated entry");
+        }
+
+        snmp_set_var_typed_value(&nvar, ASN_PRIV_IMPLIED_OCTET_STR,
+                                 "tdstr", 5);
+        crow = netsnmp_tdata_row_get_byidx(trigger_table_data, &ovar);
+        OK(crow && crow->data &&
+           (((struct mteTrigger *)crow->data)->flags &
+            MTE_TRIGGER_FLAG_DWILD) != 0 &&
+           ((struct mteTrigger *)crow->data)->mteDeltaDiscontIDType ==
+           MTE_DELTAD_TTICKS,
+           "parse_mteTDTable preserves DiscontIDType on truncated line");
+
+        snmp_set_var_typed_value(&nvar, ASN_PRIV_IMPLIED_OCTET_STR,
+                                 "exstr", 5);
+        crow = netsnmp_tdata_row_get_byidx(trigger_table_data, &ovar);
+        OK(crow && crow->data &&
+           ((struct mteTrigger *)crow->data)->mteTExTest ==
+           (MTE_EXIST_PRESENT | MTE_EXIST_ABSENT) &&
+           ((struct mteTrigger *)crow->data)->mteTExStartup ==
+           (MTE_EXIST_PRESENT | MTE_EXIST_ABSENT),
+           "parse_mteTExTable preserves Existence defaults on truncated line");
+
+        snmp_set_var_typed_value(&nvar, ASN_PRIV_IMPLIED_OCTET_STR,
+                                 "blstr", 5);
+        crow = netsnmp_tdata_row_get_byidx(trigger_table_data, &ovar);
+        OK(crow && crow->data &&
+           ((struct mteTrigger *)crow->data)->mteTBoolComparison ==
+           MTE_BOOL_UNEQUAL,
+           "parse_mteTBlTable preserves BoolComparison on truncated line");
+
+        while ((crow = netsnmp_tdata_row_first(trigger_table_data)) != NULL) {
+            struct mteTrigger *te =
+                (struct mteTrigger *)
+                netsnmp_tdata_remove_and_delete_row(trigger_table_data, crow);
+            free(te);
+        }
+        netsnmp_tdata_delete_table(trigger_table_data);
+        trigger_table_data = NULL;
     }
 #endif
 

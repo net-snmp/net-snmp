@@ -796,7 +796,7 @@ char *
 _parse_mteTCols( char *line, struct mteTrigger *entry, int bcomp )
 {
     void  *vp;
-    size_t tmp;
+    unsigned int tmp = 0;
     size_t len;
 
     len  = MTE_STR2_LEN; vp = entry->mteTriggerComment;
@@ -813,32 +813,43 @@ _parse_mteTCols( char *line, struct mteTrigger *entry, int bcomp )
         len  = 1;
         vp   = &entry->mteTriggerTest;
         line = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
-        line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-        if (tmp == 2)
-            entry->flags |= MTE_TRIGGER_FLAG_DELTA;
+        if (line) {
+            tmp = 0;
+            line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
+            if (tmp == 2)
+                entry->flags |= MTE_TRIGGER_FLAG_DELTA;
+        }
     }
-    vp   = entry->mteTriggerValueID;
-    entry->mteTriggerValueID_len = MAX_OID_LEN;
-    line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                &entry->mteTriggerValueID_len);
+    if (line) {
+        vp   = entry->mteTriggerValueID;
+        entry->mteTriggerValueID_len = MAX_OID_LEN;
+        line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                    &entry->mteTriggerValueID_len);
+    }
     if (bcomp) {
         /*
          * The newer style combines the various boolean values
          *   into a single field (which comes later).
          * Backwards compatability means reading these individually. 
          */
-        line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-        if (tmp == TV_TRUE)
-            entry->flags |= MTE_TRIGGER_FLAG_VWILD;
+        if (line) {
+            tmp = 0;
+            line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
+            if (tmp == TV_TRUE)
+                entry->flags |= MTE_TRIGGER_FLAG_VWILD;
+        }
     }
     len  = MTE_STR2_LEN; vp = entry->mteTriggerTarget;
     line = read_config_read_data(ASN_OCTET_STR, line, &vp, &len);
     len  = MTE_STR2_LEN; vp = entry->mteTriggerContext;
     line = read_config_read_data(ASN_OCTET_STR, line, &vp, &len);
     if (bcomp) {
-        line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-        if (tmp == TV_TRUE)
-            entry->flags |= MTE_TRIGGER_FLAG_CWILD;
+        if (line) {
+            tmp = 0;
+            line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
+            if (tmp == TV_TRUE)
+                entry->flags |= MTE_TRIGGER_FLAG_CWILD;
+        }
     }
 
     line = read_config_read_data(ASN_UNSIGNED,  line,
@@ -857,21 +868,30 @@ _parse_mteTCols( char *line, struct mteTrigger *entry, int bcomp )
          * Backwards compatability stores the mteTriggerEnabled
          *   and mteTriggerEntryStatus values separately...
          */
-        line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-        if (tmp == TV_TRUE)
-            entry->flags |= MTE_TRIGGER_FLAG_ENABLED;
-        line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-        if (tmp == RS_ACTIVE)
-            entry->flags |= MTE_TRIGGER_FLAG_ACTIVE;
+        if (line) {
+            tmp = 0;
+            line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
+            if (tmp == TV_TRUE)
+                entry->flags |= MTE_TRIGGER_FLAG_ENABLED;
+        }
+        if (line) {
+            tmp = 0;
+            line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
+            if (tmp == RS_ACTIVE)
+                entry->flags |= MTE_TRIGGER_FLAG_ACTIVE;
+        }
     } else {
         /*
          * ... while the newer style combines all the assorted
          *       boolean values into this single field.
          */
-        line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-        entry->flags |= ( tmp &
-            (MTE_TRIGGER_FLAG_VWILD  |MTE_TRIGGER_FLAG_CWILD|
-             MTE_TRIGGER_FLAG_ENABLED|MTE_TRIGGER_FLAG_ACTIVE));
+        if (line) {
+            tmp = 0;
+            line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
+            entry->flags |= ( tmp &
+                (MTE_TRIGGER_FLAG_VWILD  |MTE_TRIGGER_FLAG_CWILD|
+                 MTE_TRIGGER_FLAG_ENABLED|MTE_TRIGGER_FLAG_ACTIVE));
+        }
     }
 
     return line;
@@ -899,6 +919,8 @@ parse_mteTTable(const char *token, char *line)
     len   = MTE_STR1_LEN; vp = tname;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteTrigger_entry( owner, tname );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, tname));
     
@@ -923,19 +945,24 @@ char *
 _parse_mteTDCols( char *line, struct mteTrigger *entry, int bcomp )
 {
     void  *vp;
-    size_t tmp;
+    unsigned int tmp = 0;
 
-    entry->mteDeltaDiscontID_len = MAX_OID_LEN;
-    vp   = entry->mteDeltaDiscontID;
-    line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                &entry->mteDeltaDiscontID_len);
-    line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-    if (bcomp) {
-        if ( tmp == TV_TRUE )
-            entry->flags |= MTE_TRIGGER_FLAG_DWILD;
-    } else {
-        if ( tmp & MTE_TRIGGER_FLAG_DWILD )
-            entry->flags |= MTE_TRIGGER_FLAG_DWILD;
+    if (line) {
+        entry->mteDeltaDiscontID_len = MAX_OID_LEN;
+        vp   = entry->mteDeltaDiscontID;
+        line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                    &entry->mteDeltaDiscontID_len);
+    }
+    if (line) {
+        tmp = 0;
+        line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
+        if (bcomp) {
+            if ( tmp == TV_TRUE )
+                entry->flags |= MTE_TRIGGER_FLAG_DWILD;
+        } else {
+            if ( tmp & MTE_TRIGGER_FLAG_DWILD )
+                entry->flags |= MTE_TRIGGER_FLAG_DWILD;
+        }
     }
     line = read_config_read_data(ASN_UNSIGNED,  line,
                                 &entry->mteDeltaDiscontIDType, NULL);
@@ -965,6 +992,8 @@ parse_mteTDTable(const char *token, char *line)
     len   = MTE_STR1_LEN; vp = tname;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteTrigger_entry( owner, tname );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, tname));
     
@@ -988,7 +1017,7 @@ char *
 _parse_mteTExCols( char *line, struct mteTrigger *entry, int bcomp )
 {
     void  *vp;
-    size_t tmp;
+    unsigned int tmp = 0;
     size_t len;
 
     if (bcomp) {
@@ -998,7 +1027,8 @@ _parse_mteTExCols( char *line, struct mteTrigger *entry, int bcomp )
         len  = 1;
         vp   = &entry->mteTExStartup;
         line = read_config_read_data(ASN_OCTET_STR,  line, &vp, &len);
-    } else {
+    } else if (line) {
+        tmp = 0;
         line  = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
         entry->mteTExStartup = ( tmp & 0xff ); tmp >>= 8;
         entry->mteTExTest    = ( tmp & 0xff );
@@ -1039,6 +1069,8 @@ parse_mteTExTable(const char *token, char *line)
     len   = MTE_STR1_LEN; vp = tname;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteTrigger_entry( owner, tname );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, tname));
     
@@ -1063,7 +1095,7 @@ char *
 _parse_mteTBlCols( char *line, struct mteTrigger *entry, int bcomp )
 {
     void  *vp;
-    size_t tmp;
+    unsigned int tmp = 0;
     size_t len;
 
     if (bcomp) {
@@ -1071,13 +1103,19 @@ _parse_mteTBlCols( char *line, struct mteTrigger *entry, int bcomp )
                                     &entry->mteTBoolComparison, NULL);
         line = read_config_read_data(ASN_INTEGER,   line,
                                     &entry->mteTBoolValue, NULL);
-        line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-        if (tmp == TV_TRUE)
-            entry->flags |= MTE_TRIGGER_FLAG_BSTART;
+        if (line) {
+            tmp = 0;
+            line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
+            if (tmp == TV_TRUE)
+                entry->flags |= MTE_TRIGGER_FLAG_BSTART;
+        }
     } else {
-        line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-        entry->mteTBoolComparison = ( tmp & 0x0f );
-        entry->flags             |= ( tmp & MTE_TRIGGER_FLAG_BSTART );
+        if (line) {
+            tmp = 0;
+            line = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
+            entry->mteTBoolComparison = ( tmp & 0x0f );
+            entry->flags             |= ( tmp & MTE_TRIGGER_FLAG_BSTART );
+        }
         line = read_config_read_data(ASN_INTEGER,   line,
                                     &entry->mteTBoolValue, NULL);
     }
@@ -1118,6 +1156,8 @@ parse_mteTBlTable(const char *token, char *line)
     len   = MTE_STR1_LEN; vp = tname;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteTrigger_entry( owner, tname );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, tname));
     
@@ -1203,6 +1243,8 @@ parse_mteTThTable(const char *token, char *line)
     len   = MTE_STR1_LEN; vp = tname;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteTrigger_entry( owner, tname );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, tname));
     
@@ -1244,6 +1286,8 @@ parse_mteTriggerTable(const char *token, char *line)
     len   = MTE_STR1_LEN; vp = tname;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteTrigger_entry( owner, tname );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, tname));
     

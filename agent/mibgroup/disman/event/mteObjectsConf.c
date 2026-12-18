@@ -42,8 +42,8 @@ parse_mteOTable(const char *token, char *line)
     char   owner[MTE_STR1_LEN+1];
     char   oname[MTE_STR1_LEN+1];
     void  *vp;
-    u_long index;
-    size_t tmpint;
+    u_long index = 0;
+    unsigned int tmpint = 0;
     size_t len;
     netsnmp_tdata_row *row;
     struct mteObject  *entry;
@@ -65,6 +65,10 @@ parse_mteOTable(const char *token, char *line)
     DEBUGMSG(("disman:event:conf", "(%s, %s, %lu) ", owner, oname, index));
 
     row   = mteObjects_createEntry( owner, oname, index, 0 );
+    if (!row || !row->data) {
+        config_perror("create mteObjects entry failure");
+        return;
+    }
     /* entry = (struct mteObject *)netsnmp_tdata_row_entry( row ); */
     entry = (struct mteObject *)row->data;
 
@@ -72,10 +76,12 @@ parse_mteOTable(const char *token, char *line)
     /*
      * Read in the accessible column values
      */
-    entry->mteObjectID_len = MAX_OID_LEN;
-    vp   = entry->mteObjectID;
-    line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                &entry->mteObjectID_len);
+    if (line) {
+        entry->mteObjectID_len = MAX_OID_LEN;
+        vp   = entry->mteObjectID;
+        line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                    &entry->mteObjectID_len);
+    }
 
     if (!strcasecmp(token, "mteObjectsTable")) {
         /*
@@ -83,16 +89,23 @@ parse_mteOTable(const char *token, char *line)
          *   these fields as separate (integer) values
          * Accept this (for backwards compatibility)
          */
-        line = read_config_read_data(ASN_UNSIGNED, line, &tmpint, &len);
-        if (tmpint == TV_TRUE)
-            entry->flags |= MTE_OBJECT_FLAG_WILD;
-        line = read_config_read_data(ASN_UNSIGNED, line, &tmpint, &len);
-        if (tmpint == RS_ACTIVE)
-            entry->flags |= MTE_OBJECT_FLAG_ACTIVE;
-    } else {
+        if (line) {
+            tmpint = 0;
+            line = read_config_read_data(ASN_UNSIGNED, line, &tmpint, &len);
+            if (tmpint == TV_TRUE)
+                entry->flags |= MTE_OBJECT_FLAG_WILD;
+        }
+        if (line) {
+            tmpint = 0;
+            line = read_config_read_data(ASN_UNSIGNED, line, &tmpint, &len);
+            if (tmpint == RS_ACTIVE)
+                entry->flags |= MTE_OBJECT_FLAG_ACTIVE;
+        }
+    } else if (line) {
         /*
          * This implementation saves the (relevant) flag bits directly
          */
+        tmpint = 0;
         line = read_config_read_data(ASN_UNSIGNED, line, &tmpint, &len);
         if (tmpint & MTE_OBJECT_FLAG_WILD)
             entry->flags |= MTE_OBJECT_FLAG_WILD;
