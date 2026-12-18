@@ -213,25 +213,40 @@ static int
 system_store(int a, int b, void *c, void *d)
 {
     char            line[SNMP_MAXBUF_MEDIUM];
-    char           *cur;
+    int             len;
 
     if (sysLocationSet > 0) {
-        cur = line + snprintf(line, sizeof(line), "psyslocation ");
-        read_config_save_octet_string(cur, (const u_char *)sysLocation,
-                                      strlen(sysLocation));
-        snmpd_store_config(line);
+        len = snprintf(line, sizeof(line), "psyslocation ");
+        if (len > 0 && (size_t)len < sizeof(line) &&
+            read_config_save_octet_string2(line + len, sizeof(line) - len,
+                                           (const u_char *)sysLocation,
+                                           strlen(sysLocation)))
+            snmpd_store_config(line);
+        else
+            snmp_log(LOG_ERR,
+                     "system_store: line buffer too small for psyslocation\n");
     }
     if (sysContactSet > 0) {
-        cur = line + snprintf(line, sizeof(line), "psyscontact ");
-        read_config_save_octet_string(cur, (const u_char *)sysContact,
-                                      strlen(sysContact));
-        snmpd_store_config(line);
+        len = snprintf(line, sizeof(line), "psyscontact ");
+        if (len > 0 && (size_t)len < sizeof(line) &&
+            read_config_save_octet_string2(line + len, sizeof(line) - len,
+                                           (const u_char *)sysContact,
+                                           strlen(sysContact)))
+            snmpd_store_config(line);
+        else
+            snmp_log(LOG_ERR,
+                     "system_store: line buffer too small for psyscontact\n");
     }
     if (sysNameSet > 0) {
-        cur = line + snprintf(line, sizeof(line), "psysname ");
-        read_config_save_octet_string(cur, (const u_char *)sysName,
-                                      strlen(sysName));
-        snmpd_store_config(line);
+        len = snprintf(line, sizeof(line), "psysname ");
+        if (len > 0 && (size_t)len < sizeof(line) &&
+            read_config_save_octet_string2(line + len, sizeof(line) - len,
+                                           (const u_char *)sysName,
+                                           strlen(sysName)))
+            snmpd_store_config(line);
+        else
+            snmp_log(LOG_ERR,
+                     "system_store: line buffer too small for psysname\n");
     }
 
     return 0;
