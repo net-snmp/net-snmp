@@ -5450,6 +5450,13 @@ netsnmp_build_packet(struct snmp_internal_session *isp, netsnmp_session *sp,
 #endif
     }
 
+    if (result < 0) {
+        *pkt_p = NULL;
+        *len_p = 0;
+    } else if (result > 0) {
+        result = 0;
+    }
+
     return result;
 }
 
@@ -5654,7 +5661,7 @@ _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
                     "sending %d of %d varbinds (-%d) from bulk response\n",
                     curr_count, orig_count, orig_count - curr_count));
 
-    if (length > pdu->msgMaxSize) {
+    if (result >= 0 && length > (size_t)pdu->msgMaxSize) {
         DEBUGMSGTL(("sess_async_send",
                     "length of packet (%" NETSNMP_PRIz "u) exceeded pdu maximum (%lu)\n",
                     length, pdu->msgMaxSize));
