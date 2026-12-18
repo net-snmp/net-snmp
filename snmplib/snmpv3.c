@@ -1140,7 +1140,13 @@ init_snmpv3_post_premib_config(int majorid, int minorid, void *serverarg,
 int
 snmpv3_store(int majorID, int minorID, void *serverarg, void *clientarg)
 {
-    char            line[SNMP_MAXBUF_SMALL];
+    /*
+     * Large enough for the "oldEngineID " prefix plus the engine ID written
+     * as "0x" + two hex digits per byte (c_engineID holds at most
+     * SNMP_MAXBUF_SMALL bytes) + a terminating NUL.
+     */
+    char            line[sizeof("oldEngineID ") + 2 +
+                         2 * SNMP_MAXBUF_SMALL + 1];
     u_char          c_engineID[SNMP_MAXBUF_SMALL];
     int             engineIDLen;
     const char     *type = (const char *) clientarg;
