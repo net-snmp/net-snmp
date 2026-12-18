@@ -4334,6 +4334,9 @@ handle_getnext_loop(netsnmp_agent_session *asp)
         if (netsnmp_check_for_delegated(asp)) {
             return SNMP_ERR_NOERROR;
         }
+        if (asp->flags & SNMP_AGENT_FLAGS_CANCEL_IN_PROGRESS)
+            return (asp->status != SNMP_ERR_NOERROR) ?
+                asp->status : SNMP_ERR_GENERR;
 
         /*
          * check vacm against results 
