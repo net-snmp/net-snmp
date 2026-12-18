@@ -13775,6 +13775,234 @@ test_main(void)
                 }
 #endif /* !NETSNMP_NO_WRITE_SUPPORT */
 
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+                /*
+                 * 4k. netsnmp_callback_hook_build() frees pre-allocated empty
+                 *     securityName / community buffers before populating
+                 *     session defaults.
+                 */
+                {
+                    static char cb_user[] = "cbuser";
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                    static u_char cb_comm[] = "cbcomm";
+#endif
+                    netsnmp_session cb_sess;
+                    netsnmp_pdu *cb_pdu;
+                    u_char ptk[4];
+                    size_t ptk_len;
+                    int hook_rc;
+
+                    memset(&cb_sess, 0, sizeof(cb_sess));
+                    cb_sess.version = SNMP_VERSION_3;
+                    cb_sess.securityName = cb_user;
+                    cb_sess.securityNameLen = 6;
+                    cb_sess.securityModel = SNMP_SEC_MODEL_USM;
+                    cb_sess.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    cb_pdu = snmp_pdu_create(SNMP_MSG_GET);
+                    if (cb_pdu) {
+                        cb_pdu->version = SNMP_VERSION_3;
+                        cb_pdu->securityName = strdup("");
+                        cb_pdu->securityNameLen = 0;
+                        ptk_len = sizeof(ptk);
+                        hook_rc = netsnmp_callback_hook_build(&cb_sess, cb_pdu,
+                                                              ptk, &ptk_len);
+                        OK(hook_rc == 1 && cb_pdu->securityName != NULL &&
+                           cb_pdu->securityNameLen == 6 &&
+                           memcmp(cb_pdu->securityName, "cbuser", 6) == 0,
+                           "callback_hook_build replaces empty securityName "
+                           "without leak");
+                        snmp_free_pdu(cb_pdu);
+                    } else {
+                        OK(0, "allocated SNMPv3 callback_hook_build PDU");
+                    }
+
+                    /*
+                     * SNMP_DEFAULT_SECMODEL on both session and PDU with NULL
+                     * NETSNMP_DS_LIB_SECMODEL must resolve safely to USM.
+                     */
+                    {
+                        const char *orig_sm = netsnmp_ds_get_string(
+                            NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_SECMODEL);
+                        char *saved_sm = orig_sm ? strdup(orig_sm) : NULL;
+
+                        netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                              NETSNMP_DS_LIB_SECMODEL, NULL);
+                        memset(&cb_sess, 0, sizeof(cb_sess));
+                        cb_sess.version = SNMP_VERSION_3;
+                        cb_sess.securityModel = SNMP_DEFAULT_SECMODEL;
+                        cb_sess.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                        cb_sess.securityName = cb_user;
+                        cb_sess.securityNameLen = 6;
+                        cb_pdu = snmp_pdu_create(SNMP_MSG_GET);
+                        if (cb_pdu) {
+                            cb_pdu->version = SNMP_VERSION_3;
+                            cb_pdu->securityModel = SNMP_DEFAULT_SECMODEL;
+                            ptk_len = sizeof(ptk);
+                            hook_rc = netsnmp_callback_hook_build(
+                                &cb_sess, cb_pdu, ptk, &ptk_len);
+                            OKF(hook_rc == 1 &&
+                                cb_pdu->securityModel == SNMP_SEC_MODEL_USM &&
+                                cb_pdu->securityName != NULL &&
+                                cb_pdu->securityNameLen == 6 &&
+                                memcmp(cb_pdu->securityName, "cbuser", 6) == 0,
+                                ("callback_hook_build resolves "
+                                 "SNMP_DEFAULT_SECMODEL with NULL "
+                                 "defSecurityModel (rc=%d sm=%d)",
+                                 hook_rc, cb_pdu->securityModel));
+                            snmp_free_pdu(cb_pdu);
+                        } else {
+                            OK(0,
+                               "allocated NULL defSecurityModel cb_pdu");
+                        }
+                        netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                              NETSNMP_DS_LIB_SECMODEL,
+                                              saved_sm);
+                        free(saved_sm);
+                    }
+
+                    memset(&cb_sess, 0, sizeof(cb_sess));
+                    cb_sess.version = SNMP_VERSION_3;
+                    cb_sess.securityModel = SNMP_SEC_MODEL_USM;
+                    cb_sess.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    cb_pdu = snmp_pdu_create(SNMP_MSG_GET);
+                    if (cb_pdu) {
+                        cb_pdu->version = SNMP_VERSION_3;
+                        cb_pdu->securityModel = -1;
+                        cb_pdu->securityName = NULL;
+                        cb_pdu->securityNameLen = 0;
+                        ptk_len = sizeof(ptk);
+                        hook_rc = netsnmp_callback_hook_build(&cb_sess, cb_pdu,
+                                                              ptk, &ptk_len);
+                        OKF(hook_rc == -1 &&
+                            cb_sess.s_snmp_errno == SNMPERR_BAD_SEC_NAME &&
+                            cb_pdu->securityName == NULL,
+                            ("callback_hook_build rejects NULL USM "
+                             "securityName (rc=%d err=%d)",
+                             hook_rc, cb_sess.s_snmp_errno));
+                        snmp_free_pdu(cb_pdu);
+                    } else {
+                        OK(0, "allocated USM NULL securityName PDU");
+                    }
+
+                    memset(&cb_sess, 0, sizeof(cb_sess));
+                    cb_sess.version = SNMP_VERSION_3;
+                    cb_sess.securityModel = SNMP_SEC_MODEL_TSM;
+                    cb_sess.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    cb_pdu = snmp_pdu_create(SNMP_MSG_GET);
+                    if (cb_pdu) {
+                        cb_pdu->version = SNMP_VERSION_3;
+                        cb_pdu->securityModel = -1;
+                        cb_pdu->securityName = NULL;
+                        cb_pdu->securityNameLen = 0;
+                        ptk_len = sizeof(ptk);
+                        hook_rc = netsnmp_callback_hook_build(&cb_sess, cb_pdu,
+                                                              ptk, &ptk_len);
+                        OKF(hook_rc == 1 && cb_pdu->securityName != NULL &&
+                            cb_pdu->securityName[0] == '\0' &&
+                            cb_pdu->securityNameLen == 0,
+                            ("callback_hook_build allows NULL TSM securityName "
+                             "(rc=%d)", hook_rc));
+                        snmp_free_pdu(cb_pdu);
+                    } else {
+                        OK(0, "allocated TSM NULL securityName PDU");
+                    }
+
+                    memset(&cb_sess, 0, sizeof(cb_sess));
+                    cb_sess.version = SNMP_VERSION_3;
+                    cb_sess.securityModel = SNMP_SEC_MODEL_USM;
+                    cb_sess.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    cb_pdu = snmp_pdu_create(SNMP_MSG_GET);
+                    if (cb_pdu) {
+                        cb_pdu->version = SNMP_VERSION_3;
+                        cb_pdu->securityModel = -1;
+                        cb_pdu->securityName = strdup("");
+                        cb_pdu->securityNameLen = 0;
+                        ptk_len = sizeof(ptk);
+                        if (cb_pdu->securityName) {
+                            hook_rc = netsnmp_callback_hook_build(&cb_sess,
+                                                                  cb_pdu, ptk,
+                                                                  &ptk_len);
+                            OKF(hook_rc == 1 && cb_pdu->securityName != NULL &&
+                                cb_pdu->securityName[0] == '\0' &&
+                                cb_pdu->securityNameLen == 0,
+                                ("callback_hook_build preserves USM probe "
+                                 "empty securityName (rc=%d)", hook_rc));
+                        } else {
+                            OK(0, "allocated USM probe securityName string");
+                        }
+                        snmp_free_pdu(cb_pdu);
+                    } else {
+                        OK(0, "allocated USM probe securityName PDU");
+                    }
+
+#ifndef NETSNMP_DISABLE_SNMPV2C
+                    memset(&cb_sess, 0, sizeof(cb_sess));
+                    cb_sess.version = SNMP_VERSION_2c;
+                    cb_sess.community = cb_comm;
+                    cb_sess.community_len = 6;
+                    cb_pdu = snmp_pdu_create(SNMP_MSG_GET);
+                    if (cb_pdu) {
+                        cb_pdu->version = SNMP_VERSION_2c;
+                        cb_pdu->community = (u_char *)strdup("");
+                        cb_pdu->community_len = 0;
+                        ptk_len = sizeof(ptk);
+                        hook_rc = netsnmp_callback_hook_build(&cb_sess, cb_pdu,
+                                                              ptk, &ptk_len);
+                        OK(hook_rc == 1 && cb_pdu->community != NULL &&
+                           cb_pdu->community_len == 6 &&
+                           memcmp(cb_pdu->community, "cbcomm", 6) == 0,
+                           "callback_hook_build replaces empty community "
+                           "without leak");
+                        snmp_free_pdu(cb_pdu);
+                    } else {
+                        OK(0, "allocated SNMPv2c callback_hook_build PDU");
+                    }
+
+                    memset(&cb_sess, 0, sizeof(cb_sess));
+                    cb_sess.version = SNMP_VERSION_2c;
+                    cb_pdu = snmp_pdu_create(SNMP_MSG_GET);
+                    if (cb_pdu) {
+                        cb_pdu->version = SNMP_VERSION_2c;
+                        cb_pdu->community = (u_char *)strdup("");
+                        cb_pdu->community_len = 0;
+                        ptk_len = sizeof(ptk);
+                        hook_rc = netsnmp_callback_hook_build(&cb_sess, cb_pdu,
+                                                              ptk, &ptk_len);
+                        OK(hook_rc == -1 &&
+                           cb_sess.s_snmp_errno == SNMPERR_BAD_COMMUNITY &&
+                           cb_pdu->community != NULL &&
+                           cb_pdu->community_len == 0,
+                           "callback_hook_build rejects empty session "
+                           "community cleanly");
+                        snmp_free_pdu(cb_pdu);
+                    } else {
+                        OK(0, "allocated SNMPv2c bad-community PDU");
+                    }
+#endif /* !NETSNMP_DISABLE_SNMPV2C */
+
+                    /*
+                     * Calling netsnmp_callback_close() twice must be
+                     * idempotent and leave descriptors/sock invalidated.
+                     */
+                    {
+                        netsnmp_transport *cb_tr =
+                            netsnmp_callback_transport(0);
+                        int rc1, rc2;
+
+                        if (cb_tr) {
+                            rc1 = cb_tr->f_close(cb_tr);
+                            rc2 = cb_tr->f_close(cb_tr);
+                            OKF(rc1 == 0 && rc2 == 0 &&
+                                cb_tr->sock == NETSNMP_INVALID_SOCKET,
+                                ("netsnmp_callback_close is idempotent "
+                                 "(rc1=%d rc2=%d)", rc1, rc2));
+                            netsnmp_transport_free(cb_tr);
+                        } else {
+                            OK(0, "created callback transport for close test");
+                        }
+                    }
+                }
+#endif /* NETSNMP_TRANSPORT_CALLBACK_DOMAIN */
             }
         }
     }
