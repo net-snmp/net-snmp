@@ -5436,11 +5436,15 @@ netsnmp_build_packet(struct snmp_internal_session *isp, netsnmp_session *sp,
         result = isp->hook_build(sp, pdu, *pktbuf_p, len_p);
     } else {
 #ifdef NETSNMP_USE_REVERSE_ASNENCODING
-        if (!(pdu->flags & UCD_MSG_FLAG_FORWARD_ENCODE)) {
+        if (!(pdu->flags & (UCD_MSG_FLAG_FORWARD_ENCODE |
+                            UCD_MSG_FLAG_BULK_TOOBIG)) &&
+            netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_REVERSE_ENCODE)) {
             result = snmp_build(pktbuf_p, pktbuf_len_p, &offset, sp, pdu);
             *pkt_p = *pktbuf_p + *pktbuf_len_p - offset;
             *len_p = offset;
         } else {
+            pdu->flags |= UCD_MSG_FLAG_FORWARD_ENCODE;
 #endif
             *pkt_p = *pktbuf_p;
             *len_p = *pktbuf_len_p;
@@ -5460,6 +5464,38 @@ netsnmp_build_packet(struct snmp_internal_session *isp, netsnmp_session *sp,
     return result;
 }
 
+static int
+_use_forward_encode(const struct snmp_internal_session *isp, netsnmp_pdu *pdu)
+{
+    if (isp->hook_realloc_build || isp->hook_build)
+        return 0;
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+    if ((pdu->flags & (UCD_MSG_FLAG_FORWARD_ENCODE |
+                       UCD_MSG_FLAG_BULK_TOOBIG)) ||
+        0 == netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                    NETSNMP_DS_LIB_REVERSE_ENCODE)) {
+        pdu->flags |= UCD_MSG_FLAG_FORWARD_ENCODE;
+        return 1;
+    }
+    return 0;
+#else
+    return 1;
+#endif
+}
+
+static size_t
+_forward_pktbuf_len(const netsnmp_pdu *pdu, size_t min_len)
+{
+    size_t len = min_len;
+
+    if (pdu && pdu->msgMaxSize > 0) {
+        len = SNMP_MIN((size_t)pdu->msgMaxSize, (size_t)65536);
+        if (len < min_len)
+            len = min_len;
+    }
+    return len;
+}
+
 int
 _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
 {
@@ -5469,6 +5505,7 @@ _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
     u_char         *pktbuf = NULL, *packet = NULL;
     size_t          pktbuf_len = 0, length = 0, orig_length = 0;
     int             result, orig_count = 0, curr_count = 0;
+    int             use_forward = 0;
 
     if (slp == NULL) {
         return SNMPERR_GENERR;
@@ -5566,11 +5603,19 @@ _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
     }
     netsnmp_assert(pdu->msgMaxSize > 0);
 
+    use_forward = _use_forward_encode(isp, pdu);
+
     /*
-     * allocate initial packet buffer. Buffer will be grown as needed
-     * while building the packet.
+     * Allocate initial packet buffer. Reverse encoding grows pktbuf as
+     * needed; forward encoding does not reallocate, so size it to
+     * msgMaxSize (capped at 64 KiB so stream transports with
+     * SNMP_MAX_PACKET_LEN do not attempt a 2 GiB allocation).
      */
-    pktbuf_len = SNMP_MIN_MAX_LEN;
+    if (use_forward) {
+        pktbuf_len = _forward_pktbuf_len(pdu, SNMP_MIN_MAX_LEN);
+    } else {
+        pktbuf_len = SNMP_MIN_MAX_LEN;
+    }
     if ((pktbuf = (u_char *)malloc(pktbuf_len)) == NULL) {
         DEBUGMSGTL(("sess_async_send",
                     "couldn't malloc initial packet buffer\n"));
@@ -6226,12 +6271,14 @@ snmp_resend_request(struct session_list *slp, netsnmp_request_list *orp,
         return 0;
     }
 
-    if ((pktbuf = (u_char *)malloc(2048)) == NULL) {
+    if (_use_forward_encode(isp, rp->pdu))
+        pktbuf_len = _forward_pktbuf_len(rp->pdu, 2048);
+    else
+        pktbuf_len = 2048;
+    if ((pktbuf = (u_char *)malloc(pktbuf_len)) == NULL) {
         DEBUGMSGTL(("sess_resend",
                     "couldn't malloc initial packet buffer\n"));
         return 0;
-    } else {
-        pktbuf_len = 2048;
     }
 
     if (incr_retries) {
