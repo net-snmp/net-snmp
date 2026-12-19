@@ -419,6 +419,11 @@ shutdown_proxy(void)
     proxy_free_config();
 }
 
+struct proxy_delegated_box {
+    netsnmp_refcnt_void  base;
+    int                  last_op;
+};
+
 static int
 _proxy_is_inclusive_pass1(const netsnmp_agent_request_info *reqinfo)
 {
@@ -437,6 +442,100 @@ _proxy_is_getnext_or_getbulk(const netsnmp_agent_request_info *reqinfo)
         _proxy_is_inclusive_pass1(reqinfo);
 }
 
+/**
+ * Allocate a reference-counted box around a delegated cache pointer for safe
+ * post-send cleanup across synchronous and deferred snmp_async_send_cp() paths.
+ */
+static struct proxy_delegated_box *
+_proxy_create_delegated_box(void *val_ptr)
+{
+    struct proxy_delegated_box *box;
+
+    box = SNMP_MALLOC_TYPEDEF(struct proxy_delegated_box);
+    if (box) {
+        box->base.refcnt = 1;
+        box->base.val = val_ptr;
+    }
+    return box;
+}
+
+/**
+ * Release one reference to a proxy delegated box without clearing base.val.
+ */
+static void
+_proxy_release_delegated_box(struct proxy_delegated_box *box)
+{
+    if (box && box->base.refcnt > 0) {
+        box->base.refcnt--;
+        if (box->base.refcnt == 0)
+            SNMP_FREE(box);
+    }
+}
+
+/**
+ * Dispatch an asynchronous proxy callback with a boxed delegated cache and
+ * release the callback reference once terminal processing completes.
+ */
+static int
+_proxy_async_got_response(int operation, netsnmp_session *sess, int reqid,
+                          netsnmp_pdu *pdu, void *magic)
+{
+    struct proxy_delegated_box *cache_box = magic;
+    void *raw_cache = cache_box ? cache_box->base.val : NULL;
+    int rc;
+
+    if (operation == NETSNMP_CALLBACK_OP_RESEND)
+        return proxy_got_response(operation, sess, reqid, pdu, raw_cache);
+
+    /*
+     * A prior callback in the same dispatch (e.g. SNMP_MSG_REPORT emitting
+     * OP_SEC_ERROR before falling through to OP_RECEIVED_MESSAGE) already
+     * released the callback reference; still return 1 on OP_RECEIVED_MESSAGE
+     * so snmplib dequeues the finished request.
+     */
+    if (cache_box && raw_cache == NULL)
+        return (operation == NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE) ?
+            1 : SNMP_ERR_NOERROR;
+
+    rc = proxy_got_response(operation, sess, reqid, pdu, raw_cache);
+    if (cache_box) {
+        cache_box->base.val = NULL;
+        cache_box->last_op = operation;
+        _proxy_release_delegated_box(cache_box);
+    }
+    return rc;
+}
+
+static void
+_proxy_mark_error_all(netsnmp_agent_request_info *reqinfo,
+                      netsnmp_request_info *requests, int err)
+{
+    netsnmp_request_info *request;
+
+    for (request = requests; request; request = request->next)
+        netsnmp_set_request_error(reqinfo, request, err);
+}
+
+static int
+_proxy_abort_handler(netsnmp_agent_request_info *reqinfo,
+                     netsnmp_request_info *requests, netsnmp_pdu *pdu)
+{
+    netsnmp_handler_mark_requests_as_delegated(requests,
+                                               REQUEST_IS_NOT_DELEGATED);
+    _proxy_mark_error_all(reqinfo, requests, SNMP_ERR_GENERR);
+    if (pdu)
+        snmp_free_pdu(pdu);
+    return SNMP_ERR_NOERROR;
+}
+
+static int
+_proxy_abort_oid_len(netsnmp_agent_request_info *reqinfo,
+                     netsnmp_request_info *requests, netsnmp_pdu *pdu)
+{
+    snmp_log(LOG_ERR, "proxy oid request length is too long\n");
+    return _proxy_abort_handler(reqinfo, requests, pdu);
+}
+
 int
 proxy_handler(netsnmp_mib_handler *handler,
               netsnmp_handler_registration *reginfo,
@@ -450,6 +549,9 @@ proxy_handler(netsnmp_mib_handler *handler,
     size_t          ourlength;
     netsnmp_request_info *request = requests;
     u_char         *configured = NULL;
+    netsnmp_delegated_cache *cache;
+    struct proxy_delegated_box *cache_box;
+    int             result;
 
     DEBUGMSGTL(("proxy", "proxy handler starting, mode = %d\n",
                 reqinfo->mode));
@@ -537,16 +639,8 @@ proxy_handler(netsnmp_mib_handler *handler,
                 ourlength++;
             }
         } else if (sp->base_len > 0) {
-            if ((ourlength - sp->name_len + sp->base_len) > MAX_OID_LEN) {
-                /*
-                 * too large 
-                 */
-                if (pdu)
-                    snmp_free_pdu(pdu);
-                snmp_log(LOG_ERR,
-                         "proxy oid request length is too long\n");
-                return SNMP_ERR_NOERROR;
-            }
+            if ((ourlength - sp->name_len + sp->base_len) > MAX_OID_LEN)
+                return _proxy_abort_oid_len(reqinfo, requests, pdu);
             /*
              * suffix appended? 
              */
@@ -559,32 +653,60 @@ proxy_handler(netsnmp_mib_handler *handler,
             ourname = sp->base;
         }
 
-        snmp_pdu_add_variable(pdu, ourname, ourlength,
-                              request->requestvb->type,
-                              request->requestvb->val.string,
-                              request->requestvb->val_len);
-        request->delegated = 1;
+        if (snmp_pdu_add_variable(pdu, ourname, ourlength,
+                                  request->requestvb->type,
+                                  request->requestvb->val.string,
+                                  request->requestvb->val_len) == NULL)
+            return _proxy_abort_handler(reqinfo, requests, pdu);
         request = request->next;
     }
 
     /*
      * Customize session parameters based on request information
      */
-    if (!proxy_fill_in_session(handler, reqinfo, (void **)&configured)) {
-        netsnmp_set_request_error(reqinfo, requests, SNMP_ERR_GENERR);
-        if (pdu)
-            snmp_free_pdu(pdu);
-        return SNMP_ERR_NOERROR;
-    }
+    if (!proxy_fill_in_session(handler, reqinfo, (void **)&configured))
+        return _proxy_abort_handler(reqinfo, requests, pdu);
 
     /*
      * send the request out 
      */
     DEBUGMSGTL(("proxy", "sending pdu\n"));
-    snmp_async_send(sp->sess, pdu, proxy_got_response,
-                    netsnmp_create_delegated_cache(handler, reginfo,
-                                                   reqinfo, requests,
-                                                   (void *) sp));
+    cache = netsnmp_create_delegated_cache(handler, reginfo, reqinfo, requests,
+                                           (void *)sp);
+    cache_box = _proxy_create_delegated_box(cache);
+    if (!cache || !cache_box) {
+        netsnmp_free_delegated_cache(cache);
+        _proxy_release_delegated_box(cache_box);
+        proxy_free_filled_in_session_args(sp->sess, (void **)&configured);
+        return _proxy_abort_handler(reqinfo, requests, pdu);
+    }
+    /* Hold one reference across snmp_async_send_cp() for send errors. */
+    cache_box->base.refcnt++;
+    netsnmp_handler_mark_requests_as_delegated(requests, REQUEST_IS_DELEGATED);
+    result = snmp_async_send_cp(sp->sess, pdu, _proxy_async_got_response,
+                                cache_box, 1);
+    if (result == 0) {
+        snmp_free_pdu(pdu);
+        netsnmp_handler_mark_requests_as_delegated(requests,
+                                                   REQUEST_IS_NOT_DELEGATED);
+        if (cache_box->base.val != NULL) {
+            _proxy_mark_error_all(reqinfo, requests, SNMP_ERR_GENERR);
+            netsnmp_free_delegated_cache(cache);
+            cache_box->base.val = NULL;
+            _proxy_release_delegated_box(cache_box);
+        } else if (cache_box->last_op != NETSNMP_CALLBACK_OP_TIMED_OUT ||
+                   !_proxy_is_getnext_or_getbulk(reqinfo)) {
+            /*
+             * Synchronous callback ran with a non-timeout error or non-walk
+             * timeout; ensure GENERR is set even if asp was not yet on
+             * agent_delegated_list (where check_cache returns NULL).
+             */
+            _proxy_mark_error_all(reqinfo, requests, SNMP_ERR_GENERR);
+        }
+        _proxy_release_delegated_box(cache_box);
+    } else {
+        _proxy_release_delegated_box(cache_box);
+    }
 
     /* Free any special parameters generated on the session */
     proxy_free_filled_in_session_args(sp->sess, (void **)&configured);
@@ -620,7 +742,8 @@ int
 proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                    netsnmp_pdu *pdu, void *cb_data)
 {
-    netsnmp_delegated_cache *cache = (netsnmp_delegated_cache *) cb_data;
+    netsnmp_delegated_cache *raw_cache = cb_data;
+    netsnmp_delegated_cache *cache;
     netsnmp_request_info  *requests, *request = NULL;
     netsnmp_variable_list *vars,     *var     = NULL;
 
@@ -628,11 +751,19 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
     oid             myname[MAX_OID_LEN];
     size_t          myname_len = MAX_OID_LEN;
 
-    cache = netsnmp_handler_check_cache(cache);
+    if (operation == NETSNMP_CALLBACK_OP_RESEND) {
+        DEBUGMSGTL(("proxy", "resend on session %8p req=0x%x\n",
+                    sess, (unsigned)reqid));
+        return 0;
+    }
+
+    cache = netsnmp_handler_check_cache(raw_cache);
 
     if (!cache) {
         DEBUGMSGTL(("proxy", "a proxy request was no longer valid.\n"));
-        return SNMP_ERR_NOERROR;
+        netsnmp_free_delegated_cache(raw_cache);
+        return (operation == NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE) ?
+            1 : SNMP_ERR_NOERROR;
     }
 
     requests = cache->requests;
@@ -642,7 +773,7 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
 
     if (!sp) {
         DEBUGMSGTL(("proxy", "a proxy request was no longer valid.\n"));
-        return SNMP_ERR_NOERROR;
+        goto fail_response;
     }
 
     switch (operation) {
@@ -661,10 +792,6 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                                       SNMP_ERR_GENERR);
         }
         netsnmp_free_delegated_cache(cache);
-        return 0;
-    case NETSNMP_CALLBACK_OP_RESEND:
-	DEBUGMSGTL(("proxy", "resend on session %8p req=0x%x\n",
-                    sess, (unsigned)reqid));
         return 0;
     case NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE:
         vars = pdu->variables;
@@ -821,10 +948,13 @@ fail_response:
         netsnmp_free_delegated_cache(cache);
         return 1;
 
+    case NETSNMP_CALLBACK_OP_SEND_FAILED:
+    case NETSNMP_CALLBACK_OP_DISCONNECT:
+    case NETSNMP_CALLBACK_OP_SEC_ERROR:
     default:
         DEBUGMSGTL(("proxy", "no response received: op = %d\n",
                     operation));
-	break;
+        goto fail_response;
     }
 
     netsnmp_free_delegated_cache(cache);
