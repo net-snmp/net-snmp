@@ -284,6 +284,7 @@ notifyTable_register_notifications(int major, int minor,
     struct targetParamTable_struct *pptr = NULL;
     struct snmpNotifyTable_data *nptr = NULL;
     int             confirm, close_sess, i;
+    int             added_ptr = 0, added_pptr = 0, added_nptr = 0;
     char            buf[SNMP_MAXBUF_SMALL];
     netsnmp_transport *t = NULL;
     struct agent_add_trap_args *args =
@@ -373,6 +374,7 @@ notifyTable_register_notifications(int major, int minor,
     ptr->close_sess = close_sess;
     DEBUGMSGTL(("trapsess", "adding %s to trap table\n", ptr->nameData));
     snmpTargetAddrTable_add(ptr);
+    added_ptr = 1;
 
     /*
      * param
@@ -420,6 +422,7 @@ notifyTable_register_notifications(int major, int minor,
     pptr->storageType = ST_READONLY;
     pptr->rowStatus = RS_ACTIVE;
     snmpTargetParamTable_add(pptr);
+    added_pptr = 1;
     /*
      * XXX: END move target creation to target code
      */
@@ -447,6 +450,7 @@ notifyTable_register_notifications(int major, int minor,
         nptr = NULL;
         goto bail;
     }
+    added_nptr = 1;
 
     /*
      * filter profile
@@ -477,17 +481,25 @@ notifyTable_register_notifications(int major, int minor,
   bail:
     snmp_log(LOG_ERR, "Cannot add new trap destination %s\n", name);
 
-    if (NULL != nptr)
+    if (added_nptr)
         snmpNotifyTable_remove(nptr);
-    free(nptr);
+    else
+        snmpNotifyTable_free(nptr);
 
-    if (NULL != pptr)
+    if (added_pptr)
         snmpTargetParamTable_remove(pptr);
+    else if (NULL != pptr)
+        snmpTargetParamTable_dispose(pptr);
 
-    if (NULL != ptr)
+    if (added_ptr) {
+        ptr->close_sess = 0;
         snmpTargetAddrTable_remove(ptr);
+    } else {
+        snmpTargetAddrTable_dispose(ptr);
+    }
 
-    snmp_close(ss);
+    if (snmp_sess_pointer(ss) != NULL)
+        snmp_close(ss);
 
     return 0;
 }
