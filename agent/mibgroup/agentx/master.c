@@ -103,15 +103,16 @@ void agentx_unregister_session(netsnmp_session *session)
 static int
 shutdown_master_callback(int majorID, int minorID, void *serve, void *client)
 {
-    struct agentx_master_session_el *el = master_sessions, *next;
-    while (el) {
-        next = el->next;
-        close_agentx_session(el->session, -1);
-        snmp_close(el->session);
+    struct agentx_master_session_el *el;
+
+    while ((el = master_sessions) != NULL) {
+        netsnmp_session *session = el->session;
+
+        master_sessions = el->next;
         free(el);
-        el = next;
+        close_agentx_session(session, -1);
+        snmp_close(session);
     }
-    master_sessions = NULL;
     return SNMPERR_SUCCESS;
 }
 
@@ -328,6 +329,31 @@ netsnmp_delete_delegated_box(netsnmp_refcnt_void * box)
 }
 
 
+static void
+_agentx_close_master_session(netsnmp_session *session, int close_transport,
+                             int close_on_null_sess)
+{
+    struct session_list *s = close_transport ? snmp_sess_pointer(session) :
+        NULL;
+
+    agentx_unregister_session(session);
+    if (s != NULL) {
+        netsnmp_transport *t = snmp_sess_transport(s);
+
+        close_agentx_session(session, -1);
+        if (t != NULL) {
+            DEBUGMSGTL(("agentx/master", "close transport\n"));
+            t->f_close(t);
+        } else {
+            DEBUGMSGTL(("agentx/master", "NULL transport??\n"));
+        }
+    } else if (close_on_null_sess) {
+        close_agentx_session(session, -1);
+    } else {
+        DEBUGMSGTL(("agentx/master", "NULL sess_pointer??\n"));
+    }
+}
+
         /*
          * Handle the response from an AgentX subagent,
          *   merging the answers back into the original query
@@ -357,41 +383,26 @@ agentx_got_response(int operation,
     requests = cache->requests;
 
     switch (operation) {
-    case NETSNMP_CALLBACK_OP_TIMED_OUT:{
-            struct session_list *s = snmp_sess_pointer(session);
-            DEBUGMSGTL(("agentx/master", "timeout on session %8p req=0x%x\n",
-                        session, (unsigned)reqid));
+    case NETSNMP_CALLBACK_OP_TIMED_OUT:
+        DEBUGMSGTL(("agentx/master", "timeout on session %8p req=0x%x\n",
+                    session, (unsigned)reqid));
 
-            netsnmp_handler_mark_requests_as_delegated(requests,
-                                       REQUEST_IS_NOT_DELEGATED);
-            netsnmp_set_request_error(cache->reqinfo, requests,
-                                      /* XXXWWW: should be index=0 */
-                                      SNMP_ERR_GENERR);
+        netsnmp_handler_mark_requests_as_delegated(requests,
+                                                   REQUEST_IS_NOT_DELEGATED);
+        netsnmp_set_request_error(cache->reqinfo, requests,
+                                  /* XXXWWW: should be index=0 */
+                                  SNMP_ERR_GENERR);
 
-            /*
-             * This is a bit sledgehammer because the other sessions on this
-             * transport may be okay (e.g. some thread in the subagent has
-             * wedged, but the others are alright).  OTOH the overwhelming
-             * probability is that the whole agent has died somehow.  
-             */
-
-            if (s != NULL) {
-                netsnmp_transport *t = snmp_sess_transport(s);
-                close_agentx_session(session, -1);
-
-                if (t != NULL) {
-                    DEBUGMSGTL(("agentx/master", "close transport\n"));
-                    t->f_close(t);
-                } else {
-                    DEBUGMSGTL(("agentx/master", "NULL transport??\n"));
-                }
-            } else {
-                DEBUGMSGTL(("agentx/master", "NULL sess_pointer??\n"));
-            }
-            netsnmp_free_delegated_cache(cache);
-            netsnmp_delete_delegated_box(cache_box);
-            return 0;
-        }
+        /*
+         * This is a bit sledgehammer because the other sessions on this
+         * transport may be okay (e.g. some thread in the subagent has
+         * wedged, but the others are alright).  OTOH the overwhelming
+         * probability is that the whole agent has died somehow.
+         */
+        _agentx_close_master_session(session, 1, 0);
+        netsnmp_free_delegated_cache(cache);
+        netsnmp_delete_delegated_box(cache_box);
+        return 0;
 
     case NETSNMP_CALLBACK_OP_DISCONNECT:
     case NETSNMP_CALLBACK_OP_SEND_FAILED:
@@ -406,7 +417,8 @@ agentx_got_response(int operation,
                                                    REQUEST_IS_NOT_DELEGATED);
         netsnmp_set_request_error(cache->reqinfo, requests,     /* XXXWWW: should be index=0 */
                                   SNMP_ERR_GENERR);
-        close_agentx_session(session, -1);
+        _agentx_close_master_session(
+            session, operation == NETSNMP_CALLBACK_OP_SEND_FAILED, 1);
         netsnmp_free_delegated_cache(cache);
         netsnmp_delete_delegated_box(cache_box);
         return 0;
