@@ -297,6 +297,7 @@ notifyTable_register_notifications(int major, int minor,
     struct snmpNotifyTable_data *nptr = NULL;
     int             confirm, close_sess, i;
     int             added_ptr = 0, added_pptr = 0, added_nptr = 0;
+    int             set_param_name = 0;
     char            buf[SNMP_MAXBUF_SMALL];
     netsnmp_transport *t = NULL;
     struct agent_add_trap_args *args =
@@ -328,14 +329,16 @@ notifyTable_register_notifications(int major, int minor,
             snprintf(buf, sizeof(buf), "internal%d", i);
             len = strlen(buf);
             if ((get_addrForName2(buf,len) == NULL) &&
-                (get_paramEntry2(buf,len) == NULL))
+                (get_paramEntry2(buf,len) == NULL) &&
+                (get_notifyTable2(buf, len) == NULL))
                 break;
         }
         if (i == MAX_ENTRIES) {
             snmp_log(LOG_ERR,
                      "Can't register new trap destination: max limit reached: %d",
                      MAX_ENTRIES);
-            snmp_close(ss);
+            if (close_sess && snmp_sess_pointer(ss) != NULL)
+                snmp_close(ss);
             return (0);
         }
         name = buf;
@@ -345,6 +348,16 @@ notifyTable_register_notifications(int major, int minor,
             tagLen = len;
         }
     } else {
+        if (get_addrForName2(name, nameLen) != NULL ||
+            get_paramEntry2(name, nameLen) != NULL ||
+            get_notifyTable2(name, nameLen) != NULL) {
+            snmp_log(LOG_ERR,
+                     "Cannot add new trap destination %s: already exists\n",
+                     name);
+            if (close_sess && snmp_sess_pointer(ss) != NULL)
+                snmp_close(ss);
+            return 0;
+        }
         if (NULL == tag) {
             tag = name;
             tagLen = nameLen;
@@ -358,7 +371,8 @@ notifyTable_register_notifications(int major, int minor,
     if (!t) {
         snmp_log(LOG_ERR,
                 "Cannot add new trap destination, transport is closed.");
-        snmp_close(ss);
+        if (close_sess && snmp_sess_pointer(ss) != NULL)
+            snmp_close(ss);
         return 0;
     }
     ptr = snmpTargetAddrTable_create();
@@ -385,6 +399,7 @@ notifyTable_register_notifications(int major, int minor,
                                           NULL);
         if (!ss->paramName)
             goto bail;
+        set_param_name = 1;
     }
     ptr->storageType = ST_READONLY;
     ptr->rowStatus = RS_ACTIVE;
@@ -516,8 +531,12 @@ notifyTable_register_notifications(int major, int minor,
         snmpTargetAddrTable_dispose(ptr);
     }
 
-    if (snmp_sess_pointer(ss) != NULL)
-        snmp_close(ss);
+    if (close_sess) {
+        if (snmp_sess_pointer(ss) != NULL)
+            snmp_close(ss);
+    } else if (set_param_name) {
+        SNMP_FREE(ss->paramName);
+    }
 
     return 0;
 }
