@@ -328,6 +328,18 @@ netsnmp_delete_delegated_box(netsnmp_refcnt_void * box)
     }
 }
 
+static int
+_agentx_error_for_mode(int mode)
+{
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    if (mode == MODE_SET_UNDO)
+        return SNMP_ERR_UNDOFAILED;
+#else
+    (void)mode;
+#endif
+    return SNMP_ERR_GENERR;
+}
+
 static void
 _agentx_set_mode_error(netsnmp_agent_request_info *reqinfo,
                        netsnmp_request_info *requests, int all)
@@ -341,9 +353,11 @@ _agentx_set_mode_error(netsnmp_agent_request_info *reqinfo,
         return;
 #endif
     if (all)
-        netsnmp_request_set_error_all(requests, SNMP_ERR_GENERR);
+        netsnmp_request_set_error_all(requests,
+                                      _agentx_error_for_mode(reqinfo->mode));
     else
-        netsnmp_set_request_error(reqinfo, requests, SNMP_ERR_GENERR);
+        netsnmp_set_request_error(reqinfo, requests,
+                                  _agentx_error_for_mode(reqinfo->mode));
 }
 
 
@@ -450,7 +464,8 @@ agentx_got_response(int operation,
                                                    REQUEST_IS_NOT_DELEGATED);
         netsnmp_set_request_error(cache->reqinfo, requests,
                                   /* XXXWWW: should be index=0 */
-                                  SNMP_ERR_GENERR);
+                                  _agentx_error_for_mode(
+                                      cache->reqinfo->mode));
 
         /*
          * This is a bit sledgehammer because the other sessions on this
@@ -475,7 +490,8 @@ agentx_got_response(int operation,
         netsnmp_handler_mark_requests_as_delegated(requests,
                                                    REQUEST_IS_NOT_DELEGATED);
         netsnmp_set_request_error(cache->reqinfo, requests,     /* XXXWWW: should be index=0 */
-                                  SNMP_ERR_GENERR);
+                                  _agentx_error_for_mode(
+                                      cache->reqinfo->mode));
         _agentx_close_master_session(
             session, operation == NETSNMP_CALLBACK_OP_SEND_FAILED, 1);
         netsnmp_free_delegated_cache(cache);
@@ -528,6 +544,11 @@ agentx_got_response(int operation,
         DEBUGMSGTL(("agentx/master",
                     "agentx_got_response() error branch\n"));
 
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+        if (cache->reqinfo->mode == MODE_SET_UNDO)
+            err = SNMP_ERR_UNDOFAILED;
+        else
+#endif
         if (pdu->errstat < 0 || pdu->errstat > MAX_SNMP_ERR)
             err = SNMP_ERR_GENERR;
         else
