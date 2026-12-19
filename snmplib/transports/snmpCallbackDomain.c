@@ -42,6 +42,7 @@
 #include <net-snmp/library/snmp_transport.h>
 #include <net-snmp/library/snmp_api.h>
 #include <net-snmp/library/snmp_client.h>
+#include <net-snmp/library/snmp_secmod.h>
 
 #ifndef NETSNMP_STREAM_QUEUE_LEN
 #define NETSNMP_STREAM_QUEUE_LEN  5
@@ -525,24 +526,44 @@ netsnmp_callback_hook_build(netsnmp_session * sp,
         break;
 #endif
     case SNMP_VERSION_3:
-        if (pdu->securityNameLen == 0) {
-            pdu->securityName = netsnmp_memdup(sp->securityName,
-                                               sp->securityNameLen + 1);
-            if (pdu->securityName == NULL) {
-                sp->s_snmp_errno = SNMPERR_MALLOC;
-                return -1;
-            }
-            pdu->securityNameLen = sp->securityNameLen;
-        }
-        if (pdu->securityModel == -1)
+        if (pdu->securityModel == -1) {
             pdu->securityModel = sp->securityModel;
+            if (pdu->securityModel == SNMP_DEFAULT_SECMODEL)
+                pdu->securityModel = netsnmp_default_secmodel();
+        }
         if (pdu->securityLevel == 0)
             pdu->securityLevel = sp->securityLevel;
+        if (pdu->securityNameLen == 0) {
+            if (sp->securityName != NULL) {
+                char *security_name = netsnmp_memdup_nt(sp->securityName,
+                                                        sp->securityNameLen,
+                                                        NULL);
+                if (security_name == NULL) {
+                    sp->s_snmp_errno = SNMPERR_MALLOC;
+                    return -1;
+                }
+                free(pdu->securityName);
+                pdu->securityName = security_name;
+                pdu->securityNameLen = sp->securityNameLen;
+            } else if (pdu->securityName == NULL) {
+                if (pdu->securityModel != SNMP_SEC_MODEL_TSM) {
+                    sp->s_snmp_errno = SNMPERR_BAD_SEC_NAME;
+                    return -1;
+                }
+                pdu->securityName = strdup("");
+                if (pdu->securityName == NULL) {
+                    sp->s_snmp_errno = SNMPERR_MALLOC;
+                    return -1;
+                }
+            }
+        }
         /* WHAT ELSE ?? */
     }
     ch = SNMP_MALLOC_TYPEDEF(callback_hack);
-    if (ch == NULL)
+    if (ch == NULL) {
+        sp->s_snmp_errno = SNMPERR_MALLOC;
         return -1;
+    }
     ch->pdu = pdu;
     ch->orig_transport_data = pdu->transport_data;
     pdu->transport_data = ch;
