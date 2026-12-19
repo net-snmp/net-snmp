@@ -544,12 +544,21 @@ agentx_got_response(int operation,
             /*
              * update the oid in the original request 
              */
+            if (cache->reqinfo->mode == MODE_GET &&
+                snmp_oid_compare(var->name, var->name_length,
+                                 request->requestvb->name,
+                                 request->requestvb->name_length) != 0) {
+                DEBUGMSGTL(("agentx/master",
+                            "MODE_GET response OID mismatch\n"));
+                return _agentx_fail_response(cache, cache_box, requests);
+            }
             if (var->type != SNMP_ENDOFMIBVIEW) {
                 if (snmp_set_var_typed_value(request->requestvb, var->type,
                                              var->val.string,
                                              var->val_len) ||
-                    snmp_set_var_objid(request->requestvb, var->name,
-                                       var->name_length)) {
+                    (cache->reqinfo->mode != MODE_GET &&
+                     snmp_set_var_objid(request->requestvb, var->name,
+                                        var->name_length))) {
                     if (NULL == request->requestvb->name) {
                         request->requestvb->name = request->requestvb->name_loc;
                         request->requestvb->name_length = 0;
