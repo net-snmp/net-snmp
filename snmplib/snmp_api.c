@@ -1993,6 +1993,15 @@ snmp_sess_add_ex(netsnmp_session * in_session,
     slp->internal->check_packet = fcheck;
     slp->internal->hook_create_pdu = fcreate_pdu;
 
+    if (IS_AGENTX_VERSION(slp->session->version)) {
+        size_t snmp_max = (size_t)netsnmp_max_send_msg_size();
+
+        if (slp->session->rcvMsgMaxSize == snmp_max)
+            slp->session->rcvMsgMaxSize = transport->msgMaxSize;
+        if (slp->session->sndMsgMaxSize == snmp_max)
+            slp->session->sndMsgMaxSize = transport->msgMaxSize;
+    }
+
     /** don't let session max exceed transport max */
     if (slp->session->rcvMsgMaxSize > transport->msgMaxSize) {
         DEBUGMSGTL(("snmp_sess_add",
@@ -5828,7 +5837,8 @@ _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
      * determine max packet size
      */
     if (pdu->msgMaxSize == 0) {
-        pdu->msgMaxSize = netsnmp_max_send_msg_size();
+        pdu->msgMaxSize = IS_AGENTX_VERSION(pdu->version) ?
+            session->sndMsgMaxSize : netsnmp_max_send_msg_size();
         if (pdu->msgMaxSize > transport->msgMaxSize)
             pdu->msgMaxSize = transport->msgMaxSize;
         if (pdu->msgMaxSize > session->sndMsgMaxSize)

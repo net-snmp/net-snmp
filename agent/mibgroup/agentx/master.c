@@ -233,6 +233,8 @@ real_init_master(void)
     DEBUGMSGTL(("agentx/master", "initializing...\n"));
     snmp_sess_init(&sess);
     sess.version = AGENTX_VERSION_1;
+    sess.rcvMsgMaxSize = SNMP_MAX_PACKET_LEN;
+    sess.sndMsgMaxSize = SNMP_MAX_PACKET_LEN;
     sess.flags |= SNMP_FLAGS_STREAM_SOCKET;
     sess.timeout = netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
                                       NETSNMP_DS_AGENT_AGENTX_TIMEOUT);
