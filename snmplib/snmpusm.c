@@ -1075,7 +1075,9 @@ asn_predict_length(int type, u_char * ptr, size_t u_char_len)
  */
 static int
 usm_calc_offsets(size_t globalDataLen,  /* SNMPv3Message + HeaderData */
-                 int secLevel, size_t secEngineIDLen, size_t secNameLen, size_t scopedPduLen,   /* An BER encoded sequence. */
+                 int secLevel, size_t secEngineIDLen, size_t secNameLen,
+                 size_t scopedPduLen,   /* A BER encoded sequence. */
+                 size_t privPadSize,    /* Cipher block size, or 0 for CFB. */
                  u_long engineboots,    /* XXX (asn1.c works in long, not int.) */
                  long engine_time,      /* XXX (asn1.c works in long, not int.) */
                  size_t * theTotalLength,       /* globalDataLen + msgSecurityP. + msgData */
@@ -1161,19 +1163,22 @@ usm_calc_offsets(size_t globalDataLen,  /* SNMPv3Message + HeaderData */
 
 
     /*
-     * Compute the size of the plaintext.  Round up to account for cipher
-     * block size, if necessary.
-     *
-     * XXX  This is hardwired for 1DES... If scopedPduLen is already
-     *      a multiple of 8, then *add* 8 more; otherwise, round up
-     *      to the next multiple of 8.
-     *
-     * FIX  Calculation of encrypted portion of msgData and consequent
-     *      setting and sanity checking of theTotalLength, et al. should
-     *      occur *after* encryption has taken place.
+     * Compute the size of the encrypted msgData OCTET STRING. Block ciphers
+     * (such as DES-CBC) pad plaintext up to the cipher block boundary, while
+     * stream/CFB ciphers (such as AES-CFB) preserve scopedPduLen.
      */
     if (secLevel == SNMP_SEC_LEVEL_AUTHPRIV) {
-        scopedPduLen = ROUNDUP8(scopedPduLen);
+        if (privPadSize > 1) {
+            size_t rem = scopedPduLen % privPadSize;
+
+            if (rem != 0) {
+                size_t pad = privPadSize - rem;
+
+                if (pad > ((size_t)-1) - scopedPduLen)
+                    return -1;
+                scopedPduLen += pad;
+            }
+        }
 
         if ((ret = asn_predict_length(ASN_OCTET_STR, NULL, scopedPduLen)) == -1) {
             return -1;
@@ -1499,6 +1504,8 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
     u_int           thePrivKeyLength = 0;
     const oid      *thePrivProtocol = NULL;
     u_int           thePrivProtocolLength = 0;
+    const netsnmp_priv_alg_info *priv_alg = NULL;
+    size_t          privPadSize = 0;
     int             theSecLevel = 0;    /* No defined const for bad
                                          * value (other then err).
                                          */
@@ -1626,8 +1633,14 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
                       || theSecLevel == SNMP_SEC_LEVEL_AUTHPRIV) ?
         sc_get_auth_maclen(sc_get_authtype(theAuthProtocol,
                                            theAuthProtocolLength)) : 0;
+    if (theSecLevel == SNMP_SEC_LEVEL_AUTHPRIV) {
+        priv_alg = sc_get_priv_alg_byoid(thePrivProtocol,
+                                         thePrivProtocolLength);
+        if (priv_alg && priv_alg->pad_size > 1)
+            privPadSize = priv_alg->pad_size;
+    }
     if (usm_calc_offsets(globalDataLen, theSecLevel, theEngineIDLength,
-                         theNameLength, scopedPduLen, boots_long,
+                         theNameLength, scopedPduLen, privPadSize, boots_long,
                          time_long, &theTotalLength, &authParamsOffset,
                          &privParamsOffset, &dataOffset, &datalen,
                          &msgAuthParmLen, &msgPrivParmLen, &otstlen,
@@ -1669,11 +1682,15 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
     if (theSecLevel == SNMP_SEC_LEVEL_AUTHPRIV) {
         size_t          encrypted_length = theTotalLength - dataOffset;
         size_t          salt_length = BYTESIZE(USM_MAX_SALT_LENGTH);
+        size_t          save_salt_length = 0;
         u_char          salt[BYTESIZE(USM_MAX_SALT_LENGTH)];
-        int             priv_type = sc_get_privtype(thePrivProtocol,
-                                                    thePrivProtocolLength);
+#if defined(HAVE_AES) || !defined(NETSNMP_DISABLE_DES)
+        int             priv_type = priv_alg ? priv_alg->type : SNMPERR_GENERR;
+#endif
 #ifdef HAVE_AES
         if (USM_CREATE_USER_PRIV_AES == (priv_type & USM_PRIV_MASK_ALG)) {
+            salt_length = BYTESIZE(USM_AES_SALT_LENGTH);
+            save_salt_length = BYTESIZE(USM_AES_SALT_LENGTH) / 2;
             if (!thePrivKey ||
                 usm_set_aes_iv(salt, &salt_length,
                                htonl(boots_uint), htonl(time_uint),
@@ -1688,6 +1705,8 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
          * XXX  Hardwired to seek into a 1DES private key!
          */
         if (USM_CREATE_USER_PRIV_DES == (priv_type & USM_PRIV_MASK_ALG)) {
+            salt_length = BYTESIZE(USM_DES_SALT_LENGTH);
+            save_salt_length = BYTESIZE(USM_DES_SALT_LENGTH);
             if (!thePrivKey || thePrivKeyLength < 16 ||
                 (usm_set_salt(salt, &salt_length,
                               thePrivKey + 8, thePrivKeyLength - 8,
@@ -1731,7 +1750,7 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
          *      under usm_calc_offsets() or tossed.
          */
         if ((encrypted_length != (theTotalLength - dataOffset))
-            || (salt_length != msgPrivParmLen)) {
+            || (save_salt_length != msgPrivParmLen)) {
             DEBUGMSGTL(("usm", "encryption length error.\n"));
             return SNMPERR_USM_ENCRYPTIONERROR;
         }
