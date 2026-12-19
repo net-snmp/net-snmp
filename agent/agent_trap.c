@@ -425,8 +425,11 @@ netsnmp_create_v1v2_notification_session(const char *sink, const char* sinkport,
                                                    pdutype,
                                                    (pdutype == SNMP_MSG_INFORM),
                                                    version, name, tag, profile);
-    if (0 == rc)
+    if (0 == rc) {
+        if (snmp_sess_pointer(sesp) != NULL)
+            snmp_close(sesp);
         return NULL;
+    }
 
     return sesp;
 }
@@ -1741,14 +1744,13 @@ netsnmp_create_v3user_notification_session(const char *dest, const char *user,
     }
 
     if (netsnmp_add_closable_notification_session(ss,
-                                                  !(transport->flags & NETSNMP_TRANSPORT_FLAG_STREAM),
-                                                  pdutype,
-                                                  (pdutype == SNMP_MSG_INFORM),
-                                                  ss->version, notif_name, notif_tag,
-                                                  notif_profile) != 1) {
+            !(transport->flags & NETSNMP_TRANSPORT_FLAG_STREAM),
+            pdutype, (pdutype == SNMP_MSG_INFORM),
+            ss->version, notif_name, notif_tag, notif_profile) != 1) {
         DEBUGMSGTL(("trap:v3user_notif_sess", "add notification failed\n"));
-        snmp_close(ss);
-        return NULL;
+        if (snmp_sess_pointer(ss) != NULL)
+            snmp_close(ss);
+        ss = NULL;
     }
 
   bail:
@@ -1878,11 +1880,13 @@ snmpd_parse_config_trapsess(const char *word, char *cptr)
                                 NETSNMP_DS_LIB_DISABLE_V1))
         traptype = SNMP_MSG_TRAP;
 #endif
-    netsnmp_add_closable_notification_session(ss,
-                                              !(transport->flags & NETSNMP_TRANSPORT_FLAG_STREAM),
-                                              traptype,
-                                              (traptype == SNMP_MSG_INFORM),
-                                              ss->version, name, tag, profile);
+    if (netsnmp_add_closable_notification_session(ss,
+            !(transport->flags & NETSNMP_TRANSPORT_FLAG_STREAM),
+            traptype, (traptype == SNMP_MSG_INFORM),
+            ss->version, name, tag, profile) != 1) {
+        if (snmp_sess_pointer(ss) != NULL)
+            snmp_close(ss);
+    }
 
   cleanup:
     netsnmp_cleanup_session(&session);
