@@ -1778,6 +1778,9 @@ netsnmp_create_v3user_notification_session(const char *dest, const char *user,
     if ((rc = netsnmp_sess_config_and_open_transport(&session, transport))
         != SNMPERR_SUCCESS) {
         DEBUGMSGTL(("trap:v3user_notif_sess", "config/open failed\n"));
+        if (transport->f_close)
+            transport->f_close(transport);
+        netsnmp_transport_free(transport);
         goto bail;
     }
 
@@ -1888,6 +1891,9 @@ snmpd_parse_config_trapsess(const char *word, char *cptr)
         != SNMPERR_SUCCESS) {
         session.s_snmp_errno = rc;
         session.s_errno = 0;
+        if (transport->f_close)
+            transport->f_close(transport);
+        netsnmp_transport_free(transport);
         for (; argn > 0; argn--)
             free(argv[argn - 1]);
         goto cleanup;
