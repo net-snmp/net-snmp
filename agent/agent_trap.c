@@ -277,8 +277,9 @@ netsnmp_add_notification_session(netsnmp_session *ss, int pdutype,
  * xxx should probably also be using and unregister callback, similar to
  *     how registration is done.
  */
-void
-netsnmp_unregister_notification(const char *name, u_char len)
+static void
+_unregister_notification_for_session(const char *name, u_char len,
+                                     netsnmp_session *ss)
 {
     if (snmp_callback_available(SNMP_CALLBACK_APPLICATION,
                                 SNMPD_CALLBACK_UNREGISTER_NOTIFICATIONS) ==
@@ -287,7 +288,10 @@ netsnmp_unregister_notification(const char *name, u_char len)
          * something else wants to handle notification registrations 
          */
         struct agent_add_trap_args args;
+
+        memset(&args, 0, sizeof(args));
         DEBUGMSGTL(("trap", "removing callback trap sink\n"));
+        args.ss = ss;
         args.nameData = name;
         args.nameLen = len;
         snmp_call_callbacks(SNMP_CALLBACK_APPLICATION,
@@ -296,6 +300,12 @@ netsnmp_unregister_notification(const char *name, u_char len)
     } else
         NETSNMP_LOGONCE((LOG_WARNING,
                          "netsnmp_unregister_notification not supported\n"));
+}
+
+void
+netsnmp_unregister_notification(const char *name, u_char len)
+{
+    _unregister_notification_for_session(name, len, NULL);
 }
 
 int
@@ -318,8 +328,9 @@ handle_disconnect_packet(int operation, netsnmp_session *session, int reqid,
                     "send_trap: re-opening of TCP connection is not supported.\n");
 
         if (session->paramName)
-            netsnmp_unregister_notification(session->paramName,
-                                            strlen(session->paramName));
+            _unregister_notification_for_session(session->paramName,
+                                                 strlen(session->paramName),
+                                                 session);
         {
             struct trap_sink *sp = sinks, *prev = NULL;
 
@@ -457,9 +468,7 @@ netsnmp_create_v1v2_notification_session(const char *sink, const char* sinkport,
 
     netsnmp_cleanup_session(&session);
 
-    rc = netsnmp_add_closable_notification_session(sesp,
-                                                   !(t->flags & NETSNMP_TRANSPORT_FLAG_STREAM),
-                                                   pdutype,
+    rc = netsnmp_add_closable_notification_session(sesp, 1, pdutype,
                                                    (pdutype == SNMP_MSG_INFORM),
                                                    version, name, tag, profile);
     if (0 == rc) {
@@ -1790,10 +1799,9 @@ netsnmp_create_v3user_notification_session(const char *dest, const char *user,
         goto bail;
     }
 
-    if (netsnmp_add_closable_notification_session(ss,
-            !(transport->flags & NETSNMP_TRANSPORT_FLAG_STREAM),
-            pdutype, (pdutype == SNMP_MSG_INFORM),
-            ss->version, notif_name, notif_tag, notif_profile) != 1) {
+    if (netsnmp_add_closable_notification_session(ss, 1, pdutype,
+            (pdutype == SNMP_MSG_INFORM), ss->version, notif_name, notif_tag,
+            notif_profile) != 1) {
         DEBUGMSGTL(("trap:v3user_notif_sess", "add notification failed\n"));
         if (snmp_sess_pointer(ss) != NULL)
             snmp_close(ss);
@@ -1930,10 +1938,9 @@ snmpd_parse_config_trapsess(const char *word, char *cptr)
                                 NETSNMP_DS_LIB_DISABLE_V1))
         traptype = SNMP_MSG_TRAP;
 #endif
-    if (netsnmp_add_closable_notification_session(ss,
-            !(transport->flags & NETSNMP_TRANSPORT_FLAG_STREAM),
-            traptype, (traptype == SNMP_MSG_INFORM),
-            ss->version, name, tag, profile) != 1) {
+    if (netsnmp_add_closable_notification_session(ss, 1, traptype,
+            (traptype == SNMP_MSG_INFORM), ss->version, name, tag,
+            profile) != 1) {
         if (snmp_sess_pointer(ss) != NULL)
             snmp_close(ss);
     }

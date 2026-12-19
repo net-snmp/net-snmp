@@ -803,6 +803,14 @@ _unregister_notification_cb(int major, int minor,
     if (!args || !(args->nameData))
         return 0;
 
+    if (args->ss != NULL) {
+        struct targetAddrTable_struct *ta =
+            get_addrForName2(args->nameData, args->nameLen);
+
+        if (!ta || ta->sess != args->ss)
+            return 1;
+    }
+
     snmpNotifyTable_unregister_notification(args->nameData, args->nameLen);
     return 1;
 }
