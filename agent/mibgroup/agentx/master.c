@@ -685,6 +685,14 @@ agentx_got_response(int operation,
 
 
 static int
+_agentx_is_empty_set_pdu(int command)
+{
+    return command == AGENTX_MSG_COMMITSET ||
+        command == AGENTX_MSG_UNDOSET ||
+        command == AGENTX_MSG_CLEANUPSET;
+}
+
+static int
 _agentx_abort_handler(netsnmp_agent_request_info *reqinfo,
                       netsnmp_request_info *requests, netsnmp_pdu *pdu)
 {
@@ -789,8 +797,10 @@ agentx_master_handler(netsnmp_mib_handler *handler,
     pdu->reqid = snmp_get_next_transid();
     pdu->transid = reqinfo->asp->pdu->transid;
     pdu->sessid = ax_session->subsession->sessid;
-    if (reginfo->contextName) {
+    if (!_agentx_is_empty_set_pdu(pdu->command) && reginfo->contextName) {
         pdu->community = (u_char *) strdup(reginfo->contextName);
+        if (!pdu->community)
+            return _agentx_abort_handler(reqinfo, requests, pdu);
         pdu->community_len = strlen(reginfo->contextName);
         pdu->flags |= AGENTX_MSG_FLAG_NON_DEFAULT_CONTEXT;
     }
@@ -830,10 +840,11 @@ agentx_master_handler(netsnmp_mib_handler *handler,
                 DEBUGMSGOID(("agentx/master", request->range_end,
                              request->range_end_len));
                 DEBUGMSG(("agentx/master", "\n"));
-                snmp_pdu_add_variable(pdu, nptr, nlen, ASN_PRIV_INCL_RANGE,
-                                      (u_char *) request->range_end,
-                                      request->range_end_len *
-                                      sizeof(oid));
+                if (!snmp_pdu_add_variable(pdu, nptr, nlen, ASN_PRIV_INCL_RANGE,
+                                           (u_char *) request->range_end,
+                                           request->range_end_len *
+                                           sizeof(oid)))
+                    return _agentx_abort_handler(reqinfo, requests, pdu);
                 request->inclusive = 0;
             } else {
                 DEBUGMSGTL(("agentx/master", "EXCLUSIVE varbind "));
@@ -842,17 +853,19 @@ agentx_master_handler(netsnmp_mib_handler *handler,
                 DEBUGMSGOID(("agentx/master", request->range_end,
                              request->range_end_len));
                 DEBUGMSG(("agentx/master", "\n"));
-                snmp_pdu_add_variable(pdu, nptr, nlen, ASN_PRIV_EXCL_RANGE,
-                                      (u_char *) request->range_end,
-                                      request->range_end_len *
-                                      sizeof(oid));
+                if (!snmp_pdu_add_variable(pdu, nptr, nlen, ASN_PRIV_EXCL_RANGE,
+                                           (u_char *) request->range_end,
+                                           request->range_end_len *
+                                           sizeof(oid)))
+                    return _agentx_abort_handler(reqinfo, requests, pdu);
             }
-        } else {
-            snmp_pdu_add_variable(pdu, request->requestvb->name,
-                                  request->requestvb->name_length,
-                                  request->requestvb->type,
-                                  request->requestvb->val.string,
-                                  request->requestvb->val_len);
+        } else if (!_agentx_is_empty_set_pdu(pdu->command)) {
+            if (!snmp_pdu_add_variable(pdu, request->requestvb->name,
+                                       request->requestvb->name_length,
+                                       request->requestvb->type,
+                                       request->requestvb->val.string,
+                                       request->requestvb->val_len))
+                return _agentx_abort_handler(reqinfo, requests, pdu);
         }
 
         /*
