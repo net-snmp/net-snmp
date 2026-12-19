@@ -715,12 +715,11 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
         } else for (var = vars, request = requests;
              request && var;
              request = request->next, var = var->next_variable) {
-            /*
-             * XXX - should this be done here?
-             *       Or wait until we know it's OK?
-             */
-            snmp_set_var_typed_value(request->requestvb, var->type,
-                                     var->val.string, var->val_len);
+            if (snmp_set_var_typed_value(request->requestvb, var->type,
+                                         var->val.string, var->val_len)) {
+                snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
+                goto fail_response;
+            }
 
             DEBUGMSGTL(("proxy", "got response... "));
             DEBUGMSGOID(("proxy", var->name, var->name_length));
@@ -757,6 +756,9 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                 snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
                 continue;
             } else {
+                const oid *res_oid = var->name;
+                size_t res_oid_len = var->name_length;
+
                 /*
                  * If the returned OID is legitimate, then update
                  *   the original request varbind accordingly.
@@ -771,12 +773,9 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                     if (myname_len > MAX_OID_LEN) {
                         snmp_log(LOG_WARNING,
                                  "proxy OID return length too long.\n");
-                        netsnmp_handler_mark_requests_as_delegated(
-                            requests, REQUEST_IS_NOT_DELEGATED);
-                        netsnmp_request_set_error_all(requests,
-                                                      SNMP_ERR_GENERR);
-                        netsnmp_free_delegated_cache(cache);
-                        return 1;
+                        snmp_set_var_typed_value(request->requestvb, ASN_NULL,
+                                                 NULL, 0);
+                        goto fail_response;
                     }
 
                     if (var->name_length > sp->base_len)
@@ -784,11 +783,16 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                                &var->name[sp->base_len],
                                sizeof(oid) * (var->name_length -
                                               sp->base_len));
-                    snmp_set_var_objid(request->requestvb, myname,
-                                       myname_len);
-                } else {
-                    snmp_set_var_objid(request->requestvb, var->name,
-                                       var->name_length);
+                    res_oid = myname;
+                    res_oid_len = myname_len;
+                }
+                if (snmp_set_var_objid(request->requestvb, res_oid,
+                                       res_oid_len)) {
+                    request->requestvb->name = request->requestvb->name_loc;
+                    request->requestvb->name_length = 0;
+                    snmp_set_var_typed_value(request->requestvb, ASN_NULL,
+                                             NULL, 0);
+                    goto fail_response;
                 }
             }
         }
@@ -809,6 +813,13 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
         }
         
 	break;
+
+fail_response:
+        netsnmp_handler_mark_requests_as_delegated(requests,
+                                                   REQUEST_IS_NOT_DELEGATED);
+        netsnmp_request_set_error_all(requests, SNMP_ERR_GENERR);
+        netsnmp_free_delegated_cache(cache);
+        return 1;
 
     default:
         DEBUGMSGTL(("proxy", "no response received: op = %d\n",
