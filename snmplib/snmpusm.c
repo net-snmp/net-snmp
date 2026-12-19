@@ -1657,7 +1657,7 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
         return SNMPERR_TOO_LONG;
     }
 
-    ptr_len = *wholeMsgLen = theTotalLength;
+    ptr_len = theTotalLength;
 
 #ifdef NETSNMP_ENABLE_TESTING_CODE
     memset(&ptr[globalDataLen], 0xFF, theTotalLength - globalDataLen);
@@ -1723,7 +1723,7 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
 
 
         ptr = *wholeMsg;
-        ptr_len = *wholeMsgLen = theTotalLength;
+        ptr_len = theTotalLength;
 
 
         /*
@@ -1907,6 +1907,7 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
 
     DEBUGMSGTL(("usm", "USM processing completed.\n"));
 
+    *wholeMsgLen = theTotalLength;
     return SNMPERR_SUCCESS;
 
 }                               /* end usm_generate_out_msg() */
