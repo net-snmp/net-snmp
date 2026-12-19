@@ -2542,9 +2542,13 @@ netsnmp_add_varbind_to_cache(netsnmp_agent_session *asp, int vbcount,
                                                     tp->global_cacheid))) {
             } else {
                 cacheid = ++(asp->treecache_num);
-                netsnmp_get_or_add_local_cachid(&asp->cache_store,
-                                                tp->global_cacheid,
-                                                cacheid);
+                if (!netsnmp_get_or_add_local_cachid(&asp->cache_store,
+                                                     tp->global_cacheid,
+                                                     cacheid)) {
+                    --(asp->treecache_num);
+                    asp->status = SNMP_ERR_GENERR;
+                    return NULL;
+                }
                 goto mallocslot;        /* XXX: ick */
             }
         } else if (tp->cacheid > -1 && tp->cacheid <= asp->treecache_num &&
