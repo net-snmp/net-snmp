@@ -328,6 +328,24 @@ netsnmp_delete_delegated_box(netsnmp_refcnt_void * box)
     }
 }
 
+static void
+_agentx_set_mode_error(netsnmp_agent_request_info *reqinfo,
+                       netsnmp_request_info *requests, int all)
+{
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    /*
+     * MODE_SET_FREE only cleans up after an earlier RESERVE1/RESERVE2 error;
+     * do not overwrite request->status with SNMP_ERR_GENERR.
+     */
+    if (reqinfo->mode == MODE_SET_FREE)
+        return;
+#endif
+    if (all)
+        netsnmp_request_set_error_all(requests, SNMP_ERR_GENERR);
+    else
+        netsnmp_set_request_error(reqinfo, requests, SNMP_ERR_GENERR);
+}
+
 
 static int
 _agentx_fail_response(netsnmp_delegated_cache *cache,
@@ -660,7 +678,7 @@ agentx_master_handler(netsnmp_mib_handler *handler,
                 reqinfo->mode));
 
     if (!ax_session) {
-        netsnmp_set_request_error(reqinfo, requests, SNMP_ERR_GENERR);
+        _agentx_set_mode_error(reqinfo, requests, 0);
         return SNMP_ERR_NOERROR;
     }        
 
@@ -713,7 +731,7 @@ agentx_master_handler(netsnmp_mib_handler *handler,
     }
 
     if (!pdu) {
-        netsnmp_set_request_error(reqinfo, requests, SNMP_ERR_GENERR);
+        _agentx_set_mode_error(reqinfo, requests, 0);
         return SNMP_ERR_NOERROR;
     }
 
