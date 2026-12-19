@@ -342,6 +342,34 @@ _agentx_fail_response(netsnmp_delegated_cache *cache,
     return 1;
 }
 
+static int
+_agentx_valid_response_varbind(int mode, const netsnmp_variable_list *var)
+{
+    switch (var->type) {
+    case ASN_NULL:
+#ifdef NETSNMP_WITH_OPAQUE_SPECIAL_TYPES
+    case ASN_APP_UNION:
+#endif
+    case ASN_PRIV_INCL_RANGE:
+    case ASN_PRIV_EXCL_RANGE:
+    case ASN_PRIV_DELEGATED:
+    case ASN_PRIV_IMPLIED_OCTET_STR:
+    case ASN_PRIV_IMPLIED_OBJECT_ID:
+    case ASN_PRIV_RETRY:
+    case ASN_PRIV_STOP:
+        return 0;
+    case ASN_IPADDRESS:
+        return var->val_len == 4;
+    case SNMP_NOSUCHOBJECT:
+    case SNMP_NOSUCHINSTANCE:
+        return mode == MODE_GET;
+    case SNMP_ENDOFMIBVIEW:
+        return mode != MODE_GET;
+    default:
+        return 1;
+    }
+}
+
 static void
 _agentx_close_master_session(netsnmp_session *session, int close_transport,
                              int close_on_null_sess)
@@ -542,8 +570,14 @@ agentx_got_response(int operation,
             }
 
             /*
-             * update the oid in the original request 
+             * Validate type, length, and OID before updating the request.
              */
+            if (!_agentx_valid_response_varbind(cache->reqinfo->mode, var)) {
+                DEBUGMSGTL(("agentx/master",
+                            "invalid response varbind type 0x%02x (len=%d)\n",
+                            var->type, (int)var->val_len));
+                return _agentx_fail_response(cache, cache_box, requests);
+            }
             if (cache->reqinfo->mode == MODE_GET &&
                 snmp_oid_compare(var->name, var->name_length,
                                  request->requestvb->name,
