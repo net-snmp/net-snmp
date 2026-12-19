@@ -2158,8 +2158,10 @@ usm_rgenerate_out_msg(int msgProcModel, /* (UNUSED) */
          */
         u_char         *ciphertext = NULL;
         size_t          ciphertextlen = scopedPduLen + 64;
+#if defined(HAVE_AES) || !defined(NETSNMP_DISABLE_DES)
         int             priv_type = sc_get_privtype(thePrivProtocol,
                                                     thePrivProtocolLength);
+#endif
 
         if ((ciphertext = (u_char *) malloc(ciphertextlen)) == NULL) {
             DEBUGMSGTL(("usm",
@@ -3251,8 +3253,10 @@ usm_process_in_msg(int msgProcModel,    /* (UNUSED) */
      * If needed, decrypt the scoped PDU.
      */
     if (secLevel == SNMP_SEC_LEVEL_AUTHPRIV) {
+#if defined(HAVE_AES) || !defined(NETSNMP_DISABLE_DES)
         int priv_type = sc_get_privtype(user->privProtocol,
                                         user->privProtocolLen);
+#endif
         remaining = wholeMsgLen - (data_ptr - wholeMsg);
 
         if ((value_ptr = asn_parse_sequence(data_ptr, &remaining,
