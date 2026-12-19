@@ -547,12 +547,12 @@ agentx_got_response(int operation,
              */
             snmp_log(LOG_ERR,
                      "response to agentx request illegal.  bailing out.\n");
-            netsnmp_set_request_error(cache->reqinfo, requests,
-                                      SNMP_ERR_GENERR);
-        }
-
-        if (cache->reqinfo->mode == MODE_GETBULK)
+            netsnmp_handler_mark_requests_as_delegated(
+                requests, REQUEST_IS_NOT_DELEGATED);
+            netsnmp_request_set_error_all(requests, SNMP_ERR_GENERR);
+        } else if (cache->reqinfo->mode == MODE_GETBULK) {
             netsnmp_bulk_to_next_fix_requests(requests);
+        }
     } else {
         /*
          * mark set requests as handled 
