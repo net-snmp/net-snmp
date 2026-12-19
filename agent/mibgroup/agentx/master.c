@@ -510,15 +510,10 @@ agentx_got_response(int operation,
         DEBUGMSGTL(("agentx/master",
                     "agentx_got_response() error branch\n"));
 
-        switch (pdu->errstat) {
-        case AGENTX_ERR_PARSE_FAILED:
-        case AGENTX_ERR_REQUEST_DENIED:
-        case AGENTX_ERR_PROCESSING_ERROR:
+        if (pdu->errstat < 0 || pdu->errstat > MAX_SNMP_ERR)
             err = SNMP_ERR_GENERR;
-            break;
-        default:
+        else
             err = pdu->errstat;
-        }
 
         ret = 0;
         for (request = requests, i = 1; request;
