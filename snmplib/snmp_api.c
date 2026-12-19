@@ -1372,7 +1372,7 @@ _sess_copy(netsnmp_session * in_session)
         }
     }
 
-#ifndef NETSNMP_NO_WRITE_SUPPORT
+#if defined(NETSNMP_SECMOD_USM) && !defined(NETSNMP_NO_WRITE_SUPPORT)
     if (in_session->sessUser) {
         struct usmUser *user;
 
@@ -1388,7 +1388,7 @@ _sess_copy(netsnmp_session * in_session)
             return NULL;
         }
     }
-#endif /* NETSNMP_NO_WRITE_SUPPORT */
+#endif /* NETSNMP_SECMOD_USM && !NETSNMP_NO_WRITE_SUPPORT */
 
     if (in_session->paramName) {
         session->paramName = strdup(in_session->paramName);
@@ -2108,7 +2108,9 @@ void netsnmp_cleanup_session(netsnmp_session *s)
 #ifndef NETSNMP_NO_TRAP_STATS
     free(s->trap_stats);
 #endif /* NETSNMP_NO_TRAP_STATS */
+#ifdef NETSNMP_SECMOD_USM
     usm_free_user(s->sessUser);
+#endif /* NETSNMP_SECMOD_USM */
     netsnmp_free_transport_config(s->transport_configuration);
     memset(s, 0, sizeof(*s));
 }
