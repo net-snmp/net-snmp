@@ -2648,13 +2648,8 @@ snmpv3_build(u_char ** pkt, size_t * pkt_len, size_t * offset,
     }
     if (pdu->securityModel == SNMP_DEFAULT_SECMODEL) {
         pdu->securityModel = session->securityModel;
-        if (pdu->securityModel == SNMP_DEFAULT_SECMODEL) {
-            pdu->securityModel = se_find_value_in_slist("snmp_secmods", netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_SECMODEL));
-            
-            if (pdu->securityModel <= 0) {
-                pdu->securityModel = SNMP_SEC_MODEL_USM;
-            }
-        }
+        if (pdu->securityModel == SNMP_DEFAULT_SECMODEL)
+            pdu->securityModel = netsnmp_default_secmodel();
     }
     if (pdu->securityNameLen == 0 && pdu->securityName == NULL) {
         if (session->securityModel != SNMP_SEC_MODEL_TSM &&
