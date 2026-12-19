@@ -534,8 +534,7 @@ agentx_got_response(int operation,
             /*
              * ack, unknown, mark the first one
              */
-            netsnmp_set_request_error(cache->reqinfo, requests,
-                                      SNMP_ERR_GENERR);
+            netsnmp_set_request_error(cache->reqinfo, requests, err);
         }
         netsnmp_free_delegated_cache(cache);
         netsnmp_delete_delegated_box(cache_box);
