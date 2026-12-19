@@ -939,6 +939,16 @@ _proxy_valid_response_varbind(int mode, const netsnmp_variable_list *var)
     }
 }
 
+static int
+_proxy_mode_expects_exact_oid(int mode)
+{
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    if (mode == MODE_SET_ACTION)
+        return 1;
+#endif
+    return mode == MODE_GET;
+}
+
 int
 proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                    netsnmp_pdu *pdu, void *cb_data)
@@ -1083,6 +1093,8 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                 snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
                 if (!_proxy_is_inclusive_pass1(cache->reqinfo))
                     request->inclusive = 0;
+                if (_proxy_mode_expects_exact_oid(cache->reqinfo->mode))
+                    goto fail_response;
 
                 continue;
             } else if (!sp->base_len &&
@@ -1097,6 +1109,8 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                 snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
                 if (!_proxy_is_inclusive_pass1(cache->reqinfo))
                     request->inclusive = 0;
+                if (_proxy_mode_expects_exact_oid(cache->reqinfo->mode))
+                    goto fail_response;
                 continue;
             } else {
                 const oid *res_oid = var->name;
@@ -1129,16 +1143,29 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                     res_oid = myname;
                     res_oid_len = myname_len;
                 }
-                if (snmp_set_var_objid(request->requestvb, res_oid,
-                                       res_oid_len)) {
-                    request->requestvb->name = request->requestvb->name_loc;
-                    request->requestvb->name_length = 0;
-                    snmp_set_var_typed_value(request->requestvb, ASN_NULL,
-                                             NULL, 0);
-                    goto fail_response;
+                if (_proxy_mode_expects_exact_oid(cache->reqinfo->mode)) {
+                    if (snmp_oid_compare(
+                            res_oid, res_oid_len, request->requestvb->name,
+                            request->requestvb->name_length) != 0) {
+                        DEBUGMSGTL(("proxy",
+                                    "response OID mismatch (mode %d)\n",
+                                    cache->reqinfo->mode));
+                        snmp_set_var_typed_value(request->requestvb, ASN_NULL,
+                                                 NULL, 0);
+                        goto fail_response;
+                    }
+                } else {
+                    if (snmp_set_var_objid(request->requestvb, res_oid,
+                                           res_oid_len)) {
+                        request->requestvb->name = request->requestvb->name_loc;
+                        request->requestvb->name_length = 0;
+                        snmp_set_var_typed_value(request->requestvb, ASN_NULL,
+                                                 NULL, 0);
+                        goto fail_response;
+                    }
+                    if (!_proxy_is_inclusive_pass1(cache->reqinfo))
+                        request->inclusive = 0;
                 }
-                if (!_proxy_is_inclusive_pass1(cache->reqinfo))
-                    request->inclusive = 0;
             }
         }
 
