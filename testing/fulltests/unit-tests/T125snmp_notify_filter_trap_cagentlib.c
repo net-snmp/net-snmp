@@ -301,6 +301,104 @@ extern int      send_notifications(int major, int minor,
     snmp_free_pdu(pdu);
 #endif
 
+    /*
+     * 7. Two active targets sharing tag "t_all" with distinct filter profiles
+     *    ("prof1" allows allowed_oid, "prof_deny" allows denied_oid):
+     *    send_notifications() must evaluate each target's own profile.
+     */
+    {
+        int                fd2, got2;
+        struct sockaddr_in sin2;
+        socklen_t          slen2 = sizeof(sin2);
+        unsigned short     port2;
+        u_char             taddr2[6];
+
+        fd2 = socket(AF_INET, SOCK_DGRAM, 0);
+        OK(fd2 >= 0, "created second UDP receiver socket");
+        memset(&sin2, 0, sizeof(sin2));
+        sin2.sin_family = AF_INET;
+        sin2.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        OK(bind(fd2, (struct sockaddr *)&sin2, sizeof(sin2)) == 0,
+           "bound second UDP loopback receiver socket");
+        OK(getsockname(fd2, (struct sockaddr *)&sin2, &slen2) == 0,
+           "queried second ephemeral UDP port");
+        port2 = ntohs(sin2.sin_port);
+        taddr2[0] = 127;
+        taddr2[1] = 0;
+        taddr2[2] = 0;
+        taddr2[3] = 1;
+        taddr2[4] = (port2 >> 8) & 0xff;
+        taddr2[5] = port2 & 0xff;
+
+        OK(snmpNotifyFilter_storage_add((const u_char *)"prof_deny", 9,
+                                        denied_oid, OID_LENGTH(denied_oid),
+                                        NULL, 0,
+                                        SNMPNOTIFYFILTERTYPE_INCLUDED) != NULL,
+           "added second target include filter");
+
+        param = snmpTargetParamTable_create();
+        param->paramNameData = strdup("p3");
+        param->paramNameLen = 2;
+        param->mpModel = SNMP_VERSION_2c;
+        param->secModel = SNMP_SEC_MODEL_SNMPv2c;
+        param->secNameData = strdup("public");
+        param->secNameLen = 6;
+        param->secLevel = SNMP_SEC_LEVEL_NOAUTH;
+        param->storageType = ST_READONLY;
+        param->rowStatus = RS_ACTIVE;
+        snmpTargetParamTable_add(param);
+
+        addr = snmpTargetAddrTable_create();
+        addr->nameData = strdup("a3");
+        addr->nameLen = 2;
+        memcpy(addr->tDomain, netsnmpUDPDomain,
+               netsnmpUDPDomain_len * sizeof(oid));
+        addr->tDomainLen = netsnmpUDPDomain_len;
+        addr->tAddress = netsnmp_memdup(taddr2, sizeof(taddr2));
+        addr->tAddressLen = sizeof(taddr2);
+        free(addr->tagListData);
+        addr->tagListData = strdup("t_all");
+        addr->tagListLen = 5;
+        addr->paramsData = strdup("p3");
+        addr->paramsLen = 2;
+        addr->storageType = ST_READONLY;
+        addr->rowStatus = RS_ACTIVE;
+        snmpTargetAddrTable_add(addr);
+
+        profile = snmpNotifyFilterProfileTable_create("p3", 2, "prof_deny", 9);
+        profile->snmpNotifyFilterProfileStorType = ST_READONLY;
+        profile->snmpNotifyFilterProfileRowStatus = RS_ACTIVE;
+        OK(snmpNotifyFilterProfileTable_add(profile) == SNMPERR_SUCCESS,
+           "added second target filter profile");
+
+        pdu = snmp_pdu_create(SNMP_MSG_TRAP2);
+        snmp_pdu_add_variable(pdu, sys_uptime_oid, OID_LENGTH(sys_uptime_oid),
+                              ASN_TIMETICKS, &uptime, sizeof(uptime));
+        snmp_pdu_add_variable(pdu, snmp_trap_oid, OID_LENGTH(snmp_trap_oid),
+                              ASN_OBJECT_ID, allowed_oid, sizeof(allowed_oid));
+        send_notifications(SNMP_CALLBACK_APPLICATION, SNMPD_CALLBACK_SEND_TRAP2,
+                           pdu, NULL);
+        DRAIN_CHECK_UDP(fd, 1, got);
+        DRAIN_CHECK_UDP(fd2, 0, got2);
+        OK(got == 1 && got2 == 0,
+           "shared-tag allowed_oid reaches only matching filter profile");
+        snmp_free_pdu(pdu);
+
+        pdu = snmp_pdu_create(SNMP_MSG_TRAP2);
+        snmp_pdu_add_variable(pdu, sys_uptime_oid, OID_LENGTH(sys_uptime_oid),
+                              ASN_TIMETICKS, &uptime, sizeof(uptime));
+        snmp_pdu_add_variable(pdu, snmp_trap_oid, OID_LENGTH(snmp_trap_oid),
+                              ASN_OBJECT_ID, denied_oid, sizeof(denied_oid));
+        send_notifications(SNMP_CALLBACK_APPLICATION, SNMPD_CALLBACK_SEND_TRAP2,
+                           pdu, NULL);
+        DRAIN_CHECK_UDP(fd, 0, got);
+        DRAIN_CHECK_UDP(fd2, 1, got2);
+        OK(got == 0 && got2 == 1,
+           "shared-tag denied_oid reaches only complementary filter profile");
+        snmp_free_pdu(pdu);
+        close(fd2);
+    }
+
 #undef DRAIN_CHECK_UDP
 
     close(fd);
