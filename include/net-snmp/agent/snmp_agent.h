@@ -295,6 +295,7 @@ extern          "C" {
     void netsnmp_agent_replace_subtree(struct netsnmp_subtree_s *old_tp,
                                        const oid *old_end,
                                        struct netsnmp_subtree_s *new_tp);
+    void netsnmp_agent_invalidate_subtree(struct netsnmp_subtree_s *tp);
 
     /*
      * Register and de-register agent NSAPs.  

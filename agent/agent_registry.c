@@ -481,6 +481,7 @@ void
 netsnmp_subtree_free(netsnmp_subtree *a)
 {
   if (a != NULL) {
+    netsnmp_agent_invalidate_subtree(a);
     if (a->variables != NULL && netsnmp_oid_equals(a->name_a, a->namelen, 
 					     a->start_a, a->start_len) == 0) {
       SNMP_FREE(a->variables);
