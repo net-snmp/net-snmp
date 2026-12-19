@@ -461,6 +461,149 @@ _proxy_next_sent_request(const netsnmp_agent_request_info *reqinfo,
     return request;
 }
 
+#define PROXY_GAP_CURSOR_DATA "proxy_gap_cursor"
+
+struct proxy_gap_cursor {
+    const struct simple_proxy *sp;
+    const netsnmp_variable_list *vb;
+    oid             next_oid[MAX_OID_LEN];
+    size_t          next_oid_len;
+    struct proxy_gap_cursor *next;
+};
+
+static void
+_proxy_free_gap_cursors(void *data)
+{
+    struct proxy_gap_cursor *cur = data;
+
+    while (cur) {
+        struct proxy_gap_cursor *next = cur->next;
+
+        free(cur);
+        cur = next;
+    }
+}
+
+static struct proxy_gap_cursor *
+_proxy_find_gap_cursor(const netsnmp_agent_request_info *reqinfo,
+                       const struct simple_proxy *sp,
+                       const netsnmp_variable_list *vb)
+{
+    struct proxy_gap_cursor *cur;
+
+    if (!reqinfo || !sp || !vb)
+        return NULL;
+
+    cur = netsnmp_agent_get_list_data(
+        NETSNMP_REMOVE_CONST(netsnmp_agent_request_info *, reqinfo),
+        PROXY_GAP_CURSOR_DATA);
+    while (cur) {
+        if (cur->sp == sp && cur->vb == vb && cur->next_oid_len > 0)
+            return cur;
+        cur = cur->next;
+    }
+    return NULL;
+}
+
+static int
+_proxy_set_gap_cursor(netsnmp_agent_request_info *reqinfo,
+                      const struct simple_proxy *sp,
+                      const netsnmp_variable_list *vb,
+                      const oid *next_oid, size_t next_oid_len)
+{
+    struct proxy_gap_cursor *head, *cur, *tail = NULL, *unused = NULL;
+
+    if (!reqinfo || !sp || !vb || !next_oid || next_oid_len == 0 ||
+        next_oid_len > MAX_OID_LEN)
+        return 0;
+
+    head = netsnmp_agent_get_list_data(reqinfo, PROXY_GAP_CURSOR_DATA);
+    for (cur = head; cur; cur = cur->next) {
+        if (cur->sp == sp && cur->vb == vb)
+            break;
+        if (!unused && cur->next_oid_len == 0)
+            unused = cur;
+        tail = cur;
+    }
+    if (!cur) {
+        if (unused) {
+            cur = unused;
+            cur->sp = sp;
+            cur->vb = vb;
+        } else {
+            cur = calloc(1, sizeof(*cur));
+            if (!cur)
+                return 0;
+            cur->sp = sp;
+            cur->vb = vb;
+            if (!head) {
+                netsnmp_data_list *node =
+                    netsnmp_create_data_list(PROXY_GAP_CURSOR_DATA, cur,
+                                             _proxy_free_gap_cursors);
+                if (!node) {
+                    free(cur);
+                    return 0;
+                }
+                netsnmp_agent_add_list_data(reqinfo, node);
+            } else {
+                tail->next = cur;
+            }
+        }
+    }
+    memcpy(cur->next_oid, next_oid, next_oid_len * sizeof(oid));
+    cur->next_oid_len = next_oid_len;
+    return 1;
+}
+
+static void
+_proxy_clear_gap_cursor(const netsnmp_agent_request_info *reqinfo,
+                        const struct simple_proxy *sp,
+                        const netsnmp_variable_list *vb)
+{
+    struct proxy_gap_cursor *cur = _proxy_find_gap_cursor(reqinfo, sp, vb);
+
+    if (cur)
+        cur->next_oid_len = 0;
+}
+
+static void
+_proxy_clear_gap_cursors(const netsnmp_agent_request_info *reqinfo,
+                         const struct simple_proxy *sp,
+                         netsnmp_request_info *requests)
+{
+    netsnmp_request_info *request;
+
+    for (request = requests; request; request = request->next)
+        _proxy_clear_gap_cursor(reqinfo, sp, request->requestvb);
+}
+
+static int
+_proxy_retry_gap_oid(netsnmp_agent_request_info *reqinfo,
+                     netsnmp_request_info *request,
+                     const struct simple_proxy *sp,
+                     const oid *next_oid, size_t next_oid_len, int remote)
+{
+    if (remote) {
+        if (!_proxy_set_gap_cursor(reqinfo, sp, request->requestvb,
+                                   next_oid, next_oid_len)) {
+            snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
+            return 0;
+        }
+    } else {
+        _proxy_clear_gap_cursor(reqinfo, sp, request->requestvb);
+        if (snmp_set_var_objid(request->requestvb, next_oid, next_oid_len)) {
+            request->requestvb->name = request->requestvb->name_loc;
+            request->requestvb->name_length = 0;
+            snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
+            return 0;
+        }
+        if (!_proxy_is_inclusive_pass1(reqinfo))
+            request->inclusive = 0;
+    }
+    snmp_set_var_typed_value(request->requestvb, ASN_PRIV_RETRY, NULL, 0);
+    return 1;
+}
+
 static int
 _proxy_is_getnext_or_getbulk(const netsnmp_agent_request_info *reqinfo)
 {
@@ -634,10 +777,12 @@ _proxy_copy_or_remap_oid(const struct simple_proxy *sp, const oid *src,
 }
 
 static int
-_proxy_build_next_oid(const struct simple_proxy *sp,
+_proxy_build_next_oid(const netsnmp_agent_request_info *reqinfo,
+                      const struct simple_proxy *sp,
                       const netsnmp_request_info *request,
                       int inclusive, oid *out, size_t *out_len)
 {
+    const struct proxy_gap_cursor *cursor;
     const oid *lower_oid;
     size_t lower_len;
     const oid *ourname = request->requestvb->name;
@@ -665,13 +810,20 @@ _proxy_build_next_oid(const struct simple_proxy *sp,
             memcpy(out, cand, cand_len * sizeof(oid));
             *out_len = cand_len;
         }
-        return 1;
+    } else {
+        if (!_proxy_copy_or_remap_oid(sp, ourname, ourlength, out, out_len))
+            return 0;
+        if (inclusive)
+            _proxy_predecessor_oid(out, out_len);
     }
 
-    if (!_proxy_copy_or_remap_oid(sp, ourname, ourlength, out, out_len))
-        return 0;
-    if (inclusive)
-        _proxy_predecessor_oid(out, out_len);
+    cursor = _proxy_find_gap_cursor(reqinfo, sp, request->requestvb);
+    if (cursor &&
+        snmp_oid_compare(cursor->next_oid, cursor->next_oid_len,
+                         out, *out_len) > 0) {
+        memcpy(out, cursor->next_oid, cursor->next_oid_len * sizeof(oid));
+        *out_len = cursor->next_oid_len;
+    }
     return 1;
 }
 
@@ -784,29 +936,37 @@ proxy_handler(netsnmp_mib_handler *handler,
         if ((reqinfo->mode == MODE_GETNEXT ||
              reqinfo->mode == MODE_GETBULK) &&
             (snmp_oid_compare(ourname, ourlength, lower_oid, lower_len) < 0 ||
-             request->inclusive)) {
+             request->inclusive ||
+             _proxy_find_gap_cursor(reqinfo, sp, request->requestvb) != NULL)) {
             if (snmp_oid_compare(ourname, ourlength,
                                  lower_oid, lower_len) < 0) {
                 DEBUGMSGTL(("proxy", "request is out of registered range\n"));
             }
-            if (!_proxy_build_next_oid(sp, request, request->inclusive,
-                                       adjusted, &ourlength))
+            if (!_proxy_build_next_oid(reqinfo, sp, request,
+                                       request->inclusive, adjusted,
+                                       &ourlength)) {
+                _proxy_clear_gap_cursors(reqinfo, sp, requests);
                 return _proxy_abort_oid_len(reqinfo, requests, pdu);
+            }
             ourname = adjusted;
         } else if (sp->base_len > 0) {
             DEBUGMSGTL(("proxy", "length=%d, base_len=%d, name_len=%d\n",
                         (int)ourlength, (int)sp->base_len, (int)sp->name_len));
             if (!_proxy_remap_oid(sp, ourname, ourlength, adjusted,
-                                  &ourlength))
+                                  &ourlength)) {
+                _proxy_clear_gap_cursors(reqinfo, sp, requests);
                 return _proxy_abort_oid_len(reqinfo, requests, pdu);
+            }
             ourname = adjusted;
         }
 
         if (snmp_pdu_add_variable(pdu, ourname, ourlength,
                                   request->requestvb->type,
                                   request->requestvb->val.string,
-                                  request->requestvb->val_len) == NULL)
+                                  request->requestvb->val_len) == NULL) {
+            _proxy_clear_gap_cursors(reqinfo, sp, requests);
             return _proxy_abort_handler(reqinfo, requests, pdu);
+        }
         sent_count++;
         request = request->next;
     }
@@ -819,8 +979,10 @@ proxy_handler(netsnmp_mib_handler *handler,
     /*
      * Customize session parameters based on request information
      */
-    if (!proxy_fill_in_session(handler, reqinfo, (void **)&configured))
+    if (!proxy_fill_in_session(handler, reqinfo, (void **)&configured)) {
+        _proxy_clear_gap_cursors(reqinfo, sp, requests);
         return _proxy_abort_handler(reqinfo, requests, pdu);
+    }
 
     /*
      * send the request out 
@@ -830,6 +992,7 @@ proxy_handler(netsnmp_mib_handler *handler,
                                            (void *)sp);
     cache_box = _proxy_create_delegated_box(cache);
     if (!cache || !cache_box) {
+        _proxy_clear_gap_cursors(reqinfo, sp, requests);
         netsnmp_free_delegated_cache(cache);
         _proxy_release_delegated_box(cache_box);
         proxy_free_filled_in_session_args(sp->sess, (void **)&configured);
@@ -845,6 +1008,7 @@ proxy_handler(netsnmp_mib_handler *handler,
                                 cache_box, 1);
     if (result == 0) {
         snmp_free_pdu(pdu);
+        _proxy_clear_gap_cursors(reqinfo, sp, requests);
         _proxy_clear_inclusive(reqinfo, requests);
         netsnmp_handler_mark_requests_as_delegated(requests,
                                                    REQUEST_IS_NOT_DELEGATED);
@@ -959,6 +1123,8 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
     netsnmp_variable_list *vars,     *var     = NULL;
 
     struct simple_proxy *sp;
+    const oid      *prefix;
+    size_t          prefix_len;
     oid             myname[MAX_OID_LEN];
     size_t          myname_len = MAX_OID_LEN;
 
@@ -995,6 +1161,7 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
          */
         DEBUGMSGTL(("proxy", "got timed out... requests = %8p\n", requests));
 
+        _proxy_clear_gap_cursors(cache->reqinfo, sp, requests);
         _proxy_clear_inclusive(cache->reqinfo, requests);
         netsnmp_handler_mark_requests_as_delegated(requests,
                                                    REQUEST_IS_NOT_DELEGATED);
@@ -1005,9 +1172,13 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
         netsnmp_free_delegated_cache(cache);
         return 0;
     case NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE:
+        prefix = sp->base_len ? sp->base : sp->name;
+        prefix_len = sp->base_len ? sp->base_len : sp->name_len;
+
         vars = pdu->variables;
 
         if (pdu->errstat != SNMP_ERR_NOERROR) {
+            _proxy_clear_gap_cursors(cache->reqinfo, sp, requests);
             /*
              *  If we receive an error from the proxy agent, pass it on up.
              *  The higher-level processing seems to Do The Right Thing.
@@ -1064,6 +1235,18 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                 snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
                 goto fail_response;
             }
+            if ((cache->reqinfo->mode == MODE_GETNEXT ||
+                 cache->reqinfo->mode == MODE_GETBULK) &&
+                var->type == SNMP_ENDOFMIBVIEW) {
+                _proxy_clear_gap_cursor(cache->reqinfo, sp,
+                                        request->requestvb);
+                snmp_set_var_typed_value(request->requestvb, SNMP_ENDOFMIBVIEW,
+                                         NULL, 0);
+                if (!_proxy_is_inclusive_pass1(cache->reqinfo))
+                    request->inclusive = 0;
+                request->delegated = 0;
+                continue;
+            }
             if (snmp_set_var_typed_value(request->requestvb, var->type,
                                          var->val.string, var->val_len)) {
                 snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
@@ -1078,39 +1261,66 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
             /*
              * Check the response oid is legitimate,
              *   and discard the value if not.
-             *
-             * XXX - what's the difference between these cases?
              */
-            if (sp->base_len &&
-                (var->name_length < sp->base_len ||
-                 snmp_oid_compare(var->name, sp->base_len, sp->base,
-                                  sp->base_len) != 0)) {
-                DEBUGMSGTL(( "proxy", "out of registered range... "));
-                DEBUGMSGOID(("proxy", var->name, sp->base_len));
-                DEBUGMSG((   "proxy", " (%d) != ", (int)sp->base_len));
-                DEBUGMSGOID(("proxy", sp->base, sp->base_len));
-                DEBUGMSG((   "proxy", "\n"));
-                snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
-                if (!_proxy_is_inclusive_pass1(cache->reqinfo))
-                    request->inclusive = 0;
-                if (_proxy_mode_expects_exact_oid(cache->reqinfo->mode))
-                    goto fail_response;
+            if (prefix_len > 0 &&
+                (var->name_length < prefix_len ||
+                 snmp_oid_compare(var->name, prefix_len, prefix,
+                                  prefix_len) != 0)) {
+                int was_inclusive = request->inclusive;
 
-                continue;
-            } else if (!sp->base_len &&
-                       (var->name_length < sp->name_len ||
-                        snmp_oid_compare(var->name, sp->name_len, sp->name,
-                                         sp->name_len) != 0)) {
-                DEBUGMSGTL(( "proxy", "out of registered base range... "));
-                DEBUGMSGOID(("proxy", var->name, sp->name_len));
-                DEBUGMSG((   "proxy", " (%d) != ", (int)sp->name_len));
-                DEBUGMSGOID(("proxy", sp->name, sp->name_len));
+                DEBUGMSGTL(("proxy",
+                            sp->base_len ? "out of registered range... " :
+                                           "out of registered base range... "));
+                DEBUGMSGOID(("proxy", var->name, var->name_length));
+                DEBUGMSG((   "proxy", " (%d) != ", (int)prefix_len));
+                DEBUGMSGOID(("proxy", prefix, prefix_len));
                 DEBUGMSG((   "proxy", "\n"));
                 snmp_set_var_typed_value(request->requestvb, ASN_NULL, NULL, 0);
-                if (!_proxy_is_inclusive_pass1(cache->reqinfo))
-                    request->inclusive = 0;
                 if (_proxy_mode_expects_exact_oid(cache->reqinfo->mode))
                     goto fail_response;
+                if (snmp_oid_compare(var->name, var->name_length, prefix,
+                                     prefix_len) < 0) {
+                    const oid *lower_oid;
+                    size_t lower_len;
+                    oid pred[MAX_OID_LEN];
+                    size_t pred_len = prefix_len;
+                    oid sent_oid[MAX_OID_LEN];
+                    size_t sent_len = MAX_OID_LEN;
+                    int cmp;
+
+                    _proxy_lower_bound(sp, request, &lower_oid, &lower_len);
+                    if (!_proxy_is_getnext_or_getbulk(cache->reqinfo) ||
+                        (snmp_oid_compare(request->requestvb->name,
+                                          request->requestvb->name_length,
+                                          lower_oid, lower_len) >= 0 &&
+                         !was_inclusive) ||
+                        !_proxy_build_next_oid(cache->reqinfo, sp, request,
+                                               was_inclusive,
+                                               sent_oid, &sent_len))
+                        goto fail_response;
+                    cmp = snmp_oid_compare(var->name, var->name_length,
+                                           sent_oid, sent_len);
+                    if (cmp <= 0)
+                        goto fail_response;
+                    if (pred_len <= MAX_OID_LEN) {
+                        memcpy(pred, prefix, pred_len * sizeof(oid));
+                        _proxy_predecessor_oid(pred, &pred_len);
+                        if (snmp_oid_compare(var->name, var->name_length,
+                                             pred, pred_len) > 0) {
+                            if (!_proxy_retry_gap_oid(cache->reqinfo, request,
+                                                      sp, var->name,
+                                                      var->name_length,
+                                                      sp->base_len > 0))
+                                goto fail_response;
+                            continue;
+                        }
+                    }
+                    goto fail_response;
+                }
+                _proxy_clear_gap_cursor(cache->reqinfo, sp,
+                                        request->requestvb);
+                if (!_proxy_is_inclusive_pass1(cache->reqinfo))
+                    request->inclusive = 0;
                 continue;
             } else {
                 const oid *res_oid = var->name;
@@ -1155,6 +1365,60 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
                         goto fail_response;
                     }
                 } else {
+                    if (cache->reqinfo->mode == MODE_GETNEXT ||
+                        cache->reqinfo->mode == MODE_GETBULK) {
+                        const oid *lower_oid;
+                        size_t lower_len;
+                        oid sent_oid[MAX_OID_LEN];
+                        size_t sent_len = MAX_OID_LEN;
+                        int cmp = snmp_oid_compare(
+                            res_oid, res_oid_len, request->requestvb->name,
+                            request->requestvb->name_length);
+
+                        _proxy_lower_bound(sp, request, &lower_oid, &lower_len);
+                        if ((snmp_oid_compare(request->requestvb->name,
+                                              request->requestvb->name_length,
+                                              lower_oid, lower_len) < 0 ||
+                             request->inclusive) &&
+                            _proxy_build_next_oid(cache->reqinfo, sp, request,
+                                                  request->inclusive,
+                                                  sent_oid, &sent_len) &&
+                            snmp_oid_compare(var->name, var->name_length,
+                                             sent_oid, sent_len) > 0 &&
+                            (snmp_oid_compare(res_oid, res_oid_len, lower_oid,
+                                              lower_len) < 0 ||
+                             cmp < 0)) {
+                            int keep_target = request->inclusive &&
+                                snmp_oid_compare(
+                                    request->requestvb->name,
+                                    request->requestvb->name_length,
+                                    lower_oid, lower_len) > 0;
+
+                            DEBUGMSGTL(("proxy",
+                                        "GETNEXT/GETBULK response OID in "
+                                        "predecessor gap\n"));
+                            if (!_proxy_retry_gap_oid(
+                                    cache->reqinfo, request, sp,
+                                    keep_target ? var->name : res_oid,
+                                    keep_target ? var->name_length
+                                                : res_oid_len,
+                                    keep_target))
+                                goto fail_response;
+                            continue;
+                        }
+                        if (snmp_oid_compare(res_oid, res_oid_len,
+                                             lower_oid, lower_len) < 0 ||
+                            cmp < 0 || (cmp == 0 && !request->inclusive)) {
+                            DEBUGMSGTL(("proxy",
+                                        "GETNEXT/GETBULK response OID "
+                                        "invalid\n"));
+                            snmp_set_var_typed_value(request->requestvb,
+                                                     ASN_NULL, NULL, 0);
+                            goto fail_response;
+                        }
+                    }
+                    _proxy_clear_gap_cursor(cache->reqinfo, sp,
+                                            request->requestvb);
                     if (snmp_set_var_objid(request->requestvb, res_oid,
                                            res_oid_len)) {
                         request->requestvb->name = request->requestvb->name_loc;
@@ -1188,6 +1452,8 @@ proxy_got_response(int operation, netsnmp_session * sess, int reqid,
 	break;
 
 fail_response:
+        if (sp)
+            _proxy_clear_gap_cursors(cache->reqinfo, sp, requests);
         _proxy_clear_inclusive(cache->reqinfo, requests);
         netsnmp_handler_mark_requests_as_delegated(requests,
                                                    REQUEST_IS_NOT_DELEGATED);
