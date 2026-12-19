@@ -2654,7 +2654,7 @@ snmpv3_build(u_char ** pkt, size_t * pkt_len, size_t * offset,
             pdu->securityModel = netsnmp_default_secmodel();
     }
     if (pdu->securityNameLen == 0 && pdu->securityName == NULL) {
-        if (session->securityModel != SNMP_SEC_MODEL_TSM &&
+        if (pdu->securityModel != SNMP_SEC_MODEL_TSM &&
             session->securityNameLen == 0) {
             session->s_snmp_errno = SNMPERR_BAD_SEC_NAME;
             return -1;
