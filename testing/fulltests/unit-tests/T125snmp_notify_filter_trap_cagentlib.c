@@ -62,11 +62,13 @@ extern int      send_notifications(int major, int minor,
 {
     static const oid sys_uptime_oid[] = { 1, 3, 6, 1, 2, 1, 1, 3, 0 };
     static const oid snmp_trap_oid[] = { 1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0 };
-    static const oid sys_contact_oid[] = { 1, 3, 6, 1, 2, 1, 1, 4, 0 };
     static const oid allowed_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2, 10 };
     static const oid denied_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2, 11 };
-    static const oid v1_ent[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2 };
     static const oid v1_allowed_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2, 0, 10 };
+#ifndef NETSNMP_DISABLE_SNMPV1
+    static const oid sys_contact_oid[] = { 1, 3, 6, 1, 2, 1, 1, 4, 0 };
+    static const oid v1_ent[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 2 };
+#endif
 
     int                                      fd, got;
     struct sockaddr_in                       sin;
