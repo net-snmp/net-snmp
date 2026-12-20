@@ -1367,10 +1367,13 @@ _extend_find_entry( netsnmp_request_info       *request,
 
         if ( eptr ) {
             /*
-             * Ensure the output is available...
+             * Ensure the output is available without executing run-on-set
+             * commands on a read-only GET/GETNEXT.
              */
             if (!(eptr->flags & NS_EXTEND_FLAGS_ACTIVE) ||
-               (netsnmp_cache_check_and_reload( eptr->cache ) < 0 ))
+                ((eptr->flags & NS_EXTEND_FLAGS_WRITEABLE)
+                 ? (netsnmp_cache_check_expired( eptr->cache ) == 1)
+                 : (netsnmp_cache_check_and_reload( eptr->cache ) < 0 )))
                 return NULL;
 
             /*
@@ -1394,7 +1397,9 @@ _extend_find_entry( netsnmp_request_info       *request,
              */
             for (eptr = ereg->ehead; eptr; eptr = eptr->next ) {
                 if ((eptr->flags & NS_EXTEND_FLAGS_ACTIVE) &&
-                    (netsnmp_cache_check_and_reload( eptr->cache ) >= 0 )) {
+                    ((eptr->flags & NS_EXTEND_FLAGS_WRITEABLE)
+                     ? (netsnmp_cache_check_expired( eptr->cache ) != 1)
+                     : (netsnmp_cache_check_and_reload( eptr->cache ) >= 0 ))) {
                     line_idx = 1;
                     break;
                 }
@@ -1425,7 +1430,9 @@ _extend_find_entry( netsnmp_request_info       *request,
              */
             for (    ; eptr; eptr = eptr->next ) {
                 if ((eptr->flags & NS_EXTEND_FLAGS_ACTIVE) &&
-                    (netsnmp_cache_check_and_reload( eptr->cache ) >= 0 )) {
+                    ((eptr->flags & NS_EXTEND_FLAGS_WRITEABLE)
+                     ? (netsnmp_cache_check_expired( eptr->cache ) != 1)
+                     : (netsnmp_cache_check_and_reload( eptr->cache ) >= 0 ))) {
                     break;
                 }
                 line_idx = 1;
@@ -1447,7 +1454,10 @@ _extend_find_entry( netsnmp_request_info       *request,
                     line_idx = 1;
                     for (eptr = eptr->next ; eptr; eptr = eptr->next ) {
                         if ((eptr->flags & NS_EXTEND_FLAGS_ACTIVE) &&
-                            (netsnmp_cache_check_and_reload( eptr->cache ) >= 0 )) {
+                            ((eptr->flags & NS_EXTEND_FLAGS_WRITEABLE)
+                             ? (netsnmp_cache_check_expired(eptr->cache) != 1)
+                             : (netsnmp_cache_check_and_reload(eptr->cache)
+                                >= 0))) {
                             break;
                         }
                     }
