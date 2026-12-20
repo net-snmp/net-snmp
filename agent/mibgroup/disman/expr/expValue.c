@@ -947,14 +947,20 @@ expValue_evaluateExpression( struct expExpression *exp,
     int n;
     char *cp = NULL;
 
-    if (!exp)
+    if (!exp || exp->deleted)
         return NULL;
+
+    exp->in_use++;
 
     /*
      * Gather data for evaluating expressions with no regular delta-value
      * sampling, i.e. expressions with sampling/delta interval of 0
      */
     expExpression_getData(0, exp);
+    if (exp->deleted) {
+        expExpression_release(exp);
+        return NULL;
+    }
 
     /* 
      * Set up a varbind list containing the various index values
@@ -991,6 +997,7 @@ expValue_evaluateExpression( struct expExpression *exp,
          * Error explicitly reported from the evaluation routines.
          */
         _expValue_setError( exp, *(var->val.integer), suffix, suffix_len, var );
+        expExpression_release(exp);
         return NULL;
     }
     if (!cp || *cp != '\0') {
@@ -999,11 +1006,13 @@ expValue_evaluateExpression( struct expExpression *exp,
          * of bricks^Wcharacters left over....
          */
         _expValue_setError( exp, EXPERRCODE_SYNTAX, suffix, suffix_len, var );
+        expExpression_release(exp);
         return NULL;
     }
     if (!var) {
         /* Shouldn't happen */
         _expValue_setError( exp, EXPERRCODE_RESOURCE, suffix, suffix_len, NULL );
+        expExpression_release(exp);
         return NULL;
     }
     if (0 /* COMPARE var->type WITH exp->expValueType */ ) {
@@ -1014,8 +1023,10 @@ expValue_evaluateExpression( struct expExpression *exp,
 
         /* If not, throw an error */
         _expValue_setError( exp, EXPERRCODE_TYPE, suffix, suffix_len, var );
+        expExpression_release(exp);
         return NULL;
     }
+    expExpression_release(exp);
     return var;
 }
 
