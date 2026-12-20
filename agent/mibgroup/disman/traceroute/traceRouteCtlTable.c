@@ -2924,6 +2924,8 @@ write_traceRouteCtlInitialTtl(int action,
                      "write to traceRouteCtlTrapTestFailureFilter not ASN_UNSIGNED\n");
             return SNMP_ERR_WRONGTYPE;
         }
+        if (*((long *) var_val) < 1 || *((long *) var_val) > 255)
+            return SNMP_ERR_WRONGVALUE;
         break;
 
 
@@ -2948,7 +2950,7 @@ write_traceRouteCtlInitialTtl(int action,
          * it.  Note that anything done here must be reversible in the UNDO case 
          */
         tmpvar = StorageTmp->traceRouteCtlInitialTtl;
-        if ((*((long *) var_val)) >= 0 && (*((long *) var_val)) <= 255)
+        if ((*((long *) var_val)) >= 1 && (*((long *) var_val)) <= 255)
             StorageTmp->traceRouteCtlInitialTtl = *((long *) var_val);
         else
             StorageTmp->traceRouteCtlInitialTtl = 1;
@@ -4114,13 +4116,78 @@ write_traceRouteCtlRowStatus(int action,
 }
 
 
+static int
+_traceRoute_extract_old_hops(struct traceRouteCtlTable_data *item,
+                             char **old_HopsAddress, size_t max_hops)
+{
+    int                         k = 0;
+    struct header_complex_index *hciptr2, *nhciptr2;
+    netsnmp_variable_list      *vars = NULL;
+    oid                         newoid[MAX_OID_LEN];
+    size_t                      newoid_len = 0;
+
+    snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                              (char *) item->traceRouteCtlOwnerIndex,
+                              item->traceRouteCtlOwnerIndexLen);
+    snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR,
+                              (char *) item->traceRouteCtlTestName,
+                              item->traceRouteCtlTestNameLen);
+
+    header_complex_generate_oid(newoid, &newoid_len, NULL, 0, vars);
+    snmp_free_varbind(vars);
+    vars = NULL;
+
+    for (hciptr2 = traceRouteHopsTableStorage;
+         newoid_len > 0 && hciptr2; hciptr2 = nhciptr2) {
+        struct traceRouteHopsTable_data *StorageTmp;
+
+        nhciptr2 = hciptr2->next;
+        if (snmp_oid_compare(newoid, newoid_len, hciptr2->name,
+                             newoid_len) != 0)
+            continue;
+
+        StorageTmp = header_complex_extract_entry(&traceRouteHopsTableStorage,
+                                                  hciptr2);
+        if (!StorageTmp)
+            continue;
+        if ((size_t)k >= max_hops) {
+            free_traceRouteHopsTable_data(StorageTmp);
+            continue;
+        }
+
+        if (StorageTmp->traceRouteHopsIpTgtAddress) {
+            old_HopsAddress[k] =
+                malloc(StorageTmp->traceRouteHopsIpTgtAddressLen + 1);
+            if (old_HopsAddress[k] != NULL) {
+                memcpy(old_HopsAddress[k],
+                       StorageTmp->traceRouteHopsIpTgtAddress,
+                       StorageTmp->traceRouteHopsIpTgtAddressLen);
+                old_HopsAddress[k][StorageTmp->traceRouteHopsIpTgtAddressLen] =
+                    '\0';
+            }
+        } else {
+            old_HopsAddress[k] = strdup("");
+        }
+        free_traceRouteHopsTable_data(StorageTmp);
+        if (old_HopsAddress[k] == NULL) {
+            while (k > 0) {
+                free(old_HopsAddress[--k]);
+                old_HopsAddress[k] = NULL;
+            }
+            return -1;
+        }
+        k++;
+    }
+    return k;
+}
+
 static void
 run_traceRoute_ipv4(struct traceRouteCtlTable_data *item)
 {
     u_short         port = item->traceRouteCtlPort;     /* start udp dest port # for probe packets */
     int             waittime = item->traceRouteCtlTimeOut;      /* time to wait for response (in seconds) */
     int             nprobes = item->traceRouteCtlProbesPerHop;
-    char           *old_HopsAddress[255];
+    char           *old_HopsAddress[255] = { NULL };
     int             count = 0;
     int             flag = 0;
 
@@ -4511,47 +4578,12 @@ run_traceRoute_ipv4(struct traceRouteCtlTable_data *item)
         StorageResults->traceRouteResultsCurHopCount = ttl;
         if (item->traceRouteCtlCreateHopsEntries == 1) {
             if (ttl == item->traceRouteCtlInitialTtl) {
-                int             k = 0;
-                struct header_complex_index *hciptr2, *nhciptr2;
-                netsnmp_variable_list *vars = NULL;
-                oid             newoid[MAX_OID_LEN];
-                size_t          newoid_len;
-
-                count = traceRouteHopsTable_count(item);
-
-                snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR, (char *) item->traceRouteCtlOwnerIndex, item->traceRouteCtlOwnerIndexLen); /* traceRouteCtlOwnerIndex */
-                snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR, (char *) item->traceRouteCtlTestName, item->traceRouteCtlTestNameLen);     /* traceRouteCtlTestName */
-
-                header_complex_generate_oid(newoid, &newoid_len, NULL,
-                                            0, vars);
-
-                for (hciptr2 = traceRouteHopsTableStorage; hciptr2;
-                     hciptr2 = nhciptr2) {
-                    nhciptr2 = hciptr2->next;
-                    if (snmp_oid_compare
-                        (newoid, newoid_len, hciptr2->name,
-                         newoid_len) == 0) {
-                        struct traceRouteHopsTable_data *StorageTmp =
-                            header_complex_extract_entry
-                            (&traceRouteHopsTableStorage, hciptr2);
-
-                        old_HopsAddress[k] =
-                            (char *) malloc(StorageTmp->
-                                            traceRouteHopsIpTgtAddressLen
-                                            + 1);
-                        if (old_HopsAddress[k] == NULL) {
-                            exit(1);
-                        }
-                        old_HopsAddress[k] = netsnmp_memdup(
-                                                            StorageTmp->traceRouteHopsIpTgtAddress,
-                                                            StorageTmp->
-                                                            traceRouteHopsIpTgtAddressLen + 1);
-                        old_HopsAddress[k][StorageTmp->
-                                           traceRouteHopsIpTgtAddressLen]
-                            = '\0';
-
-                        k++;
-                    }
+                count = _traceRoute_extract_old_hops(
+                    item, old_HopsAddress,
+                    sizeof(old_HopsAddress) / sizeof(old_HopsAddress[0]));
+                if (count < 0) {
+                    count = 0;
+                    goto out;
                 }
                 traceRouteHopsTable_del(item);
                 index = 0;
@@ -4890,12 +4922,13 @@ run_traceRoute_ipv4(struct traceRouteCtlTable_data *item)
                     strdup(inet_ntoa(from->sin_addr));
                 current->traceRouteHopsIpTgtAddressLen =
                     strlen(current->traceRouteHopsIpTgtAddress);
-                if (count != 0) {
-                    if (strcmp
-                        (old_HopsAddress[index - 1],
-                         current->traceRouteHopsIpTgtAddress) != 0)
-                        flag = 1;
-                }
+                if (count != 0 && index >= 1 &&
+                    ((int)index > count ||
+                     (old_HopsAddress[index - 1] &&
+                      current->traceRouteHopsIpTgtAddress &&
+                      strcmp(old_HopsAddress[index - 1],
+                             current->traceRouteHopsIpTgtAddress) != 0)))
+                    flag = 1;
 
                 current->traceRouteHopsMinRtt = minRtt;
                 current->traceRouteHopsMaxRtt = maxRtt;
@@ -5005,7 +5038,7 @@ static void
 run_traceRoute_ipv6(struct traceRouteCtlTable_data *item)
 {
     int             nprobes = item->traceRouteCtlProbesPerHop;
-    char           *old_HopsAddress[255];
+    char           *old_HopsAddress[255] = { NULL };
     int             count = 0;
     int             flag = 0;
 
@@ -5214,51 +5247,12 @@ run_traceRoute_ipv6(struct traceRouteCtlTable_data *item)
         StorageResults->traceRouteResultsCurHopCount = ttl;
         if (item->traceRouteCtlCreateHopsEntries == 1) {
             if (ttl == item->traceRouteCtlInitialTtl) {
-                int             k = 0;
-                struct traceRouteHopsTable_data *StorageTmp;
-                struct header_complex_index *hciptr2, *nhciptr2;
-                netsnmp_variable_list *vars = NULL;
-                oid             newoid[MAX_OID_LEN];
-                size_t          newoid_len;
-
-                count = traceRouteHopsTable_count(item);
-
-                snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR, (char *) item->traceRouteCtlOwnerIndex, item->traceRouteCtlOwnerIndexLen); /* traceRouteCtlOwnerIndex */
-                snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR, (char *) item->traceRouteCtlTestName, item->traceRouteCtlTestNameLen);     /* traceRouteCtlTestName */
-
-                header_complex_generate_oid(newoid, &newoid_len, NULL,
-                                            0, vars);
-
-                snmp_free_varbind(vars);
-                vars = NULL;
-
-                for (hciptr2 = traceRouteHopsTableStorage; hciptr2;
-                     hciptr2 = nhciptr2) {
-                    nhciptr2 = hciptr2->next;
-                    if (snmp_oid_compare
-                        (newoid, newoid_len, hciptr2->name,
-                         newoid_len) == 0) {
-                        StorageTmp =
-                            header_complex_extract_entry
-                            (&traceRouteHopsTableStorage, hciptr2);
-
-                        old_HopsAddress[k] =
-                            (char *) malloc(StorageTmp->
-                                            traceRouteHopsIpTgtAddressLen
-                                            + 1);
-                        if (old_HopsAddress[k] == NULL) {
-                            exit(1);
-                        }
-                        old_HopsAddress[k] = netsnmp_memdup(
-                                                            StorageTmp->traceRouteHopsIpTgtAddress,
-                                                            StorageTmp->
-                                                            traceRouteHopsIpTgtAddressLen + 1);
-                        old_HopsAddress[k][StorageTmp->
-                                           traceRouteHopsIpTgtAddressLen]
-                            = '\0';
-
-                        k++;
-                    }
+                count = _traceRoute_extract_old_hops(
+                    item, old_HopsAddress,
+                    sizeof(old_HopsAddress) / sizeof(old_HopsAddress[0]));
+                if (count < 0) {
+                    count = 0;
+                    goto out;
                 }
                 traceRouteHopsTable_del(item);
                 index = 0;
@@ -5530,12 +5524,13 @@ run_traceRoute_ipv6(struct traceRouteCtlTable_data *item)
                     strdup(inet_ntop
                            (AF_INET6, &from.sin6_addr, pa, 64));
 
-                if (count != 0) {
-                    if (strcmp
-                        (old_HopsAddress[index - 1],
-                         current->traceRouteHopsIpTgtAddress) != 0)
-                        flag = 1;
-                }
+                if (count != 0 && index >= 1 &&
+                    ((int)index > count ||
+                     (old_HopsAddress[index - 1] &&
+                      current->traceRouteHopsIpTgtAddress &&
+                      strcmp(old_HopsAddress[index - 1],
+                             current->traceRouteHopsIpTgtAddress) != 0)))
+                    flag = 1;
 
                 current->traceRouteHopsIpTgtAddressLen =
                     strlen(current->traceRouteHopsIpTgtAddress);
