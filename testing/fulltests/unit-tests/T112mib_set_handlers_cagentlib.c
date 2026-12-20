@@ -54,6 +54,12 @@ extern Netsnmp_Node_Handler mteTriggerTable_handler;
 extern Netsnmp_Node_Handler expObjectTable_handler;
 extern Netsnmp_Node_Handler schedTable_handler;
 extern WriteMethod write_pingCtlRowStatus;
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPCTLTABLE_MODULE
+#include "header_complex.h"
+#include "disman/nslookup/lookupCtlTable.h"
+#include "disman/nslookup/lookupResultsTable.h"
+extern int      lookupResultsTable_add(struct lookupTable_data *thedata);
+#endif
 
 /* UCD-SNMP config parsers */
 extern void execfix_parse_config(const char *token, char *cptr);
@@ -676,6 +682,173 @@ init_snmp("snmpd");
         OK(rc == SNMP_ERR_NOERROR,
            "write_pingCtlRowStatus FREE cleans up uncommitted StorageNew without leak");
     }
+    /*
+     * 5d. lookupCtlRowStatus RS_DESTROY+UNDO, sibling ACTION, multi-row
+     */
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPCTLTABLE_MODULE
+    {
+        oid lu_rs1[] = {
+            1, 3, 6, 1, 2, 1, 82, 1, 3, 1, 8, 2, 'o', '1', 2, 'l', '1'
+        };
+        oid lu_at1[] = {
+            1, 3, 6, 1, 2, 1, 82, 1, 3, 1, 3, 2, 'o', '1', 2, 'l', '1'
+        };
+        oid lu_rs2[] = {
+            1, 3, 6, 1, 2, 1, 82, 1, 3, 1, 8, 2, 'o', '1', 2, 'l', '2'
+        };
+        size_t lrs1_len = OID_LENGTH(lu_rs1);
+        size_t lat1_len = OID_LENGTH(lu_at1);
+        size_t lrs2_len = OID_LENGTH(lu_rs2);
+        struct lookupTable_data *lctl;
+        struct lookupResultsTable_data *lres;
+        long val_cw = RS_CREATEANDWAIT;
+        long val_del = RS_DESTROY;
+        long val_at = 2; /* ipv6 */
+        int rc;
+
+        rc = write_lookupCtlRowStatus(
+            RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, lu_rs1, lrs1_len);
+        rc |= write_lookupCtlRowStatus(
+            RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, lu_rs1, lrs1_len);
+        rc |= write_lookupCtlRowStatus(
+            ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, lu_rs1, lrs1_len);
+        rc |= write_lookupCtlRowStatus(
+            COMMIT, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, lu_rs1, lrs1_len);
+        OK(rc == SNMP_ERR_NOERROR && lookupCtlTableStorage != NULL,
+           "created lookupCtlTable row for RS_DESTROY and multi-varbind tests");
+
+        lctl = lookupCtlTableStorage ?
+            (struct lookupTable_data *)lookupCtlTableStorage->data : NULL;
+        if (lctl) {
+            lres = SNMP_MALLOC_STRUCT(lookupResultsTable_data);
+            if (lres) {
+                lres->lookupCtlOwnerIndex = strdup("o1");
+                lres->lookupCtlOwnerIndexLen = 2;
+                lres->lookupCtlOperationName = strdup("l1");
+                lres->lookupCtlOperationNameLen = 2;
+                lres->lookupResultsIndex = 1;
+                lres->lookupResultsAddressType = 1;
+                lres->lookupResultsAddress = strdup("127.0.0.1");
+                lres->lookupResultsAddressLen = 9;
+                lctl->ResultsTable = lres;
+                lookupResultsTable_add(lctl);
+            }
+
+            rc = write_lookupCtlRowStatus(
+                RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlTargetAddressType(
+                RESERVE1, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                NULL, lu_at1, lat1_len);
+            rc |= write_lookupCtlRowStatus(
+                RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlTargetAddressType(
+                RESERVE2, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                NULL, lu_at1, lat1_len);
+            rc |= write_lookupCtlRowStatus(
+                ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlTargetAddressType(
+                ACTION, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                NULL, lu_at1, lat1_len);
+            OK(rc == SNMP_ERR_NOERROR && lookupCtlTableStorage != NULL &&
+               lookupResultsTableStorage != NULL,
+               "write_lookupCtlRowStatus RS_DESTROY keeps row visible to sibling ACTION");
+            rc |= write_lookupCtlRowStatus(
+                UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlTargetAddressType(
+                UNDO, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                NULL, lu_at1, lat1_len);
+            OK(rc == SNMP_ERR_NOERROR && lookupCtlTableStorage != NULL &&
+               lookupResultsTableStorage != NULL &&
+               lctl->lookupCtlTargetAddressType == 1,
+               "lookupCtlTable RS_DESTROY+sibling UNDO restores field and results");
+
+            /* Two RowStatus varbinds in one transaction */
+            rc = write_lookupCtlRowStatus(
+                RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlRowStatus(
+                RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, lu_rs2, lrs2_len);
+            rc |= write_lookupCtlRowStatus(
+                RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlRowStatus(
+                RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, lu_rs2, lrs2_len);
+            rc |= write_lookupCtlRowStatus(
+                ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlRowStatus(
+                ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, lu_rs2, lrs2_len);
+            rc |= write_lookupCtlRowStatus(
+                UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlRowStatus(
+                UNDO, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, lu_rs2, lrs2_len);
+            OK(rc == SNMP_ERR_NOERROR && lookupCtlTableStorage != NULL &&
+               lookupCtlTableStorage->next == NULL,
+               "lookupCtlTable multi-row DESTROY+CREATEANDWAIT UNDO preserves existing row");
+
+            /* RS_DESTROY (VB0) + TargetAddr (VB1) + AddrType (VB2) COMMIT */
+            {
+                oid lu_ta1[] = {
+                    1, 3, 6, 1, 2, 1, 82, 1, 3, 1, 4, 2, 'o', '1', 2, 'l', '1'
+                };
+                size_t lta1_len = OID_LENGTH(lu_ta1);
+
+                rc = write_lookupCtlRowStatus(
+                    RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, lu_rs1, lrs1_len);
+                rc |= write_lookupCtlTargetAddress(
+                    RESERVE1, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    lu_ta1, lta1_len);
+                rc |= write_lookupCtlTargetAddressType(
+                    RESERVE1, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                    NULL, lu_at1, lat1_len);
+                rc |= write_lookupCtlRowStatus(
+                    RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, lu_rs1, lrs1_len);
+                rc |= write_lookupCtlTargetAddress(
+                    RESERVE2, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    lu_ta1, lta1_len);
+                rc |= write_lookupCtlTargetAddressType(
+                    RESERVE2, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                    NULL, lu_at1, lat1_len);
+                rc |= write_lookupCtlRowStatus(
+                    ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, lu_rs1, lrs1_len);
+                rc |= write_lookupCtlTargetAddress(
+                    ACTION, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    lu_ta1, lta1_len);
+                rc |= write_lookupCtlTargetAddressType(
+                    ACTION, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                    NULL, lu_at1, lat1_len);
+                rc |= write_lookupCtlRowStatus(
+                    COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, lu_rs1, lrs1_len);
+                rc |= write_lookupCtlTargetAddress(
+                    COMMIT, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    lu_ta1, lta1_len);
+                rc |= write_lookupCtlTargetAddressType(
+                    COMMIT, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                    NULL, lu_at1, lat1_len);
+                OK(rc == SNMP_ERR_NOERROR && lookupCtlTableStorage == NULL &&
+                   lookupResultsTableStorage == NULL,
+                   "lookupCtlTable RS_DESTROY+TargetAddress+AddrType COMMIT frees row without leak");
+            }
+        }
+    }
+#endif
 }
 #endif
 
