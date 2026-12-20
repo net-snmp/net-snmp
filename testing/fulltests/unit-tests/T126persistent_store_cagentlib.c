@@ -13,6 +13,12 @@
 #include <net-snmp/library/vacm.h>
 #include <net-snmp/library/cert_util.h>
 
+#ifdef USING_DISMAN_EXPR_EXPEXPRESSION_MODULE
+#include "disman/expr/expExpression.h"
+#endif
+#ifdef USING_DISMAN_EXPR_EXPVALUETABLE_MODULE
+#include "disman/expr/expValueTable.h"
+#endif
 #ifdef USING_TARGET_SNMPTARGETADDRENTRY_MODULE
 #include "target/snmpTargetAddrEntry_data.h"
 #endif
@@ -2311,6 +2317,116 @@ run_t126(void)
 #endif
 #endif
     }
+#ifdef USING_DISMAN_EXPR_EXPVALUETABLE_MODULE
+    /*
+     * 13c. expValueTable_getEntry() does not underflow suffix length on a
+     *      leaf-prefix expression (issue #1234).
+     */
+    {
+        extern netsnmp_variable_list *
+        expValueTable_getEntry(netsnmp_variable_list *, int, unsigned int);
+        static const oid sys_up[] = { 1, 3, 6, 1, 2, 1, 1, 3, 0 };
+        struct expExpression *ee;
+        netsnmp_variable_list *idx = NULL, *res;
+
+        init_expr_table_data();
+        ee = expExpression_createEntry("snmpd.conf", "leaf1234", 1);
+        if (ee) {
+            memcpy(ee->expPrefix, sys_up, sizeof(sys_up));
+            ee->expPrefix_len = OID_LENGTH(sys_up);
+            ee->expValueType = EXPVALTYPE_INTEGER;
+            strlcpy(ee->expExpression, "$1", sizeof(ee->expExpression));
+            ee->flags |= EXP_FLAG_VALID | EXP_FLAG_ACTIVE;
+            snmp_varlist_add_variable(&ee->pvars, sys_up, OID_LENGTH(sys_up),
+                                      ASN_TIMETICKS, NULL, 0);
+        }
+        snmp_varlist_add_variable(&idx, NULL, 0, ASN_OCTET_STR, NULL, 0);
+        snmp_varlist_add_variable(&idx, NULL, 0, ASN_OCTET_STR, NULL, 0);
+        snmp_varlist_add_variable(&idx, NULL, 0, ASN_PRIV_IMPLIED_OBJECT_ID,
+                                  NULL, 0);
+        res = expValueTable_getEntry(idx, MODE_GETNEXT,
+                                     COLUMN_EXPVALUEINTEGER32VAL);
+        OK(res == NULL,
+           "expValueTable_getEntry skips leaf-prefix expression without underflow");
+        if (idx->next_variable && idx->next_variable->next_variable) {
+            oid one_subid = 0;
+
+            snmp_set_var_typed_value(idx->next_variable->next_variable,
+                                     ASN_PRIV_IMPLIED_OBJECT_ID,
+                                     &one_subid, sizeof(one_subid));
+            res = expValueTable_getEntry(idx, MODE_GETNEXT,
+                                         COLUMN_EXPVALUEINTEGER32VAL);
+            OK(res == NULL,
+               "expValueTable_getEntry skips 1-subid leaf-prefix expression safely");
+        }
+        snmp_free_varbind(idx);
+        idx = NULL;
+
+        /*
+         * Verify valid 1-subid wildcard suffix (issue #1234 fix preserved
+         * without breaking 1-subid suffix evaluation).
+         */
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+        if (ee) {
+            extern void init_expValue(void);
+            oid wild_inst[] = { 1, 3, 6, 1, 2, 1, 1, 3, 7 };
+            long val_in = 42;
+            netsnmp_tdata_row *orow;
+
+            init_expValue();
+            init_expObject_table_data();
+            ee->expPrefix_len = 8; /* .1.3.6.1.2.1.1.3 */
+            snmp_free_varbind(ee->pvars);
+            ee->pvars = NULL;
+            snmp_varlist_add_variable(&ee->pvars, wild_inst,
+                                      OID_LENGTH(wild_inst),
+                                      ASN_TIMETICKS, NULL, 0);
+            orow = expObject_createRow("snmpd.conf", "leaf1234", 1, 1);
+            if (orow && orow->data) {
+                struct expObject *eo = (struct expObject *)orow->data;
+
+                memcpy(eo->expObjectID, sys_up, 8 * sizeof(oid));
+                eo->expObjectID_len = 8;
+                eo->expObjectSampleType = EXPSAMPLETYPE_ABSOLUTE;
+                eo->flags |= EXP_OBJ_FLAG_OWILD | EXP_OBJ_FLAG_VALID |
+                             EXP_OBJ_FLAG_ACTIVE;
+                snmp_varlist_add_variable(&eo->vars, wild_inst,
+                                          OID_LENGTH(wild_inst),
+                                          ASN_INTEGER, &val_in, sizeof(val_in));
+            }
+            snmp_varlist_add_variable(&idx, NULL, 0, ASN_OCTET_STR, NULL, 0);
+            snmp_varlist_add_variable(&idx, NULL, 0, ASN_OCTET_STR, NULL, 0);
+            snmp_varlist_add_variable(&idx, NULL, 0, ASN_PRIV_IMPLIED_OBJECT_ID,
+                                      NULL, 0);
+            ee->alarm = 1;
+            res = expValueTable_getEntry(idx, MODE_GETNEXT,
+                                         COLUMN_EXPVALUEINTEGER32VAL);
+            ee->alarm = 0;
+            OK(res != NULL && res->val.integer && *res->val.integer == 42,
+               "expValueTable_getEntry evaluates 1-subid wildcard suffix");
+            if (res)
+                snmp_free_varbind(res);
+            while (expObject_table_data &&
+                   netsnmp_tdata_row_first(expObject_table_data) != NULL)
+                expObject_removeEntry(
+                    netsnmp_tdata_row_first(expObject_table_data));
+#ifndef NETSNMP_FEATURE_REMOVE_TABLE_TDATA_DELETE_TABLE
+            netsnmp_tdata_delete_table(expObject_table_data);
+            expObject_table_data = NULL;
+#endif
+        }
+#endif
+        snmp_free_varbind(idx);
+        while (expr_table_data &&
+               netsnmp_tdata_row_first(expr_table_data) != NULL)
+            expExpression_removeEntry(netsnmp_tdata_row_first(expr_table_data));
+#ifndef NETSNMP_FEATURE_REMOVE_TABLE_TDATA_DELETE_TABLE
+        netsnmp_tdata_delete_table(expr_table_data);
+        expr_table_data = NULL;
+#endif
+    }
+#endif
 #endif
 
 #if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
