@@ -673,14 +673,14 @@ tlstmCertToTSNTable_handler(netsnmp_mib_handler *handler,
                                   COL_SNMPTLSTMCERTTOTSN_MAPTYPE, COL_SNMPTLSTMCERTTOTSN_DATA };
                 int i;
                 for (i=0; i < 3; ++i ) {
-                    if (!entry->undo->req[i])
+                    if (!entry->undo->req[(int)_cols[i]])
                         continue;
                     DEBUGMSGTL(("tlstmCertToTSNTable:inconsistent",
                                 "can't modify row %d while active\n",
                                 _cols[i]));
                     entry->undo->is_consistent = 0;
                     ret = SNMP_ERR_NOTWRITABLE;
-                    request= entry->undo->req[i];
+                    request= entry->undo->req[(int)_cols[i]];
                     break;
                 }
             } else if (RS_IS_GOING_ACTIVE(entry->rowStatus)) {
