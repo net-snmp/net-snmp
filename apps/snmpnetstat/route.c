@@ -122,16 +122,30 @@ routepr(void)
      * Now walk the ipRouteTable, reporting the various route entries
      */
     while (1) {
+        oid             prev_name[MAX_OID_LEN];
+        size_t          prev_len;
+
+        prev_len = var->name_length;
+        if (prev_len > MAX_OID_LEN)
+            prev_len = MAX_OID_LEN;
+        memcpy(prev_name, var->name, prev_len * sizeof(oid));
         if (netsnmp_query_getnext(var, ss) != SNMP_ERR_NOERROR)
             break;
         rtcol_oid[rtcol_len - 1] = 2;   /* ifRouteIfIndex */
-        if (snmp_oid_compare(rtcol_oid, rtcol_len,
+        if (var->name_length < rtcol_len ||
+            snmp_oid_compare(rtcol_oid, rtcol_len,
                              var->name, rtcol_len) != 0)
             break;              /* End of Table */
-        if (var->type == SNMP_NOSUCHOBJECT ||
+        if (var->type == ASN_NULL ||
+            var->type == SNMP_NOSUCHOBJECT ||
             var->type == SNMP_NOSUCHINSTANCE ||
             var->type == SNMP_ENDOFMIBVIEW)
             break;
+        if (snmp_oid_compare(var->name, var->name_length,
+                             prev_name, prev_len) <= 0)
+            break;
+        if (var->name_length < rtcol_len + 4)
+            continue;
         memset(&route, 0, sizeof(struct route_entry));
         /*
          * Extract ipRouteDest index value
@@ -144,24 +158,39 @@ routepr(void)
         rp->destination = tmpAddr.addr;
 
         for (vp = var; vp; vp = vp->next_variable) {
+            if (vp->name_length <= 9 ||
+                vp->type == SNMP_NOSUCHOBJECT ||
+                vp->type == SNMP_NOSUCHINSTANCE ||
+                vp->type == SNMP_ENDOFMIBVIEW)
+                continue;
             switch (vp->name[9]) {
             case 2:            /* ifRouteIfIndex */
+                if (!vp->val.integer)
+                    continue;
                 rp->ifNumber = *vp->val.integer;
                 rp->set_bits |= SET_IFNO;
                 break;
             case 7:            /* ipRouteNextHop */
+                if (!vp->val.string || vp->val_len < 4)
+                    continue;
                 memmove(&rp->gateway, vp->val.string, 4);
                 rp->set_bits |= SET_GWAY;
                 break;
             case 8:            /* ipRouteType    */
+                if (!vp->val.integer)
+                    continue;
                 rp->type = *vp->val.integer;
                 rp->set_bits |= SET_TYPE;
                 break;
             case 9:            /* ipRouteProto   */
+                if (!vp->val.integer)
+                    continue;
                 rp->proto = *vp->val.integer;
                 rp->set_bits |= SET_PRTO;
                 break;
             case 11:           /* ipRouteMask    */
+                if (!vp->val.string || vp->val_len < 4)
+                    continue;
                 memmove(&rp->mask, vp->val.string, 4);
                 rp->set_bits |= SET_MASK;
                 break;
@@ -173,6 +202,7 @@ routepr(void)
 
         p_rtnode(rp);
     }
+    snmp_free_varbind(var);
 }
 
 
@@ -206,17 +236,30 @@ route4pr(int af)
     while (1) {
         oid            *op;
         unsigned char  *cp;
+        oid             prev_name[MAX_OID_LEN];
+        size_t          prev_len;
 
+        prev_len = var->name_length;
+        if (prev_len > MAX_OID_LEN)
+            prev_len = MAX_OID_LEN;
+        memcpy(prev_name, var->name, prev_len * sizeof(oid));
         if (netsnmp_query_getnext(var, ss) != SNMP_ERR_NOERROR)
             break;
         rtcol_oid[rtcol_len - 1] = 5;   /* ipRouteIfIndex */
-        if (snmp_oid_compare(rtcol_oid, rtcol_len,
+        if (var->name_length < rtcol_len ||
+            snmp_oid_compare(rtcol_oid, rtcol_len,
                              var->name, rtcol_len) != 0)
             break;              /* End of Table */
-        if (var->type == SNMP_NOSUCHOBJECT ||
+        if (var->type == ASN_NULL ||
+            var->type == SNMP_NOSUCHOBJECT ||
             var->type == SNMP_NOSUCHINSTANCE ||
             var->type == SNMP_ENDOFMIBVIEW)
             break;
+        if (snmp_oid_compare(var->name, var->name_length,
+                             prev_name, prev_len) <= 0)
+            break;
+        if (var->name_length < rtcol_len + 13)
+            continue;
         memset(&route, 0, sizeof(struct route_entry));
         rp->af = AF_INET;
         op = var->name + rtcol_len;
@@ -242,6 +285,12 @@ route4pr(int af)
         rp->set_bits = SET_MASK | SET_GWAY;
 
         for (vp = var; vp; vp = vp->next_variable) {
+            if (vp->name_length < rtcol_len ||
+                vp->type == SNMP_NOSUCHOBJECT ||
+                vp->type == SNMP_NOSUCHINSTANCE ||
+                vp->type == SNMP_ENDOFMIBVIEW ||
+                !vp->val.integer)
+                continue;
             switch (vp->name[rtcol_len - 1]) {
             case 5:            /* ipCidrRouteIfIndex */
                 rp->ifNumber = *vp->val.integer;
