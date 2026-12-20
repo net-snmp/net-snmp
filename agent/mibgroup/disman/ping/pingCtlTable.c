@@ -1305,7 +1305,7 @@ send_ping_trap(struct pingCtlTable_data *item,
     snmp_free_varbind(vars);
     vars = NULL;
     snmp_free_varbind(var_list);
-    vars = NULL;
+    var_list = NULL;
 }
 
 
