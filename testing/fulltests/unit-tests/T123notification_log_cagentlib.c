@@ -349,6 +349,52 @@ extern int      handle_pdu(netsnmp_agent_session *asp);
        "re-initialized notification_log logs notifications properly");
     END_QUERY();
 
+    /*
+     * Verify check_log_size() handles rows missing COLUMN_NLMLOGTIME or with a
+     * NULL value pointer without dereferencing NULL (issue #1241).
+     */
+    {
+        static const oid nlm_log_table_oid[] = {
+            1, 3, 6, 1, 2, 1, 92, 1, 3, 1
+        };
+        netsnmp_subtree *sub;
+        netsnmp_mib_handler *h = NULL;
+        netsnmp_table_data_set *ds = NULL;
+        netsnmp_table_row *bad1, *bad2;
+        u_long idx0 = 0, idx1 = 1;
+
+        shutdown_notification_log();
+        init_notification_log();
+        sub = netsnmp_subtree_find(nlm_log_table_oid,
+                                   OID_LENGTH(nlm_log_table_oid), NULL, "");
+        if (sub && sub->reginfo)
+            h = netsnmp_find_handler_by_name(sub->reginfo, TABLE_DATA_SET_NAME);
+        if (h)
+            ds = (netsnmp_table_data_set *)h->myvoid;
+        OK(ds != NULL, "located nlmLogTable dataset for check_log_size test");
+        if (ds) {
+            bad1 = netsnmp_create_table_data_row();
+            netsnmp_table_row_add_index(bad1, ASN_OCTET_STR, "default", 7);
+            netsnmp_table_row_add_index(bad1, ASN_UNSIGNED, &idx0, sizeof(idx0));
+            netsnmp_table_dataset_add_row(ds, bad1);
+
+            bad2 = netsnmp_create_table_data_row();
+            netsnmp_table_row_add_index(bad2, ASN_OCTET_STR, "default", 7);
+            netsnmp_table_row_add_index(bad2, ASN_UNSIGNED, &idx1, sizeof(idx1));
+            netsnmp_set_row_column(bad2, 2, ASN_TIMETICKS, NULL, 0);
+            netsnmp_table_dataset_add_row(ds, bad2);
+
+            trap = snmp_pdu_create(SNMP_MSG_TRAP2);
+            snmp_pdu_add_variable(trap, sys_uptime_oid, OID_LENGTH(sys_uptime_oid),
+                                  ASN_TIMETICKS, &uptime, sizeof(uptime));
+            snmp_pdu_add_variable(trap, snmp_trap_oid, OID_LENGTH(snmp_trap_oid),
+                                  ASN_OBJECT_ID, oid_a, sizeof(oid_a));
+            log_notification(trap, NULL);
+            snmp_free_pdu(trap);
+            OK(1, "check_log_size survives missing or NULL nlmLogTime column");
+        }
+    }
+
 #undef QUERY_LOG_NOTIF
 #undef QUERY_LOG_VAR
 #undef END_QUERY
