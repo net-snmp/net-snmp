@@ -620,6 +620,12 @@ write_usmUserCloneFrom(int action,
  *	SNMP_ERR_WRONGLENGTH
  *	SNMP_ERR_WRONGTYPE
  */
+static int      usm_set_proto_oid(struct usmUser *uptr, const oid *name,
+                                  size_t name_len, int priv,
+                                  const oid *val, size_t val_len);
+static void     usm_commit_key_change(oid *name, size_t name_len, int priv);
+static void     usm_undo_proto_change(oid *name, size_t name_len, int priv);
+
 int
 write_usmUserAuthProtocol(int action,
                           u_char * var_val,
@@ -627,13 +633,11 @@ write_usmUserAuthProtocol(int action,
                           size_t var_val_len,
                           u_char * statP, oid * name, size_t name_len)
 {
-    static oid     *optr;
-    static size_t   olen;
-    static int      resetOnFail;
     struct usmUser *uptr;
 
     if (action == RESERVE1) {
-        resetOnFail = 0;
+        if (name_len < USM_MIB_LENGTH)
+            return SNMP_ERR_INCONSISTENTNAME;
         if (var_val_type != ASN_OBJECT_ID) {
             DEBUGMSGTL(("usmUser",
                         "write to usmUserAuthProtocol not ASN_OBJECT_ID\n"));
@@ -671,16 +675,11 @@ write_usmUserAuthProtocol(int action,
                      OID_LENGTH(usmNoPrivProtocol)) != 0) {
                     return SNMP_ERR_INCONSISTENTVALUE;
                 }
-                optr = uptr->authProtocol;
-                olen = uptr->authProtocolLen;
-                resetOnFail = 1;
-                uptr->authProtocol = snmp_duplicate_objid((oid *) var_val,
-                                                          var_val_len /
-                                                          sizeof(oid));
-                if (uptr->authProtocol == NULL) {
+                if (usm_set_proto_oid(uptr, name, name_len, 2,
+                                      (const oid *) var_val,
+                                      var_val_len / sizeof(oid)) !=
+                    SNMP_ERR_NOERROR)
                     return SNMP_ERR_RESOURCEUNAVAILABLE;
-                }
-                uptr->authProtocolLen = var_val_len / sizeof(oid);
             } else
                 if (snmp_oid_compare
                     ((oid *) var_val, var_val_len / sizeof(oid),
@@ -718,16 +717,11 @@ write_usmUserAuthProtocol(int action,
                                     sizeof(usmHMACSHA1AuthProtocol) /
                                     sizeof(oid)) == 0) {
                 if (uptr->cloneFrom != NULL) {
-                    optr = uptr->authProtocol;
-                    olen = uptr->authProtocolLen;
-                    resetOnFail = 1;
-                    uptr->authProtocol =
-                        snmp_duplicate_objid((oid *) var_val,
-                                             var_val_len / sizeof(oid));
-                    if (uptr->authProtocol == NULL) {
+                    if (usm_set_proto_oid(uptr, name, name_len, 2,
+                                          (const oid *) var_val,
+                                          var_val_len / sizeof(oid)) !=
+                        SNMP_ERR_NOERROR)
                         return SNMP_ERR_RESOURCEUNAVAILABLE;
-                    }
-                    uptr->authProtocolLen = var_val_len / sizeof(oid);
                 }
             } else {
                 /*
@@ -737,15 +731,9 @@ write_usmUserAuthProtocol(int action,
             }
         }
     } else if (action == COMMIT) {
-        SNMP_FREE(optr);
+        usm_commit_key_change(name, name_len, 2);
     } else if (action == FREE || action == UNDO) {
-        if ((uptr = usm_parse_user(name, name_len)) != NULL) {
-            if (resetOnFail) {
-                SNMP_FREE(uptr->authProtocol);
-                uptr->authProtocol = optr;
-                uptr->authProtocolLen = olen;
-            }
-        }
+        usm_undo_proto_change(name, name_len, 2);
     }
     return SNMP_ERR_NOERROR;
 }                               /* end write_usmUserAuthProtocol() */
@@ -896,6 +884,69 @@ usm_commit_key_change(oid *name, size_t name_len, int priv)
         return;
     /* The user, if it still exists, no longer refers to old_key. */
     SNMP_FREE(u->old_key);
+    u->done = 1;
+}
+
+static int
+usm_set_proto_oid(struct usmUser *uptr, const oid *name, size_t name_len,
+                  int priv, const oid *val, size_t val_len)
+{
+    oid            *new_oid;
+    oid            *old_oid;
+    size_t          old_len;
+
+    if (name_len < USM_MIB_LENGTH)
+        return SNMP_ERR_INCONSISTENTNAME;
+    new_oid = snmp_duplicate_objid(val, val_len);
+    if (!new_oid && val_len)
+        return SNMP_ERR_RESOURCEUNAVAILABLE;
+    if (priv == 3) {
+        old_oid = uptr->privProtocol;
+        old_len = uptr->privProtocolLen;
+    } else {
+        old_oid = uptr->authProtocol;
+        old_len = uptr->authProtocolLen;
+    }
+    if (usm_save_old_key(name, name_len, priv, (u_char *) old_oid,
+                         old_len) != SNMP_ERR_NOERROR) {
+        free(new_oid);
+        return SNMP_ERR_RESOURCEUNAVAILABLE;
+    }
+    if (priv == 3) {
+        uptr->privProtocol = new_oid;
+        uptr->privProtocolLen = val_len;
+    } else {
+        uptr->authProtocol = new_oid;
+        uptr->authProtocolLen = val_len;
+    }
+    return SNMP_ERR_NOERROR;
+}
+
+static void
+usm_undo_proto_change(oid *name, size_t name_len, int priv)
+{
+    struct usm_key_undo *u;
+    struct usmUser *uptr;
+
+    if (name_len < USM_MIB_LENGTH)
+        return;
+    u = usm_find_key_undo(name, name_len, priv);
+    if (!u || u->done)
+        return;
+    uptr = usm_parse_user(name, name_len);
+    if (!uptr)
+        return;
+    if (priv == 3) {
+        SNMP_FREE(uptr->privProtocol);
+        uptr->privProtocol = (oid *) u->old_key;
+        uptr->privProtocolLen = u->old_key_len;
+    } else {
+        SNMP_FREE(uptr->authProtocol);
+        uptr->authProtocol = (oid *) u->old_key;
+        uptr->authProtocolLen = u->old_key_len;
+    }
+    u->old_key = NULL;
+    u->old_key_len = 0;
     u->done = 1;
 }
 
@@ -1080,13 +1131,11 @@ write_usmUserPrivProtocol(int action,
                           size_t var_val_len,
                           u_char * statP, oid * name, size_t name_len)
 {
-    static oid     *optr;
-    static size_t   olen;
-    static int      resetOnFail;
     struct usmUser *uptr;
 
     if (action == RESERVE1) {
-        resetOnFail = 0;
+        if (name_len < USM_MIB_LENGTH)
+            return SNMP_ERR_INCONSISTENTNAME;
         if (var_val_type != ASN_OBJECT_ID) {
             DEBUGMSGTL(("usmUser",
                         "write to usmUserPrivProtocol not ASN_OBJECT_ID\n"));
@@ -1115,17 +1164,13 @@ write_usmUserPrivProtocol(int action,
                 ((oid *) var_val, var_val_len / sizeof(oid),
                  usmNoPrivProtocol,
                  OID_LENGTH(usmNoPrivProtocol)) == 0) {
-                resetOnFail = 1;
-                optr = uptr->privProtocol;
-                olen = uptr->privProtocolLen;
-                uptr->privProtocol = snmp_duplicate_objid((oid *) var_val,
-                                                          var_val_len /
-                                                          sizeof(oid));
-                if (uptr->privProtocol == NULL) {
+                if (usm_set_proto_oid(uptr, name, name_len, 3,
+                                      (const oid *) var_val,
+                                      var_val_len / sizeof(oid)) !=
+                    SNMP_ERR_NOERROR) {
                     DEBUGMSGTL(("usmUser", "snmp_duplicate_objid() error\n"));
                     return SNMP_ERR_RESOURCEUNAVAILABLE;
                 }
-                uptr->privProtocolLen = var_val_len / sizeof(oid);
             } else
                 if (snmp_oid_compare
                     ((oid *) var_val, var_val_len / sizeof(oid),
@@ -1178,28 +1223,18 @@ write_usmUserPrivProtocol(int action,
                     return SNMP_ERR_WRONGVALUE;
                 }
             }
-            resetOnFail = 1;
-            optr = uptr->privProtocol;
-            olen = uptr->privProtocolLen;
-            uptr->privProtocol = snmp_duplicate_objid((oid *) var_val,
-                                                      var_val_len /
-                                                      sizeof(oid));
-            if (uptr->privProtocol == NULL) {
+            if (usm_set_proto_oid(uptr, name, name_len, 3,
+                                  (const oid *) var_val,
+                                  var_val_len / sizeof(oid)) !=
+                SNMP_ERR_NOERROR) {
                 DEBUGMSGTL(("usmUser", "resource unavailable error\n"));
                 return SNMP_ERR_RESOURCEUNAVAILABLE;
             }
-            uptr->privProtocolLen = var_val_len / sizeof(oid);
         }
     } else if (action == COMMIT) {
-        SNMP_FREE(optr);
+        usm_commit_key_change(name, name_len, 3);
     } else if (action == FREE || action == UNDO) {
-        if ((uptr = usm_parse_user(name, name_len)) != NULL) {
-            if (resetOnFail) {
-                SNMP_FREE(uptr->privProtocol);
-                uptr->privProtocol = optr;
-                uptr->privProtocolLen = olen;
-            }
-        }
+        usm_undo_proto_change(name, name_len, 3);
     }
 
     return SNMP_ERR_NOERROR;
