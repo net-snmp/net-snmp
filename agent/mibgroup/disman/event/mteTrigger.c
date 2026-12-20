@@ -195,6 +195,70 @@ _mteTrigger_failure( /* int error, */ const char *msg )
     return;
 }
 
+static int
+_mteTrigger_reconcile_deltaDs(struct mteTrigger *entry,
+                              netsnmp_variable_list *var,
+                              netsnmp_variable_list **dvar)
+{
+    netsnmp_variable_list *vp1 = var;
+    netsnmp_variable_list *vp2 = *dvar;
+    netsnmp_variable_list *vp2_prev = NULL, *vtmp;
+    size_t n = entry->mteTriggerValueID_len;
+    size_t n2 = entry->mteDeltaDiscontID_len;
+    int cmp;
+
+    while (vp1) {
+        if (!vp2)
+            cmp = -1;
+        else
+            cmp = snmp_oid_compare(
+                vp1->name + n,
+                vp1->name_length >= n ? vp1->name_length - n : 0,
+                vp2->name + n2,
+                vp2->name_length >= n2 ? vp2->name_length - n2 : 0);
+        if (cmp < 0) {
+            vtmp = (netsnmp_variable_list *)
+                SNMP_MALLOC_TYPEDEF(netsnmp_variable_list);
+            if (!vtmp) {
+                _mteTrigger_failure(
+                    "failed to create mteTrigger discontinuity varbind");
+                return -1;
+            }
+            vtmp->type = ASN_NULL;
+            snmp_set_var_objid(vtmp, entry->mteDeltaDiscontID,
+                               entry->mteDeltaDiscontID_len);
+            vtmp->next_variable = vp2;
+            if (vp2_prev)
+                vp2_prev->next_variable = vtmp;
+            else
+                *dvar = vtmp;
+            vp2_prev = vtmp;
+            vp1 = vp1->next_variable;
+        } else if (cmp == 0) {
+            vp2_prev = vp2;
+            vp2 = vp2->next_variable;
+            vp1 = vp1->next_variable;
+        } else {
+            vtmp = vp2;
+            if (vp2_prev)
+                vp2_prev->next_variable = vp2->next_variable;
+            else
+                *dvar = vp2->next_variable;
+            vp2 = vp2->next_variable;
+            vtmp->next_variable = NULL;
+            snmp_free_varbind(vtmp);
+        }
+    }
+    if (vp2) {
+        if (vp2_prev)
+            vp2_prev->next_variable = NULL;
+        else
+            *dvar = NULL;
+        snmp_free_varbind(vp2);
+    }
+    return 0;
+}
+
 void
 mteTrigger_run( unsigned int reg, void *clientarg)
 {
@@ -204,8 +268,9 @@ mteTrigger_run( unsigned int reg, void *clientarg)
     netsnmp_variable_list *vp2, *vp2_prev;
     netsnmp_variable_list *dvar = NULL;
     netsnmp_variable_list *dv1  = NULL, *dv2 = NULL;
+    netsnmp_variable_list *dv2_prev = NULL, *dtmp;
     netsnmp_variable_list sysUT_var;
-    int  cmp = 0, n, n2;
+    int  cmp = 0, n;
     long value;
     const char *reason;
 
@@ -265,6 +330,8 @@ mteTrigger_run( unsigned int reg, void *clientarg)
 
     vp1 = var;                vp1_prev = NULL;
     vp2 = entry->old_results; vp2_prev = NULL;
+    dv2 = (entry->flags & MTE_TRIGGER_FLAG_DWILD) ? entry->old_deltaDs : NULL;
+    dv2_prev = NULL;
     entry->count=0;
     while (vp1) {
            /*
@@ -292,9 +359,8 @@ mteTrigger_run( unsigned int reg, void *clientarg)
             if ( cmp < 0 ) {
                 /*
                  * If a new value has appeared, insert a matching
-                 * dummy entry into the previous result list.
-                 *
-                 * XXX - check how this is best done.
+                 * dummy entry into the previous result list (and
+                 * into old_deltaDs when DWILD is active).
                  */
                 vtmp = SNMP_MALLOC_TYPEDEF( netsnmp_variable_list );
                 if (!vtmp) {
@@ -302,6 +368,20 @@ mteTrigger_run( unsigned int reg, void *clientarg)
                           "failed to create mteTrigger temp varbind");
                     snmp_free_varbind(var);
                     return;
+                }
+                dtmp = NULL;
+                if (dv2) {
+                    dtmp = SNMP_MALLOC_TYPEDEF(netsnmp_variable_list);
+                    if (!dtmp) {
+                        free(vtmp);
+                        _mteTrigger_failure(
+                            "failed to create mteTrigger temp varbind");
+                        snmp_free_varbind(var);
+                        return;
+                    }
+                    dtmp->type = ASN_NULL;
+                    snmp_set_var_objid(dtmp, entry->mteDeltaDiscontID,
+                                       entry->mteDeltaDiscontID_len);
                 }
                 vtmp->type = ASN_NULL;
                 snmp_set_var_objid( vtmp, vp1->name, vp1->name_length );
@@ -312,6 +392,14 @@ mteTrigger_run( unsigned int reg, void *clientarg)
                     entry->old_results      = vtmp;
                 }
                 vp2_prev   = vtmp;
+                if (dtmp) {
+                    dtmp->next_variable = dv2;
+                    if (dv2_prev)
+                        dv2_prev->next_variable = dtmp;
+                    else
+                        entry->old_deltaDs = dtmp;
+                    dv2_prev = dtmp;
+                }
                 vp1->index = MTE_ARMED_ALL;	/* XXX - plus a new flag */
                 vp1_prev   = vp1;
                 vp1        = vp1->next_variable;
@@ -325,6 +413,10 @@ mteTrigger_run( unsigned int reg, void *clientarg)
                 vp1        = vp1->next_variable;
                 vp2_prev   = vp2;
                 vp2        = vp2->next_variable;
+                if (dv2) {
+                    dv2_prev = dv2;
+                    dv2      = dv2->next_variable;
+                }
             } else {
                 /*
                  * If a value has just disappeared, insert a
@@ -352,6 +444,10 @@ mteTrigger_run( unsigned int reg, void *clientarg)
                     vp1_prev = vtmp;
                     vp2_prev = vp2;
                     vp2      = vp2->next_variable;
+                    if (dv2) {
+                        dv2_prev = dv2;
+                        dv2      = dv2->next_variable;
+                    }
                 } else {
                     /*
                      * But only if this entry has *just* disappeared.  If the
@@ -367,6 +463,16 @@ mteTrigger_run( unsigned int reg, void *clientarg)
                     vp2  = vp2->next_variable;
                     vtmp->next_variable = NULL;
                     snmp_free_varbind( vtmp );
+                    if (dv2) {
+                        dtmp = dv2;
+                        if (dv2_prev)
+                            dv2_prev->next_variable = dv2->next_variable;
+                        else
+                            entry->old_deltaDs = dv2->next_variable;
+                        dv2 = dv2->next_variable;
+                        dtmp->next_variable = NULL;
+                        snmp_free_varbind(dtmp);
+                    }
                 }
             }
         } else {
@@ -383,11 +489,30 @@ mteTrigger_run( unsigned int reg, void *clientarg)
                     snmp_free_varbind(var);
                     return;
                 }
+                dtmp = NULL;
+                if (dv2_prev) {
+                    dtmp = SNMP_MALLOC_TYPEDEF(netsnmp_variable_list);
+                    if (!dtmp) {
+                        free(vtmp);
+                        _mteTrigger_failure(
+                            "failed to create mteTrigger temp varbind");
+                        snmp_free_varbind(var);
+                        return;
+                    }
+                    dtmp->type = ASN_NULL;
+                    snmp_set_var_objid(dtmp, entry->mteDeltaDiscontID,
+                                       entry->mteDeltaDiscontID_len);
+                }
                 vtmp->type = ASN_NULL;
                 snmp_set_var_objid( vtmp, vp1->name, vp1->name_length );
                 vtmp->next_variable     = vp2_prev->next_variable;
                 vp2_prev->next_variable = vtmp;
                 vp2_prev                = vtmp;
+                if (dtmp) {
+                    dtmp->next_variable     = dv2_prev->next_variable;
+                    dv2_prev->next_variable = dtmp;
+                    dv2_prev                = dtmp;
+                }
             }
             /*
              * ... or this is the first run through
@@ -615,6 +740,7 @@ mteTrigger_run( unsigned int reg, void *clientarg)
                 if (!dvar) {
                     _mteTrigger_failure(
                             "failed to create mteTrigger delta query varbind");
+                    snmp_free_varbind(var);
                     return;
                 }
                 snmp_set_var_objid( dvar, entry->mteDeltaDiscontID,
@@ -626,7 +752,21 @@ mteTrigger_run( unsigned int reg, void *clientarg)
                 }
                 if ( n != SNMP_ERR_NOERROR ) {
                     _mteTrigger_failure( "failed to run mteTrigger delta query" );
-                    snmp_free_varbind( dvar );
+                    snmp_free_varbind(var);
+                    snmp_free_varbind(dvar);
+                    return;
+                }
+            }
+
+            /*
+             * Reconcile wildcarded discontinuity markers before storing or
+             * comparing against entry->old_deltaDs so Run 1 and resets save
+             * an aligned list matching var / entry->old_results.
+             */
+            if (entry->flags & MTE_TRIGGER_FLAG_DWILD) {
+                if (_mteTrigger_reconcile_deltaDs(entry, var, &dvar) < 0) {
+                    snmp_free_varbind(var);
+                    snmp_free_varbind(dvar);
                     return;
                 }
             }
@@ -667,8 +807,9 @@ mteTrigger_run( unsigned int reg, void *clientarg)
              */
             if (!(entry->flags & MTE_TRIGGER_FLAG_DWILD)  &&
                 !(entry->flags & MTE_TRIGGER_FLAG_SYSUPT) &&
-                  (!entry->old_deltaDs ||
-                   (entry->old_deltaDs->val.integer != dvar->val.integer))) {
+                  (!entry->old_deltaDs || !dvar ||
+                   !entry->old_deltaDs->val.integer || !dvar->val.integer ||
+                   (*entry->old_deltaDs->val.integer != *dvar->val.integer))) {
                 DEBUGMSGTL((  "disman:event:delta", "single discontinuity: ("));
                 DEBUGMSGOID(( "disman:event:delta", entry->mteDeltaDiscontID,
                                            entry->mteDeltaDiscontID_len));
@@ -679,74 +820,6 @@ mteTrigger_run( unsigned int reg, void *clientarg)
                 entry->old_deltaDs = dvar;
                 entry->sysUpTime   = *sysUT_var.val.integer;
                 return;
-            }
-
-            /*
-             * Ensure that the list of (wildcarded) discontinuity 
-             *  markers matches the list of monitored values
-             *  (inserting/removing discontinuity varbinds as needed)
-             *
-             * XXX - An alternative approach would be to use the list
-             *    of monitored values (instance subidentifiers) to build
-             *    the exact list of delta markers to retrieve earlier.
-             */
-            if (entry->flags & MTE_TRIGGER_FLAG_DWILD) {
-                vp1      =  var;
-                vp2      = dvar;
-                vp2_prev = NULL;
-                n  = entry->mteTriggerValueID_len;
-                n2 = entry->mteDeltaDiscontID_len;
-                while (vp1) {
-                    /*
-                     * For each monitored instance, check whether
-                     *   there's a matching discontinuity entry.
-                     */
-                    cmp = snmp_oid_compare(vp1->name+n,  vp1->name_length-n,
-                                           vp2->name+n2, vp2->name_length-n2 );
-                    if ( cmp < 0 ) {
-                        /*
-                         * If a discontinuity entry is missing,
-                         *   insert a (dummy) varbind.
-                         * The corresponding delta calculation will
-                         *   fail, but this simplifies the later code.
-                         */
-                        vtmp = (netsnmp_variable_list *)
-                                SNMP_MALLOC_TYPEDEF( netsnmp_variable_list );
-                        if (!vtmp) {
-                            _mteTrigger_failure(
-                                  "failed to create mteTrigger discontinuity varbind");
-                            snmp_free_varbind(dvar);
-                            return;
-                        }
-                        snmp_set_var_objid(vtmp, entry->mteDeltaDiscontID,
-                                                 entry->mteDeltaDiscontID_len);
-                            /* XXX - append instance subids */
-                        vtmp->next_variable     = vp2;
-                        vp2_prev->next_variable = vtmp;
-                        vp2_prev                = vtmp;
-                        vp1 = vp1->next_variable;
-                    } else if ( cmp == 0 ) {
-                        /*
-                         * Matching discontinuity entry -  all OK.
-                         */
-                        vp2_prev = vp2;
-                        vp2      = vp2->next_variable;
-                        vp1      = vp1->next_variable;
-                    } else {
-                        /*
-                         * Remove unneeded discontinuity entry
-                         */
-                        vtmp = vp2;
-                        vp2_prev->next_variable = vp2->next_variable;
-                        vp2                     = vp2->next_variable;
-                        vtmp->next_variable = NULL;
-                        snmp_free_varbind( vtmp );
-                    }
-                }
-                /*
-                 * XXX - Now need to ensure that the old list of
-                 *   delta discontinuity markers matches as well.
-                 */
             }
         } /* delta samples */
     } /* Boolean/Threshold test checks */
