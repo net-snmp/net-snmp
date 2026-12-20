@@ -14101,6 +14101,7 @@ ABI CHANGES
  * The following data structures have been modified for all operating systems:
    - netsnmp_agent_session
    - netsnmp_transport
+   - struct extensible (<net-snmp/agent/struct.h>: miboid sized MAX_OID_LEN)
    - struct netsnmp_agent_session_s
    - struct netsnmp_transport_s
  * netsnmp_tlstcp_pending() now also returns 1 for failed non-listening

@@ -16,7 +16,7 @@ struct extensible {
     int             result;
     char            output[STRMAX];
     struct extensible *next;
-    oid             miboid[MIBMAX];
+    oid             miboid[MAX_OID_LEN];
     size_t          miblen;
     int             mibpriority;
     netsnmp_pid_t   pid;
