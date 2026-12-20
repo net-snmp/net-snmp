@@ -120,6 +120,21 @@ snmpNotifyFilterProfileTable_free(struct snmpNotifyFilterProfileTable_data
     --_active;
 }
 
+struct snmpNotifyFilterProfileTable_data *
+snmpNotifyFilterProfileTable_alloc(void)
+{
+    struct snmpNotifyFilterProfileTable_data *entry;
+
+    entry = SNMP_MALLOC_STRUCT(snmpNotifyFilterProfileTable_data);
+    if (NULL == entry) {
+        snmp_log(LOG_ERR,
+                 "could not allocate snmpNotifyFilterProfileTable_data\n");
+        return NULL;
+    }
+    ++_active;
+    return entry;
+}
+
 /*
  *
  */
@@ -138,13 +153,9 @@ snmpNotifyFilterProfileTable_create(const char *paramsName,
         return NULL;
     }
 
-    profile = SNMP_MALLOC_STRUCT(snmpNotifyFilterProfileTable_data);
-    if (NULL == profile) {
-        snmp_log(LOG_ERR,
-                 "could not allocate snmpNotifyFilterProfileTable_data\n");
+    profile = snmpNotifyFilterProfileTable_alloc();
+    if (NULL == profile)
         return NULL;
-    }
-    ++_active;
 
     profile->snmpTargetParamsName = malloc(paramsName_len+1);
     profile->snmpNotifyFilterProfileName = malloc(profileName_len+1);
@@ -302,7 +313,7 @@ void
 parse_snmpNotifyFilterProfileTable(const char *token, char *line)
 {
     struct snmpNotifyFilterProfileTable_data *StorageTmp =
-        SNMP_MALLOC_STRUCT(snmpNotifyFilterProfileTable_data);
+        snmpNotifyFilterProfileTable_alloc();
 
     DEBUGMSGTL(("snmpNotifyFilterProfileTable", "parsing config...  "));
 
@@ -317,7 +328,7 @@ parse_snmpNotifyFilterProfileTable(const char *token, char *line)
                               &StorageTmp->snmpTargetParamsNameLen);
     if (StorageTmp->snmpTargetParamsName == NULL) {
         config_perror("invalid specification for snmpTargetParamsName");
-        free(StorageTmp);
+        snmpNotifyFilterProfileTable_free(StorageTmp);
         return;
     }
 

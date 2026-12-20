@@ -37,6 +37,9 @@ int
 snmpNotifyFilterProfileTable_add(struct snmpNotifyFilterProfileTable_data *);
 
 struct snmpNotifyFilterProfileTable_data *
+snmpNotifyFilterProfileTable_alloc(void);
+
+struct snmpNotifyFilterProfileTable_data *
 snmpNotifyFilterProfileTable_create(const char *params, size_t param_len,
                                     const char *profile, size_t profile_len);
 
