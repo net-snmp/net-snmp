@@ -190,6 +190,9 @@ config_require(snmp-usm-dh-objects-mib/usmDHUserKeyTable/usmDHUserKeyTable_data_
     usmDHUserKeyTable_rowreq_ctx
         *usmDHUserKeyTable_row_find_by_mib_index
         (usmDHUserKeyTable_mib_index * mib_idx);
+    struct usmUser *usmDHUserKeyTable_get_user(const
+                                               usmDHUserKeyTable_rowreq_ctx
+                                               * rowreq_ctx);
 
     extern const oid      usmDHUserKeyTable_oid[];
     extern const int      usmDHUserKeyTable_oid_size;
