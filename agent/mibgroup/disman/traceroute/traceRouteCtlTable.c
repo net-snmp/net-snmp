@@ -230,7 +230,7 @@ init_trResultsTable_ipv6(char *host,
                 exit(1);
             }
             memset(StorageTmp->traceRouteResultsIpTgtAddr, '\0',
-                   sizeof(char) * (strlen(host) + 1));
+                   sizeof(char) * (strlen(hostname) + 1));
             memcpy(StorageTmp->traceRouteResultsIpTgtAddr, hostname,
                    strlen(hostname) + 1);
             StorageTmp->traceRouteResultsIpTgtAddr[strlen(hostname)] = '\0';
