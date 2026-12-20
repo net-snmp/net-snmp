@@ -67,6 +67,8 @@ struct schedTable_entry {
     unsigned int    schedCallbackID;
     netsnmp_session *session;
     long            flags;
+    int             in_use;
+    int             deleted;
 };
 
 /*
@@ -79,6 +81,7 @@ void             init_schedCore(void);
 netsnmp_tdata_row *
       schedTable_createEntry(const char *schedOwner, const char *schedName);
 void  schedTable_removeEntry(netsnmp_tdata_row *row);
+void  sched_callback(        unsigned int reg, void *magic );
 void  sched_nextTime(        struct schedTable_entry *entry );
 void  sched_nextRowTime(     netsnmp_tdata_row *row );
 
