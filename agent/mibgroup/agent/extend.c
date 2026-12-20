@@ -371,13 +371,18 @@ extend_load_cache(netsnmp_cache *cache, void *magic)
         ret = run_exec_command(  cmd_buf, extension->input, out_buf, &out_len);
     DEBUGMSG(( "nsExtendTable:cache", ": %s : %d\n", cmd_buf, ret));
     if (ret >= 0) {
+        if (out_len < 0)
+            out_len = 0;
+        else if (out_len >= (int)sizeof(out_buf))
+            out_len = sizeof(out_buf) - 1;
+        out_buf[out_len] = '\0';
         if (out_len > 0 && out_buf[out_len - 1] == '\n')
             out_buf[--out_len] = '\0';	/* Strip trailing newline */
         extension->output   = strdup( out_buf );
 	if (extension->output == NULL) {
 	    return -1;
 	}
-        extension->out_len  = out_len;
+        extension->out_len  = strlen( extension->output );
         /*
          * Now we need to pick the output apart into separate lines.
          * Start by counting how many lines we've got, and keeping
