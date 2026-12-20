@@ -914,10 +914,10 @@ inetNetToMediaTable_undo(inetNetToMediaTable_rowreq_ctx * rowreq_ctx)
     netsnmp_assert(NULL != rowreq_ctx);
 
     /*
-     * TODO:451:M: |-> inetNetToMediaTable undo.
-     * inetNetToMediaTable undo information, in response to a failed set.
-     * Undo storage is in (* inetNetToMediaRowStatus_val_ptr )*
+     * Clear MFD_ROW_DELETED on rollback so _post_request() does not release
+     * an existing row that was never removed from the container.
      */
+    rowreq_ctx->rowreq_flags &= ~MFD_ROW_DELETED;
 
     return rc;
 }                               /* inetNetToMediaTable_undo_setup */
