@@ -86,6 +86,10 @@ expExpression_createRow(const char *expOwner, const char *expName, int fixed)
     size_t expOwner_len = (expOwner) ? strlen(expOwner) : 0;
     size_t expName_len  = (expName)  ? strlen(expName)  : 0;
 
+    if (expOwner_len >= sizeof(entry->expOwner) ||
+        expName_len >= sizeof(entry->expName))
+        return NULL;
+
     /*
      * Create the expExpression entry, and the
      * (table-independent) row wrapper structure...

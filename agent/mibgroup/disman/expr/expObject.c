@@ -54,6 +54,10 @@ expObject_createRow( const char *expOwner, const char *expName, long expIndex, i
     size_t expOwner_len = (expOwner) ? strlen(expOwner) : 0;
     size_t expName_len  = (expName)  ? strlen(expName)  : 0;
 
+    if (expOwner_len >= sizeof(entry->expOwner) ||
+        expName_len >= sizeof(entry->expName))
+        return NULL;
+
     /*
      * Create the expObject entry, and the
      * (table-independent) row wrapper structure...
