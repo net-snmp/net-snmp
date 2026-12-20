@@ -162,7 +162,10 @@ struct mteTrigger {
      *  Additional fields for operation of the Trigger tables:
      *     monitoring...
      */
+    unsigned int    oneshot_reg;
     unsigned int    alarm;
+    int             in_use;
+    int             deleted;
     long            sysUpTime;
     netsnmp_variable_list *old_results;
     netsnmp_variable_list *old_deltaDs;
@@ -194,6 +197,7 @@ netsnmp_tdata_row *mteTrigger_createEntry(const char *mteOwner,
                                           char *mteTriggerName, int fixed);
 void               mteTrigger_enable(    struct mteTrigger *entry );
 void               mteTrigger_disable(   struct mteTrigger *entry );
+void               mteTrigger_release(struct mteTrigger *entry);
 
 long mteTrigger_getNumEntries(int max);
 
