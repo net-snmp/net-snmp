@@ -141,4 +141,54 @@ run_t041(void)
     }
 #endif
 
+    /* 5. Transport cache bounds check (issue #1240) */
+#ifndef FEATURE_REMOVE_TRANSPORT_CACHE
+    {
+        unsigned char big_addr[sizeof(netsnmp_sockaddr_storage) + 32];
+        netsnmp_transport dummy;
+
+        memset(big_addr, 0x41, sizeof(big_addr));
+        memset(&dummy, 0, sizeof(dummy));
+        OK(netsnmp_transport_cache_save(AF_INET, SOCK_DGRAM, 0,
+                                        (const netsnmp_sockaddr_storage *)big_addr,
+                                        sizeof(big_addr), &dummy) != 0,
+           "netsnmp_transport_cache_save rejects oversized addr_size");
+        OK(netsnmp_transport_cache_get(AF_INET, SOCK_DGRAM, 0,
+                                       (const netsnmp_sockaddr_storage *)big_addr,
+                                       sizeof(big_addr)) == NULL,
+           "netsnmp_transport_cache_get rejects oversized addr_size");
+        {
+            netsnmp_transport *cached_tr = netsnmp_transport_alloc();
+            struct sockaddr_in sin;
+            int saved;
+
+            memset(&sin, 0, sizeof(sin));
+            sin.sin_family = AF_INET;
+            sin.sin_port = htons(10161);
+            sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            OK(cached_tr != NULL,
+               "netsnmp_transport_alloc succeeds for cache round-trip test");
+            if (cached_tr) {
+                saved = netsnmp_transport_cache_save(
+                    AF_INET, SOCK_DGRAM, 0,
+                    (const netsnmp_sockaddr_storage *)(const void *)&sin,
+                    sizeof(sin), cached_tr);
+                OK(saved == 0,
+                   "netsnmp_transport_cache_save accepts sockaddr_in size");
+                if (saved == 0) {
+                    OK(netsnmp_transport_cache_get(
+                           AF_INET, SOCK_DGRAM, 0,
+                           (const netsnmp_sockaddr_storage *)(const void *)&sin,
+                           sizeof(sin)) == cached_tr,
+                       "netsnmp_transport_cache_get finds cached sockaddr_in entry");
+                    OK(netsnmp_transport_cache_remove(cached_tr) == 0,
+                       "netsnmp_transport_cache_remove frees cached transport cleanly");
+                } else {
+                    netsnmp_transport_free(cached_tr);
+                }
+            }
+        }
+    }
+#endif
+
     snmp_shutdown("T041transports");
