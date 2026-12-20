@@ -991,31 +991,37 @@ getbulk_table_entries(netsnmp_session * ss)
                     if (row == entries) {
                         entries++;
                         if (entries >= allocated) {
-                            if (allocated == 0) {
-                                allocated = 10;
-                                data =
-                                    (char **) malloc(allocated * fields *
-                                                     sizeof(char *));
-                                memset(data, 0,
-                                       allocated * fields *
+                            {
+                                size_t new_alloc = allocated ? allocated + 10 : 10;
+                                char **new_data;
+                                char **new_indices;
+
+                                new_data = (char **) realloc(data,
+                                                             new_alloc * fields *
+                                                             sizeof(char *));
+                                if (!new_data) {
+                                    fprintf(stderr, "Out of memory\n");
+                                    exitval = 2;
+                                    end_of_table = 1;
+                                    running = 0;
+                                    break;
+                                }
+                                data = new_data;
+                                memset(data + allocated * fields, 0,
+                                       (new_alloc - allocated) * fields *
                                        sizeof(char *));
-                                indices =
-                                    (char **) malloc(allocated *
-                                                     sizeof(char *));
-                            } else {
-                                allocated += 10;
-                                data =
-                                    (char **) realloc(data,
-                                                      allocated * fields *
-                                                      sizeof(char *));
-                                memset(data + entries * fields, 0,
-                                       (allocated -
-                                        entries) * fields *
-                                       sizeof(char *));
-                                indices =
-                                    (char **) realloc(indices,
-                                                      allocated *
-                                                      sizeof(char *));
+                                new_indices = (char **) realloc(indices,
+                                                                new_alloc *
+                                                                sizeof(char *));
+                                if (!new_indices) {
+                                    fprintf(stderr, "Out of memory\n");
+                                    exitval = 2;
+                                    end_of_table = 1;
+                                    running = 0;
+                                    break;
+                                }
+                                indices = new_indices;
+                                allocated = new_alloc;
                             }
                         }
                         indices[row] = strdup(name_p);
