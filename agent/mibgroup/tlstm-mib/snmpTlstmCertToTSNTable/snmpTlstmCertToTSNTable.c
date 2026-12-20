@@ -793,15 +793,21 @@ tlstmCertToTSNTable_handler(netsnmp_mib_handler *handler,
             table = netsnmp_tdata_extract_table(request);
             info = netsnmp_extract_table_info(request);
             entry = (certToTSN_entry *) netsnmp_tdata_extract_entry(request);
-
-            if ((RS_NOTREADY == entry->rowStatus) && entry->undo->is_consistent)
-                entry->rowStatus = RS_NOTINSERVICE;
-            else if ((RS_NOTINSERVICE == entry->rowStatus) &&
-                     (0 == entry->undo->is_consistent))
-                entry->rowStatus = RS_NOTREADY;
+            if (!entry)
+                continue;
 
             /** release undo data for requests with no rowstatus */
-            if (entry->undo && !entry->undo->req[COL_SNMPTLSTMCERTTOTSN_ROWSTATUS]) {
+            if (entry->undo &&
+                !entry->undo->req[COL_SNMPTLSTMCERTTOTSN_ROWSTATUS]) {
+                if ((RS_NOTREADY == entry->rowStatus) &&
+                    entry->undo->is_consistent)
+                    entry->rowStatus = RS_NOTINSERVICE;
+                else if ((RS_NOTINSERVICE == entry->rowStatus) &&
+                         (0 == entry->undo->is_consistent)) {
+                    entry->rowStatus = RS_NOTREADY;
+                    if (0 != entry->map_flags)
+                        _cert_map_remove(entry);
+                }
                 _freeUndo(entry);
                 if ((0 == entry->map_flags) && (entry->rowStatus == RS_ACTIVE))
                     _cert_map_add(entry);
