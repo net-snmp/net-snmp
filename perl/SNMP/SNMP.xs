@@ -1264,14 +1264,22 @@ __snmp_xs_cb(int op, netsnmp_session *ss, int reqid, netsnmp_pdu *pdu,
   if (cb_data != ss->callback_magic)
     free(cb_data);
 
-  sv_setpv(*err_str_svp, (char*)snmp_errstring(pdu->errstat));
-  sv_setiv(*err_num_svp, pdu->errstat);
-  sv_setiv(*err_ind_svp, pdu->errindex);
+  if (pdu) {
+    sv_setpv(*err_str_svp, (char*)snmp_errstring(pdu->errstat));
+    sv_setiv(*err_num_svp, pdu->errstat);
+    sv_setiv(*err_ind_svp, pdu->errindex);
+  } else {
+    sv_setpv(*err_str_svp, "");
+    sv_setiv(*err_num_svp, 0);
+    sv_setiv(*err_ind_svp, 0);
+  }
 
   varlist_ref = &sv_undef;	/* Prevent unintialized use below. */
 
   switch (op) {
   case NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE:
+    if (!pdu)
+      break;
     traplist_ref = NULL;
     switch (pdu->command) {
     case SNMP_MSG_INFORM:
