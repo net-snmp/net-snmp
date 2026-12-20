@@ -939,6 +939,11 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain)
         userauthlist =
             libssh2_userauth_list(addr_pair->session,
                                   username, strlen(username));
+        if (!userauthlist) {
+            snmp_log(LOG_ERR,
+                     "Failed to retrieve SSH authentication methods\n");
+            goto shutdown;
+        }
         DEBUGMSG(("ssh", "Authentication methods: %s\n", userauthlist));
 
         /* XXX: allow other types */
