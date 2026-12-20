@@ -1168,7 +1168,16 @@ static trans_cache *
 _tc_create(int af, int type, int local, const netsnmp_sockaddr_storage *addr,
            unsigned addr_size, netsnmp_transport *t)
 {
-    trans_cache *tc = SNMP_MALLOC_TYPEDEF(trans_cache);
+    trans_cache *tc;
+
+    if (addr && addr_size > sizeof(tc->bind_addr)) {
+        snmp_log(LOG_ERR,
+                 "transport cache address size %u exceeds %" NETSNMP_PRIz "u\n",
+                 addr_size, sizeof(tc->bind_addr));
+        return NULL;
+    }
+
+    tc = SNMP_MALLOC_TYPEDEF(trans_cache);
 
     if (NULL == tc) {
         snmp_log(LOG_ERR, "failed to allocate trans_cache\n");
@@ -1230,6 +1239,13 @@ _tc_find(int af, int type, int local, const netsnmp_sockaddr_storage *addr,
 
     if (NULL == _container)
         return NULL;
+
+    if (addr && addr_size > sizeof(tc.bind_addr)) {
+        snmp_log(LOG_ERR,
+                 "transport cache address size %u exceeds %" NETSNMP_PRIz "u\n",
+                 addr_size, sizeof(tc.bind_addr));
+        return NULL;
+    }
 
     memset(&tc, 0x00, sizeof(tc));
     tc.af = af;

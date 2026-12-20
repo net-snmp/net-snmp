@@ -1075,8 +1075,8 @@ netsnmp_ssh_transport_with_source(const struct netsnmp_ep *ep,
     if (!local && src_addr) {
         /** check for existing cached transport */
         t = netsnmp_transport_cache_get(domain, SOCK_DGRAM, local,
-                                        (const void *)src_addr,
-                                        sizeof(*src_addr));
+                                        (const void *)&src_addr->a,
+                                        sizeof(src_addr->a));
     }
 
     /** if no cached transport found, create one */
@@ -1088,8 +1088,8 @@ netsnmp_ssh_transport_with_source(const struct netsnmp_ep *ep,
         }
 
         netsnmp_transport_cache_save(domain, SOCK_DGRAM, local,
-                                     (const void *)src_addr,
-                                     sizeof(*src_addr), t);
+                                     src_addr ? (const void *)&src_addr->a : NULL,
+                                     src_addr ? sizeof(src_addr->a) : 0, t);
     }
 
     /** get local socket address */
