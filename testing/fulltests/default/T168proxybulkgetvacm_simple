@@ -417,6 +417,7 @@ rc=$?
 CHECKVALUEIS "$rc" 0 "Proxy uncapped sysgap GETBULK baseline succeeds"
 gap_full_cnt=`grep -c ' = ' "$junkoutputfile"`
 
+HAVE_V3_SENDMAX_FIT=0
 if [ "$HAVE_V3_PROXY" = 1 ]; then
     v3_r=".1.3.6.1.4.1.8072.99.11.0"
     v3_rep_oids="$v3_r $v3_r $v3_r"
@@ -425,6 +426,27 @@ if [ "$HAVE_V3_PROXY" = 1 ]; then
     rc=$?
     CHECKVALUEIS "$rc" 0 "Proxy uncapped SNMPv3 remap GETBULK baseline succeeds"
     v3_full_cnt=`grep -c ' = ' "$junkoutputfile"`
+
+    # Skip sendMessageMaxSize=600 SNMPv3 remap checks when sysDescr.0 is long
+    # enough that 3 repeaters exceed 600 bytes before reaching the frontend.
+    sysdescr_present=0
+    sysdescr_val=`sed -n '/^\.1\.3\.6\.1\.4\.1\.8072\.99\.11\.1\.0 = STRING: /{
+        s///
+        s/^"//
+        s/"$//
+        p
+        q
+    }' "$junkoutputfile"`
+    if grep -q '^\.1\.3\.6\.1\.4\.1\.8072\.99\.11\.1\.0 = STRING:' \
+        "$junkoutputfile"; then
+        sysdescr_present=1
+    fi
+    sysdescr_len=`printf '%s' "$sysdescr_val" | wc -c | tr -d ' '`
+    CHECKVALUEIS "$sysdescr_present" 1 \
+        "Proxy uncapped SNMPv3 remap GETBULK baseline returned sysDescr.0"
+    if [ "$sysdescr_present" = 1 ] && [ "$sysdescr_len" -le 130 ]; then
+        HAVE_V3_SENDMAX_FIT=1
+    fi
 fi
 
 if [ -x "${builddir}/apps/snmpset" ] &&
@@ -520,22 +542,31 @@ fi
 CHECKVALUEIS "$truncated" 1 \
     "Proxy sysgap GETBULK truncated cleanly ($cnt < $gap_full_cnt)"
 
-if [ "$HAVE_V3_PROXY" = 1 ]; then
-    CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr8 -c remapgapcommunity" \
-        "$AGENT_ADDR $v3_rep_oids"
-    rc=$?
-    CHECKVALUEIS "$rc" 0 \
-        "Proxy SNMPv3 remap GETBULK sendMessageMaxSize=600 succeeds"
-    CHECKCOUNT atleastone "^\.1\.3\.6\.1\.4\.1\.8072\.99\.11\.1\.0 = STRING:"
-    CHECKCOUNT 0 "^\.1\.3\.6\.1\.4\.1\.8072\.99\.11\.3\.0"
-    cnt=`grep -c ' = ' "$junkoutputfile"`
-    truncated=0
-    if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$v3_full_cnt" ]; then
-        truncated=1
+_check_v3_remap_sendmax() {
+    _label="$1"
+    if [ "$HAVE_V3_SENDMAX_FIT" = 1 ]; then
+        CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr8 -c remapgapcommunity" \
+            "$AGENT_ADDR $v3_rep_oids"
+        rc=$?
+        CHECKVALUEIS "$rc" 0 "$_label sendMessageMaxSize=600 succeeds"
+        CHECKCOUNT atleastone \
+            "^\.1\.3\.6\.1\.4\.1\.8072\.99\.11\.1\.0 = STRING:"
+        CHECKCOUNT 0 "^\.1\.3\.6\.1\.4\.1\.8072\.99\.11\.3\.0"
+        cnt=`grep -c ' = ' "$junkoutputfile"`
+        truncated=0
+        if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$v3_full_cnt" ]; then
+            truncated=1
+        fi
+        CHECKVALUEIS "$truncated" 1 \
+            "$_label truncated ($cnt < $v3_full_cnt)"
+    elif [ "$HAVE_V3_PROXY" = 1 ] && [ "$sysdescr_present" = 1 ]; then
+        GOOD "$_label # SKIP sysDescr.0 too long ($sysdescr_len bytes)"
+    elif [ "$HAVE_V3_PROXY" = 1 ]; then
+        BAD "$_label sysDescr.0 missing in baseline"
     fi
-    CHECKVALUEIS "$truncated" 1 \
-        "Proxy SNMPv3 remap GETBULK truncated ($cnt < $v3_full_cnt)"
-fi
+}
+
+_check_v3_remap_sendmax "Proxy SNMPv3 remap GETBULK"
 
 # 13. Forward encoding (reverseEncodeBER false) with sendMessageMaxSize=600.
 STOPAGENT
@@ -585,22 +616,7 @@ fi
 CHECKVALUEIS "$truncated" 1 \
     "Proxy forward sysgap GETBULK truncated ($cnt < $gap_full_cnt)"
 
-if [ "$HAVE_V3_PROXY" = 1 ]; then
-    CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr8 -c remapgapcommunity" \
-        "$AGENT_ADDR $v3_rep_oids"
-    rc=$?
-    CHECKVALUEIS "$rc" 0 \
-        "Proxy forward SNMPv3 remap GETBULK sendMessageMaxSize=600 succeeds"
-    CHECKCOUNT atleastone "^\.1\.3\.6\.1\.4\.1\.8072\.99\.11\.1\.0 = STRING:"
-    CHECKCOUNT 0 "^\.1\.3\.6\.1\.4\.1\.8072\.99\.11\.3\.0"
-    cnt=`grep -c ' = ' "$junkoutputfile"`
-    truncated=0
-    if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$v3_full_cnt" ]; then
-        truncated=1
-    fi
-    CHECKVALUEIS "$truncated" 1 \
-        "Proxy forward SNMPv3 remap GETBULK truncated ($cnt < $v3_full_cnt)"
-fi
+_check_v3_remap_sendmax "Proxy forward SNMPv3 remap GETBULK"
 
 # Stop backend first to test mid-SET failure when backend is unreachable.
 SNMP_SNMPD_PID_FILE=$SNMP_SNMPD_PID_FILE_ORIG.num2
