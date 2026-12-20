@@ -201,6 +201,8 @@ _expObject_buildList( oid *root, size_t root_len, size_t prefix_len,
     int i;
 
     if ( prefix_len ) {
+        if ( root_len > MAX_OID_LEN )
+            return NULL;
         /*
          * For wildcarded objects, build a list of all relevant
          *   instances, using the template_list to provide the
@@ -209,6 +211,13 @@ _expObject_buildList( oid *root, size_t root_len, size_t prefix_len,
         memset( name, 0, sizeof(name));
         memcpy( name, root, root_len*sizeof(oid));
         for ( vp1 = template_list; vp1; vp1=vp1->next_variable ) {
+            size_t sfx_len;
+
+            if ( vp1->name_length < prefix_len )
+                continue;
+            sfx_len = vp1->name_length - prefix_len;
+            if ( sfx_len > MAX_OID_LEN - root_len )
+                continue;
             /*
              * Append a new varbind to the list for this object ...
              */
@@ -221,12 +230,16 @@ _expObject_buildList( oid *root, size_t root_len, size_t prefix_len,
                                  SNMP_MALLOC_TYPEDEF( netsnmp_variable_list );
                 vp2 = vp2->next_variable;
             }
+            if ( !vp2 ) {
+                snmp_free_varbind( query_list );
+                return NULL;
+            }
             /*
              * ... and set the OID using the template suffix
              */
-            for ( i=0; i <= vp1->name_length - prefix_len; i++)
+            for ( i=0; (size_t)i < sfx_len; i++)
                 name[ root_len+i ] = vp1->name[ prefix_len+i ];
-            snmp_set_var_objid( vp2, name, root_len+i );
+            snmp_set_var_objid( vp2, name, root_len+sfx_len );
         }
     } else {
         /*
