@@ -387,11 +387,8 @@ print_table(void)
         else if (field_separator == NULL)
             snprintf(string_buf, sizeof string_buf, "%%%s%ds",
                      left_justify_flag, column[field].width + 1);
-        else if (field == 0 && !show_index)
-            snprintf(string_buf, sizeof string_buf, "%%s");
         else
-            snprintf(string_buf, sizeof string_buf, "%s%%s",
-                     field_separator);
+            snprintf(string_buf, sizeof string_buf, "%%s");
         SNMP_FREE(column[field].fmt);
         column[field].fmt = strdup(string_buf);
     }
@@ -436,8 +433,12 @@ print_table(void)
                         break;
                 }
             }
-            if (!no_headers && first_pass)
+            if (!no_headers && first_pass) {
+                if (!column_width && field_separator != NULL &&
+                    (field != 0 || show_index))
+                    fputs(field_separator, stdout);
                 printf(column[field].fmt, column[field].label);
+            }
         }
         last_field = field;
         if (!no_headers && first_pass)
@@ -458,6 +459,9 @@ print_table(void)
                         width = column_width + 1;
                     }
                 }
+                if (!column_width && field_separator != NULL &&
+                    (field != 0 || show_index))
+                    fputs(field_separator, stdout);
                 printf(column[field].fmt, dp[field] ? dp[field] : "?");
             }
             dp += fields;
