@@ -317,6 +317,8 @@ var_usmUser(struct variable * vp,
                  nptr != NULL; nptr = nptr->next) {
                 indexOid =
                     usm_generate_OID(vp->name, vp->namelen, nptr, &len);
+                if (indexOid == NULL)
+                    continue;
                 result = snmp_oid_compare(name, *length, indexOid, len);
                 DEBUGMSGTL(("9:usmUser", "Checking user: %s - ",
                             nptr->name));
@@ -354,7 +356,19 @@ var_usmUser(struct variable * vp,
             return (NULL);
 
         if (uptr) {
-            indexOid = usm_generate_OID(vp->name, vp->namelen, uptr, &len);
+            indexOid = NULL;
+            while (uptr) {
+                indexOid = usm_generate_OID(vp->name, vp->namelen, uptr, &len);
+                if (indexOid != NULL && len <= MAX_OID_LEN)
+                    break;
+                free(indexOid);
+                indexOid = NULL;
+                if (exact)
+                    return NULL;
+                uptr = uptr->next;
+            }
+            if (uptr == NULL)
+                return NULL;
             *length = len;
             memmove(name, indexOid, len * sizeof(oid));
 
