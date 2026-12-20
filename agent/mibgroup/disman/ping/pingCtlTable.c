@@ -926,6 +926,8 @@ pingProbeHistoryTable_count(struct pingCtlTable_data *thedata)
 
     header_complex_generate_oid(newoid, &newoid_len, NULL, 0, vars);
     snmp_free_varbind(vars);
+    if (newoid_len == 0)
+        return 0;
 
     for (hciptr2 = pingProbeHistoryTableStorage; hciptr2 != NULL;
          hciptr2 = hciptr2->next) {
@@ -958,6 +960,8 @@ pingProbeHistoryTable_delLast(struct pingCtlTable_data *thedata)
                               thedata->pingCtlTestNameLen);
     header_complex_generate_oid(newoid, &newoid_len, NULL, 0, vars);
     snmp_free_varbind(vars);
+    if (newoid_len == 0)
+        return;
 
     for (hcilast = hciptr2 = pingProbeHistoryTableStorage; hciptr2 != NULL;
          hciptr2 = hciptr2->next) {
@@ -1188,6 +1192,23 @@ readable_timeo(int fd, int sec)
 
 }
 
+static int
+_ping_add_trap_var(netsnmp_variable_list **var_list,
+                   oid *col, size_t col_len,
+                   netsnmp_variable_list *vars,
+                   u_char type, const void *val, size_t val_len)
+{
+    oid             newoid[MAX_OID_LEN];
+    size_t          newoid_len = 0;
+
+    memset(newoid, '\0', sizeof(newoid));
+    header_complex_generate_oid(newoid, &newoid_len, col, col_len, vars);
+    if (newoid_len == 0)
+        return -1;
+    return snmp_varlist_add_variable(var_list, newoid, newoid_len, type,
+                                     val, val_len) ? 0 : -1;
+}
+
 /*
  * send trap 
  */
@@ -1198,8 +1219,6 @@ send_ping_trap(struct pingCtlTable_data *item,
     static oid      objid_snmptrap[] = { 1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0 };     /* snmpTrapIOD.0 */
     struct pingResultsTable_data *StorageTmp = NULL;
     netsnmp_variable_list *var_list = NULL, *vars = NULL;
-    oid             newoid[MAX_OID_LEN];
-    size_t          newoid_len;
 
     oid             pingCtlTargetAddress[] =
         { 1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 4 };
@@ -1233,92 +1252,36 @@ send_ping_trap(struct pingCtlTable_data *item,
                               OID_LENGTH(objid_snmptrap),
                               ASN_OBJECT_ID, (u_char *) trap_oid,
                               trap_oid_len * sizeof(oid));
-    /*
-     * pingCtlTargetAddress 
-     */
-    memset(newoid, '\0', MAX_OID_LEN * sizeof(oid));
-    header_complex_generate_oid(newoid, &newoid_len, pingCtlTargetAddress,
-                                OID_LENGTH(pingCtlTargetAddress),
-                                vars);
 
-    snmp_varlist_add_variable(&var_list, newoid,
-                              newoid_len,
-                              ASN_OCTET_STR,
-                              (u_char *) item->pingCtlTargetAddress,
-                              item->pingCtlTargetAddressLen);
-
-    /*
-     * pingResultsMinRtt
-     */
-    memset(newoid, '\0', newoid_len);
-    header_complex_generate_oid(newoid, &newoid_len, pingResultsMinRtt,
-                                OID_LENGTH(pingResultsMinRtt),
-                                vars);
-
-    snmp_varlist_add_variable(&var_list, newoid,
-                              newoid_len,
-                              ASN_UNSIGNED,
-                              (u_char *) & (StorageTmp->pingResultsMinRtt),
-                              sizeof(StorageTmp->pingResultsMinRtt));
-    /*
-     * pingResultsMaxRtt 
-     */
-    memset(newoid, '\0', newoid_len);
-    header_complex_generate_oid(newoid, &newoid_len, pingResultsMaxRtt,
-                                OID_LENGTH(pingResultsMaxRtt),
-                                vars);
-
-    snmp_varlist_add_variable(&var_list, newoid,
-                              newoid_len,
-                              ASN_UNSIGNED,
-                              (u_char *) & (StorageTmp->pingResultsMaxRtt),
-                              sizeof(StorageTmp->pingResultsMaxRtt));
-
-    /*
-     * pingResultsAverageRtt 
-     */
-    memset(newoid, '\0', newoid_len);
-    header_complex_generate_oid(newoid, &newoid_len, pingResultsAverageRtt,
-                                sizeof(pingResultsAverageRtt) /
-                                sizeof(oid), vars);
-
-    snmp_varlist_add_variable(&var_list, newoid,
-                              newoid_len,
-                              ASN_UNSIGNED,
-                              (u_char *) & (StorageTmp->
-                                            pingResultsAverageRtt),
-                              sizeof(StorageTmp->pingResultsAverageRtt));
-
-    /*
-     * pingResultsProbeResponses 
-     */
-    memset(newoid, '\0', newoid_len);
-    header_complex_generate_oid(newoid, &newoid_len,
-                                pingResultsProbeResponses,
-                                sizeof(pingResultsProbeResponses) /
-                                sizeof(oid), vars);
-
-    snmp_varlist_add_variable(&var_list, newoid,
-                              newoid_len,
-                              ASN_UNSIGNED,
-                              (u_char *) & (StorageTmp->
-                                            pingResultsProbeResponses),
-                              sizeof(StorageTmp->
-                                     pingResultsProbeResponses));
-    /*
-     * pingResultsSendProbes 
-     */
-    memset(newoid, '\0', newoid_len);
-    header_complex_generate_oid(newoid, &newoid_len, pingResultsSendProbes,
-                                sizeof(pingResultsSendProbes) /
-                                sizeof(oid), vars);
-
-    snmp_varlist_add_variable(&var_list, newoid,
-                              newoid_len,
-                              ASN_UNSIGNED,
-                              (u_char *) & (StorageTmp->
-                                            pingResultsSendProbes),
-                              sizeof(StorageTmp->pingResultsSendProbes));
+    if (_ping_add_trap_var(&var_list, pingCtlTargetAddress,
+                           OID_LENGTH(pingCtlTargetAddress), vars,
+                           ASN_OCTET_STR, item->pingCtlTargetAddress,
+                           item->pingCtlTargetAddressLen) < 0 ||
+        _ping_add_trap_var(&var_list, pingResultsMinRtt,
+                           OID_LENGTH(pingResultsMinRtt), vars,
+                           ASN_UNSIGNED, &StorageTmp->pingResultsMinRtt,
+                           sizeof(StorageTmp->pingResultsMinRtt)) < 0 ||
+        _ping_add_trap_var(&var_list, pingResultsMaxRtt,
+                           OID_LENGTH(pingResultsMaxRtt), vars,
+                           ASN_UNSIGNED, &StorageTmp->pingResultsMaxRtt,
+                           sizeof(StorageTmp->pingResultsMaxRtt)) < 0 ||
+        _ping_add_trap_var(&var_list, pingResultsAverageRtt,
+                           OID_LENGTH(pingResultsAverageRtt), vars,
+                           ASN_UNSIGNED, &StorageTmp->pingResultsAverageRtt,
+                           sizeof(StorageTmp->pingResultsAverageRtt)) < 0 ||
+        _ping_add_trap_var(&var_list, pingResultsProbeResponses,
+                           OID_LENGTH(pingResultsProbeResponses), vars,
+                           ASN_UNSIGNED,
+                           &StorageTmp->pingResultsProbeResponses,
+                           sizeof(StorageTmp->pingResultsProbeResponses)) < 0 ||
+        _ping_add_trap_var(&var_list, pingResultsSendProbes,
+                           OID_LENGTH(pingResultsSendProbes), vars,
+                           ASN_UNSIGNED, &StorageTmp->pingResultsSendProbes,
+                           sizeof(StorageTmp->pingResultsSendProbes)) < 0) {
+        snmp_free_varbind(vars);
+        snmp_free_varbind(var_list);
+        return;
+    }
 
     /*
      * XXX: stuff based on event table 
@@ -2239,6 +2202,8 @@ pingResultsTable_del(struct pingCtlTable_data *thedata)
                               thedata->pingCtlTestNameLen);
     header_complex_generate_oid(newoid, &newoid_len, NULL, 0, vars);
     snmp_free_varbind(vars);
+    if (newoid_len == 0)
+        return SNMPERR_SUCCESS;
 
     for (hciptr2 = pingResultsTableStorage; hciptr2; hciptr2 = next) {
         next = hciptr2->next;
@@ -2279,6 +2244,8 @@ pingProbeHistoryTable_del(struct pingCtlTable_data *thedata)
                               thedata->pingCtlTestNameLen);
     header_complex_generate_oid(newoid, &newoid_len, NULL, 0, vars);
     snmp_free_varbind(vars);
+    if (newoid_len == 0)
+        return SNMPERR_SUCCESS;
 
     for (hciptr2 = pingProbeHistoryTableStorage; hciptr2; hciptr2 = next) {
         next = hciptr2->next;

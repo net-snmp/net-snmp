@@ -680,6 +680,10 @@ traceRouteProbeHistoryTable_count(struct traceRouteCtlTable_data *thedata)
 
     header_complex_generate_oid(newoid, &newoid_len, NULL, 0, vars);
 
+    if (newoid_len == 0) {
+        snmp_free_varbind(vars);
+        return 0;
+    }
     vars = NULL;
     for (hciptr2 = traceRouteProbeHistoryTableStorage; hciptr2 != NULL;
          hciptr2 = hciptr2->next) {
@@ -707,6 +711,10 @@ traceRouteHopsTable_count(struct traceRouteCtlTable_data *thedata)
 
     header_complex_generate_oid(newoid, &newoid_len, NULL, 0, vars);
 
+    if (newoid_len == 0) {
+        snmp_free_varbind(vars);
+        return 0;
+    }
     vars = NULL;
     for (hciptr2 = traceRouteHopsTableStorage; hciptr2 != NULL;
          hciptr2 = hciptr2->next) {
@@ -738,6 +746,10 @@ traceRouteProbeHistoryTable_delLast(struct traceRouteCtlTable_data
 
     memset(newoid, '\0', sizeof(oid) * MAX_OID_LEN);
     header_complex_generate_oid(newoid, &newoid_len, NULL, 0, vars);
+    if (newoid_len == 0) {
+        snmp_free_varbind(vars);
+        return;
+    }
 
     for (hcilast = hciptr2 = traceRouteProbeHistoryTableStorage;
          hciptr2 != NULL; hciptr2 = hciptr2->next) {
@@ -1353,6 +1365,10 @@ traceRouteResultsTable_del(struct traceRouteCtlTable_data *thedata)
 
     memset(newoid, '\0', sizeof(oid) * MAX_OID_LEN);
     header_complex_generate_oid(newoid, &newoid_len, NULL, 0, vars);
+    if (newoid_len == 0) {
+        snmp_free_varbind(vars);
+        return SNMPERR_SUCCESS;
+    }
 
     for (hciptr2 = traceRouteResultsTableStorage; hciptr2; hciptr2 = nhciptr2) {
         nhciptr2 = hciptr2->next;
@@ -1389,6 +1405,10 @@ traceRouteProbeHistoryTable_del(struct traceRouteCtlTable_data *thedata)
     memset(newoid, '\0', sizeof(oid) * MAX_OID_LEN);
 
     header_complex_generate_oid(newoid, &newoid_len, NULL, 0, vars);
+    if (newoid_len == 0) {
+        snmp_free_varbind(vars);
+        return SNMPERR_SUCCESS;
+    }
 
     for (hciptr2 = traceRouteProbeHistoryTableStorage; hciptr2;
          hciptr2 = nhciptr2) {
@@ -1425,6 +1445,10 @@ traceRouteHopsTable_del(struct traceRouteCtlTable_data *thedata)
     memset(newoid, '\0', sizeof(oid) * MAX_OID_LEN);
 
     header_complex_generate_oid(newoid, &newoid_len, NULL, 0, vars);
+    if (newoid_len == 0) {
+        snmp_free_varbind(vars);
+        return SNMPERR_SUCCESS;
+    }
 
     for (hciptr2 = traceRouteHopsTableStorage; hciptr2; hciptr2 = nhciptr2) {
         nhciptr2 = hciptr2->next;
@@ -1489,6 +1513,11 @@ send_traceRoute_trap(struct traceRouteCtlTable_data *item,
                                 traceRouteCtlTargetAddress,
                                 sizeof(traceRouteCtlTargetAddress) /
                                 sizeof(oid), vars);
+    if (newoid_len == 0) {
+        snmp_free_varbind(vars);
+        snmp_free_varbind(var_list);
+        return;
+    }
 
     snmp_varlist_add_variable(&var_list, newoid,
                               newoid_len,
@@ -1501,8 +1530,9 @@ send_traceRoute_trap(struct traceRouteCtlTable_data *item,
 	memset(indexoid, '\0', MAX_OID_LEN * sizeof(oid));
         header_complex_generate_oid(indexoid, &indexoid_len, NULL, 0,
                                     vars);
-        if (snmp_oid_compare
-            (indexoid, indexoid_len, hciptr->name, indexoid_len) == 0) {
+        if (indexoid_len > 0 &&
+            snmp_oid_compare(indexoid, indexoid_len, hciptr->name,
+                             indexoid_len) == 0) {
             StorageHops =
                 (struct traceRouteHopsTable_data *)
                 header_complex_get_from_oid(traceRouteHopsTableStorage,
@@ -1512,10 +1542,21 @@ send_traceRoute_trap(struct traceRouteCtlTable_data *item,
                                         traceRouteHopsIpTgAddress,
                                         sizeof(traceRouteHopsIpTgAddress) /
                                         sizeof(oid), vars);
+            if (tempoid_len == 0) {
+                snmp_free_varbind(vars);
+                snmp_free_varbind(var_list);
+                return;
+            }
             snmp_varlist_add_variable(&var_hops, NULL, 0, ASN_UNSIGNED, (char *) &StorageHops->traceRouteHopsHopIndex, sizeof(StorageHops->traceRouteHopsHopIndex));    /* traceRouteCtlTestName */
             memset(newoid, '\0', MAX_OID_LEN * sizeof(oid));
             header_complex_generate_oid(newoid, &newoid_len, tempoid,
                                         tempoid_len, var_hops);
+            if (newoid_len == 0) {
+                snmp_free_varbind(var_hops);
+                snmp_free_varbind(vars);
+                snmp_free_varbind(var_list);
+                return;
+            }
             snmp_varlist_add_variable(&var_list, newoid, newoid_len,
                                       ASN_OCTET_STR,
                                       (u_char *) StorageHops->

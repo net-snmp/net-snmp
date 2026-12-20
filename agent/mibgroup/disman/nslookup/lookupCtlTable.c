@@ -920,6 +920,8 @@ lookupResultsTable_del(struct lookupTable_data *thedata)
 
     snmp_free_varbind(vars);
     vars = NULL;
+    if (newoid_len == 0)
+        return SNMPERR_SUCCESS;
     for (hciptr2 = lookupResultsTableStorage; hciptr2; hciptr2 = nhciptr2) {
         nhciptr2 = hciptr2->next;
         if (snmp_oid_compare(newoid, newoid_len, hciptr2->name, newoid_len)

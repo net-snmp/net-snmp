@@ -39,28 +39,44 @@ header_complex_generate_varoid(netsnmp_variable_list * var)
         case ASN_COUNTER:
         case ASN_GAUGE:
         case ASN_TIMETICKS:
+            if (var->val.integer == NULL)
+                return SNMPERR_GENERR;
             var->name_length = 1;
             var->name = (oid *) malloc(sizeof(oid));
-            if (var->name == NULL)
+            if (var->name == NULL) {
+                var->name_length = 0;
                 return SNMPERR_GENERR;
+            }
             var->name[0] = *(var->val.integer);
             break;
 
         case ASN_PRIV_IMPLIED_OBJECT_ID:
-            var->name_length = var->val_len / sizeof(oid);
-            var->name = (oid *) malloc(sizeof(oid) * (var->name_length));
-            if (var->name == NULL)
+            if (var->val_len > 0 && var->val.objid == NULL)
                 return SNMPERR_GENERR;
+            var->name_length = var->val_len / sizeof(oid);
+            if (var->name_length == 0) {
+                var->name = NULL;
+                break;
+            }
+            var->name = (oid *) malloc(sizeof(oid) * (var->name_length));
+            if (var->name == NULL) {
+                var->name_length = 0;
+                return SNMPERR_GENERR;
+            }
 
             for (i = 0; i < (int) var->name_length; i++)
                 var->name[i] = var->val.objid[i];
             break;
 
         case ASN_OBJECT_ID:
+            if (var->val_len > 0 && var->val.objid == NULL)
+                return SNMPERR_GENERR;
             var->name_length = var->val_len / sizeof(oid) + 1;
             var->name = (oid *) malloc(sizeof(oid) * (var->name_length));
-            if (var->name == NULL)
+            if (var->name == NULL) {
+                var->name_length = 0;
                 return SNMPERR_GENERR;
+            }
 
             var->name[0] = var->name_length - 1;
             for (i = 0; i < (int) var->name_length - 1; i++)
@@ -68,10 +84,18 @@ header_complex_generate_varoid(netsnmp_variable_list * var)
             break;
 
         case ASN_PRIV_IMPLIED_OCTET_STR:
-            var->name_length = var->val_len;
-            var->name = (oid *) malloc(sizeof(oid) * (var->name_length));
-            if (var->name == NULL)
+            if (var->val_len > 0 && var->val.string == NULL)
                 return SNMPERR_GENERR;
+            var->name_length = var->val_len;
+            if (var->name_length == 0) {
+                var->name = NULL;
+                break;
+            }
+            var->name = (oid *) malloc(sizeof(oid) * (var->name_length));
+            if (var->name == NULL) {
+                var->name_length = 0;
+                return SNMPERR_GENERR;
+            }
 
             for (i = 0; i < (int) var->val_len; i++)
                 var->name[i] = (oid) var->val.string[i];
@@ -79,10 +103,14 @@ header_complex_generate_varoid(netsnmp_variable_list * var)
 
         case ASN_OPAQUE:
         case ASN_OCTET_STR:
+            if (var->val_len > 0 && var->val.string == NULL)
+                return SNMPERR_GENERR;
             var->name_length = var->val_len + 1;
             var->name = (oid *) malloc(sizeof(oid) * (var->name_length));
-            if (var->name == NULL)
+            if (var->name == NULL) {
+                var->name_length = 0;
                 return SNMPERR_GENERR;
+            }
 
             var->name[0] = (oid) var->val_len;
             for (i = 0; i < (int) var->val_len; i++)
@@ -229,6 +257,12 @@ header_complex_generate_oid(oid * name, /* out */
     netsnmp_variable_list *var;
 
     if (prefix) {
+        if (prefix_len > MAX_OID_LEN) {
+            snmp_log(LOG_ERR,
+                     "header_complex_generate_oid: prefix OID exceeds MAX_OID_LEN\n");
+            *length = 0;
+            return;
+        }
         memcpy(name, prefix, prefix_len * sizeof(oid));
         oidptr = (name + (prefix_len));
         *length = prefix_len;
@@ -238,10 +272,19 @@ header_complex_generate_oid(oid * name, /* out */
     }
 
     for (var = data; var != NULL; var = var->next_variable) {
-        header_complex_generate_varoid(var);
-        memcpy(oidptr, var->name, sizeof(oid) * var->name_length);
-        oidptr = oidptr + var->name_length;
-        *length += var->name_length;
+        if (header_complex_generate_varoid(var) != SNMPERR_SUCCESS ||
+            (var->name_length > 0 && var->name == NULL) ||
+            var->name_length > MAX_OID_LEN - *length) {
+            snmp_log(LOG_ERR,
+                     "header_complex_generate_oid: OID exceeds MAX_OID_LEN\n");
+            *length = 0;
+            break;
+        }
+        if (var->name_length > 0) {
+            memcpy(oidptr, var->name, sizeof(oid) * var->name_length);
+            oidptr = oidptr + var->name_length;
+            *length += var->name_length;
+        }
     }
 
     DEBUGMSGTL(("header_complex_generate_oid", "generated: "));
@@ -302,11 +345,16 @@ header_complex(struct header_complex_index *datalist,
 
     for (nptr = datalist; nptr != NULL && found == NULL; nptr = nptr->next) {
         if (vp) {
+            if (vp->namelen > MAX_OID_LEN ||
+                nptr->namelen > MAX_OID_LEN - vp->namelen)
+                continue;
             memcpy(indexOid, vp->name, vp->namelen * sizeof(oid));
             memcpy(indexOid + vp->namelen, nptr->name,
                    nptr->namelen * sizeof(oid));
             len = vp->namelen + nptr->namelen;
         } else {
+            if (nptr->namelen > MAX_OID_LEN)
+                continue;
             memcpy(indexOid, nptr->name, nptr->namelen * sizeof(oid));
             len = nptr->namelen;
         }
@@ -324,8 +372,15 @@ header_complex(struct header_complex_index *datalist,
                 /*
                  * found an exact match.  Need the next one for !exact 
                  */
-                if (nptr->next)
-                    found = nptr->next;
+                struct header_complex_index *next = nptr->next;
+
+                while (next &&
+                       ((vp && (vp->namelen > MAX_OID_LEN ||
+                                next->namelen > MAX_OID_LEN - vp->namelen)) ||
+                        (!vp && next->namelen > MAX_OID_LEN)))
+                    next = next->next;
+                if (next)
+                    found = next;
             } else if (result == -1) {
                 found = nptr;
             }
@@ -333,11 +388,16 @@ header_complex(struct header_complex_index *datalist,
     }
     if (found) {
         if (vp) {
+            if (vp->namelen > MAX_OID_LEN ||
+                found->namelen > MAX_OID_LEN - vp->namelen)
+                return NULL;
             memcpy(name, vp->name, vp->namelen * sizeof(oid));
             memcpy(name + vp->namelen, found->name,
                    found->namelen * sizeof(oid));
             *length = vp->namelen + found->namelen;
         } else {
+            if (found->namelen > MAX_OID_LEN)
+                return NULL;
             memcpy(name, found->name, found->namelen * sizeof(oid));
             *length = found->namelen;
         }
@@ -360,6 +420,10 @@ header_complex_maybe_add_data(struct header_complex_index **thedata,
         return NULL;
 
     header_complex_generate_oid(newoid, &newoid_len, NULL, 0, var);
+    if (newoid_len == 0) {
+        snmp_free_varbind(var);
+        return NULL;
+    }
     ret =
         header_complex_maybe_add_data_by_oid(thedata, newoid, newoid_len, data,
                                              dont_allow_duplicates);
