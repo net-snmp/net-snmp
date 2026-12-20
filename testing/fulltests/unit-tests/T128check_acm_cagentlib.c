@@ -51,6 +51,15 @@ extern int      handle_disconnect_packet(int operation,
 #include "ucd-snmp/proxy.h"
 extern void     proxy_free_config(void);
 #endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGER_MODULE
+#include "disman/event/mteTrigger.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERTABLE_MODULE
+#include "disman/event/mteTriggerTable.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE
+#include "disman/event/mteTriggerBooleanTable.h"
+#endif
 #ifdef USING_AGENTX_MASTER_MODULE
 extern void real_init_master(void);
 extern void agentx_register_session(netsnmp_session *session);
@@ -18198,6 +18207,228 @@ test_main(void)
         unregister_mib(NETSNMP_REMOVE_CONST(oid *, se_oid),
                        OID_LENGTH(se_oid));
     }
+
+    /*
+     * 4o. Issue 1155: netsnmp_container_table_row_remove() detaches row from
+     *     processed requests and all sibling requests in asp->requests.
+     */
+#if !defined(NETSNMP_FEATURE_REMOVE_TABLE_CONTAINER) && \
+    !defined(NETSNMP_FEATURE_REMOVE_TABLE_CONTAINER_ROW_REMOVE)
+    {
+        netsnmp_agent_session *cr_asp;
+        netsnmp_agent_request_info *cr_reqinfo;
+        netsnmp_request_info *cr_reqs;
+        netsnmp_table_request_info *t0 = NULL, *t1 = NULL;
+        netsnmp_index dummy_row;
+        oid idx_val = 42;
+        long dummy_oid_val = 7;
+
+        dummy_row.oids = &idx_val;
+        dummy_row.len = 1;
+
+        cr_asp = SNMP_MALLOC_TYPEDEF(netsnmp_agent_session);
+        cr_reqinfo = SNMP_MALLOC_TYPEDEF(netsnmp_agent_request_info);
+        cr_reqs = calloc(3, sizeof(netsnmp_request_info));
+        OK(cr_asp != NULL && cr_reqinfo != NULL && cr_reqs != NULL,
+           "allocated table_container_row_remove test structs");
+        if (cr_asp && cr_reqinfo && cr_reqs) {
+            cr_reqinfo->asp = cr_asp;
+            cr_asp->reqinfo = cr_reqinfo;
+            cr_asp->requests = cr_reqs;
+            cr_asp->vbcount = 3;
+
+            /* Handler list has req[0] (processed=1) and req[1]; req[2] is sibling */
+            cr_reqs[0].next = &cr_reqs[1];
+            cr_reqs[1].prev = &cr_reqs[0];
+            cr_reqs[0].processed = 1;
+            cr_reqs[0].agent_req_info = cr_reqinfo;
+            cr_reqs[1].agent_req_info = cr_reqinfo;
+            cr_reqs[2].agent_req_info = cr_reqinfo;
+
+            t0 = SNMP_MALLOC_TYPEDEF(netsnmp_table_request_info);
+            t1 = SNMP_MALLOC_TYPEDEF(netsnmp_table_request_info);
+            snmp_varlist_add_variable(&t0->indexes, NULL, 0, ASN_INTEGER,
+                                      &dummy_oid_val, sizeof(dummy_oid_val));
+            snmp_varlist_add_variable(&t1->indexes, NULL, 0, ASN_INTEGER,
+                                      &dummy_oid_val, sizeof(dummy_oid_val));
+            netsnmp_request_add_list_data(&cr_reqs[0],
+                netsnmp_create_data_list(TABLE_HANDLER_NAME, t0, NULL));
+            netsnmp_request_add_list_data(&cr_reqs[1],
+                netsnmp_create_data_list(TABLE_HANDLER_NAME, t1, NULL));
+
+            netsnmp_request_add_list_data(
+                &cr_reqs[0],
+                netsnmp_create_data_list(TABLE_CONTAINER_ROW, &dummy_row,
+                                         NULL));
+            netsnmp_request_add_list_data(
+                &cr_reqs[1],
+                netsnmp_create_data_list(TABLE_CONTAINER_ROW, &dummy_row,
+                                         NULL));
+            netsnmp_request_add_list_data(
+                &cr_reqs[2],
+                netsnmp_create_data_list(TABLE_CONTAINER_ROW, &dummy_row,
+                                         NULL));
+
+            netsnmp_container_table_row_remove(&cr_reqs[1], &dummy_row);
+
+            OK(netsnmp_container_table_row_extract(&cr_reqs[0]) == NULL &&
+               netsnmp_container_table_row_extract(&cr_reqs[1]) == NULL &&
+               netsnmp_container_table_row_extract(&cr_reqs[2]) == NULL,
+               "netsnmp_container_table_row_remove clears processed and sibling rows");
+        }
+        if (t0) {
+            snmp_free_varbind(t0->indexes);
+            free(t0);
+        }
+        if (t1) {
+            snmp_free_varbind(t1->indexes);
+            free(t1);
+        }
+        if (cr_reqs) {
+            netsnmp_free_request_data_sets(&cr_reqs[0]);
+            netsnmp_free_request_data_sets(&cr_reqs[1]);
+            netsnmp_free_request_data_sets(&cr_reqs[2]);
+            free(cr_reqs);
+        }
+        free(cr_reqinfo);
+        free(cr_asp);
+    }
+#endif
+
+#if !defined(NETSNMP_NO_WRITE_SUPPORT) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT) && \
+    !defined(NETSNMP_FEATURE_REMOVE_TABLE_TDATA_DELETE_TABLE) && \
+    defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && \
+    defined(USING_DISMAN_EVENT_MTETRIGGERTABLE_MODULE) && \
+    defined(USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE)
+    {
+        /* Destroy mteTriggerTable row while mteTriggerBooleanTable shares it */
+        static const oid tr_status_oid[] = {
+            1, 3, 6, 1, 2, 1, 88, 1, 2, 2, 1, 15,
+            5, 'o', '1', '1', '5', '5', 'r', 'o', 'w'
+        };
+        static const oid tr_bool_oid[] = {
+            1, 3, 6, 1, 2, 1, 88, 1, 2, 5, 1, 2,
+            5, 'o', '1', '1', '5', '5', 'r', 'o', 'w'
+        };
+        static const oid tr_c_status_oid[] = {
+            1, 3, 6, 1, 2, 1, 88, 1, 2, 2, 1, 15,
+            5, 'o', '1', '1', '5', '5', 'c', 'r', 'e'
+        };
+        static const oid tr_c_cmt_oid[] = {
+            1, 3, 6, 1, 2, 1, 88, 1, 2, 2, 1, 3,
+            5, 'o', '1', '1', '5', '5', 'c', 'r', 'e'
+        };
+        static const oid tr_over_oid[] = {
+            1, 3, 6, 1, 2, 1, 88, 1, 2, 2, 1, 15,
+            5, 'o', '1', '1', '5', '5',
+            33, 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
+            'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x',
+            'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x'
+        };
+        static const oid tr_tbl_oid[] = { 1, 3, 6, 1, 2, 1, 88, 1, 2, 2 };
+        static const oid tr_bool_tbl_oid[] = { 1, 3, 6, 1, 2, 1, 88, 1, 2, 5 };
+        char tname[] = "row";
+        netsnmp_tdata_row *trow;
+        netsnmp_pdu *tpdu;
+        netsnmp_agent_session *tasp;
+        long val_destroy = RS_DESTROY;
+        long val_bool = 77;
+        long val_create = RS_CREATEANDWAIT;
+
+        init_trigger_table_data();
+        init_mteTriggerTable();
+        init_mteTriggerBooleanTable();
+
+        trow = mteTrigger_createEntry("o1155", tname, 0);
+        OK(trow != NULL, "created mteTrigger entry for sibling destroy test");
+        if (trow && trow->data) {
+            struct mteTrigger *te = (struct mteTrigger *)trow->data;
+            te->flags |= MTE_TRIGGER_FLAG_VALID;
+        }
+
+        tpdu = snmp_pdu_create(SNMP_MSG_SET);
+        if (tpdu) {
+#ifdef NETSNMP_DISABLE_SNMPV2C
+            tpdu->version = SNMP_VERSION_3;
+#else
+            tpdu->version = SNMP_VERSION_2c;
+#endif
+            tpdu->flags |= UCD_MSG_FLAG_ALWAYS_IN_VIEW;
+            snmp_pdu_add_variable(tpdu, tr_status_oid,
+                                  OID_LENGTH(tr_status_oid), ASN_INTEGER,
+                                  &val_destroy, sizeof(val_destroy));
+            snmp_pdu_add_variable(tpdu, tr_bool_oid,
+                                  OID_LENGTH(tr_bool_oid), ASN_INTEGER,
+                                  &val_bool, sizeof(val_bool));
+            tasp = init_agent_snmp_session(NULL, tpdu);
+            snmp_free_pdu(tpdu);
+        } else {
+            tasp = NULL;
+        }
+        if (tasp) {
+            int rc = handle_pdu(tasp);
+
+            OKF(rc == SNMP_ERR_NOERROR && tasp->status == SNMP_ERR_NOERROR &&
+                CONTAINER_SIZE(trigger_table_data->container) == 0,
+                ("multi-table mteTrigger destroy+boolean SET succeeded "
+                 "(rc=%d status=%d)", rc, tasp->status));
+            if (netsnmp_processing_set == tasp)
+                netsnmp_processing_set = NULL;
+            free_agent_snmp_session(tasp);
+        } else {
+            OK(0, "setup multi-table mteTrigger destroy+boolean SET");
+        }
+
+        /* Failed createAndWait + comment in RESERVE2 triggers MODE_SET_FREE cleanly */
+        tpdu = snmp_pdu_create(SNMP_MSG_SET);
+        if (tpdu) {
+#ifdef NETSNMP_DISABLE_SNMPV2C
+            tpdu->version = SNMP_VERSION_3;
+#else
+            tpdu->version = SNMP_VERSION_2c;
+#endif
+            tpdu->flags |= UCD_MSG_FLAG_ALWAYS_IN_VIEW;
+            snmp_pdu_add_variable(tpdu, tr_c_status_oid,
+                                  OID_LENGTH(tr_c_status_oid), ASN_INTEGER,
+                                  &val_create, sizeof(val_create));
+            snmp_pdu_add_variable(tpdu, tr_c_cmt_oid,
+                                  OID_LENGTH(tr_c_cmt_oid), ASN_OCTET_STR,
+                                  "hi", 2);
+            snmp_pdu_add_variable(tpdu, tr_over_oid,
+                                  OID_LENGTH(tr_over_oid), ASN_INTEGER,
+                                  &val_create, sizeof(val_create));
+            tasp = init_agent_snmp_session(NULL, tpdu);
+            snmp_free_pdu(tpdu);
+        } else {
+            tasp = NULL;
+        }
+        if (tasp) {
+            int rc = handle_pdu(tasp);
+
+            OKF(rc == SNMP_ERR_NOCREATION && tasp->status == SNMP_ERR_NOCREATION &&
+                CONTAINER_SIZE(trigger_table_data->container) == 0,
+                ("failed createAndWait+comment mteTrigger SET rolled back "
+                 "(rc=%d status=%d)", rc, tasp->status));
+            if (netsnmp_processing_set == tasp)
+                netsnmp_processing_set = NULL;
+            free_agent_snmp_session(tasp);
+        } else {
+            OK(0, "setup failed mteTrigger createAndWait SET");
+        }
+
+        unregister_mib(NETSNMP_REMOVE_CONST(oid *, tr_tbl_oid),
+                       OID_LENGTH(tr_tbl_oid));
+        unregister_mib(NETSNMP_REMOVE_CONST(oid *, tr_bool_tbl_oid),
+                       OID_LENGTH(tr_bool_tbl_oid));
+        shutdown_mteTriggerTable();
+        shutdown_mteTriggerBooleanTable();
+        if (trigger_table_data) {
+            netsnmp_tdata_delete_table(trigger_table_data);
+            trigger_table_data = NULL;
+        }
+    }
+#endif
 
     snmp_unregister_callback(SNMP_CALLBACK_APPLICATION,
                              SNMPD_CALLBACK_ACM_CHECK,
