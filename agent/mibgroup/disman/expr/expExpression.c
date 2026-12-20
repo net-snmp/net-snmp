@@ -277,11 +277,17 @@ expExpression_getData( unsigned int reg, void *clientarg )
      *     previous contents does *not* introduce a memory leak.
      */
     if ( entry->expPrefix_len ) {
+        if ( entry->pvars ) {
+            snmp_free_varbind( entry->pvars );
+            entry->pvars = NULL;
+        }
         var = (netsnmp_variable_list *)
                    SNMP_MALLOC_TYPEDEF( netsnmp_variable_list );
         snmp_set_var_objid( var, entry->expPrefix, entry->expPrefix_len);
         ret = netsnmp_query_walk( var, entry->session );
         DEBUGMSGTL(("disman:expr:run", "Walk returned %d\n", ret ));
+        if (entry->pvars)
+            snmp_free_varbind(entry->pvars);
         entry->pvars = var;
     }
 

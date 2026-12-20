@@ -257,7 +257,7 @@ expObject_getData( struct expExpression  *expr, struct expObject  *obj )
          * This also takes care of releasing the prefix list
          *   once the results are no longer needed.
          */
-        var = expr->pvars;
+        var = expr->pvars ? snmp_clone_varbind(expr->pvars) : NULL;
     } else {
         if (!(obj->flags & EXP_OBJ_FLAG_OWILD ))
             /*
