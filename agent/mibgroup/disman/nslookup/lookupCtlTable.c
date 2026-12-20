@@ -961,8 +961,12 @@ write_lookupCtlTargetAddressType(int action,
          header_complex(lookupCtlTableStorage, NULL,
                         &name[sizeof(lookupCtlTable_variables_oid) /
                               sizeof(oid) + 3 - 1], &newlen, 1, NULL,
-                        NULL)) == NULL)
+                        NULL)) == NULL) {
+        if (action == COMMIT) {
+            return SNMP_ERR_NOERROR;
+        }
         return SNMP_ERR_NOSUCHNAME;     /* remove if you support creation here */
+    }
 
     if (StorageTmp && StorageTmp->storagetype == ST_READONLY) {
         return SNMP_ERR_NOTWRITABLE;
@@ -1042,8 +1046,13 @@ write_lookupCtlTargetAddress(int action,
          header_complex(lookupCtlTableStorage, NULL,
                         &name[sizeof(lookupCtlTable_variables_oid) /
                               sizeof(oid) + 3 - 1], &newlen, 1, NULL,
-                        NULL)) == NULL)
+                        NULL)) == NULL) {
+        if (action == COMMIT) {
+            SNMP_FREE(tmpvar);
+            return SNMP_ERR_NOERROR;
+        }
         return SNMP_ERR_NOSUCHNAME;     /* remove if you support creation here */
+    }
 
     if (StorageTmp && StorageTmp->storagetype == ST_READONLY) {
         return SNMP_ERR_NOTWRITABLE;
@@ -1124,6 +1133,58 @@ write_lookupCtlTargetAddress(int action,
 
 
 
+struct lookup_rowstatus_op {
+    oid             name[MAX_OID_LEN];
+    size_t          name_len;
+    struct lookupTable_data *storage_new;
+    int             old_value;
+    int             added_to_table;
+    int             modified_existing;
+    int             destroy_pending;
+    struct lookup_rowstatus_op *next;
+};
+
+static struct lookup_rowstatus_op *lookup_rowstatus_ops;
+
+static void
+free_lookupTable_data(struct lookupTable_data *StorageDel)
+{
+    if (!StorageDel)
+        return;
+    SNMP_FREE(StorageDel->lookupCtlOwnerIndex);
+    SNMP_FREE(StorageDel->lookupCtlOperationName);
+    SNMP_FREE(StorageDel->lookupCtlTargetAddress);
+    free(StorageDel);
+}
+
+static struct lookup_rowstatus_op *
+lookup_rowstatus_find_op(const oid * name, size_t name_len)
+{
+    struct lookup_rowstatus_op *op;
+
+    for (op = lookup_rowstatus_ops; op != NULL; op = op->next) {
+        if (op->name_len == name_len &&
+            snmp_oid_compare(op->name, op->name_len, name, name_len) == 0) {
+            return op;
+        }
+    }
+    return NULL;
+}
+
+static void
+lookup_rowstatus_remove_op(struct lookup_rowstatus_op *target)
+{
+    struct lookup_rowstatus_op **pp;
+
+    for (pp = &lookup_rowstatus_ops; *pp != NULL; pp = &(*pp)->next) {
+        if (*pp == target) {
+            *pp = target->next;
+            free(target);
+            return;
+        }
+    }
+}
+
 int
 write_lookupCtlRowStatus(int action,
                          u_char * var_val,
@@ -1132,14 +1193,12 @@ write_lookupCtlRowStatus(int action,
                          u_char * statP, oid * name, size_t name_len)
 {
     struct lookupTable_data *StorageTmp = NULL;
-    static struct lookupTable_data *StorageNew = NULL, *StorageDel = NULL;
     size_t          newlen =
         name_len - (OID_LENGTH(lookupCtlTable_variables_oid) +
                     3 - 1);
-    static int      old_value;
     int             set_value;
-    static netsnmp_variable_list *vars, *vp;
     struct header_complex_index *hciptr = NULL;
+    struct lookup_rowstatus_op *op = NULL;
 
     StorageTmp =
         header_complex(lookupCtlTableStorage, NULL,
@@ -1233,14 +1292,26 @@ write_lookupCtlRowStatus(int action,
         /*
          * memory reservation, final preparation... 
          */
-        if (StorageTmp == NULL) {
+        if (name_len > MAX_OID_LEN) {
+            return SNMP_ERR_GENERR;
+        }
+        if (lookup_rowstatus_find_op(name, name_len) != NULL) {
+            return SNMP_ERR_INCONSISTENTVALUE;
+        }
+        op = calloc(1, sizeof(*op));
+        if (!op) {
+            return SNMP_ERR_GENERR;
+        }
+        memcpy(op->name, name, name_len * sizeof(oid));
+        op->name_len = name_len;
+
+        if (StorageTmp == NULL && set_value != RS_DESTROY) {
+            netsnmp_variable_list *vars = NULL, *vp;
+            struct lookupTable_data *StorageNew;
+
             /*
              * creation 
              */
-            if (set_value == RS_DESTROY) {
-                return SNMP_ERR_NOERROR;
-            }
-            vars = NULL;
 
             /*
              * 将name为空的三个索引字段加到var变量列表的末尾 
@@ -1257,12 +1328,23 @@ write_lookupCtlRowStatus(int action,
                  * XXX: free, zero vars 
                  */
                 snmp_free_varbind(vars);
-                vars = NULL;
+                free(op);
                 return SNMP_ERR_INCONSISTENTNAME;
             }
             vp = vars;
             StorageNew = create_lookupTable_data();
+            if (!StorageNew) {
+                snmp_free_varbind(vars);
+                free(op);
+                return SNMP_ERR_GENERR;
+            }
             StorageNew->lookupCtlOwnerIndex = malloc(vp->val_len + 1);
+            if (!StorageNew->lookupCtlOwnerIndex) {
+                free_lookupTable_data(StorageNew);
+                snmp_free_varbind(vars);
+                free(op);
+                return SNMP_ERR_GENERR;
+            }
             memcpy(StorageNew->lookupCtlOwnerIndex, vp->val.string,
                    vp->val_len);
             StorageNew->lookupCtlOwnerIndex[vp->val_len] = '\0';
@@ -1270,6 +1352,12 @@ write_lookupCtlRowStatus(int action,
             vp = vp->next_variable;
 
             StorageNew->lookupCtlOperationName = malloc(vp->val_len + 1);
+            if (!StorageNew->lookupCtlOperationName) {
+                free_lookupTable_data(StorageNew);
+                snmp_free_varbind(vars);
+                free(op);
+                return SNMP_ERR_GENERR;
+            }
             memcpy(StorageNew->lookupCtlOperationName, vp->val.string,
                    vp->val_len);
             StorageNew->lookupCtlOperationName[vp->val_len] = '\0';
@@ -1283,34 +1371,26 @@ write_lookupCtlRowStatus(int action,
             StorageNew->lookupCtlTargetAddressType = INETADDRESSTYPE_IPV4;
 
             StorageNew->lookupCtlRowStatus = set_value;
+            op->storage_new = StorageNew;
 
             snmp_free_varbind(vars);
-            vars = NULL;
-
-            /*
-             * XXX: free, zero vars, no longer needed? 
-             */
         }
+
+        op->next = lookup_rowstatus_ops;
+        lookup_rowstatus_ops = op;
         break;
 
     case FREE:
         /*
-         * XXX: free, zero vars 
-         */
-        /*
          * Release any resources that have been allocated 
          */
-        if (StorageNew != NULL) {
-            SNMP_FREE(StorageNew->lookupCtlOwnerIndex);
-            SNMP_FREE(StorageNew->lookupCtlOperationName);
-            SNMP_FREE(StorageNew->lookupCtlTargetAddress);
-            SNMP_FREE(StorageNew);
-        }
-        if (StorageDel != NULL) {
-            SNMP_FREE(StorageDel->lookupCtlOwnerIndex);
-            SNMP_FREE(StorageDel->lookupCtlOperationName);
-            SNMP_FREE(StorageDel->lookupCtlTargetAddress);
-            SNMP_FREE(StorageDel);
+        op = lookup_rowstatus_find_op(name, name_len);
+        if (op != NULL) {
+            if (op->storage_new != NULL) {
+                free_lookupTable_data(op->storage_new);
+                op->storage_new = NULL;
+            }
+            lookup_rowstatus_remove_op(op);
         }
         break;
 
@@ -1321,6 +1401,7 @@ write_lookupCtlRowStatus(int action,
          * it.  Note that anything done here must be reversible in
          * the UNDO case 
          */
+        op = lookup_rowstatus_find_op(name, name_len);
         if (StorageTmp == NULL) {
             /*
              * row creation, so add it 
@@ -1328,38 +1409,30 @@ write_lookupCtlRowStatus(int action,
             if (set_value == RS_DESTROY) {
                 return SNMP_ERR_NOERROR;
             }
-            if (StorageNew != NULL)
+            if (op != NULL && op->storage_new != NULL) {
                 DEBUGMSGTL(("lookupCtlTable",
                             "write_lookupCtlRowStatus entering new=%d...  \n",
                             action));
-            lookupCtlTable_add(StorageNew);
-            /*
-             * XXX: ack, and if it is NULL? 
-             */
+                if (lookupCtlTable_add(op->storage_new) != SNMPERR_SUCCESS) {
+                    return SNMP_ERR_GENERR;
+                }
+                op->added_to_table = 1;
+            }
         } else if (set_value != RS_DESTROY) {
             /*
              * set the flag? 
              */
-            old_value = StorageTmp->lookupCtlRowStatus;
+            if (op != NULL) {
+                op->old_value = StorageTmp->lookupCtlRowStatus;
+                op->modified_existing = 1;
+            }
             StorageTmp->lookupCtlRowStatus = *((long *) var_val);
-        } else {
+        } else if (op != NULL) {
             /*
-             * destroy...  extract it for now 
+             * Defer extraction until COMMIT so concurrent varbinds or UNDO
+             * still observe the intact row in lookupCtlTableStorage.
              */
-            DEBUGMSGTL(("lookupCtlTable",
-                        "write_lookupCtlTable_delete 1 \n"));
-            hciptr =
-                header_complex_find_entry(lookupCtlTableStorage,
-                                          StorageTmp);
-
-            StorageDel =
-                header_complex_extract_entry(&lookupCtlTableStorage,
-                                             hciptr);
-            lookupResultsTable_del(StorageTmp);
-
-            DEBUGMSGTL(("lookupCtlTable",
-                        "write_lookupCtlTable_delete  \n"));
-
+            op->destroy_pending = 1;
         }
         break;
 
@@ -1367,34 +1440,34 @@ write_lookupCtlRowStatus(int action,
         /*
          * Back out any changes made in the ACTION case 
          */
-        if (StorageNew != NULL) {
-            /*
-             * row creation, so remove it again 
-             */
-            hciptr =
-                header_complex_find_entry(lookupCtlTableStorage,
-                                          StorageNew);
-            StorageDel =
-                header_complex_extract_entry(&lookupCtlTableStorage,
-                                             hciptr);
-            lookupResultsTable_del(StorageNew);
-            if (StorageDel != NULL) {
-                SNMP_FREE(StorageDel->lookupCtlOwnerIndex);
-                SNMP_FREE(StorageDel->lookupCtlOperationName);
-                SNMP_FREE(StorageDel->lookupCtlTargetAddress);
-                SNMP_FREE(StorageDel);
-            }
-            StorageNew = NULL;
-        } else if (StorageDel != NULL) {
-            /*
-             * row deletion, so add it again 
-             */
-            lookupCtlTable_add(StorageDel);
-            lookupResultsTable_add(StorageDel);
-            StorageDel = NULL;
-        } else if (StorageTmp != NULL && set_value != RS_DESTROY) {
-            StorageTmp->lookupCtlRowStatus = old_value;
+        op = lookup_rowstatus_find_op(name, name_len);
+        if (op == NULL) {
+            break;
         }
+        if (op->storage_new != NULL) {
+            /*
+             * row creation, so remove it again if already inserted
+             */
+            if (op->added_to_table) {
+                struct lookupTable_data *StorageDel = NULL;
+
+                hciptr = header_complex_find_entry(lookupCtlTableStorage,
+                                                   op->storage_new);
+                if (hciptr != NULL) {
+                    StorageDel =
+                        header_complex_extract_entry(&lookupCtlTableStorage,
+                                                     hciptr);
+                }
+                lookupResultsTable_del(op->storage_new);
+                free_lookupTable_data(StorageDel);
+            } else {
+                free_lookupTable_data(op->storage_new);
+            }
+            op->storage_new = NULL;
+        } else if (StorageTmp != NULL && op->modified_existing) {
+            StorageTmp->lookupCtlRowStatus = op->old_value;
+        }
+        lookup_rowstatus_remove_op(op);
         break;
 
     case COMMIT:
@@ -1402,17 +1475,34 @@ write_lookupCtlRowStatus(int action,
          * Things are working well, so it's now safe to make the change
          * permanently.  Make sure that anything done here can't fail! 
          */
-        StorageNew = NULL;
-        if (StorageDel != NULL) {
-            SNMP_FREE(StorageDel->lookupCtlOwnerIndex);
-            SNMP_FREE(StorageDel->lookupCtlOperationName);
-            SNMP_FREE(StorageDel->lookupCtlTargetAddress);
-            SNMP_FREE(StorageDel);
-            StorageDel = NULL;
-            /*
-             * XXX: free it, its dead 
-             */
-        } else if (StorageTmp != NULL) {
+        op = lookup_rowstatus_find_op(name, name_len);
+        if (op != NULL) {
+            int             destroy = op->destroy_pending;
+
+            lookup_rowstatus_remove_op(op);
+            if (destroy) {
+                if (StorageTmp != NULL) {
+                    DEBUGMSGTL(("lookupCtlTable",
+                                "write_lookupCtlTable_delete 1 \n"));
+                    hciptr = header_complex_find_entry(lookupCtlTableStorage,
+                                                       StorageTmp);
+                    if (hciptr != NULL) {
+                        StorageTmp =
+                            header_complex_extract_entry
+                            (&lookupCtlTableStorage, hciptr);
+                    }
+                    DEBUGMSGTL(("lookupCtlTable",
+                                "write_lookupCtlTable_delete  \n"));
+                    if (StorageTmp != NULL) {
+                        lookupResultsTable_del(StorageTmp);
+                        free_lookupTable_data(StorageTmp);
+                    }
+                }
+                snmp_store_needed(NULL);
+                return SNMP_ERR_NOERROR;
+            }
+        }
+        if (StorageTmp != NULL) {
             if (StorageTmp->lookupCtlRowStatus == RS_CREATEANDGO) {
                 StorageTmp->lookupCtlRowStatus = RS_ACTIVE;
             } else if (StorageTmp->lookupCtlRowStatus ==
