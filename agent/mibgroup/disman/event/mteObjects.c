@@ -317,6 +317,10 @@ mteObjects_vblist( netsnmp_variable_list *vblist,
     while (row && !netsnmp_tdata_compare_subtree_idx( row, &owner_var )) {
         entry = (struct mteObject *)netsnmp_tdata_row_entry(row);
 
+        if (entry->mteObjectID_len > MAX_OID_LEN) {
+            row = netsnmp_tdata_row_next( objects_table_data, row );
+            continue;
+        }
         memset(name, 0, sizeof(name));
         memcpy(name, entry->mteObjectID,
                      entry->mteObjectID_len*sizeof(oid));
@@ -330,6 +334,10 @@ mteObjects_vblist( netsnmp_variable_list *vblist,
          */
         if (sfx_len &&
             entry->flags & MTE_OBJECT_FLAG_WILD) {
+            if (sfx_len > MAX_OID_LEN - name_len) {
+                row = netsnmp_tdata_row_next( objects_table_data, row );
+                continue;
+            }
             memcpy(&name[name_len], suffix, sfx_len*sizeof(oid));
             name_len += sfx_len;
         }
