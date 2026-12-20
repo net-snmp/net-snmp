@@ -138,11 +138,18 @@ parse_expression(const char *token, char *line)
         }
     }
 
-    memcpy(ename, buf, sizeof(ename));
- /* cp    = copy_nword(line, ename, sizeof(ename)); */
-    entry = expExpression_createEntry( "snmpd.conf", ename, 1 );
-    if (!entry)
+    if (strlcpy(ename, buf, sizeof(ename)) >= sizeof(ename)) {
+        config_perror("expression name too long");
+        if (sess)
+            snmp_close(sess);
         return;
+    }
+    entry = expExpression_createEntry( "snmpd.conf", ename, 1 );
+    if (!entry) {
+        if (sess)
+            snmp_close(sess);
+        return;
+    }
 
     cp2 = entry->expExpression;
     while (cp && *cp) {
