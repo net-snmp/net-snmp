@@ -185,6 +185,8 @@ check_log_size(unsigned int clientreg, void *clientarg)
 
         data = (netsnmp_table_data_set_storage *) row->data;
         data = netsnmp_table_data_set_find_column(data, COLUMN_NLMLOGTIME);
+        if (!data || !data->data.integer)
+            continue;
 
         if (uptime < ((u_long)(*(data->data.integer) + max_age * 100 * 60)))
             break;
@@ -683,8 +685,13 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
      * add the data 
      */
     tmpl = netsnmp_get_agent_uptime();
-    netsnmp_set_row_column(row, COLUMN_NLMLOGTIME, ASN_TIMETICKS,
-                           &tmpl, sizeof(tmpl));
+    if (netsnmp_set_row_column(row, COLUMN_NLMLOGTIME, ASN_TIMETICKS,
+                               &tmpl, sizeof(tmpl)) != SNMPERR_SUCCESS) {
+        netsnmp_table_dataset_delete_row(row);
+        if (pdu != orig_pdu)
+            snmp_free_pdu(pdu);
+        return;
+    }
     time(&timetnow);
     logdate = date_n_time(&timetnow, &logdate_size);
     netsnmp_set_row_column(row, COLUMN_NLMLOGDATEANDTIME, ASN_OCTET_STR,
