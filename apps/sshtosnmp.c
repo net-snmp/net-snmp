@@ -142,15 +142,23 @@ main(int argc, char **argv) {
         struct cmsghdr *cmsg;
 #if defined(SCM_CREDENTIALS)
         struct ucred ouruser = { 0 };
-        char cmsgbuf[sizeof(ouruser)];
+        union {
+            char buf[CMSG_SPACE(sizeof(ouruser))];
+            struct cmsghdr align;
+        } cmsgbuf;
 
+        memset(&cmsgbuf, 0, sizeof(cmsgbuf));
         ouruser.uid = getuid();
         ouruser.gid = getgid();
         ouruser.pid = getpid();
 #elif defined(SCM_CREDS)
         struct cmsgcred ouruser = { 0 };
-        char cmsgbuf[2*4096];
+        union {
+            char buf[CMSG_SPACE(sizeof(ouruser))];
+            struct cmsghdr align;
+        } cmsgbuf;
 
+        memset(&cmsgbuf, 0, sizeof(cmsgbuf));
         ouruser.cmcred_uid = getuid();
         ouruser.cmcred_gid = getgid();
         ouruser.cmcred_pid = getpid();
@@ -158,10 +166,14 @@ main(int argc, char **argv) {
 #error cannot encode credentials
 #endif
 
-        msg.msg_control = cmsgbuf;
-        msg.msg_controllen = sizeof(cmsgbuf);
+        msg.msg_control = cmsgbuf.buf;
+        msg.msg_controllen = sizeof(cmsgbuf.buf);
 
 	cmsg = CMSG_FIRSTHDR(&msg);
+        if (!cmsg) {
+            fprintf(stderr, "failed to initialize control message header\n");
+            exit(1);
+        }
 	cmsg->cmsg_len = CMSG_LEN(sizeof(ouruser));
 	cmsg->cmsg_level = SOL_SOCKET;
 #if defined(SCM_CREDENTIALS)
