@@ -283,6 +283,8 @@ main(int argc, char *argv[])
                 /*
                  * check resulting variables 
                  */
+                if (!response->variables)
+                    running = 0;
                 for (vars = response->variables; vars;
                      vars = vars->next_variable) {
                     if ((vars->name_length < rootlen)
