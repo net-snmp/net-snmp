@@ -765,10 +765,14 @@ struct usm_key_undo {
     struct usm_key_undo *next;
     oid            *index;      /* engineID and user name part of the OID. */
     size_t          index_len;
-    int             priv;       /* 0 for the auth key; 1 for the priv key. */
+    int             priv;       /* 0: authKey, 1: privKey, 2: authProto,
+                                 * 3: privProto, 4: userStatus. */
     int             done;       /* Whether COMMIT or UNDO has been processed. */
     u_char         *old_key;
     size_t          old_key_len;
+    long            target_status;
+    long            old_status;
+    int             created;
 };
 
 struct usm_key_undo_list {
@@ -1419,6 +1423,41 @@ write_usmUserPublic(int action,
     return SNMP_ERR_NOERROR;
 }                               /* end write_usmUserPublic() */
 
+static int
+_usm_save_int_undo(const oid *name, size_t name_len, int priv,
+                   long target_val, long old_val, int created)
+{
+    struct usm_key_undo_list *list;
+    struct usm_key_undo *u;
+
+    if (name_len < USM_MIB_LENGTH)
+        return SNMP_ERR_INCONSISTENTNAME;
+    u = usm_find_key_undo(name, name_len, priv);
+    if (u) {
+        u->target_status = target_val;
+        if (created)
+            u->created = 1;
+        return SNMP_ERR_NOERROR;
+    }
+    list = usm_get_key_undo_list(1);
+    u = list ? SNMP_MALLOC_TYPEDEF(struct usm_key_undo) : NULL;
+    if (!u)
+        return SNMP_ERR_RESOURCEUNAVAILABLE;
+    u->index_len = name_len - USM_MIB_LENGTH;
+    u->index = snmp_duplicate_objid(name + USM_MIB_LENGTH, u->index_len);
+    if (!u->index && u->index_len) {
+        free(u);
+        return SNMP_ERR_RESOURCEUNAVAILABLE;
+    }
+    u->priv = priv;
+    u->target_status = target_val;
+    u->old_status = old_val;
+    u->created = created;
+    u->next = list->head;
+    list->head = u;
+    return SNMP_ERR_NOERROR;
+}
+
 int
 write_usmUserStorageType(int action,
                          u_char * var_val,
@@ -1549,15 +1588,13 @@ write_usmUserStatus(int action,
                     size_t var_val_len,
                     u_char * statP, oid * name, size_t name_len)
 {
-    /*
-     * variables we may use later 
-     */
-    static long     long_ret;
+    long            val;
     unsigned char  *engineID;
     size_t          engineIDLen;
     u_char         *newName;
     size_t          nameLen;
     struct usmUser *uptr = NULL;
+    struct usm_key_undo *u;
 
     if (action == RESERVE1) {
         if (var_val_type != ASN_INTEGER) {
@@ -1565,13 +1602,13 @@ write_usmUserStatus(int action,
                         "write to usmUserStatus not ASN_INTEGER\n"));
             return SNMP_ERR_WRONGTYPE;
         }
-        if (var_val_len != sizeof(long_ret)) {
+        if (var_val_len != sizeof(val)) {
             DEBUGMSGTL(("usmUser",
                         "write to usmUserStatus: bad length\n"));
             return SNMP_ERR_WRONGLENGTH;
         }
-        long_ret = *((long *) var_val);
-        if (long_ret == RS_NOTREADY || long_ret < 1 || long_ret > 6) {
+        val = *((long *) var_val);
+        if (val == RS_NOTREADY || val < 1 || val > 6) {
             return SNMP_ERR_WRONGVALUE;
         }
 
@@ -1599,21 +1636,23 @@ write_usmUserStatus(int action,
         uptr = usm_get_user2(engineID, engineIDLen, newName, nameLen);
 
         if (uptr != NULL) {
-            if (long_ret == RS_CREATEANDGO || long_ret == RS_CREATEANDWAIT) {
-                SNMP_FREE(engineID);
-                SNMP_FREE(newName);
-                long_ret = RS_NOTREADY;
-                return SNMP_ERR_INCONSISTENTVALUE;
-            }
+            int rc;
+
             SNMP_FREE(engineID);
             SNMP_FREE(newName);
+            if (val == RS_CREATEANDGO || val == RS_CREATEANDWAIT) {
+                return SNMP_ERR_INCONSISTENTVALUE;
+            }
+            rc = _usm_save_int_undo(name, name_len, 4, val, uptr->userStatus, 0);
+            if (rc != SNMP_ERR_NOERROR)
+                return rc;
         } else {
-            if (long_ret == RS_ACTIVE || long_ret == RS_NOTINSERVICE) {
+            if (val == RS_ACTIVE || val == RS_NOTINSERVICE) {
                 SNMP_FREE(engineID);
                 SNMP_FREE(newName);
                 return SNMP_ERR_INCONSISTENTVALUE;
             }
-            if (long_ret == RS_CREATEANDGO || long_ret == RS_CREATEANDWAIT) {
+            if (val == RS_CREATEANDGO || val == RS_CREATEANDWAIT) {
                 if ((uptr = usm_create_user()) == NULL) {
                     SNMP_FREE(engineID);
                     SNMP_FREE(newName);
@@ -1633,7 +1672,13 @@ write_usmUserStatus(int action,
                  * that this row is under creation.  
                  */
 
-                uptr->userStatus = long_ret;
+                uptr->userStatus = val;
+
+                if (_usm_save_int_undo(name, name_len, 4, val, 0, 1) !=
+                    SNMP_ERR_NOERROR) {
+                    usm_free_user(uptr);
+                    return SNMP_ERR_RESOURCEUNAVAILABLE;
+                }
 
                 /*
                  * Add to the list of users (we will take it off again
@@ -1644,6 +1689,9 @@ write_usmUserStatus(int action,
             } else {
                 SNMP_FREE(engineID);
                 SNMP_FREE(newName);
+                if (_usm_save_int_undo(name, name_len, 4, val, 0, 0) !=
+                    SNMP_ERR_NOERROR)
+                    return SNMP_ERR_RESOURCEUNAVAILABLE;
             }
         }
     } else if (action == ACTION) {
@@ -1655,20 +1703,25 @@ write_usmUserStatus(int action,
         SNMP_FREE(engineID);
         SNMP_FREE(newName);
 
+        u = usm_find_key_undo(name, name_len, 4);
+        if (!u)
+            return SNMP_ERR_GENERR;
+
         if (uptr != NULL) {
-            if (long_ret == RS_CREATEANDGO || long_ret == RS_ACTIVE) {
+            if (u->target_status == RS_CREATEANDGO ||
+                u->target_status == RS_ACTIVE) {
                 if (usmStatusCheck(uptr)) {
                     uptr->userStatus = RS_ACTIVE;
                 } else {
                     return SNMP_ERR_INCONSISTENTVALUE;
                 }
-            } else if (long_ret == RS_CREATEANDWAIT) {
+            } else if (u->target_status == RS_CREATEANDWAIT) {
                 if (usmStatusCheck(uptr)) {
                     uptr->userStatus = RS_NOTINSERVICE;
                 } else {
                     uptr->userStatus = RS_NOTREADY;
                 }
-            } else if (long_ret == RS_NOTINSERVICE) {
+            } else if (u->target_status == RS_NOTINSERVICE) {
                 if (uptr->userStatus == RS_ACTIVE ||
                     uptr->userStatus == RS_NOTINSERVICE) {
                     uptr->userStatus = RS_NOTINSERVICE;
@@ -1686,11 +1739,13 @@ write_usmUserStatus(int action,
         SNMP_FREE(engineID);
         SNMP_FREE(newName);
 
-        if (uptr != NULL) {
-            if (long_ret == RS_DESTROY) {
+        u = usm_find_key_undo(name, name_len, 4);
+        if (uptr != NULL && u && !u->done) {
+            if (u->target_status == RS_DESTROY) {
                 usm_remove_user(uptr);
                 usm_free_user(uptr);
             }
+            u->done = 1;
         }
     } else if (action == UNDO || action == FREE) {
         if (name_len < USM_MIB_LENGTH ||
@@ -1703,9 +1758,17 @@ write_usmUserStatus(int action,
         SNMP_FREE(engineID);
         SNMP_FREE(newName);
 
-        if (long_ret == RS_CREATEANDGO || long_ret == RS_CREATEANDWAIT) {
-            usm_remove_user(uptr);
-            usm_free_user(uptr);
+        u = usm_find_key_undo(name, name_len, 4);
+        if (u && !u->done) {
+            if (uptr != NULL) {
+                if (u->created) {
+                    usm_remove_user(uptr);
+                    usm_free_user(uptr);
+                } else if (action == UNDO) {
+                    uptr->userStatus = u->old_status;
+                }
+            }
+            u->done = 1;
         }
     }
 
