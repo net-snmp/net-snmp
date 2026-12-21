@@ -153,6 +153,7 @@ netsnmp_feature_child_of(statistics, libnetsnmp);
 netsnmp_feature_child_of(snmp_api, libnetsnmp);
 netsnmp_feature_child_of(oid_is_subtree, snmp_api);
 netsnmp_feature_child_of(snmpv3_probe_contextEngineID_rfc5343, snmp_api);
+netsnmp_feature_require(container_dup);
 
 static int      _snmp_store_needed = 0;
 
