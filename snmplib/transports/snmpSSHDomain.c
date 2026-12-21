@@ -563,10 +563,13 @@ netsnmp_ssh_accept(netsnmp_transport *t)
         addr_pair = SNMP_MALLOC_TYPEDEF(netsnmp_ssh_addr_pair);
 
         if (addr_pair == NULL) {
+            int err = errno;
+
             /*
              * Indicate that the acceptance of this socket failed.
              */
             DEBUGMSGTL(("ssh", "accept: malloc failed\n"));
+            errno = err;
             return -1;
         }
 
@@ -575,9 +578,12 @@ netsnmp_ssh_accept(netsnmp_transport *t)
         newsock = accept(t->sock, farend, &farendlen);
 
         if (!NETSNMP_IS_VALID_SOCKET(newsock)) {
-            DEBUGMSGTL(("ssh","accept failed rc %d errno %d \"%s\"\n",
-                        newsock, errno, strerror(errno)));
+            int err = errno;
+
+            DEBUGMSGTL(("ssh", "accept failed rc %d errno %d \"%s\"\n",
+                        newsock, err, strerror(err)));
             free(addr_pair);
+            errno = err;
             return newsock;
         }
 

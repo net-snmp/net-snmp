@@ -15,6 +15,7 @@
 #include <net-snmp/library/snmpAliasDomain.h>
 #endif
 #ifdef NETSNMP_TRANSPORT_UNIX_DOMAIN
+#include <net-snmp/library/snmpSocketBaseDomain.h>
 #include <signal.h>
 #endif
 #ifdef HAVE_SYS_STAT_H
@@ -342,9 +343,103 @@ run_t041(void)
                 srv_tr->f_close(srv_tr);
                 netsnmp_transport_free(srv_tr);
             }
+            {
+                netsnmp_transport *nb_srv =
+                    netsnmp_tdomain_transport(addr_spec, 1, "unix");
+
+                OK(nb_srv != NULL,
+                   "netsnmp_tdomain_transport opened unix listener for non-blocking accept test");
+                if (nb_srv) {
+                    if (netsnmp_set_non_blocking_mode(nb_srv->sock, TRUE) == 0) {
+                        int prev_dbg = snmp_get_do_debugging();
+                        NETSNMP_SOCKET nb_fd;
+
+                        debug_register_tokens("netsnmp_unix");
+                        snmp_set_do_debugging(1);
+                        errno = 0;
+                        nb_fd = nb_srv->f_accept(nb_srv);
+                        OK(!NETSNMP_IS_VALID_SOCKET(nb_fd) &&
+                           (errno == EAGAIN || errno == EWOULDBLOCK),
+                           "netsnmp_unix_accept preserves EAGAIN on non-blocking accept failure");
+                        debug_disable_token_logs("netsnmp_unix");
+                        snmp_set_do_debugging(prev_dbg);
+                        if (NETSNMP_IS_VALID_SOCKET(nb_fd))
+                            close(nb_fd);
+                    }
+                    nb_srv->f_close(nb_srv);
+                    netsnmp_transport_free(nb_srv);
+                }
+            }
             unlink(sock_path);
             rmdir(tmpdir);
         }
+    }
+#endif
+
+    /* Non-blocking TCP/TCPv6 listener accept() preserves EAGAIN under debug */
+#if (defined(NETSNMP_TRANSPORT_TCP_DOMAIN) || \
+     defined(NETSNMP_TRANSPORT_TCPIPV6_DOMAIN)) && !defined(WIN32)
+    {
+        int orig_dbg = snmp_get_do_debugging();
+        NETSNMP_SOCKET nb_fd;
+
+        snmp_set_do_debugging(1);
+        debug_register_tokens("netsnmp_tcp,netsnmp_tcp6");
+
+#ifdef NETSNMP_TRANSPORT_TCP_DOMAIN
+        {
+            netsnmp_transport *tcp_lis =
+                netsnmp_tdomain_transport("tcp:127.0.0.1:0", 1, "tcp");
+
+            OK(tcp_lis != NULL,
+               "netsnmp_tdomain_transport opened TCP listener for accept test");
+            if (tcp_lis) {
+                errno = 0;
+                nb_fd = tcp_lis->f_accept(tcp_lis);
+                OK(!NETSNMP_IS_VALID_SOCKET(nb_fd) &&
+                   (errno == EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+                    || errno == EWOULDBLOCK
+#endif
+                    ),
+                   "non-blocking TCP listener f_accept preserves EAGAIN");
+                if (NETSNMP_IS_VALID_SOCKET(nb_fd))
+                    close(nb_fd);
+                tcp_lis->f_close(tcp_lis);
+                netsnmp_transport_free(tcp_lis);
+            }
+        }
+#endif
+
+#ifdef NETSNMP_TRANSPORT_TCPIPV6_DOMAIN
+        {
+            netsnmp_transport *tcp6_lis =
+                netsnmp_tdomain_transport("tcp6:[::1]:0", 1, "tcp6");
+
+            if (tcp6_lis) {
+                errno = 0;
+                nb_fd = tcp6_lis->f_accept(tcp6_lis);
+                OK(!NETSNMP_IS_VALID_SOCKET(nb_fd) &&
+                   (errno == EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+                    || errno == EWOULDBLOCK
+#endif
+                    ),
+                   "non-blocking TCPv6 listener f_accept preserves EAGAIN");
+                if (NETSNMP_IS_VALID_SOCKET(nb_fd))
+                    close(nb_fd);
+                tcp6_lis->f_close(tcp6_lis);
+                netsnmp_transport_free(tcp6_lis);
+            } else {
+                OK(1,
+                   "non-blocking TCPv6 listener f_accept # SKIP IPv6 loopback unavailable");
+            }
+        }
+#endif
+
+        debug_disable_token_logs("netsnmp_tcp");
+        debug_disable_token_logs("netsnmp_tcp6");
+        snmp_set_do_debugging(orig_dbg);
     }
 #endif
 

@@ -251,10 +251,13 @@ netsnmp_unix_accept(netsnmp_transport *t)
     sup = (sockaddr_un_pair *) malloc(sizeof(*sup));
 
     if (sup == NULL) {
+        int err = errno;
+
         /*
          * Indicate that the acceptance of this socket failed.
          */
         DEBUGMSGTL(("netsnmp_unix", "accept: malloc failed\n"));
+        errno = err;
         return NETSNMP_INVALID_SOCKET;
     }
     memset(sup, 0, sizeof(*sup));
@@ -264,10 +267,13 @@ netsnmp_unix_accept(netsnmp_transport *t)
         newsock = accept(t->sock, (struct sockaddr *) &farend, &farendlen);
 
         if (!NETSNMP_IS_VALID_SOCKET(newsock)) {
+            int err = errno;
+
             DEBUGMSGTL(("netsnmp_unix",
                         "accept failed errno %d \"%s\"\n",
-                        errno, strerror(errno)));
+                        err, strerror(err)));
             free(sup);
+            errno = err;
             return newsock;
         }
         _netsnmp_unix_disable_sigpipe(newsock);
