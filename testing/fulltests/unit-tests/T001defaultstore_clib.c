@@ -32,4 +32,29 @@ for(i = 0; i < NETSNMP_DS_MAX_IDS; i++) {
     }
 }
 
+/* #479: netsnmp_ds_dup_string and overlapping self-assignment safety */
+{
+    char *dup_val;
+    const char *cur;
+
+    OK(SNMPERR_SUCCESS == netsnmp_ds_set_string(0, 0, "alpha_beta"),
+       "default store string set before dup");
+    dup_val = netsnmp_ds_dup_string(0, 0);
+    OK(dup_val != NULL && strcmp(dup_val, "alpha_beta") == 0,
+       "netsnmp_ds_dup_string returns independent copy");
+    cur = netsnmp_ds_get_string(0, 0);
+    OK(cur != NULL && cur != dup_val,
+       "netsnmp_ds_dup_string copy does not alias internal pointer");
+    OK(SNMPERR_SUCCESS == netsnmp_ds_set_string(0, 0, cur),
+       "self-pointer netsnmp_ds_set_string succeeds");
+    OK(SNMPERR_SUCCESS == netsnmp_ds_set_string(0, 0, cur + 6),
+       "overlapping substring netsnmp_ds_set_string avoids UAF");
+    cur = netsnmp_ds_get_string(0, 0);
+    OK(cur != NULL && strcmp(cur, "beta") == 0,
+       "overlapping substring netsnmp_ds_set_string preserved substring");
+    OK(dup_val != NULL && strcmp(dup_val, "alpha_beta") == 0,
+       "duplicated string remains valid after store overwrite");
+    free(dup_val);
+}
+
 netsnmp_ds_shutdown();

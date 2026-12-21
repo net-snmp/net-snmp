@@ -277,7 +277,10 @@ netsnmp_ds_get_int(int storeid, int which)
 int
 netsnmp_ds_set_string(int storeid, int which, const char *value)
 {
-    if (storeid < 0 || storeid >= NETSNMP_DS_MAX_IDS || 
+    char *old_val;
+    char *new_val = NULL;
+
+    if (storeid < 0 || storeid >= NETSNMP_DS_MAX_IDS ||
 	which   < 0 || which   >= NETSNMP_DS_MAX_SUBIDS) {
         return SNMPERR_GENERR;
     }
@@ -285,24 +288,27 @@ netsnmp_ds_set_string(int storeid, int which, const char *value)
     DEBUGMSGTL(("netsnmp_ds_set_string", "Setting %s:%d = \"%s\"\n",
                 stores[storeid], which, (value ? value : "(null)")));
 
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
     /*
      * is some silly person is calling us with our own pointer?
      */
-    if (netsnmp_ds_strings[storeid][which] == value)
+    if (netsnmp_ds_strings[storeid][which] == value) {
+        snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
         return SNMPERR_SUCCESS;
-
-    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
-    if (netsnmp_ds_strings[storeid][which] != NULL) {
-        free(netsnmp_ds_strings[storeid][which]);
-	netsnmp_ds_strings[storeid][which] = NULL;
     }
-    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
 
     if (value) {
-        netsnmp_ds_strings[storeid][which] = strdup(value);
-    } else {
-        netsnmp_ds_strings[storeid][which] = NULL;
+        new_val = strdup(value);
+        if (!new_val) {
+            snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+            return SNMPERR_GENERR;
+        }
     }
+
+    old_val = netsnmp_ds_strings[storeid][which];
+    netsnmp_ds_strings[storeid][which] = new_val;
+    free(old_val);
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
 
     return SNMPERR_SUCCESS;
 }
@@ -316,6 +322,24 @@ netsnmp_ds_get_string(int storeid, int which)
     }
 
     return netsnmp_ds_strings[storeid][which];
+}
+
+char *
+netsnmp_ds_dup_string(int storeid, int which)
+{
+    char *copy = NULL;
+
+    if (storeid < 0 || storeid >= NETSNMP_DS_MAX_IDS ||
+        which   < 0 || which   >= NETSNMP_DS_MAX_SUBIDS) {
+        return NULL;
+    }
+
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (netsnmp_ds_strings[storeid][which] != NULL)
+        copy = strdup(netsnmp_ds_strings[storeid][which]);
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+
+    return copy;
 }
 
 #ifndef NETSNMP_FEATURE_REMOVE_DEFAULT_STORE_VOID
