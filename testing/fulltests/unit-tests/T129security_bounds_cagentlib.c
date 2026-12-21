@@ -42,6 +42,9 @@ int test_main(void);
     defined(HAVE_IF_NAMEINDEX)
 #include <net/if.h>
 #endif
+#ifdef USING_AGENT_NSMODULETABLE_MODULE
+#include "agent/nsModuleTable.h"
+#endif
 #include "struct.h"
 
 static u_char *
@@ -706,6 +709,26 @@ test_main(void)
                "netsnmp_ipv6_read_if_nameindex parses bounded sparse indices");
             netsnmp_ipv6_free_if_nameindex(ifndx);
         }
+    }
+#endif
+
+#ifdef USING_AGENT_NSMODULETABLE_MODULE
+    /* #898: nsModuleTable must handle NULL context cache without crashing */
+    {
+        netsnmp_variable_list idx[3];
+        void *loop_ctx = NULL, *data_ctx = NULL;
+
+        memset(idx, 0, sizeof(idx));
+        idx[0].next_variable = &idx[1];
+        idx[1].next_variable = &idx[2];
+        OK(nsModuleTable_get_first_data_point(&loop_ctx, &data_ctx,
+                                              idx, NULL) == NULL &&
+           loop_ctx == NULL,
+           "nsModuleTable_get_first_data_point returns NULL on empty context cache");
+        OK(nsModuleTable_get_next_data_point(&loop_ctx, &data_ctx,
+                                             idx, NULL) == NULL,
+           "nsModuleTable_get_next_data_point rejects NULL loop context");
+        free(loop_ctx);
     }
 #endif
 
