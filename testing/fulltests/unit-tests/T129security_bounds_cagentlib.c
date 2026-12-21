@@ -27,6 +27,22 @@ int test_main(void);
 #endif
 #include "struct.h"
 
+static u_char *
+_t129_oldapi_overlong_findvar(struct variable *vp, oid *name, size_t *length,
+                              int exact, size_t *var_len,
+                              WriteMethod **write_method)
+{
+    static long val = 1;
+
+    (void)vp;
+    (void)name;
+    (void)exact;
+    (void)write_method;
+    *length = MAX_OID_LEN + 1;
+    *var_len = sizeof(val);
+    return (u_char *)&val;
+}
+
 #ifdef NETSNMP_USE_LIBWRAP
 static char *
 _t129_null_fmtaddr(netsnmp_transport *t, const void *data, int len)
@@ -194,6 +210,63 @@ test_main(void)
            "netsnmp_agent_check_packet handles NULL f_fmtaddr under libwrap");
     }
 #endif
+
+    /* #1214 / #1242: netsnmp_old_api_helper() must reject > MAX_OID_LEN OIDs */
+    {
+        struct variable vp;
+        oid req_oid[MAX_OID_LEN + 4];
+        oid reg_root[] = { 1, 3, 6, 1, 4, 1, 8072, 999 };
+        netsnmp_mib_handler *handler;
+        netsnmp_handler_registration *reginfo;
+        netsnmp_agent_request_info reqinfo;
+        netsnmp_request_info req;
+        netsnmp_variable_list vb;
+        int i, rc;
+
+        for (i = 0; i < MAX_OID_LEN + 4; i++)
+            req_oid[i] = 1;
+        memset(&vp, 0, sizeof(vp));
+        vp.magic = 1;
+        vp.type = ASN_INTEGER;
+        vp.acl = NETSNMP_OLDAPI_RONLY;
+        vp.findVar = _t129_oldapi_overlong_findvar;
+        vp.namelen = 0;
+
+        handler = netsnmp_create_handler("t129_oldapi", netsnmp_old_api_helper);
+        handler->myvoid = &vp;
+        reginfo = netsnmp_handler_registration_create(
+            "t129_oldapi", handler, reg_root, OID_LENGTH(reg_root),
+            HANDLER_CAN_RONLY);
+
+        memset(&vb, 0, sizeof(vb));
+        snmp_set_var_objid(&vb, req_oid, MAX_OID_LEN + 4);
+        memset(&req, 0, sizeof(req));
+        req.requestvb = &vb;
+        memset(&reqinfo, 0, sizeof(reqinfo));
+        reqinfo.mode = MODE_GET;
+        rc = netsnmp_old_api_helper(handler, reginfo, &reqinfo, &req);
+        OK(rc == SNMP_ERR_GENERR && req.status == SNMP_ERR_GENERR,
+           "netsnmp_old_api_helper rejects > MAX_OID_LEN OID on MODE_GET");
+
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+        vb.name_length = MAX_OID_LEN + 4;
+        req.status = SNMP_ERR_NOERROR;
+        reqinfo.mode = MODE_SET_ACTION;
+        rc = netsnmp_old_api_helper(handler, reginfo, &reqinfo, &req);
+        OK(rc == SNMP_ERR_GENERR && req.status == SNMP_ERR_GENERR,
+           "netsnmp_old_api_helper rejects > MAX_OID_LEN OID on MODE_SET_ACTION");
+#endif
+
+        snmp_set_var_objid(&vb, reg_root, OID_LENGTH(reg_root));
+        req.status = SNMP_ERR_NOERROR;
+        reqinfo.mode = MODE_GET;
+        rc = netsnmp_old_api_helper(handler, reginfo, &reqinfo, &req);
+        OK(rc == SNMP_ERR_GENERR && req.status == SNMP_ERR_GENERR,
+           "netsnmp_old_api_helper rejects findVar tmp_len > MAX_OID_LEN");
+
+        snmp_reset_var_buffers(&vb);
+        netsnmp_handler_registration_free(reginfo);
+    }
 
     /* #160: netsnmp_unload_module() followed by unload_all_mibs() */
 #ifndef NETSNMP_DISABLE_MIB_LOADING
