@@ -1391,7 +1391,7 @@ regex_too_complex(const char *key)
         case '+':
             if (++plus_count > MAX_REGEX_PLUS)
                 return 1;
-            /* FALL THROUGH */
+            NETSNMP_FALLTHROUGH;
         case '*':
         case '?':
             if (!quantifiable)
