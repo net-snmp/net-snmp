@@ -25,6 +25,15 @@
 #include "ip-forward-mib/inetCidrRouteTable/inetCidrRouteTable_interface.h"
 #endif
 
+#ifdef USING_IP_MIB_INETNETTOMEDIATABLE_MODULE
+#include "ip-mib/inetNetToMediaTable/inetNetToMediaTable.h"
+#include "ip-mib/inetNetToMediaTable/inetNetToMediaTable_interface.h"
+#endif
+#ifdef USING_IP_MIB_IPADDRESSTABLE_MODULE
+#include "ip-mib/ipAddressTable/ipAddressTable.h"
+#include "ip-mib/ipAddressTable/ipAddressTable_interface.h"
+#endif
+
 /* Target MIB WriteMethods */
 extern WriteMethod write_snmpTargetAddrTDomain;
 extern WriteMethod write_snmpTargetAddrTAddress;
@@ -1678,9 +1687,12 @@ init_snmp("snmpd");
 #endif
 
 /*
- * 7. IP-FORWARD-MIB MFD rollback/commit/post_request tests (issue 1155)
+ * 7. IP-FORWARD-MIB & IP-MIB MFD rollback/commit/post_request tests
+ *    (issue 1155)
  */
-#if defined(USING_IP_FORWARD_MIB_INETCIDRROUTETABLE_MODULE) && \
+#if (defined(USING_IP_FORWARD_MIB_INETCIDRROUTETABLE_MODULE) || \
+     defined(USING_IP_MIB_INETNETTOMEDIATABLE_MODULE) || \
+     defined(USING_IP_MIB_IPADDRESSTABLE_MODULE)) && \
     !defined(NETSNMP_DISABLE_SET_SUPPORT)
 #define T112_TEST_MFD_TABLE(pfx, undo_alloc_stmt, rs_field, flag_val) \
 do { \
@@ -1815,6 +1827,25 @@ do { \
 }
 #endif
 
+
+#if defined(USING_IP_MIB_INETNETTOMEDIATABLE_MODULE) && \
+    !defined(NETSNMP_FEATURE_REMOVE_INETNETTOMEDIATABLE_CONTAINER_GET) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+{
+    T112_TEST_MFD_TABLE(inetNetToMediaTable,
+        (void)0, inetNetToMediaRowStatus,
+        COLUMN_INETNETTOMEDIAROWSTATUS_FLAG);
+}
+#endif
+
+#if defined(USING_IP_MIB_IPADDRESSTABLE_MODULE) && \
+    !defined(NETSNMP_FEATURE_REMOVE_IPADDRESSTABLE_CONTAINER_GET) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+{
+    T112_TEST_MFD_TABLE(ipAddressTable,
+        (void)0, ipAddressRowStatus, COLUMN_IPADDRESSROWSTATUS_FLAG);
+}
+#endif
 
 #ifdef T112_TEST_MFD_TABLE
 #undef T112_TEST_MFD_TABLE
