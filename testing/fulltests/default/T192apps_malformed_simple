@@ -126,6 +126,76 @@ if os.access(ss, os.X_OK):
     rc, _, err, _ = run_mock(st_h, [ss, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '127.0.0.1:PORT'])
     assert rc == 0, (rc, err)
 
+# #1208: snmpnetstat -Cr handles exception and short-OID varbinds in route4pr() and routepr()
+sn = os.path.join(apps, 'snmpnetstat', 'snmpnetstat')
+if os.access(sn, os.X_OK):
+    ran += 1
+    def rt4_h(rid, c):
+        if c == 1: return build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')])
+        if c == 2: return build_resp(rid, [
+            ([1,3,6,1,2,1,4,24,4,1,5, 10,0], ber_int(1)),
+            ([1,3,6,1,2,1,4,24,4,1,6, 10,0], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,24,4,1,7, 10,0], b'\x81\x00'),
+        ])
+        if c == 3: return build_resp(rid, [
+            ([1,3,6,1,2,1,4,24,4,1,5, 10,0,0,0, 255,0,0,0, 0, 10,0,0,1], ber_int(1)),
+            ([1,3,6,1,2,1,4,24,4,1,6, 10,0,0,0, 255,0,0,0, 0, 10,0,0,1], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,24,4,1,7, 10,0,0,0, 255,0,0,0, 0, 10,0,0,1], b'\x81\x00'),
+        ])
+        return build_resp(rid, [([1,3,6,1,2,1,4,24,4,1,5, 10,0,0,0, 255,0,0,0, 0, 10,0,0,1], b'\x82\x00')])
+    rc, _, _, n = run_mock(rt4_h,
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '127.0.0.1:PORT'])
+    assert rc == 0 and n == 5, (rc, n)
+
+    def rt_h(rid, c):
+        if c == 1: return build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')])
+        if c == 2: return build_resp(rid, [([1,3,6,1,2,1,4,24,4,1,5], b'\x82\x00')])
+        if c == 3: return build_resp(rid, [
+            ([1,3,6,1,2,1,4,21,1,2, 10], ber_int(1)),
+            ([1,3,6,1,2,1,4,21,1,7, 10], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,8, 10], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,9, 10], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,11, 10], b'\x80\x00'),
+        ])
+        if c == 4: return build_resp(rid, [
+            ([1,3,6,1,2,1,4,21,1,2, 10,0,0,0], ber_int(1)),
+            ([1,3,6,1,2,1,4,21,1,7, 10,0,0,0], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,8, 10,0,0,0], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,9, 10,0,0,0], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,11, 10,0,0,0], b'\x80\x00'),
+        ])
+        return build_resp(rid, [([1,3,6,1,2,1,4,21,1,2, 10,0,0,0], b'\x82\x00')])
+    rc, _, _, n = run_mock(rt_h,
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '-Cf', 'inet', '127.0.0.1:PORT'])
+    assert rc == 0 and n == 5, (rc, n)
+
+    # Empty VarBindList and repeated short OID must exit loop cleanly in route4pr()/routepr()
+    rc, _, _, n = run_mock(lambda rid, c: build_resp(rid, []) if c >= 2
+                           else build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')]),
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '127.0.0.1:PORT'])
+    assert rc == 0 and n <= 4, (rc, n)
+
+    rc, _, _, n = run_mock(lambda rid, c: build_resp(rid, [([1,3,6,1,2,1,4,24,4,1,5, 10], ber_int(1))]) if c >= 2
+                           else build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')]),
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '127.0.0.1:PORT'])
+    assert rc == 0 and n <= 4, (rc, n)
+
+    def rt_empty_h(rid, c):
+        if c == 1: return build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')])
+        if c == 2: return build_resp(rid, [([1,3,6,1,2,1,4,24,4,1,5], b'\x82\x00')])
+        return build_resp(rid, [])
+    rc, _, _, n = run_mock(rt_empty_h,
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '-Cf', 'inet', '127.0.0.1:PORT'])
+    assert rc == 0 and n <= 4, (rc, n)
+
+    def rt_repeat_h(rid, c):
+        if c == 1: return build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')])
+        if c == 2: return build_resp(rid, [([1,3,6,1,2,1,4,24,4,1,5], b'\x82\x00')])
+        return build_resp(rid, [([1,3,6,1,2,1,4,21,1,2, 10], ber_int(1))])
+    rc, _, _, n = run_mock(rt_repeat_h,
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '-Cf', 'inet', '127.0.0.1:PORT'])
+    assert rc == 0 and n <= 5, (rc, n)
+
 assert ran > 0, 'No CLI tools executed'
 print('ALL_OK')
 PY
