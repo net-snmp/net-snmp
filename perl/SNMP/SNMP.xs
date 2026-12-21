@@ -2812,6 +2812,51 @@ int snmp_api_mode( int mode )
 }
 
 static SV *
+_mib_tied_node_fetch(SnmpMibNode *tp, int force_retie)
+{
+    dSP;
+    char str_buf[STR_BUF_SIZE];
+    HV *mib_hv;
+    MAGIC *mg = NULL;
+    SV *mib_tied_href = NULL;
+    SV *next_node_href;
+    SV **nn_hrefp;
+
+    mib_hv = perl_get_hv("SNMP::MIB", FALSE);
+    if (mib_hv && SvMAGICAL(mib_hv))
+        mg = mg_find((SV *)mib_hv, 'P');
+    if (mg)
+        mib_tied_href = (SV *)mg->mg_obj;
+    if (!mib_tied_href || !SvROK(mib_tied_href) ||
+        SvTYPE(SvRV(mib_tied_href)) != SVt_PVHV)
+        return NULL;
+
+    __tp_sprint_num_objid(str_buf, sizeof(str_buf), tp);
+    nn_hrefp = hv_fetch((HV *)SvRV(mib_tied_href), str_buf, strlen(str_buf), 1);
+    if (!nn_hrefp || !*nn_hrefp)
+        return NULL;
+
+    if (force_retie || !SvROK(*nn_hrefp)) {
+        next_node_href = newRV((SV *)newHV());
+        sv_setsv(*nn_hrefp, next_node_href);
+        ENTER;
+        SAVETMPS;
+        PUSHMARK(sp);
+        XPUSHs(SvRV(*nn_hrefp));
+        XPUSHs(sv_2mortal(newSVpv("SNMP::MIB::NODE", 0)));
+        XPUSHs(sv_2mortal(newSVpv(str_buf, 0)));
+        XPUSHs(sv_2mortal(newSViv((IV)tp)));
+        PUTBACK;
+        perl_call_pv("SNMP::_tie", G_VOID);
+        SPAGAIN;
+        FREETMPS;
+        LEAVE;
+    }
+
+    return *nn_hrefp;
+}
+
+static SV *
 _xs_send_async_pdu(void *ss, netsnmp_pdu *pdu, SV *perl_callback,
                    SV *sess_ref, int copy_sv, SV *err_str_sv,
                    SV *err_num_sv)
@@ -2867,7 +2912,6 @@ _xs_send_async_pdu(void *ss, netsnmp_pdu *pdu, SV *perl_callback,
         SPAGAIN;                                                   \
         XPUSHs(async_ret);                                         \
     } while (0)
-
 MODULE = SNMP		PACKAGE = SNMP		PREFIX = snmp
 
 void
@@ -5440,11 +5484,9 @@ snmp_mib_node_FETCH(tp_ref, key)
            struct range_list *rp;
 	   struct varbind_list *vp;
            struct module *mp;
-           SV *child_list_aref, *next_node_href, *mib_tied_href = NULL;
-	   SV **nn_hrefp;
-           HV *mib_hv, *enum_hv, *range_hv;
+           SV *child_list_aref, *node_sv;
+           HV *enum_hv, *range_hv;
            AV *index_av, *varbind_av, *ranges_av;
-           MAGIC *mg = NULL;
 	   SV *ret = NULL;
 
            if (SvROK(tp_ref)) tp = (SnmpMibNode*)SvIV((SV*)SvRV(tp_ref));
@@ -5484,30 +5526,10 @@ snmp_mib_node_FETCH(tp_ref, key)
                  if (strncmp("children", key, strlen(key))) break;
                  child_list_aref = newRV((SV*)newAV());
                  for (tp = tp->child_list; tp; tp = tp->next_peer) {
-                    mib_hv = perl_get_hv("SNMP::MIB", FALSE);
-                    if (SvMAGICAL(mib_hv)) mg = mg_find((SV*)mib_hv, 'P');
-                    if (mg) mib_tied_href = (SV*)mg->mg_obj;
-                    next_node_href = newRV((SV*)newHV());
-                    __tp_sprint_num_objid(str_buf, sizeof(str_buf), tp);
-                    nn_hrefp = hv_fetch((HV*)SvRV(mib_tied_href),
-                                        str_buf, strlen(str_buf), 1);
-                    if (!SvROK(*nn_hrefp)) {
-                       sv_setsv(*nn_hrefp, next_node_href);
-                       ENTER ;
-                       SAVETMPS ;
-                       PUSHMARK(sp) ;
-                       XPUSHs(SvRV(*nn_hrefp));
-                       XPUSHs(sv_2mortal(newSVpv("SNMP::MIB::NODE",0)));
-                       XPUSHs(sv_2mortal(newSVpv(str_buf,0)));
-                       XPUSHs(sv_2mortal(newSViv((IV)tp)));
-                       PUTBACK ;
-                       perl_call_pv("SNMP::_tie",G_VOID);
-                       /* pp_tie(ARGS); */
-                       SPAGAIN ;
-                       FREETMPS ;
-                       LEAVE ;
-                    } /* if SvROK */
-                    av_push((AV*)SvRV(child_list_aref), *nn_hrefp);
+                    node_sv = _mib_tied_node_fetch(tp, 0);
+                    if (!node_sv)
+                       break;
+                    av_push((AV*)SvRV(child_list_aref), node_sv);
                  } /* for child_list */
                  sv_setsv(ret, child_list_aref);
                  break;
@@ -5575,31 +5597,8 @@ snmp_mib_node_FETCH(tp_ref, key)
                     sv_setsv(ret, &sv_undef);
                     break;
                  }
-                 mib_hv = perl_get_hv("SNMP::MIB", FALSE);
-                 if (SvMAGICAL(mib_hv)) mg = mg_find((SV*)mib_hv, 'P');
-                 if (mg) mib_tied_href = (SV*)mg->mg_obj;
-                 __tp_sprint_num_objid(str_buf, sizeof(str_buf), tp);
-
-                 nn_hrefp = hv_fetch((HV*)SvRV(mib_tied_href),
-                                     str_buf, strlen(str_buf), 1);
-                 /* if (!SvROK(*nn_hrefp)) { */ /* bug in ucd - 2 .0.0 nodes */
-                 next_node_href = newRV((SV*)newHV());
-                 sv_setsv(*nn_hrefp, next_node_href);
-                 ENTER ;
-                 SAVETMPS ;
-                 PUSHMARK(sp) ;
-                 XPUSHs(SvRV(*nn_hrefp));
-                 XPUSHs(sv_2mortal(newSVpv("SNMP::MIB::NODE",0)));
-                 XPUSHs(sv_2mortal(newSVpv(str_buf,0)));
-                 XPUSHs(sv_2mortal(newSViv((IV)tp)));
-                 PUTBACK ;
-                 perl_call_pv("SNMP::_tie",G_VOID);
-                 /* pp_tie(ARGS); */
-                 SPAGAIN ;
-                 FREETMPS ;
-                 LEAVE ;
-                 /* } */
-                 sv_setsv(ret, *nn_hrefp);
+                 node_sv = _mib_tied_node_fetch(tp, 1);
+                 sv_setsv(ret, node_sv ? node_sv : &sv_undef);
                  break;
 	      case 'o': /* objectID */
                  if (strncmp("objectID", key, strlen(key))) break;
@@ -5613,30 +5612,8 @@ snmp_mib_node_FETCH(tp_ref, key)
                     sv_setsv(ret, &sv_undef);
                     break;
                  }
-                 mib_hv = perl_get_hv("SNMP::MIB", FALSE);
-                 if (SvMAGICAL(mib_hv)) mg = mg_find((SV*)mib_hv, 'P');
-                 if (mg) mib_tied_href = (SV*)mg->mg_obj;
-                 __tp_sprint_num_objid(str_buf, sizeof(str_buf), tp);
-                 nn_hrefp = hv_fetch((HV*)SvRV(mib_tied_href),
-                                     str_buf, strlen(str_buf), 1);
-                 if (!SvROK(*nn_hrefp)) {
-                 next_node_href = newRV((SV*)newHV());
-                 sv_setsv(*nn_hrefp, next_node_href);
-                 ENTER ;
-                 SAVETMPS ;
-                 PUSHMARK(sp) ;
-                 XPUSHs(SvRV(*nn_hrefp));
-                 XPUSHs(sv_2mortal(newSVpv("SNMP::MIB::NODE",0)));
-                 XPUSHs(sv_2mortal(newSVpv(str_buf,0)));
-                 XPUSHs(sv_2mortal(newSViv((IV)tp)));
-                 PUTBACK ;
-                 perl_call_pv("SNMP::_tie",G_VOID);
-                 /* pp_tie(ARGS); */
-                 SPAGAIN ;
-                 FREETMPS ;
-                 LEAVE ;
-                 }
-                 sv_setsv(ret, *nn_hrefp);
+                 node_sv = _mib_tied_node_fetch(tp, 0);
+                 sv_setsv(ret, node_sv ? node_sv : &sv_undef);
                  break;
 	      case 'r': /* ranges */
                  if (strncmp("reference", key, strlen(key)) == 0) {
