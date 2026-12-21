@@ -110,6 +110,22 @@ if not no_mibs and os.access(sp, os.X_OK):
         [sp, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '127.0.0.1:PORT'])
     assert rc == 1 and 'no processes found' in err, (rc, err)
 
+# #1207: snmpstatus handles exception sysDescr.0 varbind cleanly
+ss = os.path.join(apps, 'snmpstatus')
+if os.access(ss, os.X_OK):
+    ran += 1
+    def st_h(rid, c):
+        if c == 1:
+            return build_resp(rid, [
+                ([1,3,6,1,2,1,1,1,0], b'\x80\x00'),
+                ([1,3,6,1,2,1,1,3,0], b'\x80\x00'),
+                ([1,3,6,1,2,1,4,3,0], b'\x80\x00'),
+                ([1,3,6,1,2,1,4,10,0], b'\x80\x00'),
+            ])
+        return build_resp(rid, [([1,3,6,1,2,1,2,2,1,8,1], b'\x82\x00')])
+    rc, _, err, _ = run_mock(st_h, [ss, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '127.0.0.1:PORT'])
+    assert rc == 0, (rc, err)
+
 assert ran > 0, 'No CLI tools executed'
 print('ALL_OK')
 PY
