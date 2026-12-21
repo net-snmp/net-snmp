@@ -100,7 +100,7 @@ struct mteTrigger {
      * Column values for the main mteTriggerTable
      */
     char            mteTriggerComment[MTE_STR2_LEN+1];
-    char            mteTriggerTest;
+    u_char          mteTriggerTest;
     oid             mteTriggerValueID[MAX_OID_LEN];
     size_t          mteTriggerValueID_len;
     char            mteTriggerTarget[ MTE_STR2_LEN+1];
