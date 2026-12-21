@@ -44,6 +44,16 @@ EOF
 chmod a+x $echo_two_numbers
 CONFIGAGENT extend $index $echo_two_numbers
 
+nul_index='"nul_output"'
+echo_nul=$SNMP_TMPDIR/echo_nul
+rm -f $echo_nul
+cat <<EOF >$echo_nul
+#!${MSYS_SH:-/bin/sh}
+printf 'abc\0defgh\n'
+EOF
+chmod a+x $echo_nul
+CONFIGAGENT extend $nul_index $echo_nul
+
 STARTAGENT
 
 if ISDEFINED USING_UCD_SNMP_VERSIONINFO_MODULE; then
@@ -71,5 +81,11 @@ CHECKORDIE "INTEGER: 2"
 CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT ${oid}.3.1.4.$index"
 CHECKORDIE "INTEGER: 0"
 
+# Embedded NUL in extend output must not cause OOB read on nsExtendOutputFull (#1236)
+CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT ${oid}.3.1.2.$nul_index"
+CHECKORDIE "STRING: abc"
+
 STOPAGENT
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "Sanitizer"
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "runtime error"
 FINISHED
