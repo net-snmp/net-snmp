@@ -2254,6 +2254,29 @@ run_t126(void)
         netsnmp_tdata_delete_table(expr_table_data);
         expr_table_data = NULL;
     }
+    /*
+     * 13b. expExpression_createEntry() rejects index strings exceeding
+     *      EXP_STR1_LEN without overflowing fixed-size owner/name buffers.
+     */
+    {
+        char            long_name[EXP_STR1_LEN + 2];
+
+        memset(long_name, 'A', EXP_STR1_LEN + 1);
+        long_name[EXP_STR1_LEN + 1] = '\0';
+
+        init_expr_table_data();
+        OK(expExpression_createEntry(long_name, "ok", 0) == NULL &&
+           expExpression_createEntry("ok", long_name, 0) == NULL,
+           "expExpression_createEntry rejects owner/name longer than EXP_STR1_LEN");
+
+        while (expr_table_data &&
+               netsnmp_tdata_row_first(expr_table_data) != NULL)
+            expExpression_removeEntry(netsnmp_tdata_row_first(expr_table_data));
+#ifndef NETSNMP_FEATURE_REMOVE_TABLE_TDATA_DELETE_TABLE
+        netsnmp_tdata_delete_table(expr_table_data);
+        expr_table_data = NULL;
+#endif
+    }
 #endif
 
 #if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
@@ -2297,6 +2320,15 @@ run_t126(void)
         while (expObject_table_data &&
                netsnmp_tdata_row_first(expObject_table_data) != NULL)
             expObject_removeEntry(netsnmp_tdata_row_first(expObject_table_data));
+        {
+            char            long_name[EXP_STR1_LEN + 2];
+
+            memset(long_name, 'A', EXP_STR1_LEN + 1);
+            long_name[EXP_STR1_LEN + 1] = '\0';
+            OK(expObject_createEntry(long_name, "ok", 1, 0) == NULL &&
+               expObject_createEntry("ok", long_name, 1, 0) == NULL,
+               "expObject_createEntry rejects owner/name longer than EXP_STR1_LEN");
+        }
         netsnmp_tdata_delete_table(expObject_table_data);
         expObject_table_data = NULL;
     }
