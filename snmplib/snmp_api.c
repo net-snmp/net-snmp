@@ -100,6 +100,9 @@ SOFTWARE.
 #include <sys/net/if_dl.h>
 #endif
 #endif
+#ifdef HAVE_LIMITS_H
+#include <limits.h>
+#endif
 #include <errno.h>
 
 #ifdef HAVE_LOCALE_H
@@ -1335,13 +1338,15 @@ _sess_copy(netsnmp_session * in_session)
         else
             session->retries = retry;
     }
-    if (session->timeout == SNMP_DEFAULT_TIMEOUT) {
-        int timeout = netsnmp_ds_get_int(NETSNMP_DS_LIBRARY_ID,
-                                         NETSNMP_DS_LIB_TIMEOUT);
+    if (session->timeout < 0) {
+        long timeout = netsnmp_ds_get_int(NETSNMP_DS_LIBRARY_ID,
+                                          NETSNMP_DS_LIB_TIMEOUT);
         if (timeout <= 0)
             session->timeout = DEFAULT_TIMEOUT;
+        else if (timeout > LONG_MAX / 1000000L)
+            session->timeout = LONG_MAX;
         else
-            session->timeout = timeout * 1000L * 1000L;
+            session->timeout = timeout * 1000000L;
     }
     session->sessid = snmp_get_next_sessid();
 
@@ -6107,6 +6112,17 @@ snmp_async_send_cp(netsnmp_session * session, netsnmp_pdu *pdu,
     return snmp_sess_async_send_cp(sessp, pdu, callback, cb_data, cp_inc);
 }
 
+static void
+_netsnmp_add_timeout_to_tv(struct timeval *tv, u_long timeout_us)
+{
+    tv->tv_sec += timeout_us / 1000000UL;
+    tv->tv_usec += timeout_us % 1000000UL;
+    if (tv->tv_usec >= 1000000L) {
+        tv->tv_sec += 1;
+        tv->tv_usec -= 1000000L;
+    }
+}
+
 /**
  * Send a PDU asynchronously.
  *
@@ -6266,14 +6282,17 @@ _sess_async_send(struct session_list *slp,
         rp->cb_data = cb_data;
         rp->retries = 0;
         if (pdu->flags & UCD_MSG_FLAG_PDU_TIMEOUT) {
-            rp->timeout = pdu->time * 1000000L;
+            if (pdu->time > ULONG_MAX / 1000000UL)
+                rp->timeout = ULONG_MAX;
+            else
+                rp->timeout = pdu->time * 1000000UL;
+        } else if (session->timeout < 0) {
+            rp->timeout = DEFAULT_TIMEOUT;
         } else {
             rp->timeout = session->timeout;
         }
         rp->timeM = tv;
-        tv.tv_usec += rp->timeout;
-        tv.tv_sec += tv.tv_usec / 1000000L;
-        tv.tv_usec %= 1000000L;
+        _netsnmp_add_timeout_to_tv(&tv, rp->timeout);
         rp->expireM = tv;
 
         /*
@@ -6663,9 +6682,7 @@ snmp_resend_request(struct session_list *slp, netsnmp_request_list *orp,
         netsnmp_get_monotonic_clock(&now);
         tv = now;
         rp->timeM = tv;
-        tv.tv_usec += rp->timeout;
-        tv.tv_sec += tv.tv_usec / 1000000L;
-        tv.tv_usec %= 1000000L;
+        _netsnmp_add_timeout_to_tv(&tv, rp->timeout);
         rp->expireM = tv;
         if (rp->callback)
             rp->callback(NETSNMP_CALLBACK_OP_RESEND, sp,

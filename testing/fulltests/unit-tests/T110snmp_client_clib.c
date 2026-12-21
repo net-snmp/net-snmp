@@ -7,6 +7,9 @@
     return rc;
 }
 
+#ifdef HAVE_LIMITS_H
+#include <limits.h>
+#endif
 #include <net-snmp/library/snmpCallbackDomain.h>
 #include <net-snmp/library/snmp_client.h>
 
@@ -40,6 +43,25 @@ t110_step_cleanup(netsnmp_state_machine_input *input,
     return SNMPERR_SUCCESS;
 }
 
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    (!defined(NETSNMP_DISABLE_SNMPV2C) || !defined(NETSNMP_DISABLE_SNMPV1))
+#ifdef NETSNMP_DISABLE_SNMPV2C
+#define T110_CB_VERSION SNMP_VERSION_1
+#else
+#define T110_CB_VERSION SNMP_VERSION_2c
+#endif
+static int
+t110_timeout_cb(int operation, netsnmp_session *session, int reqid,
+                netsnmp_pdu *pdu, void *magic)
+{
+    int *last_op = (int *)magic;
+
+    if (last_op)
+        *last_op = operation;
+    return 1;
+}
+#endif
+
 int
 run_t110(void)
 {
@@ -69,10 +91,11 @@ run_t110(void)
 
     /*
      * 2. snmp_synch_input() with unexpected PDU command (pdu->command != state->waiting)
-     * Use callback transport: inject an unsolicited SNMP_MSG_TRAP2 into the
-     * client callback queue before calling snmp_synch_response().
+     * Use callback transport: inject an unsolicited PDU into the client
+     * callback queue before calling snmp_synch_response().
      */
-#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    (!defined(NETSNMP_DISABLE_SNMPV2C) || !defined(NETSNMP_DISABLE_SNMPV1))
     {
         netsnmp_session *srv_ss, *cli_ss, *to_cli_ss;
         netsnmp_pdu *req_pdu, *unexp_pdu, *resp_pdu = NULL;
@@ -84,7 +107,7 @@ run_t110(void)
                                        NULL, NULL, NULL);
         OK(cli_ss != NULL, "client callback session created");
         if (cli_ss) {
-            cli_ss->version = SNMP_VERSION_2c;
+            cli_ss->version = T110_CB_VERSION;
             free(cli_ss->community);
             cli_ss->community = (u_char *)strdup("public");
             cli_ss->community_len = 6;
@@ -95,7 +118,7 @@ run_t110(void)
         to_cli_ss = netsnmp_callback_open(cli_ss ? cli_ss->local_port : 2,
                                           NULL, NULL, NULL);
         if (to_cli_ss && cli_ss) {
-            to_cli_ss->version = SNMP_VERSION_2c;
+            to_cli_ss->version = T110_CB_VERSION;
             free(to_cli_ss->community);
             to_cli_ss->community = (u_char *)strdup("public");
             to_cli_ss->community_len = 6;
@@ -103,8 +126,13 @@ run_t110(void)
             req_pdu = snmp_pdu_create(SNMP_MSG_GET);
             snmp_add_null_var(req_pdu, test_oid, OID_LENGTH(test_oid));
 
+#ifndef NETSNMP_DISABLE_SNMPV2C
             unexp_pdu = snmp_pdu_create(SNMP_MSG_TRAP2);
-            unexp_pdu->version = SNMP_VERSION_2c;
+#else
+            unexp_pdu = snmp_pdu_create(SNMP_MSG_GETNEXT);
+            snmp_add_null_var(unexp_pdu, test_oid, OID_LENGTH(test_oid));
+#endif
+            unexp_pdu->version = T110_CB_VERSION;
             unexp_pdu->reqid = req_pdu->reqid;
             snmp_send(to_cli_ss, unexp_pdu);
 
@@ -120,6 +148,120 @@ run_t110(void)
             snmp_close(cli_ss);
         if (srv_ss)
             snmp_close(srv_ss);
+    }
+
+    /*
+     * 2b. Large rp->timeout (> LONG_MAX usec), saturating pdu->time, and
+     * negative session->timeout must not wrap deadlines or time out early.
+     */
+    {
+        netsnmp_session *srv_ss, *cli_ss;
+        void *sessp;
+        netsnmp_pdu *req_pdu;
+        int last_op = 0;
+        int reqid = 0, numfds = 0, block = 1;
+        fd_set fdset;
+        struct timeval timeout;
+
+        srv_ss = netsnmp_callback_open(0, NULL, NULL, NULL);
+        cli_ss = srv_ss ? netsnmp_callback_open(srv_ss->local_port, NULL, NULL,
+                                                NULL) : NULL;
+        OK(srv_ss != NULL && cli_ss != NULL,
+           "callback sessions opened for large timeout test");
+        if (cli_ss) {
+            cli_ss->version = T110_CB_VERSION;
+            free(cli_ss->community);
+            cli_ss->community = (u_char *)strdup("public");
+            cli_ss->community_len = 6;
+            cli_ss->retries = 0;
+            sessp = snmp_sess_pointer(cli_ss);
+            req_pdu = snmp_pdu_create(SNMP_MSG_GET);
+            snmp_add_null_var(req_pdu, test_oid, OID_LENGTH(test_oid));
+            req_pdu->flags |= UCD_MSG_FLAG_PDU_TIMEOUT;
+            req_pdu->time = (u_long)(LONG_MAX / 1000000L) + 1;
+
+            reqid = snmp_sess_async_send(sessp, req_pdu, t110_timeout_cb,
+                                         &last_op);
+            if (!reqid)
+                snmp_free_pdu(req_pdu);
+            OK(reqid != 0, "snmp_sess_async_send accepted large PDU timeout");
+
+            FD_ZERO(&fdset);
+            timerclear(&timeout);
+            block = 1;
+            snmp_sess_select_info(sessp, &numfds, &fdset, &timeout, &block);
+            OK(block == 0 && timeout.tv_sec > 0 && timeout.tv_usec >= 0 &&
+               timeout.tv_usec < 1000000L,
+               "large timeout produces normalized positive select deadline");
+
+            snmp_sess_timeout(sessp);
+            OK(last_op == 0,
+               "large timeout request does not time out immediately");
+
+            /* Saturate pdu->time * 1000000UL near ULONG_MAX without wrapping */
+            req_pdu = snmp_pdu_create(SNMP_MSG_GET);
+            snmp_add_null_var(req_pdu, test_oid, OID_LENGTH(test_oid));
+            req_pdu->flags |= UCD_MSG_FLAG_PDU_TIMEOUT;
+            req_pdu->time = ULONG_MAX;
+            reqid = snmp_sess_async_send(sessp, req_pdu, t110_timeout_cb,
+                                         &last_op);
+            if (!reqid)
+                snmp_free_pdu(req_pdu);
+            OK(reqid != 0,
+               "snmp_sess_async_send saturated ULONG_MAX pdu->time");
+            FD_ZERO(&fdset);
+            timerclear(&timeout);
+            block = 1;
+            snmp_sess_select_info(sessp, &numfds, &fdset, &timeout, &block);
+            OK(block == 0 && timeout.tv_sec >= (LONG_MAX / 1000000L) &&
+               timeout.tv_usec >= 0 && timeout.tv_usec < 1000000L,
+               "saturated pdu->time yields large positive select deadline");
+
+            /* Negative session->timeout falls back to positive default */
+            cli_ss->timeout = -2;
+            req_pdu = snmp_pdu_create(SNMP_MSG_GET);
+            snmp_add_null_var(req_pdu, test_oid, OID_LENGTH(test_oid));
+            reqid = snmp_sess_async_send(sessp, req_pdu, t110_timeout_cb,
+                                         &last_op);
+            if (!reqid)
+                snmp_free_pdu(req_pdu);
+            OK(reqid != 0, "snmp_sess_async_send normalized negative timeout");
+            FD_ZERO(&fdset);
+            timerclear(&timeout);
+            block = 1;
+            snmp_sess_select_info(sessp, &numfds, &fdset, &timeout, &block);
+            OK(block == 0 && timeout.tv_sec >= 0 && timeout.tv_sec <= 2,
+               "negative session->timeout schedules ~1s select deadline");
+        }
+        if (cli_ss)
+            snmp_close(cli_ss);
+        if (srv_ss)
+            snmp_close(srv_ss);
+    }
+
+    /* Negative session->timeout passed to _sess_copy() normalizes cleanly */
+    {
+        netsnmp_session tmpl, *srv_ss;
+
+        srv_ss = netsnmp_callback_open(0, NULL, NULL, NULL);
+        snmp_sess_init(&tmpl);
+        tmpl.version = T110_CB_VERSION;
+        tmpl.timeout = -5;
+        if (srv_ss) {
+            netsnmp_transport *cb_tr =
+                netsnmp_callback_transport(srv_ss->local_port);
+            void *cp_sessp;
+
+            cp_sessp = cb_tr ? snmp_sess_add(&tmpl, cb_tr, NULL, NULL) : NULL;
+            if (!cp_sessp && cb_tr)
+                netsnmp_transport_free(cb_tr);
+            OK(cp_sessp != NULL &&
+               snmp_sess_session(cp_sessp)->timeout > 0,
+               "negative session->timeout normalizes to positive default");
+            if (cp_sessp)
+                snmp_sess_close(cp_sessp);
+            snmp_close(srv_ss);
+        }
     }
 #endif
 
