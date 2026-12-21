@@ -14,6 +14,9 @@
 #ifdef NETSNMP_TRANSPORT_ALIAS_DOMAIN
 #include <net-snmp/library/snmpAliasDomain.h>
 #endif
+#ifdef NETSNMP_TRANSPORT_UNIX_DOMAIN
+#include <signal.h>
+#endif
 
 int
 run_t041(void)
@@ -187,6 +190,53 @@ run_t041(void)
                     netsnmp_transport_free(cached_tr);
                 }
             }
+        }
+    }
+#endif
+
+    /* 6. Unix domain transport suppresses SIGPIPE on send to closed peer (#773) */
+#if defined(NETSNMP_TRANSPORT_UNIX_DOMAIN) && defined(SIGPIPE)
+    {
+        char tmpdir[] = "/tmp/netsnmp_t041_XXXXXX";
+        char sock_path[sizeof(tmpdir) + 16];
+        char addr_spec[sizeof(sock_path) + 8];
+        netsnmp_transport *srv_tr = NULL, *cli_tr = NULL;
+
+        if (mkdtemp(tmpdir) != NULL) {
+            int acc_fd = -1;
+
+            snprintf(sock_path, sizeof(sock_path), "%s/sock", tmpdir);
+            snprintf(addr_spec, sizeof(addr_spec), "unix:%s", sock_path);
+            srv_tr = netsnmp_tdomain_transport(addr_spec, 1, "unix");
+            OK(srv_tr != NULL,
+               "netsnmp_tdomain_transport opened unix server socket");
+            if (srv_tr) {
+                cli_tr = netsnmp_tdomain_transport(addr_spec, 0, "unix");
+                OK(cli_tr != NULL,
+                   "netsnmp_tdomain_transport connected unix client socket");
+                acc_fd = srv_tr->f_accept(srv_tr);
+                OK(acc_fd >= 0,
+                   "netsnmp_unix_accept accepted client connection");
+                if (acc_fd >= 0) {
+                    close(acc_fd);
+                }
+                if (cli_tr) {
+                    void (*old_sig)(int) = signal(SIGPIPE, SIG_DFL);
+                    int rc;
+
+                    errno = 0;
+                    rc = cli_tr->f_send(cli_tr, "ping", 4, NULL, NULL);
+                    signal(SIGPIPE, old_sig);
+                    OK(rc < 0 && errno == EPIPE,
+                       "netsnmp_unix_send returns EPIPE without SIGPIPE on closed peer");
+                    cli_tr->f_close(cli_tr);
+                    netsnmp_transport_free(cli_tr);
+                }
+                srv_tr->f_close(srv_tr);
+                netsnmp_transport_free(srv_tr);
+            }
+            unlink(sock_path);
+            rmdir(tmpdir);
         }
     }
 #endif
