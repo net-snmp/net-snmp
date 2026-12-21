@@ -637,10 +637,16 @@ _data_lookup(netsnmp_handler_registration *reginfo,
              * then update request varbind oid
              */
             if(TABLE_CONTAINER_KEY_NETSNMP_INDEX == tad->key_type) {
-                tblreq_info->index_oid_len = row->len;
-                memcpy(tblreq_info->index_oid, row->oids,
-                       row->len * sizeof(oid));
-                netsnmp_update_variable_list_from_index(tblreq_info);
+                if (row->len > OID_LENGTH(tblreq_info->index_oid)) {
+                    netsnmp_set_request_error(agtreq_info, request,
+                                              SNMP_ERR_GENERR);
+                    row = NULL;
+                } else {
+                    tblreq_info->index_oid_len = row->len;
+                    memcpy(tblreq_info->index_oid, row->oids,
+                           row->len * sizeof(oid));
+                    netsnmp_update_variable_list_from_index(tblreq_info);
+                }
             }
             else if (TABLE_CONTAINER_KEY_VARBIND_INDEX == tad->key_type) {
                 /** xxx-rks: shouldn't tblreq_info->indexes be updated
@@ -648,9 +654,14 @@ _data_lookup(netsnmp_handler_registration *reginfo,
                 netsnmp_update_indexes_from_variable_list(tblreq_info);
             }
 
-            if (TABLE_CONTAINER_KEY_VARBIND_RAW != tad->key_type) {
-                netsnmp_table_build_oid_from_index(reginfo, request,
-                                                   tblreq_info);
+            if (row && TABLE_CONTAINER_KEY_VARBIND_RAW != tad->key_type) {
+                if (netsnmp_table_build_oid_from_index(reginfo, request,
+                                                       tblreq_info) !=
+                    SNMPERR_SUCCESS) {
+                    netsnmp_set_request_error(agtreq_info, request,
+                                              SNMP_ERR_GENERR);
+                    row = NULL;
+                }
             }
         }
         else {

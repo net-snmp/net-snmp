@@ -968,7 +968,10 @@ netsnmp_table_build_oid(netsnmp_handler_registration *reginfo,
     oid             tmpoid[MAX_OID_LEN];
     netsnmp_variable_list *var;
 
-    if (!reginfo || !reqinfo || !table_info)
+    if (!reginfo || !reqinfo || !reqinfo->requestvb || !table_info)
+        return SNMPERR_GENERR;
+    if (reginfo->rootoid_len > MAX_OID_LEN - 2 ||
+        (reginfo->rootoid_len > 0 && !reginfo->rootoid))
         return SNMPERR_GENERR;
 
     /*
@@ -979,7 +982,8 @@ netsnmp_table_build_oid(netsnmp_handler_registration *reginfo,
      *          index & variable list updated, and use
      *          netsnmp_table_build_oid_from_index() instead of all this.
      */
-    memcpy(tmpoid, reginfo->rootoid, reginfo->rootoid_len * sizeof(oid));
+    if (reginfo->rootoid_len > 0)
+        memcpy(tmpoid, reginfo->rootoid, reginfo->rootoid_len * sizeof(oid));
     tmpoid[reginfo->rootoid_len] = 1;   /** .Entry */
     tmpoid[reginfo->rootoid_len + 1] = table_info->colnum; /** .column */
 
@@ -1005,20 +1009,26 @@ netsnmp_table_build_oid_from_index(netsnmp_handler_registration *reginfo,
 {
     oid             tmpoid[MAX_OID_LEN];
     netsnmp_variable_list *var;
-    int             len;
+    size_t          len;
 
-    if (!reginfo || !reqinfo || !table_info)
+    if (!reginfo || !reqinfo || !reqinfo->requestvb || !table_info)
+        return SNMPERR_GENERR;
+    if (reginfo->rootoid_len > MAX_OID_LEN - 2 ||
+        table_info->index_oid_len > MAX_OID_LEN - 2 - reginfo->rootoid_len ||
+        (reginfo->rootoid_len > 0 && !reginfo->rootoid))
         return SNMPERR_GENERR;
 
     var = reqinfo->requestvb;
     len = reginfo->rootoid_len;
-    memcpy(tmpoid, reginfo->rootoid, len * sizeof(oid));
+    if (len > 0)
+        memcpy(tmpoid, reginfo->rootoid, len * sizeof(oid));
     tmpoid[len++] = 1;          /* .Entry */
     tmpoid[len++] = table_info->colnum; /* .column */
     memcpy(&tmpoid[len], table_info->index_oid,
            table_info->index_oid_len * sizeof(oid));
     len += table_info->index_oid_len;
-    snmp_set_var_objid( var, tmpoid, len );
+    if (snmp_set_var_objid(var, tmpoid, len) != SNMPERR_SUCCESS)
+        return SNMPERR_GENERR;
 
     return SNMPERR_SUCCESS;
 }

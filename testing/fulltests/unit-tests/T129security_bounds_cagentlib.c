@@ -453,6 +453,126 @@ test_main(void)
     }
 #endif
 
+    /* #229: netsnmp_table_build_oid[_from_index]() tmpoid[MAX_OID_LEN] bounds */
+    {
+        oid rootoid_buf[MAX_OID_LEN];
+        netsnmp_handler_registration reginfo;
+        netsnmp_request_info reqinfo;
+        netsnmp_table_request_info table_info;
+        netsnmp_variable_list vb;
+        size_t i;
+
+        for (i = 0; i < MAX_OID_LEN; i++)
+            rootoid_buf[i] = 1;
+
+        memset(&reginfo, 0, sizeof(reginfo));
+        memset(&reqinfo, 0, sizeof(reqinfo));
+        memset(&table_info, 0, sizeof(table_info));
+        memset(&vb, 0, sizeof(vb));
+        reqinfo.requestvb = &vb;
+        reginfo.rootoid = rootoid_buf;
+        table_info.colnum = 2;
+
+        reginfo.rootoid_len = MAX_OID_LEN - 1;
+#ifndef NETSNMP_FEATURE_REMOVE_TABLE_BUILD_RESULT
+        OK(netsnmp_table_build_oid(&reginfo, &reqinfo, &table_info) ==
+           SNMPERR_GENERR,
+           "netsnmp_table_build_oid rejects rootoid_len + 2 > MAX_OID_LEN");
+#endif
+        OK(netsnmp_table_build_oid_from_index(&reginfo, &reqinfo, &table_info) ==
+           SNMPERR_GENERR,
+           "netsnmp_table_build_oid_from_index rejects rootoid_len + 2 > MAX_OID_LEN");
+
+        reginfo.rootoid = NULL;
+        reginfo.rootoid_len = 0;
+        table_info.index_oid_len = 1;
+        table_info.index_oid[0] = 5;
+        OK(netsnmp_table_build_oid_from_index(&reginfo, &reqinfo, &table_info) ==
+           SNMPERR_SUCCESS && vb.name_length == 3 && vb.name[2] == 5,
+           "netsnmp_table_build_oid_from_index allows NULL empty rootoid cleanly");
+        snmp_reset_var_buffers(&vb);
+
+        reginfo.rootoid = rootoid_buf;
+        reginfo.rootoid_len = 15;
+        table_info.index_oid_len = 116;
+        for (i = 0; i < MAX_OID_LEN; i++)
+            table_info.index_oid[i] = 42;
+        OK(netsnmp_table_build_oid_from_index(&reginfo, &reqinfo, &table_info) ==
+           SNMPERR_GENERR,
+           "netsnmp_table_build_oid_from_index rejects 15 + 2 + 116 > MAX_OID_LEN");
+
+        table_info.index_oid_len = MAX_OID_LEN - 17;
+        OK(netsnmp_table_build_oid_from_index(&reginfo, &reqinfo, &table_info) ==
+           SNMPERR_SUCCESS && vb.name_length == MAX_OID_LEN &&
+           vb.name[MAX_OID_LEN - 1] == 42,
+           "netsnmp_table_build_oid_from_index accepts exact MAX_OID_LEN");
+        snmp_reset_var_buffers(&vb);
+
+#ifndef NETSNMP_FEATURE_REMOVE_TABLE_CONTAINER
+        {
+            netsnmp_table_registration_info tabreg;
+            netsnmp_container *ctr;
+            netsnmp_mib_handler *tc_h;
+            netsnmp_agent_request_info agtreq;
+            oid long_oids[MAX_OID_LEN + 1];
+            netsnmp_index long_row;
+
+            memset(&tabreg, 0, sizeof(tabreg));
+            tabreg.min_column = 1;
+            tabreg.max_column = 2;
+            ctr = netsnmp_container_find("table_container");
+            tc_h = ctr ? netsnmp_container_table_handler_get(
+                &tabreg, ctr, TABLE_CONTAINER_KEY_NETSNMP_INDEX) : NULL;
+            OK(tc_h != NULL, "netsnmp_container_table_handler_get succeeded");
+            if (tc_h) {
+                for (i = 0; i <= MAX_OID_LEN; i++)
+                    long_oids[i] = 1;
+                long_row.oids = long_oids;
+                long_row.len = MAX_OID_LEN + 1;
+                CONTAINER_INSERT(ctr, &long_row);
+
+                memset(&table_info, 0, sizeof(table_info));
+                table_info.colnum = 2;
+                table_info.reg_info = &tabreg;
+                memset(&reqinfo, 0, sizeof(reqinfo));
+                reqinfo.requestvb = &vb;
+                netsnmp_request_add_list_data(
+                    &reqinfo, netsnmp_create_data_list(TABLE_HANDLER_NAME,
+                                                     &table_info, NULL));
+                memset(&agtreq, 0, sizeof(agtreq));
+                agtreq.mode = MODE_GETNEXT;
+                reginfo.rootoid_len = 5;
+
+                tc_h->access_method(tc_h, &reginfo, &agtreq, &reqinfo);
+                OK(reqinfo.status == SNMP_ERR_GENERR,
+                   "table_container _data_lookup rejects row->len > MAX_OID_LEN");
+                netsnmp_free_request_data_sets(&reqinfo);
+
+                CONTAINER_REMOVE(ctr, &long_row);
+                long_row.len = MAX_OID_LEN - 5;
+                CONTAINER_INSERT(ctr, &long_row);
+                memset(&table_info, 0, sizeof(table_info));
+                table_info.colnum = 2;
+                table_info.reg_info = &tabreg;
+                memset(&reqinfo, 0, sizeof(reqinfo));
+                reqinfo.requestvb = &vb;
+                netsnmp_request_add_list_data(
+                    &reqinfo, netsnmp_create_data_list(TABLE_HANDLER_NAME,
+                                                     &table_info, NULL));
+                reginfo.rootoid_len = 10;
+
+                tc_h->access_method(tc_h, &reginfo, &agtreq, &reqinfo);
+                OK(reqinfo.status == SNMP_ERR_GENERR,
+                   "table_container _data_lookup rejects build_oid_from_index overflow");
+                netsnmp_free_request_data_sets(&reqinfo);
+                snmp_reset_var_buffers(&vb);
+                CONTAINER_FREE(ctr);
+                netsnmp_handler_free(tc_h);
+            }
+        }
+#endif
+    }
+
     snmp_shutdown("T129security");
     shutdown_agent();
 
