@@ -20,6 +20,11 @@
 #include "utilities/execute.h"
 #include "ucd-snmp/pass_common.h"
 
+#ifdef USING_IP_FORWARD_MIB_INETCIDRROUTETABLE_MODULE
+#include "ip-forward-mib/inetCidrRouteTable/inetCidrRouteTable.h"
+#include "ip-forward-mib/inetCidrRouteTable/inetCidrRouteTable_interface.h"
+#endif
+
 /* Target MIB WriteMethods */
 extern WriteMethod write_snmpTargetAddrTDomain;
 extern WriteMethod write_snmpTargetAddrTAddress;
@@ -1670,6 +1675,149 @@ init_snmp("snmpd");
         }
     }
 }
+#endif
+
+/*
+ * 7. IP-FORWARD-MIB MFD rollback/commit/post_request tests (issue 1155)
+ */
+#if defined(USING_IP_FORWARD_MIB_INETCIDRROUTETABLE_MODULE) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+#define T112_TEST_MFD_TABLE(pfx, undo_alloc_stmt, rs_field, flag_val) \
+do { \
+    netsnmp_subtree *sub; \
+    netsnmp_handler_registration *reg = NULL; \
+    netsnmp_mib_handler *mux = NULL; \
+    netsnmp_baby_steps_access_methods *am = NULL; \
+    netsnmp_container *container; \
+    size_t base_cnt = 0; \
+    pfx##_rowreq_ctx *rowreq_ctx, *row2, *row3, *row4; \
+    netsnmp_agent_request_info agtreq; \
+    netsnmp_request_info req; \
+    _##pfx##_initialize_interface(NULL, 0); \
+    container = pfx##_container_get(); \
+    if (container) \
+        base_cnt = CONTAINER_SIZE(container); \
+    sub = netsnmp_subtree_find(pfx##_oid, pfx##_oid_size, NULL, ""); \
+    if (sub && sub->reginfo) { \
+        reg = sub->reginfo; \
+        mux = netsnmp_find_handler_by_name(reg, "baby_steps_mux"); \
+        if (mux) \
+            am = (netsnmp_baby_steps_access_methods *)mux->myvoid; \
+    } \
+    OK(container != NULL && am != NULL && am->post_request && \
+       am->irreversible_commit, \
+       "located " #pfx " MFD container and callbacks"); \
+    rowreq_ctx = pfx##_allocate_rowreq_ctx(NULL, NULL); \
+    OK(rowreq_ctx != NULL, "allocated " #pfx " rowreq_ctx"); \
+    if (rowreq_ctx) { \
+        undo_alloc_stmt; \
+    } \
+    if (rowreq_ctx && container && am) { \
+        int dep_rc; \
+        rowreq_ctx->oid_tmp[0] = 1; \
+        rowreq_ctx->oid_idx.oids = rowreq_ctx->oid_tmp; \
+        rowreq_ctx->oid_idx.len = 1; \
+        OK(CONTAINER_INSERT(container, rowreq_ctx) == 0, \
+           "inserted " #pfx " rowreq_ctx into container"); \
+        memset(&agtreq, 0, sizeof(agtreq)); \
+        memset(&req, 0, sizeof(req)); \
+        netsnmp_request_add_list_data(&req, \
+            netsnmp_create_data_list(TABLE_CONTAINER_ROW, rowreq_ctx, NULL)); \
+        rowreq_ctx->rs_field = ROWSTATUS_DESTROY; \
+        rowreq_ctx->rs_field##_undo = ROWSTATUS_ACTIVE; \
+        rowreq_ctx->column_set_flags = flag_val; \
+        dep_rc = pfx##_check_dependencies(rowreq_ctx); \
+        OK(dep_rc == MFD_SUCCESS && \
+           (rowreq_ctx->rowreq_flags & MFD_ROW_DELETED) != 0, \
+           #pfx " destroy sets MFD_ROW_DELETED"); \
+        pfx##_undo(rowreq_ctx); \
+        OK((rowreq_ctx->rowreq_flags & MFD_ROW_DELETED) == 0, \
+           #pfx "_undo clears MFD_ROW_DELETED on rollback"); \
+        am->post_request(mux, reg, &agtreq, &req); \
+        OK(CONTAINER_FIND(container, &rowreq_ctx->oid_idx) == rowreq_ctx, \
+           #pfx " post_request keeps rolled-back live row"); \
+        row2 = pfx##_allocate_rowreq_ctx(NULL, NULL); \
+        if (row2) { \
+            row2->oid_tmp[0] = 2; \
+            row2->oid_idx.oids = row2->oid_tmp; \
+            row2->oid_idx.len = 1; \
+            row2->rowreq_flags = MFD_ROW_CREATED; \
+            netsnmp_free_request_data_sets(&req); \
+            netsnmp_request_add_list_data(&req, \
+                netsnmp_create_data_list(TABLE_CONTAINER_ROW, row2, NULL)); \
+            am->irreversible_commit(mux, reg, &agtreq, &req); \
+            OK((row2->rowreq_flags & MFD_ROW_CREATED) == 0 && \
+               CONTAINER_SIZE(container) == base_cnt + 2, \
+               #pfx " irreversible_commit inserts MFD_ROW_CREATED"); \
+            row2->rowreq_flags |= MFD_ROW_DELETED; \
+            am->irreversible_commit(mux, reg, &agtreq, &req); \
+            OK(CONTAINER_SIZE(container) == base_cnt + 1, \
+               #pfx " irreversible_commit removes MFD_ROW_DELETED"); \
+            am->post_request(mux, reg, &agtreq, &req); \
+            netsnmp_free_request_data_sets(&req); \
+        } \
+        row3 = pfx##_allocate_rowreq_ctx(NULL, NULL); \
+        if (row3) { \
+            int post_rc; \
+            row3->rowreq_flags = MFD_ROW_CREATED; \
+            netsnmp_free_request_data_sets(&req); \
+            netsnmp_request_add_list_data(&req, \
+                netsnmp_create_data_list(TABLE_CONTAINER_ROW, row3, NULL)); \
+            post_rc = am->post_request(mux, reg, &agtreq, &req); \
+            netsnmp_free_request_data_sets(&req); \
+            OK(post_rc == SNMP_ERR_NOERROR, \
+               #pfx " post_request releases uncommitted row"); \
+        } \
+        row4 = pfx##_allocate_rowreq_ctx(NULL, NULL); \
+        if (row4) { \
+            row4->oid_tmp[0] = 4; \
+            row4->oid_idx.oids = row4->oid_tmp; \
+            row4->oid_idx.len = 1; \
+            row4->rowreq_flags = MFD_ROW_DELETED; \
+            netsnmp_free_request_data_sets(&req); \
+            netsnmp_request_add_list_data(&req, \
+                netsnmp_create_data_list(TABLE_CONTAINER_ROW, row4, NULL)); \
+            am->irreversible_commit(mux, reg, &agtreq, &req); \
+            OK((row4->rowreq_flags & MFD_ROW_DELETED) == 0, \
+               #pfx " irreversible_commit clears MFD_ROW_DELETED on missing remove"); \
+            netsnmp_free_request_data_sets(&req); \
+            pfx##_release_rowreq_ctx(row4); \
+        } \
+        netsnmp_free_request_data_sets(&req); \
+        rowreq_ctx->rowreq_flags |= MFD_ROW_DELETED; \
+        netsnmp_request_add_list_data(&req, \
+            netsnmp_create_data_list(TABLE_CONTAINER_ROW, rowreq_ctx, NULL)); \
+        am->irreversible_commit(mux, reg, &agtreq, &req); \
+        am->post_request(mux, reg, &agtreq, &req); \
+        netsnmp_free_request_data_sets(&req); \
+        OK(CONTAINER_SIZE(container) == base_cnt, \
+           #pfx " container restored to initial size"); \
+    } else if (rowreq_ctx) { \
+        pfx##_release_rowreq_ctx(rowreq_ctx); \
+    } \
+    unregister_mib(NETSNMP_REMOVE_CONST(oid *, pfx##_oid), pfx##_oid_size); \
+    _##pfx##_shutdown_interface(NULL); \
+} while (0)
+#endif
+
+#if defined(USING_IP_FORWARD_MIB_INETCIDRROUTETABLE_MODULE) && \
+    !defined(NETSNMP_FEATURE_REMOVE_INETCIDRROUTETABLE_CONTAINER_GET) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+{
+    T112_TEST_MFD_TABLE(
+        inetCidrRouteTable,
+        rowreq_ctx->undo = inetCidrRouteTable_allocate_data();
+        if (!rowreq_ctx->undo) {
+            inetCidrRouteTable_release_rowreq_ctx(rowreq_ctx);
+            rowreq_ctx = NULL;
+        },
+        row_status, COLUMN_INETCIDRROUTESTATUS_FLAG);
+}
+#endif
+
+
+#ifdef T112_TEST_MFD_TABLE
+#undef T112_TEST_MFD_TABLE
 #endif
 
 free_config();
