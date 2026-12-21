@@ -102,6 +102,14 @@ if not no_mibs and os.access(st, os.X_OK):
         [st, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cf', '%s%s%n', '127.0.0.1:PORT', 'SNMPv2-MIB::sysORTable'])
     assert '%s%s%n' in out, out
 
+# #1206: snmpps handles empty VarBindList response without crash
+sp = os.path.join(apps, 'snmpps')
+if not no_mibs and os.access(sp, os.X_OK):
+    ran += 1
+    rc, _, err, _ = run_mock(lambda rid, c: build_resp(rid, []),
+        [sp, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '127.0.0.1:PORT'])
+    assert rc == 1 and 'no processes found' in err, (rc, err)
+
 assert ran > 0, 'No CLI tools executed'
 print('ALL_OK')
 PY
