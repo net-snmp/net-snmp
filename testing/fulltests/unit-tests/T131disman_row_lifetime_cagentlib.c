@@ -1,4 +1,4 @@
-/* HEADER Testing DisMan DWILD discontinuity alignment (issues 882, 883) */
+/* HEADER Testing DisMan table row lifetime and query re-entrancy (issues 882, 883, 1155) */
 
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-features.h>
@@ -33,6 +33,11 @@ int test_main(void);
 static int _t131_srv_calls = 0;
 
 struct _t131_nested_ctx {
+    netsnmp_tdata_row *trig_row;
+    netsnmp_tdata_row *ev_row;
+    int                del_at_call;
+    int                set_err;
+    int                err_at_call;
     int                multi_inst;
     int                run_phase;
     int                set_calls;
@@ -51,12 +56,32 @@ _t131_srv_cb(int op, netsnmp_session *sess, int reqid, netsnmp_pdu *pdu,
         return 1;
 
     _t131_srv_calls++;
+#if defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && \
+    defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && \
+    !defined(NETSNMP_FEATURE_REMOVE_MTETRIGGER_REMOVEENTRY) && \
+    !defined(NETSNMP_FEATURE_REMOVE_MTEEVENT_REMOVEENTRY)
+    if (ctx && (ctx->del_at_call == 0 || _t131_srv_calls >= ctx->del_at_call)) {
+        if (ctx->ev_row) {
+            mteEvent_removeEntry(ctx->ev_row);
+            ctx->ev_row = NULL;
+        }
+        if (ctx->trig_row) {
+            mteTrigger_removeEntry(ctx->trig_row);
+            ctx->trig_row = NULL;
+        }
+    }
+#endif
+
     resp = snmp_clone_pdu(pdu);
     if (resp) {
         snmp_free_varbind(resp->variables);
         resp->variables = NULL;
         resp->command = SNMP_MSG_RESPONSE;
-        resp->errstat = 0;
+        resp->errstat = (ctx && ctx->set_err &&
+                         (ctx->err_at_call == 0 ||
+                          _t131_srv_calls >= ctx->err_at_call))
+                            ? SNMP_ERR_GENERR
+                            : 0;
         resp->errindex = 0;
         if (pdu->variables) {
 #ifndef NETSNMP_NO_WRITE_SUPPORT
@@ -156,6 +181,34 @@ _t131_srv_cb(int op, netsnmp_session *sess, int reqid, netsnmp_pdu *pdu,
 }
 
 static void
+_t131_wait_and_run_alarms(void)
+{
+    struct timeval now, target;
+#ifndef WIN32
+    struct timeval tv;
+#endif
+
+    netsnmp_get_monotonic_clock(&target);
+    target.tv_usec += 2000;
+    if (target.tv_usec >= 1000000) {
+        target.tv_sec += 1;
+        target.tv_usec -= 1000000;
+    }
+    do {
+#ifdef WIN32
+        Sleep(2);
+#else
+        tv.tv_sec = 0;
+        tv.tv_usec = 2000;
+        select(0, NULL, NULL, NULL, &tv);
+#endif
+        netsnmp_get_monotonic_clock(&now);
+    } while (now.tv_sec < target.tv_sec ||
+             (now.tv_sec == target.tv_sec && now.tv_usec < target.tv_usec));
+    run_alarms();
+}
+
+static void
 _t131_delete_table(netsnmp_tdata **tbl)
 {
 #ifndef NETSNMP_FEATURE_REMOVE_TABLE_TDATA_DELETE_TABLE
@@ -214,7 +267,14 @@ test_main(void)
     !defined(NETSNMP_FEATURE_REMOVE_MTETRIGGER_REMOVEENTRY) && \
     !defined(NETSNMP_FEATURE_REMOVE_MTEEVENT_REMOVEENTRY)
     {
-        static const oid set_oid[] = { 1, 3, 6, 1, 99, 98, 81, 0 };
+        static const oid if_oper_oid[] = { 1, 3, 6, 1, 2, 1, 2, 2, 1, 8, 1 };
+        static const oid trap_oid[]    = { 1, 3, 6, 1, 6, 3, 1, 1, 5, 3 };
+        static const oid set_oid[]     = { 1, 3, 6, 1, 99, 98, 81, 0 };
+        char tname_alarm[] = "trig_alarm";
+        char tname_qdel[] = "trig_qdel";
+        char tname_fdel[] = "trig_fdel";
+        char ename_fdel[] = "ev_fdel";
+        char ename_set[]  = "ev_set";
         struct _t131_nested_ctx ctx;
         netsnmp_session *ag_srv, *cli_ss;
         netsnmp_tdata_row *trow, *erow;
@@ -228,6 +288,182 @@ test_main(void)
         ag_srv = netsnmp_callback_open(0, _t131_srv_cb, NULL, NULL);
         if (ag_srv)
             ag_srv->callback_magic = &ctx;
+
+        /*
+         * 2a. mteTrigger_removeEntry() must cancel both the oneshot and
+         *     repeat alarms so run_alarms() skips freed triggers.
+         */
+        cli_ss = _t131_open_cb_client(ag_srv);
+        trow = mteTrigger_createEntry("o131", tname_alarm, 0);
+        OK(trow != NULL && cli_ss != NULL,
+           "created mteTrigger row for alarm cancellation test");
+        if (trow && trow->data && cli_ss) {
+            unsigned int saved_oneshot, saved_alarm;
+
+            trig = (struct mteTrigger *)trow->data;
+            trig->mteTriggerFrequency = 60;
+            trig->session = cli_ss;
+            trig->flags |= MTE_TRIGGER_FLAG_ENABLED | MTE_TRIGGER_FLAG_ACTIVE |
+                           MTE_TRIGGER_FLAG_VALID;
+            _t131_srv_calls = 0;
+            mteTrigger_enable(trig);
+            saved_oneshot = trig->oneshot_reg;
+            saved_alarm = trig->alarm;
+            mteTrigger_removeEntry(trow);
+            trow = NULL;
+            _t131_wait_and_run_alarms();
+            OK(saved_oneshot != 0 && saved_alarm != 0 &&
+               snmp_alarm_reset(saved_oneshot) != 0 &&
+               snmp_alarm_reset(saved_alarm) != 0 &&
+               _t131_srv_calls == 0,
+               "mteTrigger_removeEntry cancels oneshot and periodic alarms");
+            snmp_close(cli_ss);
+        } else {
+            if (trow)
+                mteTrigger_removeEntry(trow);
+            if (cli_ss)
+                snmp_close(cli_ss);
+        }
+
+        /*
+         * 2b. Nested mteTrigger_removeEntry() inside netsnmp_query_get() during
+         *     mteTrigger_run() defers free until mteTrigger_run() unwinds.
+         */
+        cli_ss = _t131_open_cb_client(ag_srv);
+        trow = mteTrigger_createEntry("o131", tname_qdel, 0);
+        if (trow && trow->data && cli_ss) {
+            unsigned int saved_alarm;
+
+            trig = (struct mteTrigger *)trow->data;
+            memcpy(trig->mteTriggerValueID, if_oper_oid, sizeof(if_oper_oid));
+            trig->mteTriggerValueID_len = OID_LENGTH(if_oper_oid);
+            trig->mteTriggerFrequency = 60;
+            trig->session = cli_ss;
+            trig->flags |= MTE_TRIGGER_FLAG_ENABLED | MTE_TRIGGER_FLAG_ACTIVE |
+                           MTE_TRIGGER_FLAG_VALID;
+
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.trig_row = trow;
+            ctx.del_at_call = 1;
+            _t131_srv_calls = 0;
+
+            mteTrigger_enable(trig);
+            saved_alarm = trig->alarm;
+            _t131_wait_and_run_alarms();
+            OK(_t131_srv_calls >= 1 && ctx.trig_row == NULL &&
+               saved_alarm != 0 && snmp_alarm_reset(saved_alarm) != 0,
+               "mteTrigger_run handles nested trigger deletion in query");
+            if (ctx.trig_row)
+                mteTrigger_removeEntry(ctx.trig_row);
+            snmp_close(cli_ss);
+        } else {
+            if (trow)
+                mteTrigger_removeEntry(trow);
+            if (cli_ss)
+                snmp_close(cli_ss);
+        }
+
+        /*
+         * 2c. Boolean trigger fires notification+set event whose internal
+         *     _linkUpDown query deletes both event and trigger mid-flight.
+         */
+        cli_ss = _t131_open_cb_client(ag_srv);
+        trow = mteTrigger_createEntry("o131", tname_fdel, 0);
+        erow = mteEvent_createEntry("o131", ename_fdel, 0);
+        if (trow && trow->data && erow && erow->data && cli_ss) {
+            unsigned int saved_alarm;
+
+            trig = (struct mteTrigger *)trow->data;
+            memcpy(trig->mteTriggerValueID, if_oper_oid, sizeof(if_oper_oid));
+            trig->mteTriggerValueID_len = OID_LENGTH(if_oper_oid);
+            trig->mteTriggerFrequency = 60;
+            trig->mteTriggerTest = MTE_TRIGGER_BOOLEAN;
+            trig->mteTBoolComparison = MTE_BOOL_EQUAL;
+            trig->mteTBoolValue = 55;
+            strlcpy(trig->mteTBoolEvOwner, "o131",
+                    sizeof(trig->mteTBoolEvOwner));
+            strlcpy(trig->mteTBoolEvent, ename_fdel,
+                    sizeof(trig->mteTBoolEvent));
+            trig->session = cli_ss;
+            trig->flags |= MTE_TRIGGER_FLAG_ENABLED | MTE_TRIGGER_FLAG_ACTIVE |
+                           MTE_TRIGGER_FLAG_VALID | MTE_TRIGGER_FLAG_BSTART;
+
+            ev = (struct mteEvent *)erow->data;
+            ev->mteEventActions = MTE_EVENT_NOTIFICATION | MTE_EVENT_SET;
+            memcpy(ev->mteNotification, trap_oid, sizeof(trap_oid));
+            ev->mteNotification_len = OID_LENGTH(trap_oid);
+            strlcpy(ev->mteNotifyOwner, "_snmpd", sizeof(ev->mteNotifyOwner));
+            strlcpy(ev->mteNotifyObjects, "_linkUpDown",
+                    sizeof(ev->mteNotifyObjects));
+            memcpy(ev->mteSetOID, set_oid, sizeof(set_oid));
+            ev->mteSetOID_len = OID_LENGTH(set_oid);
+            ev->mteSetValue = 1;
+            ev->session = cli_ss;
+            ev->flags |= MTE_EVENT_FLAG_ENABLED | MTE_EVENT_FLAG_ACTIVE |
+                         MTE_EVENT_FLAG_VALID;
+
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.trig_row = trow;
+            ctx.ev_row = erow;
+            ctx.del_at_call = 3;
+            _t131_srv_calls = 0;
+
+            mteTrigger_enable(trig);
+            saved_alarm = trig->alarm;
+            _t131_wait_and_run_alarms();
+            OK(_t131_srv_calls == 3 && ctx.ev_row == NULL &&
+               ctx.trig_row == NULL && saved_alarm != 0 &&
+               snmp_alarm_reset(saved_alarm) != 0,
+               "mteTrigger_run and mteEvent_fire survive nested delete");
+            if (ctx.ev_row)
+                mteEvent_removeEntry(ctx.ev_row);
+            if (ctx.trig_row)
+                mteTrigger_removeEntry(ctx.trig_row);
+            snmp_close(cli_ss);
+        } else {
+            if (erow)
+                mteEvent_removeEntry(erow);
+            if (trow)
+                mteTrigger_removeEntry(trow);
+            if (cli_ss)
+                snmp_close(cli_ss);
+        }
+
+        /*
+         * 2d. Direct mteEvent_fire() SET event deleting itself inside
+         *     netsnmp_query_set() defers free until mteEvent_fire() returns.
+         */
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+        cli_ss = _t131_open_cb_client(ag_srv);
+        erow = mteEvent_createEntry("o131", ename_set, 0);
+        if (erow && erow->data && cli_ss) {
+            ev = (struct mteEvent *)erow->data;
+            ev->mteEventActions = MTE_EVENT_SET;
+            memcpy(ev->mteSetOID, set_oid, sizeof(set_oid));
+            ev->mteSetOID_len = OID_LENGTH(set_oid);
+            ev->mteSetValue = 7;
+            ev->session = cli_ss;
+            ev->flags |= MTE_EVENT_FLAG_ENABLED | MTE_EVENT_FLAG_ACTIVE |
+                         MTE_EVENT_FLAG_VALID;
+
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.ev_row = erow;
+            ctx.del_at_call = 1;
+            _t131_srv_calls = 0;
+
+            mteEvent_fire("o131", ename_set, NULL, NULL, 0);
+            OK(_t131_srv_calls == 1 && ctx.ev_row == NULL,
+               "mteEvent_fire handles nested event deletion in SET query");
+            if (ctx.ev_row)
+                mteEvent_removeEntry(ctx.ev_row);
+            snmp_close(cli_ss);
+        } else {
+            if (erow)
+                mteEvent_removeEntry(erow);
+            if (cli_ss)
+                snmp_close(cli_ss);
+        }
+#endif
 
         /*
          * 2e. MTE_TRIGGER_FLAG_DWILD with missing discontinuity entry inserts
@@ -468,6 +704,40 @@ test_main(void)
                 snmp_close(cli_ss);
         }
 #endif
+
+        /*
+         * 2f. Existence trigger with MTE_TRIGGER_FLAG_DELTA when sysUpTime.0
+         *     query fails must not dereference NULL sysUT_var.val.integer.
+         */
+        cli_ss = _t131_open_cb_client(ag_srv);
+        trow = mteTrigger_createEntry("o131", "trig_exist_d", 0);
+        if (trow && trow->data && cli_ss) {
+            extern void mteTrigger_run(unsigned int, void *);
+            static const oid d_val_oid[] = { 1, 3, 6, 1, 99, 98, 81, 0 };
+
+            trig = (struct mteTrigger *)trow->data;
+            memcpy(trig->mteTriggerValueID, d_val_oid, sizeof(d_val_oid));
+            trig->mteTriggerValueID_len = OID_LENGTH(d_val_oid);
+            trig->mteTriggerTest = MTE_TRIGGER_EXISTENCE;
+            trig->session = cli_ss;
+            trig->flags |= MTE_TRIGGER_FLAG_DELTA | MTE_TRIGGER_FLAG_ENABLED |
+                           MTE_TRIGGER_FLAG_ACTIVE | MTE_TRIGGER_FLAG_VALID;
+
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.set_err = 1;
+            ctx.err_at_call = 2;
+            _t131_srv_calls = 0;
+            mteTrigger_run(0, trig);
+            OK(_t131_srv_calls == 2 && trig->old_results == NULL,
+               "mteTrigger_run guards sysUpTime failure on existence delta");
+            mteTrigger_removeEntry(trow);
+            snmp_close(cli_ss);
+        } else {
+            if (trow)
+                mteTrigger_removeEntry(trow);
+            if (cli_ss)
+                snmp_close(cli_ss);
+        }
 
         if (ag_srv)
             snmp_close(ag_srv);
