@@ -121,6 +121,39 @@ CAPTURE "snmptable -Cf , -Cw 200 $AGENT_TARGET .1.3.6.1.2.1.1.9"
 CHECKVALUEIS "$?" "0" "snmptable -Cf , -Cw 200 succeeds on sysORTable"
 CHECK "sysORID,sysORDescr,sysORUpTime"
 
+# #873: snmptable with -Ci and -Cc formatting options (exercises index_fmt & column fmt)
+CAPTURE "snmptable -Ci $AGENT_TARGET .1.3.6.1.2.1.1.9"
+CHECKVALUEIS "$?" "0" "snmptable -Ci succeeds on sysORTable"
+CHECK "index"
+
+CAPTURE "snmptable -Ci -Cc 20 $AGENT_TARGET .1.3.6.1.2.1.1.9"
+CHECKVALUEIS "$?" "0" "snmptable -Ci -Cc 20 succeeds on sysORTable"
+CHECK "^index: 1$"
+
+CAPTURE "snmptable -CB -Ci -OX -Ob $AGENT_TARGET .1.3.6.1.2.1.1.9"
+CHECKVALUEIS "$?" "0" "snmptable -CB -Ci -OX -Ob exits cleanly when index match falls back"
+CHECKCOUNT atleastone " [?]"
+
+if ISDEFINED USING_AGENT_NSMODULETABLE_MODULE; then
+  CAPTURE "snmptable -CB -Ci -Cr 25 $AGENT_TARGET .1.3.6.1.4.1.8072.1.2.1"
+  CHECKVALUEIS "$?" "0" "snmptable -CB -Ci -Cr 25 handles >10 row table realloc cleanly"
+  CHECK "SNMP table:"
+  if [ "$(wc -l < "$junkoutputfile")" -gt 13 ]; then
+    GOOD "snmptable -CB -Ci -Cr 25 printed >10 rows"
+  else
+    BAD "snmptable -CB -Ci -Cr 25 expected >10 rows"
+  fi
+
+  CAPTURE "snmptable -Ci -Cr 25 $AGENT_TARGET .1.3.6.1.4.1.8072.1.2.1"
+  CHECKVALUEIS "$?" "0" "snmptable -Ci -Cr 25 GETBULK handles >10 row table realloc cleanly"
+  CHECK "SNMP table:"
+  if [ "$(wc -l < "$junkoutputfile")" -gt 13 ]; then
+    GOOD "snmptable -Ci -Cr 25 printed >10 rows"
+  else
+    BAD "snmptable -Ci -Cr 25 expected >10 rows"
+  fi
+fi
+
 # snmptest interactive commands via stdin ($G default GET, $N GETNEXT, $Q quit)
 SNMPTEST_INPUT="${SNMP_TMPDIR}/snmptest_input.txt"
 cat <<EOF > "$SNMPTEST_INPUT"
