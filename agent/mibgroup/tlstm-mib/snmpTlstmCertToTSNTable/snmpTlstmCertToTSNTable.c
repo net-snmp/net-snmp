@@ -264,6 +264,7 @@ _cert_map_remove(certToTSN_entry *entry)
     if (NULL == maps)
         return;
 
+    memset(&map, 0, sizeof(map));
     map.priority = entry->tlstmCertToTSNID;
     map.fingerprint = entry->fingerprint;
 
@@ -290,7 +291,9 @@ _cert_map_tweak_storage(certToTSN_entry *entry)
     if (NULL == maps)
         return;
 
+    memset(&index, 0, sizeof(index));
     index.priority = entry->tlstmCertToTSNID;
+    index.fingerprint = entry->fingerprint;
     map = CONTAINER_FIND(maps, &index);
     if (NULL == map) {
         DEBUGMSGTL(("tlstmCertToTSNTable:map:tweak", "couldn't find map!\n"));
@@ -928,11 +931,13 @@ _entry_from_map(netsnmp_cert_map  *map)
         entry->storageType = ST_VOLATILE;
     entry->map_flags = map->flags;
 
-    entry->fingerprint_len = strlen(map->fingerprint);
-    if (entry->fingerprint_len >= sizeof(entry->fingerprint))
-        entry->fingerprint_len = sizeof(entry->fingerprint) - 1;
-    memcpy(entry->fingerprint, map->fingerprint, entry->fingerprint_len);
-    entry->fingerprint[entry->fingerprint_len] = 0;
+    if (map->fingerprint) {
+        entry->fingerprint_len = strlen(map->fingerprint);
+        if (entry->fingerprint_len >= sizeof(entry->fingerprint))
+            entry->fingerprint_len = sizeof(entry->fingerprint) - 1;
+        memcpy(entry->fingerprint, map->fingerprint, entry->fingerprint_len);
+        entry->fingerprint[entry->fingerprint_len] = 0;
+    }
     entry->hashType = map->hashType;
     
     if (map->data) {
