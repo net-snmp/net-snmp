@@ -5672,7 +5672,6 @@ _build_bulk_trimmed_packet(struct snmp_internal_session *isp,
                 session->s_snmp_errno = 0;
                 last_built = 0;
                 hi = mid - 1;
-                result = 0;
                 continue;
             }
             *length_p = 0;
