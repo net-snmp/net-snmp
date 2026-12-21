@@ -1,5 +1,14 @@
 /* HEADER Testing MIB SET handlers (Target, VACM, Notify, Extend, DisMan, UCD) */
 
+#ifdef NETSNMP_NO_WRITE_SUPPORT
+    printf("1..0 # skip write support disabled\n");
+    __did_plan = 1;
+    return 0;
+#else
+    int test_main(void);
+    return test_main();
+}
+
 #include <net-snmp/net-snmp-features.h>
 #include <net-snmp/agent/mib_module_config.h>
 #include <net-snmp/agent/agent_module_config.h>
@@ -10,10 +19,6 @@
 #include "agent/extend.h"
 #include "utilities/execute.h"
 #include "ucd-snmp/pass_common.h"
-
-#ifdef NETSNMP_NO_WRITE_SUPPORT
-OK(1, "skipped: write support disabled");
-#else
 
 /* Target MIB WriteMethods */
 extern WriteMethod write_snmpTargetAddrTDomain;
@@ -58,6 +63,9 @@ extern void shutdown_expExpressionTable(void);
 extern void init_dlmod(void);
 extern void shutdown_dlmod(void);
 
+int
+test_main(void)
+{
 SOCK_STARTUP;
 
 setenv("SNMPDLMODPATH", "/nonexistent_dir1:/nonexistent_dir2", 1);
