@@ -349,6 +349,47 @@ test_main(void)
     }
 #endif
 
+#ifdef USING_DISMAN_EXPR_EXPOBJECT_MODULE
+    /* #1203: _expObject_buildList() bounds wildcard suffix and root OIDs */
+    {
+        extern netsnmp_variable_list *_expObject_buildList(
+            oid *, size_t, size_t, netsnmp_variable_list *);
+        oid over_root[MAX_OID_LEN + 1];
+        oid root100[100];
+        oid tmpl_short[] = { 1, 3, 6 };
+        oid tmpl_over[5 + 40];
+        oid tmpl_ok[5 + 3];
+        netsnmp_variable_list *tmpl = NULL, *qlist;
+        int i;
+
+        for (i = 0; i < MAX_OID_LEN + 1; i++)
+            over_root[i] = 1;
+        for (i = 0; i < 100; i++)
+            root100[i] = 1;
+        for (i = 0; i < 5 + 40; i++)
+            tmpl_over[i] = 2;
+        for (i = 0; i < 5 + 3; i++)
+            tmpl_ok[i] = (i < 5) ? 3 : (oid)(i - 5 + 10);
+
+        OK(_expObject_buildList(over_root, MAX_OID_LEN + 1, 2, NULL) == NULL,
+           "_expObject_buildList rejects root_len > MAX_OID_LEN");
+
+        snmp_varlist_add_variable(&tmpl, tmpl_short, OID_LENGTH(tmpl_short),
+                                  ASN_INTEGER, NULL, 0);
+        snmp_varlist_add_variable(&tmpl, tmpl_over, OID_LENGTH(tmpl_over),
+                                  ASN_INTEGER, NULL, 0);
+        snmp_varlist_add_variable(&tmpl, tmpl_ok, OID_LENGTH(tmpl_ok),
+                                  ASN_INTEGER, NULL, 0);
+        qlist = _expObject_buildList(root100, 100, 5, tmpl);
+        OK(qlist != NULL && qlist->next_variable == NULL &&
+           qlist->name_length == 103 && qlist->name[100] == 10 &&
+           qlist->name[101] == 11 && qlist->name[102] == 12,
+           "_expObject_buildList skips short/overflow templates and copies suffix");
+        snmp_free_varbind(qlist);
+        snmp_free_varbind(tmpl);
+    }
+#endif
+
     /* #160: netsnmp_unload_module() followed by unload_all_mibs() */
 #ifndef NETSNMP_DISABLE_MIB_LOADING
     {
