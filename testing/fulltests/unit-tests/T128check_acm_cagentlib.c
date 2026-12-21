@@ -230,6 +230,7 @@ struct _t128_synch_ctx {
     int             disconnect_calls;
     int             dummy_calls;
     int             close_in_cb;
+    struct session_list *close_slp;
     snmp_callback   next_cb;
 };
 
@@ -253,6 +254,25 @@ _t128_synch_next_cb(int op, netsnmp_session *sp, int reqid,
     return 1;
 }
 
+static struct session_list *_t128_poll_close_slp = NULL;
+static int _t128_poll_pending_calls = 0;
+static int _t128_poll_close_on_pending = 0;
+static int _t128_poll_alive_in_pending = 0;
+
+static int
+_t128_poll_close_pending(netsnmp_transport *t)
+{
+    _t128_poll_pending_calls++;
+    if (_t128_poll_close_on_pending && _t128_poll_close_slp) {
+        snmp_sess_close(_t128_poll_close_slp);
+        _t128_poll_alive_in_pending =
+            (_t128_poll_close_slp->session != NULL &&
+             _t128_poll_close_slp->transport == t);
+        return 0;
+    }
+    return _t128_poll_pending_calls == 1;
+}
+
 static int
 _t128_synch_orig_cb(int op, netsnmp_session *sp, int reqid,
                     netsnmp_pdu *pdu, void *magic)
@@ -265,7 +285,9 @@ _t128_synch_orig_cb(int op, netsnmp_session *sp, int reqid,
         ctx->disconnect_calls++;
         if (ctx->next_cb && sp)
             sp->callback = ctx->next_cb;
-        if (ctx->close_in_cb && sp)
+        if (ctx->close_slp)
+            snmp_sess_close(ctx->close_slp);
+        else if (ctx->close_in_cb && sp)
             snmp_close(sp);
     } else if (ctx) {
         ctx->dummy_calls++;
@@ -17033,7 +17055,7 @@ test_main(void)
 
                 snprintf(sc_dest, sizeof(sc_dest), "tcp:127.0.0.1:%u",
                          (unsigned)ntohs(sc_sin.sin_port));
-                for (sc_i = 0; sc_i < 5; sc_i++) {
+                for (sc_i = 0; sc_i < 6; sc_i++) {
                     netsnmp_transport *sc_tr;
                     netsnmp_session sc_tmpl, *sc_ss = NULL;
                     struct session_list *sc_slp = NULL;
@@ -17050,7 +17072,7 @@ test_main(void)
                     sc_tmpl.community = sc_comm;
                     sc_tmpl.community_len = sizeof(sc_comm) - 1;
                     memset(&sc_ctx, 0, sizeof(sc_ctx));
-                    sc_ctx.close_in_cb = (sc_i == 0 || sc_i == 4);
+                    sc_ctx.close_in_cb = (sc_i == 0 || sc_i == 4 || sc_i == 5);
                     sc_ctx.next_cb = _t128_synch_next_cb;
                     if (sc_i != 2) {
                         sc_tmpl.callback = _t128_synch_orig_cb;
@@ -17059,10 +17081,12 @@ test_main(void)
                     sc_tmpl.flags |= SNMP_FLAGS_RESP_CALLBACK;
                     memcpy(&sc_tmpl.myvoid, &resp_fn, sizeof(sc_tmpl.myvoid));
                     if (sc_tr && sc_cfd >= 0) {
-                        if (sc_i == 3) {
+                        if (sc_i == 3 || sc_i == 5) {
                             sc_slp = snmp_sess_add(&sc_tmpl, sc_tr,
                                                    NULL, NULL);
                             sc_ss = sc_slp ? snmp_sess_session(sc_slp) : NULL;
+                            if (sc_i == 5)
+                                sc_ctx.close_slp = sc_slp;
                         } else {
                             sc_ss = snmp_add(&sc_tmpl, sc_tr, NULL, NULL);
                             if (sc_i == 4 && sc_ss)
@@ -17090,15 +17114,16 @@ test_main(void)
                         } else {
                             sc_rc = -999;
                         }
-                        if (sc_i == 0 || sc_i == 4) {
+                        if (sc_i == 0 || sc_i == 4 || sc_i == 5) {
                             OKF(sc_rc == STAT_ERROR && sc_resp == NULL &&
                                 sc_ctx.disconnect_calls == 1 &&
                                 sc_ctx.dummy_calls == 0 &&
                                 _t128_synch_resp_cb_calls == 0 &&
-                                snmp_sess_pointer(sc_ss) == NULL,
+                                (sc_i == 5 || snmp_sess_pointer(sc_ss) == NULL),
                                 ("%s close-in-cb disconnect "
                                  "(rc=%d dc=%d rcb=%d)",
                                  sc_i == 0 ? "snmp_synch_response_cb" :
+                                 sc_i == 5 ? "single-session snmp_sess_close" :
                                              "snmp_sess_synch_response",
                                  sc_rc, sc_ctx.disconnect_calls,
                                  _t128_synch_resp_cb_calls));
@@ -17135,12 +17160,79 @@ test_main(void)
                         OK(0, "setup snmp_synch_response_cb disconnect test");
                         if (sc_cfd >= 0)
                             close(sc_cfd);
-                        if (sc_i == 3 && sc_slp)
+                        if ((sc_i == 3 || sc_i == 5) && sc_slp)
                             snmp_sess_close(sc_slp);
                         else if (sc_ss)
                             snmp_close(sc_ss);
                         else if (sc_tr)
                             netsnmp_transport_free(sc_tr);
+                    }
+                }
+                for (sc_i = 0; sc_i < 2; sc_i++) {
+                    netsnmp_transport *sc_tr;
+                    netsnmp_session sc_tmpl, *sc_ss = NULL;
+                    struct session_list *sc_slp = NULL;
+                    struct _t128_synch_ctx sc_ctx;
+                    int sc_cfd;
+
+                    sc_tr = netsnmp_tdomain_transport(sc_dest, 0, "tcp");
+                    sc_cfd = sc_tr ? sc_lis->f_accept(sc_lis) : -1;
+                    snmp_sess_init(&sc_tmpl);
+                    sc_tmpl.version = SNMP_VERSION_2c;
+                    sc_tmpl.retries = 0;
+                    sc_tmpl.timeout = 500000;
+                    sc_tmpl.community = sc_comm;
+                    sc_tmpl.community_len = sizeof(sc_comm) - 1;
+                    memset(&sc_ctx, 0, sizeof(sc_ctx));
+                    sc_tmpl.callback = _t128_synch_orig_cb;
+                    sc_tmpl.callback_magic = &sc_ctx;
+                    if (sc_tr && sc_cfd >= 0) {
+                        sc_slp = snmp_sess_add(&sc_tmpl, sc_tr, NULL, NULL);
+                        sc_ss = sc_slp ? snmp_sess_session(sc_slp) : NULL;
+                    }
+                    if (sc_ss && sc_cfd >= 0) {
+                        _t128_poll_close_slp = sc_slp;
+                        _t128_poll_pending_calls = 0;
+                        _t128_poll_close_on_pending = (sc_i == 0);
+                        _t128_poll_alive_in_pending = 0;
+                        if (sc_i == 1) {
+                            sc_ctx.close_slp = sc_slp;
+                            close(sc_cfd);
+                            sc_cfd = -1;
+                        }
+                        sc_tr->f_pending = _t128_poll_close_pending;
+                        snmp_sess_poll(sc_slp);
+                        _t128_poll_close_slp = NULL;
+                        if (sc_cfd >= 0) {
+                            close(sc_cfd);
+                            sc_cfd = -1;
+                        }
+                        if (sc_i == 0) {
+                            OKF(_t128_poll_pending_calls == 1 &&
+                                _t128_poll_alive_in_pending == 1,
+                                ("snmp_sess_poll defers close while "
+                                 "poll_depth > 0 (calls=%d alive=%d)",
+                                 _t128_poll_pending_calls,
+                                 _t128_poll_alive_in_pending));
+                        } else {
+                            OKF(_t128_poll_pending_calls == 1 &&
+                                sc_ctx.disconnect_calls == 1,
+                                ("snmp_sess_poll disconnect callback "
+                                 "defers close (calls=%d dc=%d)",
+                                 _t128_poll_pending_calls,
+                                 sc_ctx.disconnect_calls));
+                        }
+                    } else {
+                        OK(0, "setup snmp_sess_poll close-deferral test");
+                        if (sc_cfd >= 0)
+                            close(sc_cfd);
+                        if (sc_slp)
+                            snmp_sess_close(sc_slp);
+                        else if (sc_tr) {
+                            if (sc_tr->f_close)
+                                sc_tr->f_close(sc_tr);
+                            netsnmp_transport_free(sc_tr);
+                        }
                     }
                 }
             } else {

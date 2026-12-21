@@ -2229,16 +2229,17 @@ _snmp_sess_close_contents(struct session_list *slp)
     snmp_free_session(sesp);
 }
 
-int
-snmp_sess_close(struct session_list *slp)
+static void
+_snmp_mark_close_deferred(struct session_list *slp)
 {
-    if (slp == NULL) {
-        return 0;
-    }
-
-    _snmp_sess_close_contents(slp);
-    free(slp);
-    return 1;
+    slp->internal->close_deferred = 1;
+    slp->internal->stream_closing = 1;
+    slp->internal->accepted_stream = 0;
+    slp->internal->stream_established = 0;
+    if (slp->session != NULL)
+        slp->session->flags &= ~(SNMP_FLAGS_STREAM_ESTABLISHED |
+                                 SNMP_FLAGS_STREAM_REFRESH_DEADLINE);
+    timerclear(&slp->internal->packet_deadline);
 }
 
 static int
@@ -2258,6 +2259,38 @@ _sess_in_sessions_list(const struct session_list *target)
             return 1;
     }
     return 0;
+}
+
+int
+snmp_sess_close(struct session_list *slp)
+{
+    int defer = 0;
+    int already_deferred = 0;
+
+    if (slp == NULL) {
+        return 0;
+    }
+
+    if (slp->internal != NULL) {
+        snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+        if (slp->internal->read_depth > 0 || slp->internal->poll_depth > 0) {
+            if (slp->internal->close_deferred) {
+                already_deferred = 1;
+            } else {
+                _snmp_mark_close_deferred(slp);
+                if (_sess_in_sessions_list(slp))
+                    sessions_deferred_closes++;
+            }
+            defer = 1;
+        }
+        snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+        if (defer)
+            return already_deferred ? 0 : 1;
+    }
+
+    _snmp_sess_close_contents(slp);
+    free(slp);
+    return 1;
 }
 
 int
@@ -2356,6 +2389,8 @@ void
 _netsnmp_sess_unpin_read_depth(struct session_list *slp, netsnmp_session *ss)
 {
     int reap = 0;
+    int in_sessions = 0;
+    struct session_list *target;
 
     snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
     if (slp == NULL && ss != NULL) {
@@ -2369,12 +2404,42 @@ _netsnmp_sess_unpin_read_depth(struct session_list *slp, netsnmp_session *ss)
             slp->internal->read_depth--;
         if (slp->internal->close_deferred &&
             slp->internal->read_depth == 0 &&
-            slp->internal->poll_depth == 0)
+            slp->internal->poll_depth == 0) {
             reap = 1;
+            in_sessions = _sess_in_sessions_list(slp);
+        }
     }
+    target = slp;
     snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
-    if (reap)
+    if (reap) {
+        if (in_sessions)
+            _snmp_reap_deferred_closes();
+        else
+            snmp_sess_close(target);
+    }
+}
+
+static void
+_snmp_finish_deferred_close(struct session_list *slp)
+{
+    int in_sessions;
+
+    if (slp == NULL || slp->internal == NULL)
+        return;
+
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (!slp->internal->close_deferred ||
+        slp->internal->read_depth > 0 || slp->internal->poll_depth > 0) {
+        snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+        return;
+    }
+    in_sessions = _sess_in_sessions_list(slp);
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+
+    if (in_sessions)
         _snmp_reap_deferred_closes();
+    else
+        snmp_sess_close(slp);
 }
 
 int
@@ -2402,15 +2467,7 @@ snmp_close(netsnmp_session * session)
                 if (slp->internal != NULL &&
                     (slp->internal->read_depth > 0 ||
                      slp->internal->poll_depth > 0)) {
-                    slp->internal->close_deferred = 1;
-                    slp->internal->stream_closing = 1;
-                    slp->internal->accepted_stream = 0;
-                    slp->internal->stream_established = 0;
-                    if (slp->session != NULL)
-                        slp->session->flags &=
-                            ~(SNMP_FLAGS_STREAM_ESTABLISHED |
-                              SNMP_FLAGS_STREAM_REFRESH_DEADLINE);
-                    timerclear(&slp->internal->packet_deadline);
+                    _snmp_mark_close_deferred(slp);
                     sessions_deferred_closes++;
                     deferred = 1;
                     break;
@@ -7427,7 +7484,7 @@ _sess_read_accept(struct session_list *slp)
             if (nslp->internal->close_deferred &&
                 nslp->internal->read_depth == 0 &&
                 nslp->internal->poll_depth == 0) {
-                _snmp_reap_deferred_closes();
+                _snmp_finish_deferred_close(nslp);
             } else if (nslp->internal->accepted_stream &&
                        (nslp->session->flags & SNMP_FLAGS_STREAM_ESTABLISHED)) {
                 nslp->internal->stream_established = 1;
@@ -7947,7 +8004,7 @@ snmp_sess_read2(struct session_list *slp, netsnmp_large_fd_set * fdset)
     }
     if (isp != NULL && isp->close_deferred &&
         isp->read_depth == 0 && isp->poll_depth == 0)
-        _snmp_reap_deferred_closes();
+        _snmp_finish_deferred_close(slp);
     return rc;
 }
 
@@ -7991,7 +8048,7 @@ snmp_sess_poll(struct session_list *sessp)
         isp->poll_depth--;
         if (isp->close_deferred &&
             isp->read_depth == 0 && isp->poll_depth == 0)
-            _snmp_reap_deferred_closes();
+            _snmp_finish_deferred_close(sessp);
     }
 }
 
@@ -8396,7 +8453,7 @@ snmp_sess_timeout(struct session_list *slp)
         _sess_close_stream(slp);
         if (isp->close_deferred && isp->read_depth == 0 &&
             isp->poll_depth == 0)
-            _snmp_reap_deferred_closes();
+            _snmp_finish_deferred_close(slp);
         return;
     }
 
@@ -8491,7 +8548,7 @@ snmp_sess_timeout(struct session_list *slp)
     }
 
     if (isp->close_deferred && isp->read_depth == 0 && isp->poll_depth == 0)
-        _snmp_reap_deferred_closes();
+        _snmp_finish_deferred_close(slp);
 }
 
 /*
