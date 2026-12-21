@@ -905,12 +905,27 @@ usm_generate_OID(const oid *prefix, size_t prefixLen,
                  const struct usmUser *uptr, size_t *length)
 {
     oid            *indexOid;
-    int             i;
+    size_t          i, name_len;
 
-    *length = 2 + uptr->engineIDLen + strlen(uptr->name) + prefixLen;
+    if (length)
+        *length = 0;
+    if (!prefix || !uptr || !uptr->name || !length)
+        return NULL;
+    if (uptr->engineIDLen > 0 && !uptr->engineID)
+        return NULL;
+
+    name_len = strlen(uptr->name);
+    if (prefixLen > MAX_OID_LEN - 2 ||
+        uptr->engineIDLen > MAX_OID_LEN - 2 - prefixLen ||
+        name_len > MAX_OID_LEN - 2 - prefixLen - uptr->engineIDLen)
+        return NULL;
+
+    *length = 2 + uptr->engineIDLen + name_len + prefixLen;
     indexOid = malloc(*length * sizeof(oid));
-    if (!indexOid)
-        return indexOid;
+    if (!indexOid) {
+        *length = 0;
+        return NULL;
+    }
 
     memmove(indexOid, prefix, prefixLen * sizeof(oid));
 
@@ -918,9 +933,10 @@ usm_generate_OID(const oid *prefix, size_t prefixLen,
     for (i = 0; i < uptr->engineIDLen; i++)
         indexOid[prefixLen + 1 + i] = (oid) uptr->engineID[i];
 
-    indexOid[prefixLen + uptr->engineIDLen + 1] = strlen(uptr->name);
-    for (i = 0; i < strlen(uptr->name); i++)
-        indexOid[prefixLen + uptr->engineIDLen + 2 + i] = (oid) uptr->name[i];
+    indexOid[prefixLen + uptr->engineIDLen + 1] = name_len;
+    for (i = 0; i < name_len; i++)
+        indexOid[prefixLen + uptr->engineIDLen + 2 + i] =
+            (oid) (unsigned char) uptr->name[i];
 
     return indexOid;
 }                               /* end usm_generate_OID() */
@@ -4436,10 +4452,25 @@ usm_read_user(const char *line)
         usm_free_user(user);
         return NULL;
     }
+    if (!user->engineID || user->engineIDLen < 5 ||
+        user->engineIDLen > SNMP_MAX_ENG_SIZE) {
+        snmp_log(LOG_ERR,
+                 "usmUser: invalid engineID length %" NETSNMP_PRIz "u (must be 5..%d)\n",
+                 user->engineIDLen, SNMP_MAX_ENG_SIZE);
+        usm_free_user(user);
+        return NULL;
+    }
     line = read_config_read_octet_string(line, (u_char **) & user->name,
                                          &len);
     if (line == NULL) {
         DEBUGMSGTL(("usm", "Configuration line missing security name\n"));
+        usm_free_user(user);
+        return NULL;
+    }
+    if (!user->name || len < 1 || len > 32 || strlen(user->name) < 1) {
+        snmp_log(LOG_ERR,
+                 "usmUser: invalid user name length %" NETSNMP_PRIz "u (must be 1..32)\n",
+                 len);
         usm_free_user(user);
         return NULL;
     }
@@ -4450,6 +4481,13 @@ usm_read_user(const char *line)
 
     if (line == NULL) {
         DEBUGMSGTL(("usm", "Configuration line missing clone from\n"));
+        usm_free_user(user);
+        return NULL;
+    }
+    if (!user->secName || len > 255) {
+        snmp_log(LOG_ERR,
+                 "usmUser: invalid security name length %" NETSNMP_PRIz "u (max 255)\n",
+                 len);
         usm_free_user(user);
         return NULL;
     }
@@ -4768,6 +4806,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
     size_t          privKeySize;
     size_t          ret;
     int             ret2, properLen, properPrivKeyLen;
+    int             has_explicit_engineid = 0;
     const oid      *def_auth_prot, *def_priv_prot;
     size_t          def_auth_prot_len, def_priv_prot_len;
     const netsnmp_priv_alg_info *pai;
@@ -4795,6 +4834,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
     /*
      * READ: Security Name 
      */
+    buf[0] = '\0';
     cp = copy_nword(line, buf, sizeof(buf));
 
     /*
@@ -4803,6 +4843,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
      */
     if (strcmp(buf, "-M") == 0) {
         newuser->flags |= USMUSER_FLAG_KEEP_MASTER_KEY;
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));
     }
 
@@ -4821,9 +4862,15 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
         /*
          * Get the specified engineid from the line.  
          */
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));
         if (!snmp_hex_to_binary(&ebuf, &ebuf_len, &eout_len, 1, buf)) {
             *errorMsg = "invalid EngineID argument to -e";
+            SNMP_FREE(ebuf);
+            goto fail;
+        }
+        if (eout_len < 5 || eout_len > SNMP_MAX_ENG_SIZE) {
+            *errorMsg = "invalid EngineID length";
             SNMP_FREE(ebuf);
             goto fail;
         }
@@ -4831,17 +4878,10 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
         newuser->engineID = ebuf;
         newuser->engineIDLen = eout_len;
 
-        /*
-        * set the lcd entry for this engineID to the minimum boots/time
-        * values so that its a known engineid and won't return a report pdu.
-        * This is mostly important when receiving v3 traps so that the usm
-        * will at least continue processing them.
-        * Note: We do this at the end so that it only runs if the parsing
-        * was successful
-        */
-        set_enginetime(newuser->engineID, newuser->engineIDLen, 1, 0, 0);
+        has_explicit_engineid = 1;
 
 
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));        
     } else {
         newuser->engineID = snmpv3_generate_engineID(&ret);
@@ -4851,8 +4891,17 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
         newuser->engineIDLen = ret;
     }
 
+    if (buf[0] == '\0' || strlen(buf) > 32) {
+        *errorMsg = "invalid user name length";
+        goto fail;
+    }
+
     newuser->secName = strdup(buf);
     newuser->name = strdup(buf);
+    if (newuser->secName == NULL || newuser->name == NULL) {
+        *errorMsg = "malloc failed";
+        goto fail;
+    }
 
     if (!cp) {
 #ifdef NETSNMP_FORCE_SYSTEM_V3_AUTHPRIV
@@ -4875,6 +4924,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
      * READ: Authentication Type 
      */
     newuser->authProtocol[0] = 0;
+    buf[0] = '\0';
     cp = copy_nword(cp, buf, sizeof(buf));
     /* If no authentication protocol was specified, or it was explicitly
      * set to use the default, use the default auth protocol
@@ -4925,9 +4975,11 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
     /*
      * READ: Authentication Pass Phrase or key
      */
+    buf[0] = '\0';
     cp = copy_nword(cp, buf, sizeof(buf));
     if (strcmp(buf,"-m") == 0) {
         /* a master key is specified */
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));
         ret = sizeof(userKey);
         tmpp = userKey;
@@ -4971,6 +5023,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
 
     if (strcmp(buf,"-l") == 0) {
         /* a local key is directly specified */
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));
         ret = newuser->authKeyLen;
         newuser->authKeyLen = 0;
@@ -5012,6 +5065,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
      * READ: Privacy Type 
      */
     newuser->privProtocol[0] = 0;
+    buf[0] = '\0';
     cp = copy_nword(cp, buf, sizeof(buf));
     if ((strncmp(buf, "default", 7) == 0) && (NULL != def_priv_prot)) {
         SNMP_FREE(newuser->privProtocol);
@@ -5082,10 +5136,12 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
             newuser->privKeyKuLen = newuser->authKeyKuLen;
         }
     } else {
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));
         
         if (strcmp(buf,"-m") == 0) {
             /* a master key is specified */
+            buf[0] = '\0';
             cp = copy_nword(cp, buf, sizeof(buf));
             ret = sizeof(userKey);
             tmpp = userKey;
@@ -5125,6 +5181,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
 
         if (strcmp(buf,"-l") == 0) {
             /* a local key is directly specified */
+            buf[0] = '\0';
             cp = copy_nword(cp, buf, sizeof(buf));
             ret = newuser->privKeyLen;
             newuser->privKeyLen = 0;
@@ -5167,6 +5224,15 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
     }
 
   add:
+    if (has_explicit_engineid) {
+        /*
+         * Set the lcd entry for this engineID to the minimum boots/time
+         * values so that it is a known engineID and won't return a report
+         * pdu. This is mostly important when receiving v3 traps so that the
+         * usm will at least continue processing them.
+         */
+        set_enginetime(newuser->engineID, newuser->engineIDLen, 1, 0, 0);
+    }
     usm_add_user(newuser);
     DEBUGMSGTL(("usmUser", "created a new user %s at ", newuser->secName));
     DEBUGMSGHEX(("usmUser", newuser->engineID, newuser->engineIDLen));
