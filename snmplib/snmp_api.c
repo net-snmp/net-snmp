@@ -8256,19 +8256,23 @@ snmp_sess_select_info2_flags(struct session_list *sessp, int *numfds,
             int defer = 0;
 
             /*
-             * Defer freeing sessions while an outer Sessions walk or an outer
+             * Preserve caller-owned single sessions (not in Sessions);
+             * defer freeing Sessions entries while an outer Sessions walk or
              * callback / __sess_read() / snmp_sess_poll() frame is active.
              */
-            if (slp->internal != NULL &&
-                (slp->internal->read_depth > 0 ||
-                 slp->internal->poll_depth > 0)) {
-                defer = 1;
-            } else if (sessp != NULL) {
+            if (sessp != NULL) {
                 snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
                 in_sessions = _sess_in_sessions_list(slp);
                 if (in_sessions && sessions_walk_depth > 0)
                     defer = 1;
                 snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+                if (!in_sessions)
+                    break;
+            }
+            if (!defer && slp->internal != NULL &&
+                (slp->internal->read_depth > 0 ||
+                 slp->internal->poll_depth > 0)) {
+                defer = 1;
             }
             if (defer) {
                 if (sessp)
@@ -8279,11 +8283,7 @@ snmp_sess_select_info2_flags(struct session_list *sessp, int *numfds,
              * This session was marked for deletion.  
              */
             DEBUGMSG(("sess_select", "delete\n"));
-            if (in_sessions) {
-                snmp_close(slp->session);
-            } else {
-                snmp_sess_close(slp);
-            }
+            snmp_close(slp->session);
             DEBUGMSGTL(("sess_select", "for %s session%s: ",
                         sessp ? "single" : "all", sessp ? "" : "s"));
             if (sessp)
