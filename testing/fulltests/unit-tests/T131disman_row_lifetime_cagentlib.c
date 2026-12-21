@@ -28,8 +28,14 @@ int test_main(void);
 #ifdef USING_DISMAN_EXPR_EXPEXPRESSION_MODULE
 #include "disman/expr/expExpression.h"
 #endif
+#ifdef USING_DISMAN_EXPR_EXPEXPRESSIONTABLE_MODULE
+#include "disman/expr/expExpressionTable.h"
+#endif
 #ifdef USING_DISMAN_EXPR_EXPOBJECT_MODULE
 #include "disman/expr/expObject.h"
+#endif
+#ifdef USING_DISMAN_EXPR_EXPVALUE_MODULE
+#include "disman/expr/expValue.h"
 #endif
 #ifdef USING_DISMAN_EVENT_MTETRIGGER_MODULE
 #include "disman/event/mteTrigger.h"
@@ -41,8 +47,13 @@ int test_main(void);
 static int _t131_srv_calls = 0;
 
 struct _t131_nested_ctx {
+    netsnmp_tdata_row *obj_row;
+    netsnmp_tdata_row *next_obj_row;
+    netsnmp_tdata_row *expr_row;
     netsnmp_tdata_row *trig_row;
     netsnmp_tdata_row *ev_row;
+    int                delete_objs;
+    int                delete_expr;
     int                del_at_call;
     int                set_err;
     int                err_at_call;
@@ -64,6 +75,28 @@ _t131_srv_cb(int op, netsnmp_session *sess, int reqid, netsnmp_pdu *pdu,
         return 1;
 
     _t131_srv_calls++;
+#ifdef USING_DISMAN_EXPR_EXPOBJECT_MODULE
+    if (ctx && (ctx->del_at_call == 0 || _t131_srv_calls >= ctx->del_at_call) &&
+        ctx->delete_objs) {
+        ctx->delete_objs = 0;
+        if (ctx->obj_row) {
+            expObject_removeEntry(ctx->obj_row);
+            ctx->obj_row = NULL;
+        }
+        if (ctx->next_obj_row) {
+            expObject_removeEntry(ctx->next_obj_row);
+            ctx->next_obj_row = NULL;
+        }
+    }
+#endif
+#ifdef USING_DISMAN_EXPR_EXPEXPRESSION_MODULE
+    if (ctx && (ctx->del_at_call == 0 || _t131_srv_calls >= ctx->del_at_call) &&
+        ctx->delete_expr && ctx->expr_row) {
+        ctx->delete_expr = 0;
+        expExpression_removeEntry(ctx->expr_row);
+        ctx->expr_row = NULL;
+    }
+#endif
 #if defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && \
     defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && \
     !defined(NETSNMP_FEATURE_REMOVE_MTETRIGGER_REMOVEENTRY) && \
@@ -274,9 +307,10 @@ test_main(void)
     defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE)
     {
         static const oid prefix_oid[] = { 1, 3, 6, 1, 99, 98, 79 };
+        static const oid obj_oid[] = { 1, 3, 6, 1, 99, 98, 80, 0 };
         struct _t131_nested_ctx ctx;
         netsnmp_session *ag_srv, *cli_ss;
-        netsnmp_tdata_row *erow, *orow1;
+        netsnmp_tdata_row *erow, *orow1, *orow2;
         struct expExpression *expr;
         struct expObject *obj;
 
@@ -289,9 +323,308 @@ test_main(void)
             ag_srv->callback_magic = &ctx;
 
         /*
+         * 1a. expExpression_removeEntry() must cancel active alarm so
+         *     run_alarms() skips expExpression_getData() on freed memory.
+         */
+        cli_ss = _t131_open_cb_client(ag_srv);
+        erow = expExpression_createRow("o131", "alarm_del", 0);
+        OK(erow != NULL && cli_ss != NULL,
+           "created expExpression row for alarm cancellation test");
+        if (erow && erow->data && cli_ss) {
+            unsigned int saved_alarm;
+
+            expr = (struct expExpression *)erow->data;
+            strlcpy(expr->expExpression, "$1", sizeof(expr->expExpression));
+            expr->expDeltaInterval = 60;
+            expr->session = cli_ss;
+            expr->flags |= EXP_FLAG_ACTIVE | EXP_FLAG_VALID;
+            _t131_srv_calls = 0;
+            expExpression_enable(expr);
+            saved_alarm = expr->alarm;
+            expExpression_removeEntry(erow);
+            erow = NULL;
+            _t131_wait_and_run_alarms();
+            OK(saved_alarm != 0 && snmp_alarm_reset(saved_alarm) != 0 &&
+               _t131_srv_calls == 0,
+               "expExpression_removeEntry unregisters alarm before free");
+        } else {
+            if (cli_ss)
+                snmp_close(cli_ss);
+            if (erow)
+                expExpression_removeEntry(erow);
+        }
+
+        /*
+         * 1b. Nested expObject_removeEntry() and expExpression_removeEntry()
+         *     inside netsnmp_query_get() / netsnmp_query_walk() defer freeing
+         *     until expExpression_getData() returns.
+         */
+        cli_ss = _t131_open_cb_client(ag_srv);
+        erow = expExpression_createRow("o131", "nested", 0);
+        orow1 = expObject_createRow("o131", "nested", 1, 0);
+        orow2 = expObject_createRow("o131", "nested", 2, 0);
+        OK(erow != NULL && orow1 != NULL && orow2 != NULL && cli_ss != NULL,
+           "created expExpression and expObject rows for nested delete test");
+        if (erow && erow->data && orow1 && orow1->data &&
+            orow2 && orow2->data && cli_ss) {
+            expr = (struct expExpression *)erow->data;
+            strlcpy(expr->expExpression, "$1 + $2",
+                    sizeof(expr->expExpression));
+            memcpy(expr->expPrefix, prefix_oid, sizeof(prefix_oid));
+            expr->expPrefix_len = OID_LENGTH(prefix_oid);
+            expr->session = cli_ss;
+            expr->flags |= EXP_FLAG_ACTIVE | EXP_FLAG_VALID;
+
+            obj = (struct expObject *)orow1->data;
+            memcpy(obj->expObjectID, obj_oid, sizeof(obj_oid));
+            obj->expObjectID_len = OID_LENGTH(obj_oid);
+            obj->flags |= EXP_OBJ_FLAG_ACTIVE | EXP_OBJ_FLAG_VALID;
+
+            obj = (struct expObject *)orow2->data;
+            memcpy(obj->expObjectID, obj_oid, sizeof(obj_oid));
+            obj->expObjectID_len = OID_LENGTH(obj_oid);
+            obj->flags |= EXP_OBJ_FLAG_ACTIVE | EXP_OBJ_FLAG_VALID;
+
+            ctx.obj_row = orow1;
+            ctx.next_obj_row = orow2;
+            ctx.expr_row = erow;
+            ctx.delete_objs = 1;
+            ctx.delete_expr = 1;
+            _t131_srv_calls = 0;
+
+            expExpression_getData(0, expr);
+            OK(_t131_srv_calls >= 1 && ctx.expr_row == NULL,
+               "expExpression_getData handles nested expr delete safely");
+            if (ctx.obj_row)
+                expObject_removeEntry(ctx.obj_row);
+            if (ctx.next_obj_row)
+                expObject_removeEntry(ctx.next_obj_row);
+            if (ctx.expr_row)
+                expExpression_removeEntry(ctx.expr_row);
+        } else {
+            if (orow1)
+                expObject_removeEntry(orow1);
+            if (orow2)
+                expObject_removeEntry(orow2);
+            if (erow)
+                expExpression_removeEntry(erow);
+            if (cli_ss)
+                snmp_close(cli_ss);
+        }
+
+#ifdef USING_DISMAN_EXPR_EXPVALUE_MODULE
+        /* Also verify nested expObject delete without deleting expr */
+        cli_ss = _t131_open_cb_client(ag_srv);
+        erow = expExpression_createRow("o131", "objdel", 0);
+        orow1 = expObject_createRow("o131", "objdel", 1, 0);
+        orow2 = expObject_createRow("o131", "objdel", 2, 0);
+        if (erow && erow->data && orow1 && orow1->data &&
+            orow2 && orow2->data && cli_ss) {
+            netsnmp_variable_list *eval_res;
+
+            expr = (struct expExpression *)erow->data;
+            strlcpy(expr->expExpression, "$1", sizeof(expr->expExpression));
+            expr->session = cli_ss;
+            expr->flags |= EXP_FLAG_ACTIVE | EXP_FLAG_VALID;
+
+            obj = (struct expObject *)orow1->data;
+            memcpy(obj->expObjectID, obj_oid, sizeof(obj_oid));
+            obj->expObjectID_len = OID_LENGTH(obj_oid);
+            obj->flags |= EXP_OBJ_FLAG_ACTIVE | EXP_OBJ_FLAG_VALID;
+
+            obj = (struct expObject *)orow2->data;
+            memcpy(obj->expObjectID, obj_oid, sizeof(obj_oid));
+            obj->expObjectID_len = OID_LENGTH(obj_oid);
+            obj->flags |= EXP_OBJ_FLAG_ACTIVE | EXP_OBJ_FLAG_VALID;
+
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.obj_row = orow1;
+            ctx.next_obj_row = orow2;
+            ctx.delete_objs = 1;
+            ctx.delete_expr = 0;
+
+            eval_res = expValue_evaluateExpression(expr, NULL, 0);
+            OK(eval_res == NULL && ctx.obj_row == NULL &&
+               ctx.next_obj_row == NULL,
+               "expValue_evaluateExpression handles nested expObject delete");
+            if (eval_res)
+                snmp_free_varbind(eval_res);
+            expExpression_removeEntry(erow);
+        } else {
+            if (orow1)
+                expObject_removeEntry(orow1);
+            if (orow2)
+                expObject_removeEntry(orow2);
+            if (erow)
+                expExpression_removeEntry(erow);
+            if (cli_ss)
+                snmp_close(cli_ss);
+        }
+
+        /*
+         * 1c. Nested expObject_removeEntry() inside expObject_getData()
+         *     across vars (call 1), dvars (call 2), and cvars (call 3).
+         */
+        {
+            int del_call;
+
+            for (del_call = 1; del_call <= 3; del_call++) {
+                cli_ss = _t131_open_cb_client(ag_srv);
+                erow = expExpression_createRow("o131", "dcvars", 0);
+                orow1 = expObject_createRow("o131", "dcvars", 1, 0);
+                orow2 = expObject_createRow("o131", "dcvars", 2, 0);
+                if (erow && erow->data && orow1 && orow1->data &&
+                    orow2 && orow2->data && cli_ss) {
+                    netsnmp_variable_list *eval_res;
+
+                    expr = (struct expExpression *)erow->data;
+                    strlcpy(expr->expExpression, "$1 + $2",
+                            sizeof(expr->expExpression));
+                    expr->expPrefix_len = 0;
+                    expr->session = cli_ss;
+                    expr->flags |= EXP_FLAG_ACTIVE | EXP_FLAG_VALID;
+
+                    obj = (struct expObject *)orow1->data;
+                    memcpy(obj->expObjectID, obj_oid, sizeof(obj_oid));
+                    obj->expObjectID_len = OID_LENGTH(obj_oid);
+                    memcpy(obj->expObjDeltaD, obj_oid, sizeof(obj_oid));
+                    obj->expObjDeltaD_len = OID_LENGTH(obj_oid);
+                    memcpy(obj->expObjCond, obj_oid, sizeof(obj_oid));
+                    obj->expObjCond_len = OID_LENGTH(obj_oid);
+                    obj->expObjectSampleType = EXPSAMPLETYPE_DELTA;
+                    obj->flags |= EXP_OBJ_FLAG_ACTIVE | EXP_OBJ_FLAG_VALID |
+                                  EXP_OBJ_FLAG_DDISC;
+
+                    obj = (struct expObject *)orow2->data;
+                    memcpy(obj->expObjectID, obj_oid, sizeof(obj_oid));
+                    obj->expObjectID_len = OID_LENGTH(obj_oid);
+                    obj->flags |= EXP_OBJ_FLAG_ACTIVE | EXP_OBJ_FLAG_VALID;
+
+                    memset(&ctx, 0, sizeof(ctx));
+                    ctx.obj_row = orow1;
+                    ctx.next_obj_row = orow2;
+                    ctx.delete_objs = 1;
+                    ctx.del_at_call = del_call;
+                    _t131_srv_calls = 0;
+
+                    eval_res = expValue_evaluateExpression(expr, NULL, 0);
+                    OK(_t131_srv_calls == del_call && eval_res == NULL &&
+                       ctx.obj_row == NULL && ctx.next_obj_row == NULL,
+                       "expValue_evaluateExpression handles nested vars/dvars/cvars delete");
+                    if (eval_res)
+                        snmp_free_varbind(eval_res);
+                    if (ctx.obj_row)
+                        expObject_removeEntry(ctx.obj_row);
+                    if (ctx.next_obj_row)
+                        expObject_removeEntry(ctx.next_obj_row);
+                    expExpression_removeEntry(erow);
+                } else {
+                    if (orow1)
+                        expObject_removeEntry(orow1);
+                    if (orow2)
+                        expObject_removeEntry(orow2);
+                    if (erow)
+                        expExpression_removeEntry(erow);
+                    if (cli_ss)
+                        snmp_close(cli_ss);
+                }
+            }
+        }
+#endif
+
+#if defined(USING_DISMAN_EXPR_EXPEXPRESSIONTABLE_MODULE) && \
+    !defined(NETSNMP_NO_WRITE_SUPPORT) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+        /*
+         * 1d_commit. Multi-varbind expExpressionTable MODE_SET_COMMIT where
+         *            RS_ACTIVE -> expExpression_enable() deletes the row
+         *            synchronously before the trailing sibling varbind runs.
+         */
+        {
+            extern int handle_pdu(netsnmp_agent_session *asp);
+            extern netsnmp_agent_session *netsnmp_processing_set;
+            static const oid exp_status_oid[] = {
+                1, 3, 6, 1, 2, 1, 90, 1, 2, 1, 1, 9,
+                4, 'o', '1', '3', '1',
+                10, 'c', 'o', 'm', 'm', 'i', 't', '_', 'd', 'e', 'l'
+            };
+            static const oid exp_cmt_oid[] = {
+                1, 3, 6, 1, 2, 1, 90, 1, 2, 1, 1, 5,
+                4, 'o', '1', '3', '1',
+                10, 'c', 'o', 'm', 'm', 'i', 't', '_', 'd', 'e', 'l'
+            };
+            netsnmp_pdu *epdu;
+            netsnmp_agent_session *easp;
+            long val_active = RS_ACTIVE;
+
+            init_expExpressionTable();
+            cli_ss = _t131_open_cb_client(ag_srv);
+            erow = expExpression_createRow("o131", "commit_del", 0);
+            if (erow && erow->data && cli_ss) {
+                expr = (struct expExpression *)erow->data;
+                strlcpy(expr->expExpression, "$1",
+                        sizeof(expr->expExpression));
+                memcpy(expr->expPrefix, prefix_oid, sizeof(prefix_oid));
+                expr->expPrefix_len = OID_LENGTH(prefix_oid);
+                expr->expDeltaInterval = 60;
+                expr->session = cli_ss;
+                expr->flags |= EXP_FLAG_VALID;
+
+                memset(&ctx, 0, sizeof(ctx));
+                ctx.expr_row = erow;
+                ctx.delete_expr = 1;
+                _t131_srv_calls = 0;
+
+                epdu = snmp_pdu_create(SNMP_MSG_SET);
+                if (epdu) {
+#ifdef NETSNMP_DISABLE_SNMPV2C
+                    epdu->version = SNMP_VERSION_3;
+#else
+                    epdu->version = SNMP_VERSION_2c;
+#endif
+                    epdu->flags |= UCD_MSG_FLAG_ALWAYS_IN_VIEW;
+                    snmp_pdu_add_variable(epdu, exp_status_oid,
+                                          OID_LENGTH(exp_status_oid),
+                                          ASN_INTEGER, &val_active,
+                                          sizeof(val_active));
+                    snmp_pdu_add_variable(epdu, exp_cmt_oid,
+                                          OID_LENGTH(exp_cmt_oid),
+                                          ASN_OCTET_STR, "after_del", 9);
+                    easp = init_agent_snmp_session(NULL, epdu);
+                    snmp_free_pdu(epdu);
+                } else {
+                    easp = NULL;
+                }
+                if (easp) {
+                    int rc = handle_pdu(easp);
+
+                    OK(rc == SNMP_ERR_NOERROR &&
+                       easp->status == SNMP_ERR_NOERROR &&
+                       _t131_srv_calls >= 1 && ctx.expr_row == NULL,
+                       "expExpressionTable MODE_SET_COMMIT handles synchronous delete cleanly");
+                    if (netsnmp_processing_set == easp)
+                        netsnmp_processing_set = NULL;
+                    free_agent_snmp_session(easp);
+                } else {
+                    OK(0, "setup expExpressionTable MODE_SET_COMMIT test");
+                }
+                if (ctx.expr_row)
+                    expExpression_removeEntry(ctx.expr_row);
+            } else {
+                if (erow)
+                    expExpression_removeEntry(erow);
+                if (cli_ss)
+                    snmp_close(cli_ss);
+            }
+            shutdown_expExpressionTable();
+        }
+#endif
+
+        /*
          * 1d_pfx. EXP_OBJ_FLAG_PREFIX clones expr->pvars across repeated
          *         expExpression_getData() runs without aliasing or double-free.
          */
+        init_expr_table_data();
         cli_ss = _t131_open_cb_client(ag_srv);
         erow = expExpression_createRow("o131", "pvars_re", 0);
         orow1 = expObject_createRow("o131", "pvars_re", 1, 0);
