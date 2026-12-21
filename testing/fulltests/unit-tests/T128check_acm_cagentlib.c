@@ -6,6 +6,7 @@
 
 int test_main(void);
 
+#include <errno.h>
 #include <limits.h>
 #ifdef HAVE_FCNTL_H
 #include <fcntl.h>
@@ -23,6 +24,7 @@ int test_main(void);
 #include <sys/un.h>
 #endif
 #include <net-snmp/agent/agent_callbacks.h>
+#include <net-snmp/library/large_fd_set.h>
 #include <net-snmp/library/snmptsm.h>
 #ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
 #include <net-snmp/library/snmpCallbackDomain.h>
@@ -222,6 +224,69 @@ _t128_cap_close(netsnmp_transport *t)
     (void)t;
     return 0;
 }
+
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT) && !defined(WIN32)
+static void
+_t128_close_transport(netsnmp_transport *tr)
+{
+    if (!tr)
+        return;
+    if (tr->f_close)
+        tr->f_close(tr);
+    netsnmp_transport_free(tr);
+}
+
+static int
+_t128_accept_wait(netsnmp_transport *lis, long timeout_usec)
+{
+    struct timeval start, now, tv;
+    netsnmp_large_fd_set fds;
+    int fd = -1;
+
+    if (!lis || !NETSNMP_IS_VALID_SOCKET(lis->sock) || !lis->f_accept)
+        return -1;
+
+    netsnmp_get_monotonic_clock(&start);
+    netsnmp_large_fd_set_init(&fds, FD_SETSIZE);
+    for (;;) {
+        long elapsed_us, rem_us;
+        int sret;
+
+        netsnmp_get_monotonic_clock(&now);
+        elapsed_us = (now.tv_sec - start.tv_sec) * 1000000L +
+                     (now.tv_usec - start.tv_usec);
+        rem_us = timeout_usec - elapsed_us;
+        if (rem_us < 0)
+            rem_us = 0;
+
+        NETSNMP_LARGE_FD_ZERO(&fds);
+        NETSNMP_LARGE_FD_SET(lis->sock, &fds);
+        tv.tv_sec = rem_us / 1000000L;
+        tv.tv_usec = rem_us % 1000000L;
+        sret = netsnmp_large_fd_set_select(lis->sock + 1, &fds,
+                                           NULL, NULL, &tv);
+        if (sret > 0) {
+            errno = 0;
+            fd = lis->f_accept(lis);
+            if (fd >= 0)
+                break;
+            if (errno != EINTR && errno != EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+                && errno != EWOULDBLOCK
+#endif
+                )
+                break;
+        } else if (sret == 0 || errno != EINTR) {
+            break;
+        }
+        if (rem_us == 0)
+            break;
+    }
+    netsnmp_large_fd_set_cleanup(&fds);
+    return fd;
+}
+#endif /* TCP_DOMAIN && !NO_LISTEN && !WIN32 */
 
 #if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && \
     !defined(NETSNMP_NO_LISTEN_SUPPORT) && \
@@ -6324,19 +6389,9 @@ test_main(void)
                         strcpy(cfg_line, px_line);
                         proxy_parse_config("proxy", cfg_line);
                         {
-                            fd_set afd;
-                            struct timeval atv;
-
-                            FD_ZERO(&afd);
-                            FD_SET(listener->sock, &afd);
-                            atv.tv_sec = 0;
-                            atv.tv_usec = 50000;
-                            if (select(listener->sock + 1, &afd, NULL, NULL,
-                                       &atv) > 0) {
-                                int tmp_fd = listener->f_accept(listener);
-                                if (tmp_fd >= 0)
-                                    close(tmp_fd);
-                            }
+                            int tmp_fd = _t128_accept_wait(listener, 50000);
+                            if (tmp_fd >= 0)
+                                close(tmp_fd);
                         }
                         px_sub = netsnmp_subtree_find(px_oid,
                                                       OID_LENGTH(px_oid), NULL,
@@ -6353,19 +6408,9 @@ test_main(void)
                         strcpy(cfg_line, px_line);
                         proxy_parse_config("proxy", cfg_line);
                         {
-                            fd_set afd;
-                            struct timeval atv;
-
-                            FD_ZERO(&afd);
-                            FD_SET(listener->sock, &afd);
-                            atv.tv_sec = 0;
-                            atv.tv_usec = 50000;
-                            if (select(listener->sock + 1, &afd, NULL, NULL,
-                                       &atv) > 0) {
-                                int tmp_fd = listener->f_accept(listener);
-                                if (tmp_fd >= 0)
-                                    close(tmp_fd);
-                            }
+                            int tmp_fd = _t128_accept_wait(listener, 50000);
+                            if (tmp_fd >= 0)
+                                close(tmp_fd);
                         }
                         px_sub = netsnmp_subtree_find(px_oid,
                                                       OID_LENGTH(px_oid), NULL,
@@ -6381,7 +6426,7 @@ test_main(void)
                                  ntohs(sin.sin_port));
                         strcpy(cfg_line, px_line);
                         proxy_parse_config("proxy", cfg_line);
-                        cfd = listener->f_accept(listener);
+                        cfd = _t128_accept_wait(listener, 1000000);
                         px_sub = netsnmp_subtree_find(px_oid,
                                                       OID_LENGTH(px_oid), NULL,
                                                       "");
@@ -6397,19 +6442,9 @@ test_main(void)
                             strcpy(cfg_line, px_line);
                             proxy_parse_config("proxy", cfg_line);
                             {
-                                fd_set afd;
-                                struct timeval atv;
-
-                                FD_ZERO(&afd);
-                                FD_SET(listener->sock, &afd);
-                                atv.tv_sec = 0;
-                                atv.tv_usec = 50000;
-                                if (select(listener->sock + 1, &afd, NULL,
-                                           NULL, &atv) > 0) {
-                                    int tmp_fd = listener->f_accept(listener);
-                                    if (tmp_fd >= 0)
-                                        close(tmp_fd);
-                                }
+                                int tmp_fd = _t128_accept_wait(listener, 50000);
+                                if (tmp_fd >= 0)
+                                    close(tmp_fd);
                             }
                             px_sub2 = netsnmp_subtree_find(
                                 px_oid, OID_LENGTH(px_oid), NULL, "");
@@ -6495,7 +6530,7 @@ test_main(void)
                                      ntohs(sin.sin_port));
                             strcpy(cfg_line, px_line);
                             proxy_parse_config("proxy", cfg_line);
-                            c_fd = listener->f_accept(listener);
+                            c_fd = _t128_accept_wait(listener, 1000000);
                             c_sub = netsnmp_subtree_find(
                                 p_ctx, OID_LENGTH(p_ctx), NULL, "t128ctx");
                             c_hnd = c_sub ?
@@ -7255,7 +7290,7 @@ test_main(void)
                                  "tcp:127.0.0.1:%d .1.3.6.1.3.128",
                                  ntohs(sin.sin_port));
                         proxy_parse_config("proxy", cfg_line);
-                        cfd = listener->f_accept(listener);
+                        cfd = _t128_accept_wait(listener, 1000000);
                         px_sub = netsnmp_subtree_find(p3_oid,
                                                       OID_LENGTH(p3_oid), NULL,
                                                       "");
@@ -14989,7 +15024,7 @@ test_main(void)
                     snprintf(sc_dest, sizeof(sc_dest), "tcp:127.0.0.1:%u",
                              (unsigned)ntohs(sc_sin.sin_port));
                     sc_tr = netsnmp_tdomain_transport(sc_dest, 0, "tcp");
-                    sc_cfd = sc_tr ? sc_l->f_accept(sc_l) : -1;
+                    sc_cfd = sc_tr ? _t128_accept_wait(sc_l, 1000000) : -1;
                     snmp_sess_init(&sc_tmpl);
 #ifndef NETSNMP_DISABLE_SNMPV2C
                     sc_tmpl.version = SNMP_VERSION_2c;
@@ -15008,11 +15043,8 @@ test_main(void)
                     sc_tmpl.callback = _t128_stream_close_send_cb;
                     sc_ss = (sc_tr && sc_cfd >= 0) ?
                         snmp_add(&sc_tmpl, sc_tr, NULL, NULL) : NULL;
-                    if (!sc_ss && sc_tr) {
-                        if (sc_tr->f_close)
-                            sc_tr->f_close(sc_tr);
-                        netsnmp_transport_free(sc_tr);
-                    }
+                    if (!sc_ss)
+                        _t128_close_transport(sc_tr);
                     if (sc_ss && sc_cfd >= 0) {
                         netsnmp_pdu *p3;
 
@@ -15066,7 +15098,8 @@ test_main(void)
                         int tp_cfd, tp_rc = -1;
 
                         tp_tr = netsnmp_tdomain_transport(sc_dest, 0, "tcp");
-                        tp_cfd = tp_tr ? sc_l->f_accept(sc_l) : -1;
+                        tp_cfd = tp_tr ?
+                            _t128_accept_wait(sc_l, 1000000) : -1;
                         snmp_sess_init(&tp_tmpl);
                         tp_tmpl.version = SNMP_VERSION_3;
                         tp_tmpl.securityModel = SNMP_SEC_MODEL_TSM;
@@ -15075,11 +15108,8 @@ test_main(void)
                         tp_tmpl.timeout = 50000;
                         tp_ss = (tp_tr && tp_cfd >= 0) ?
                             snmp_add(&tp_tmpl, tp_tr, NULL, NULL) : NULL;
-                        if (!tp_ss && tp_tr) {
-                            if (tp_tr->f_close)
-                                tp_tr->f_close(tp_tr);
-                            netsnmp_transport_free(tp_tr);
-                        }
+                        if (!tp_ss)
+                            _t128_close_transport(tp_tr);
                         tp_slp = tp_ss ? snmp_sess_pointer(tp_ss) : NULL;
                         if (tp_slp && tp_cfd >= 0) {
                             close(tp_cfd);
@@ -17055,6 +17085,8 @@ test_main(void)
 
                 snprintf(sc_dest, sizeof(sc_dest), "tcp:127.0.0.1:%u",
                          (unsigned)ntohs(sc_sin.sin_port));
+                OK(_t128_accept_wait(sc_lis, 1000) < 0,
+                   "_t128_accept_wait times out cleanly without pending peer");
                 for (sc_i = 0; sc_i < 6; sc_i++) {
                     netsnmp_transport *sc_tr;
                     netsnmp_session sc_tmpl, *sc_ss = NULL;
@@ -17064,7 +17096,7 @@ test_main(void)
                     int sc_cfd;
 
                     sc_tr = netsnmp_tdomain_transport(sc_dest, 0, "tcp");
-                    sc_cfd = sc_tr ? sc_lis->f_accept(sc_lis) : -1;
+                    sc_cfd = sc_tr ? _t128_accept_wait(sc_lis, 1000000) : -1;
                     snmp_sess_init(&sc_tmpl);
                     sc_tmpl.version = SNMP_VERSION_2c;
                     sc_tmpl.retries = 0;
@@ -17164,8 +17196,8 @@ test_main(void)
                             snmp_sess_close(sc_slp);
                         else if (sc_ss)
                             snmp_close(sc_ss);
-                        else if (sc_tr)
-                            netsnmp_transport_free(sc_tr);
+                        else
+                            _t128_close_transport(sc_tr);
                     }
                 }
                 for (sc_i = 0; sc_i < 2; sc_i++) {
@@ -17176,7 +17208,7 @@ test_main(void)
                     int sc_cfd;
 
                     sc_tr = netsnmp_tdomain_transport(sc_dest, 0, "tcp");
-                    sc_cfd = sc_tr ? sc_lis->f_accept(sc_lis) : -1;
+                    sc_cfd = sc_tr ? _t128_accept_wait(sc_lis, 1000000) : -1;
                     snmp_sess_init(&sc_tmpl);
                     sc_tmpl.version = SNMP_VERSION_2c;
                     sc_tmpl.retries = 0;
@@ -17228,11 +17260,8 @@ test_main(void)
                             close(sc_cfd);
                         if (sc_slp)
                             snmp_sess_close(sc_slp);
-                        else if (sc_tr) {
-                            if (sc_tr->f_close)
-                                sc_tr->f_close(sc_tr);
-                            netsnmp_transport_free(sc_tr);
-                        }
+                        else
+                            _t128_close_transport(sc_tr);
                     }
                 }
             } else {
@@ -17438,7 +17467,7 @@ test_main(void)
                 early_ss = netsnmp_create_v1v2_notification_session(
                     "tcp:127.0.0.1", port_s, "public", NULL, SNMP_VERSION_2c,
                     SNMP_MSG_TRAP2, "t128early", "t128tag", NULL);
-                t_cfd = t_listener->f_accept(t_listener);
+                t_cfd = early_ss ? _t128_accept_wait(t_listener, 1000000) : -1;
                 if (early_ss && t_cfd >= 0) {
                     int early_populated = (early_ss->paramName != NULL &&
                                            strcmp(early_ss->paramName,
@@ -17496,7 +17525,8 @@ test_main(void)
                 pv2_ss = netsnmp_create_v1v2_notification_session(
                     "tcp:127.0.0.1", port_s, "public", NULL, SNMP_VERSION_2c,
                     SNMP_MSG_TRAP2, "t128pv2", "t128pvtag", NULL);
-                pv2_cfd = pv2_ss ? t_listener->f_accept(t_listener) : -1;
+                pv2_cfd = pv2_ss ?
+                    _t128_accept_wait(t_listener, 1000000) : -1;
                 if (pv2_ss && pv2_cfd >= 0) {
                     int pop = (pv2_ss->paramName != NULL &&
                                strcmp(pv2_ss->paramName, "t128pv2") == 0);
@@ -17560,7 +17590,8 @@ test_main(void)
                 pv1_ss = netsnmp_create_v1v2_notification_session(
                     "tcp:127.0.0.1", port_s, "public", NULL, SNMP_VERSION_1,
                     SNMP_MSG_TRAP, "t128pv1", "t128pv1tag", NULL);
-                pv1_cfd = pv1_ss ? t_listener->f_accept(t_listener) : -1;
+                pv1_cfd = pv1_ss ?
+                    _t128_accept_wait(t_listener, 1000000) : -1;
                 if (pv1_ss && pv1_cfd >= 0) {
                     int pop = (pv1_ss->paramName != NULL &&
                                strcmp(pv1_ss->paramName, "t128pv1") == 0);
@@ -17647,12 +17678,12 @@ test_main(void)
                         t_dest, v3_tuser, SNMP_SEC_LEVEL_NOAUTH, NULL,
                         SNMP_MSG_INFORM, NULL, 0, NULL, "t128v3a", "t128v3tag",
                         NULL);
-                    cfd_a = v3a ? t_listener->f_accept(t_listener) : -1;
+                    cfd_a = v3a ? _t128_accept_wait(t_listener, 1000000) : -1;
                     v3b = netsnmp_create_v3user_notification_session(
                         t_dest, v3_tuser, SNMP_SEC_LEVEL_NOAUTH, NULL,
                         SNMP_MSG_INFORM, NULL, 0, NULL, "t128v3b", "t128v3tag",
                         NULL);
-                    cfd_b = v3b ? t_listener->f_accept(t_listener) : -1;
+                    cfd_b = v3b ? _t128_accept_wait(t_listener, 1000000) : -1;
                     if (v3a && v3b && cfd_a >= 0 && cfd_b >= 0) {
                         close(cfd_a);
                         close(cfd_b);
@@ -17691,7 +17722,8 @@ test_main(void)
                     snmpd_parse_config_trapsess("trapsess", ts_line);
                     ts_ta = get_addrForName2("t128ts", 6);
                     ts_sess = ts_ta ? ts_ta->sess : NULL;
-                    ts_cfd = ts_sess ? t_listener->f_accept(t_listener) : -1;
+                    ts_cfd = ts_sess ?
+                        _t128_accept_wait(t_listener, 1000000) : -1;
                     if (ts_sess && ts_cfd >= 0) {
                         close(ts_cfd);
                         ts_cfd = -1;
@@ -17716,7 +17748,8 @@ test_main(void)
                     int cs_cfd = -1, cs_added = 0;
 
                     cs_tr = netsnmp_tdomain_transport(t_dest, 0, "tcp");
-                    cs_cfd = cs_tr ? t_listener->f_accept(t_listener) : -1;
+                    cs_cfd = cs_tr ?
+                        _t128_accept_wait(t_listener, 1000000) : -1;
                     snmp_sess_init(&cs_tmpl);
                     cs_tmpl.version = SNMP_VERSION_3;
                     cs_tmpl.retries = 0;
@@ -17733,7 +17766,7 @@ test_main(void)
                             cs_ss, SNMP_MSG_INFORM, 1, SNMP_VERSION_3,
                             "t128cs1", "t128cs1", NULL);
                     } else if (cs_tr) {
-                        netsnmp_transport_free(cs_tr);
+                        _t128_close_transport(cs_tr);
                     }
                     if (cs_added && cs_cfd >= 0) {
                         close(cs_cfd);
@@ -17765,17 +17798,17 @@ test_main(void)
                         t_dest, v3_tuser, SNMP_SEC_LEVEL_NOAUTH, NULL,
                         SNMP_MSG_INFORM, NULL, 0, NULL, "t128h1", "t128sh",
                         NULL);
-                    cfd1 = h1 ? t_listener->f_accept(t_listener) : -1;
+                    cfd1 = h1 ? _t128_accept_wait(t_listener, 1000000) : -1;
                     h2 = netsnmp_create_v3user_notification_session(
                         t_dest, v3_tuser, SNMP_SEC_LEVEL_NOAUTH, NULL,
                         SNMP_MSG_INFORM, NULL, 0, NULL, "t128h2", "t128sh",
                         NULL);
-                    cfd2 = h2 ? t_listener->f_accept(t_listener) : -1;
+                    cfd2 = h2 ? _t128_accept_wait(t_listener, 1000000) : -1;
                     h3 = netsnmp_create_v3user_notification_session(
                         t_dest, v3_tuser, SNMP_SEC_LEVEL_NOAUTH, NULL,
                         SNMP_MSG_TRAP2, NULL, 0, NULL, "t128h3", "t128h3t",
                         NULL);
-                    cfd3 = h3 ? t_listener->f_accept(t_listener) : -1;
+                    cfd3 = h3 ? _t128_accept_wait(t_listener, 1000000) : -1;
                     if (h1 && h2 && h3 &&
                         cfd1 >= 0 && cfd2 >= 0 && cfd3 >= 0) {
                         u_char rxbuf[256];
@@ -17838,7 +17871,8 @@ test_main(void)
                     int d1_rc = 0, d2_rc = -1, d3_rc = -1;
 
                     bad_tr = netsnmp_tdomain_transport(t_dest, 0, "tcp");
-                    c_bad = bad_tr ? t_listener->f_accept(t_listener) : -1;
+                    c_bad = bad_tr ?
+                        _t128_accept_wait(t_listener, 1000000) : -1;
                     snmp_sess_init(&ns_tmpl);
                     ns_tmpl.version = SNMP_VERSION_3;
                     ns_tmpl.retries = 0;
@@ -17854,18 +17888,18 @@ test_main(void)
                     if (bad_ss)
                         bad_rc = add_trap_session(bad_ss, SNMP_MSG_TRAP2, 0,
                                                   SNMP_VERSION_3);
-                    else if (c_bad < 0 && bad_tr)
-                        netsnmp_transport_free(bad_tr);
+                    else if (c_bad < 0)
+                        _t128_close_transport(bad_tr);
 
                     ns_tr = netsnmp_tdomain_transport(t_dest, 0, "tcp");
-                    c_ns = ns_tr ? t_listener->f_accept(t_listener) : -1;
+                    c_ns = ns_tr ? _t128_accept_wait(t_listener, 1000000) : -1;
                     ns_ss = (ns_tr && c_ns >= 0) ?
                         snmp_add(&ns_tmpl, ns_tr, NULL, NULL) : NULL;
                     if (ns_ss) {
                         ns_rc = add_trap_session(ns_ss, SNMP_MSG_TRAP2, 0,
                                                  SNMP_VERSION_3);
-                    } else if (c_ns < 0 && ns_tr) {
-                        netsnmp_transport_free(ns_tr);
+                    } else if (c_ns < 0) {
+                        _t128_close_transport(ns_tr);
                     }
                     OKF(bad_rc == 0 && bad_slp != NULL && ns_rc == 0 &&
                         ns_ss != NULL && snmp_sess_pointer(ns_ss) != NULL &&
@@ -17884,25 +17918,25 @@ test_main(void)
                     ns_tmpl.securityName = v3_tuser;
                     ns_tmpl.securityNameLen = strlen(v3_tuser);
                     dt1 = netsnmp_tdomain_transport(t_dest, 0, "tcp");
-                    c1 = dt1 ? t_listener->f_accept(t_listener) : -1;
+                    c1 = dt1 ? _t128_accept_wait(t_listener, 1000000) : -1;
                     dup1 = (dt1 && c1 >= 0) ?
                         snmp_add(&ns_tmpl, dt1, NULL, NULL) : NULL;
-                    if (c1 < 0 && dt1)
-                        netsnmp_transport_free(dt1);
+                    if (c1 < 0)
+                        _t128_close_transport(dt1);
 
                     dt2 = netsnmp_tdomain_transport(t_dest, 0, "tcp");
-                    c2 = dt2 ? t_listener->f_accept(t_listener) : -1;
+                    c2 = dt2 ? _t128_accept_wait(t_listener, 1000000) : -1;
                     dup2 = (dt2 && c2 >= 0) ?
                         snmp_add(&ns_tmpl, dt2, NULL, NULL) : NULL;
-                    if (c2 < 0 && dt2)
-                        netsnmp_transport_free(dt2);
+                    if (c2 < 0)
+                        _t128_close_transport(dt2);
 
                     dt3 = netsnmp_tdomain_transport(t_dest, 0, "tcp");
-                    c3 = dt3 ? t_listener->f_accept(t_listener) : -1;
+                    c3 = dt3 ? _t128_accept_wait(t_listener, 1000000) : -1;
                     dup3 = (dt3 && c3 >= 0) ?
                         snmp_add(&ns_tmpl, dt3, NULL, NULL) : NULL;
-                    if (c3 < 0 && dt3)
-                        netsnmp_transport_free(dt3);
+                    if (c3 < 0)
+                        _t128_close_transport(dt3);
 
                     if (dup1 && dup2 && dup3) {
                         d1_rc = netsnmp_add_closable_notification_session(
@@ -17963,7 +17997,7 @@ test_main(void)
                 b2_ss = netsnmp_create_v1v2_notification_session(
                     "tcp:127.0.0.1", port_s, "public", NULL, SNMP_VERSION_2c,
                     SNMP_MSG_TRAP2, "t128bail2", "t128bail2", "");
-                b2_cfd = t_listener->f_accept(t_listener);
+                b2_cfd = _t128_accept_wait(t_listener, 50000);
                 if (b2_cfd >= 0)
                     close(b2_cfd);
                 OK(b2_ss == NULL &&
@@ -18008,7 +18042,7 @@ test_main(void)
                     b3_dest, b3_user, SNMP_SEC_LEVEL_NOAUTH, NULL,
                     SNMP_MSG_INFORM, NULL, 0, NULL, "t128bail3", "t128bail3",
                     "");
-                b3_cfd = t_listener->f_accept(t_listener);
+                b3_cfd = _t128_accept_wait(t_listener, 50000);
                 if (b3_cfd >= 0)
                     close(b3_cfd);
                 OK(b3_ss == NULL &&
@@ -18070,7 +18104,7 @@ test_main(void)
                              "-name t128badt -tag t128badt -T foo=bar %s %s",
                              t4_auth, t4_dest);
                     snmpd_parse_config_trapsess("trapsess", bad_line);
-                    bad_cfd = t_listener->f_accept(t_listener);
+                    bad_cfd = _t128_accept_wait(t_listener, 1000000);
                     if (bad_cfd >= 0) {
                         FD_ZERO(&rset);
                         FD_SET(bad_cfd, &rset);
@@ -18106,7 +18140,8 @@ test_main(void)
                     snmpd_parse_config_trapsess("trapsess", sh_line);
                     sh_ta = get_addrForName2("t128sighup", 10);
                     sh_sess = sh_ta ? sh_ta->sess : NULL;
-                    sh_cfd = sh_sess ? t_listener->f_accept(t_listener) : -1;
+                    sh_cfd = sh_sess ?
+                        _t128_accept_wait(t_listener, 1000000) : -1;
                     had_sess = (sh_sess != NULL);
                     notifyTable_unregister_all_notifications(
                         SNMP_CALLBACK_APPLICATION,
@@ -18155,24 +18190,20 @@ test_main(void)
                     rel_tmpl.securityNameLen = strlen(t4_user);
 #endif
                     rt_old = netsnmp_tdomain_transport(t4_dest, 0, "tcp");
-                    c_old = rt_old ? t_listener->f_accept(t_listener) : -1;
+                    c_old = rt_old ?
+                        _t128_accept_wait(t_listener, 1000000) : -1;
                     rel_old = (rt_old && c_old >= 0) ?
                         snmp_add(&rel_tmpl, rt_old, NULL, NULL) : NULL;
-                    if (!rel_old && rt_old) {
-                        if (rt_old->f_close)
-                            rt_old->f_close(rt_old);
-                        netsnmp_transport_free(rt_old);
-                    }
+                    if (!rel_old)
+                        _t128_close_transport(rt_old);
 
                     rt_new = netsnmp_tdomain_transport(t4_dest, 0, "tcp");
-                    c_new = rt_new ? t_listener->f_accept(t_listener) : -1;
+                    c_new = rt_new ?
+                        _t128_accept_wait(t_listener, 1000000) : -1;
                     rel_new = (rt_new && c_new >= 0) ?
                         snmp_add(&rel_tmpl, rt_new, NULL, NULL) : NULL;
-                    if (!rel_new && rt_new) {
-                        if (rt_new->f_close)
-                            rt_new->f_close(rt_new);
-                        netsnmp_transport_free(rt_new);
-                    }
+                    if (!rel_new)
+                        _t128_close_transport(rt_new);
 
                     if (rel_old && rel_new &&
                         netsnmp_add_closable_notification_session(
