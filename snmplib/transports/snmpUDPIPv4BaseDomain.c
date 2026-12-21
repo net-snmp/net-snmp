@@ -324,6 +324,33 @@ netsnmp_udpipv4base_transport_with_source(const struct netsnmp_ep *ep,
     return t;
 }
 
+static int
+_resolve_v4_source(struct netsnmp_ep *addr, const char *source)
+{
+    struct netsnmp_ep_str ep_str;
+    int             uses_port;
+    int             has_port;
+
+    memset(&ep_str, 0, sizeof(ep_str));
+    if (!netsnmp_parse_ep_str(&ep_str, source))
+        goto err;
+    has_port = (ep_str.port[0] != '\0');
+    free(ep_str.addr);
+
+    if (!netsnmp_sockaddr_in3(addr, source, ":0"))
+        goto err;
+    uses_port = netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_CLIENT_ADDR_USES_PORT);
+    if (!uses_port || !has_port)
+        addr->a.sin.sin_port = 0;
+    return 1;
+
+err:
+    memset(addr, 0, sizeof(*addr));
+    addr->a.sin.sin_family = AF_INET;
+    return 0;
+}
+
 netsnmp_transport *
 netsnmp_udpipv4base_tspec_transport(netsnmp_tdomain_spec *tspec)
 {
@@ -342,8 +369,7 @@ netsnmp_udpipv4base_tspec_transport(netsnmp_tdomain_spec *tspec)
     if (NULL != tspec->source) {
         struct netsnmp_ep src_addr;
 
-        /** get sockaddr from source */
-        if (!netsnmp_sockaddr_in3(&src_addr, tspec->source, ":0"))
+        if (!_resolve_v4_source(&src_addr, tspec->source))
             return NULL;
         return netsnmp_udpipv4base_transport_with_source(&addr, local,
                                                          &src_addr);
@@ -358,7 +384,6 @@ netsnmp_udpipv4base_transport(const struct netsnmp_ep *ep, int local)
 {
     struct netsnmp_ep client_ep;
     const char *client_addr;
-    int uses_port;
 
     memset(&client_ep, 0, sizeof(client_ep));
     client_ep.a.sin.sin_family = AF_INET;
@@ -371,15 +396,8 @@ netsnmp_udpipv4base_transport(const struct netsnmp_ep *ep, int local)
     if (!client_addr)
         goto out;
 
-    if (netsnmp_sockaddr_in3(&client_ep, client_addr, ":0") < 0) {
+    if (!_resolve_v4_source(&client_ep, client_addr))
         snmp_log(LOG_ERR, "Parsing clientaddr %s failed\n", client_addr);
-        goto out;
-    }
-
-    uses_port = netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
-                                       NETSNMP_DS_LIB_CLIENT_ADDR_USES_PORT);
-    if (!uses_port)
-        client_ep.a.sin.sin_port = 0;
 
 out:
     return netsnmp_udpipv4base_transport_with_source(ep, local, &client_ep);

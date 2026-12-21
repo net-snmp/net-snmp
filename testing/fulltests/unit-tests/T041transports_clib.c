@@ -18,6 +18,23 @@
 #include <signal.h>
 #endif
 
+#if defined(NETSNMP_TRANSPORT_UDP_DOMAIN) && !defined(WIN32)
+static int
+_t041_clientaddr_log_cb(int majorID, int minorID, void *serverarg,
+                        void *clientarg)
+{
+    const struct snmp_log_message *slm = serverarg;
+    int *seen = clientarg;
+
+    (void)majorID;
+    (void)minorID;
+    if (slm && slm->msg && seen &&
+        strstr(slm->msg, "Parsing clientaddr ") != NULL)
+        (*seen)++;
+    return 0;
+}
+#endif
+
 int
 run_t041(void)
 {
@@ -238,6 +255,215 @@ run_t041(void)
             unlink(sock_path);
             rmdir(tmpdir);
         }
+    }
+#endif
+
+    /* 7. UDP source endpoint parsing clears defaultPort and logs bad clientaddr */
+#if defined(NETSNMP_TRANSPORT_UDP_DOMAIN) && !defined(WIN32)
+    {
+        int prev_def_port =
+            netsnmp_ds_get_int(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DEFAULT_PORT);
+        int prev_uses_port =
+            netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_CLIENT_ADDR_USES_PORT);
+        netsnmp_transport *ctr;
+        netsnmp_log_handler *logh;
+        netsnmp_tdomain_spec pspec;
+        netsnmp_transport *ptr;
+        int err_seen = 0;
+
+        netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DEFAULT_PORT, 10161);
+        netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_CLIENT_ADDR_USES_PORT, 1);
+
+        memset(&pspec, 0, sizeof(pspec));
+        pspec.application = "snmp";
+        pspec.target = "udp:127.0.0.1:10161";
+        pspec.source = "127.0.0.1";
+        ptr = netsnmp_tdomain_transport_tspec(&pspec);
+        OK(ptr != NULL,
+           "tspec.source opens UDP transport when CLIENT_ADDR_USES_PORT=1");
+        if (ptr) {
+            struct sockaddr_in psin;
+            socklen_t pslen = sizeof(psin);
+
+            memset(&psin, 0, sizeof(psin));
+            OK(getsockname(ptr->sock, (struct sockaddr *)&psin, &pslen) == 0 &&
+               psin.sin_family == AF_INET &&
+               ntohl(psin.sin_addr.s_addr) == INADDR_LOOPBACK &&
+               ntohs(psin.sin_port) != 10161,
+               "portless tspec.source clears defaultPort even with CLIENT_ADDR_USES_PORT=1");
+            ptr->f_close(ptr);
+            netsnmp_transport_free(ptr);
+        }
+
+        netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                              NETSNMP_DS_LIB_CLIENT_ADDR, "127.0.0.1");
+        ctr = netsnmp_tdomain_transport("udp:127.0.0.1:10161", 0, "udp");
+        OK(ctr != NULL,
+           "portless IPv4 clientaddr opens transport with USES_PORT=1");
+        if (ctr) {
+            struct sockaddr_in csin;
+            socklen_t cslen = sizeof(csin);
+
+            memset(&csin, 0, sizeof(csin));
+            OK(getsockname(ctr->sock, (struct sockaddr *)&csin, &cslen) == 0 &&
+               csin.sin_family == AF_INET &&
+               ntohl(csin.sin_addr.s_addr) == INADDR_LOOPBACK &&
+               ntohs(csin.sin_port) != 10161,
+               "portless IPv4 clientaddr clears defaultPort even with USES_PORT=1");
+            ctr->f_close(ctr);
+            netsnmp_transport_free(ctr);
+        }
+
+        err_seen = 0;
+        logh = netsnmp_register_loghandler(NETSNMP_LOGHANDLER_CALLBACK,
+                                           LOG_ERR);
+        snmp_register_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_LOGGING,
+                               _t041_clientaddr_log_cb, &err_seen);
+        netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                              NETSNMP_DS_LIB_CLIENT_ADDR, "127.0.0.1:99999");
+        ctr = netsnmp_tdomain_transport("udp:127.0.0.1:10161", 0, "udp");
+        snmp_unregister_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_LOGGING,
+                                 _t041_clientaddr_log_cb, &err_seen, 1);
+        netsnmp_remove_loghandler(logh);
+        OK(err_seen == 1, "invalid IPv4 clientaddr logs parsing failure");
+        if (ctr) {
+            struct sockaddr_in csin;
+            socklen_t cslen = sizeof(csin);
+
+            memset(&csin, 0, sizeof(csin));
+            OK(getsockname(ctr->sock, (struct sockaddr *)&csin, &cslen) == 0 &&
+               csin.sin_family == AF_INET &&
+               ntohs(csin.sin_port) != 10161 &&
+               ntohs(csin.sin_port) != 161,
+               "invalid IPv4 clientaddr resets client_ep without defaultPort/161 leak");
+            ctr->f_close(ctr);
+            netsnmp_transport_free(ctr);
+        } else {
+            OK(0, "invalid IPv4 clientaddr fallback transport opened");
+        }
+
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+        {
+            int probe = socket(AF_INET6, SOCK_DGRAM, 0);
+            int can_v6 = 0;
+
+            if (probe >= 0) {
+                struct sockaddr_in6 p6;
+
+                memset(&p6, 0, sizeof(p6));
+                p6.sin6_family = AF_INET6;
+                p6.sin6_addr = in6addr_loopback;
+                can_v6 = (bind(probe, (struct sockaddr *)&p6,
+                               sizeof(p6)) == 0);
+                close(probe);
+            }
+            if (can_v6) {
+                netsnmp_transport *tr6;
+
+                netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_CLIENT_ADDR_USES_PORT,
+                                       1);
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_CLIENT_ADDR, "::1");
+                tr6 = netsnmp_tdomain_transport("udp6:[::1]:10161", 0,
+                                                "udp6");
+                if (tr6) {
+                    struct sockaddr_in6 c6;
+                    socklen_t c6len = sizeof(c6);
+
+                    memset(&c6, 0, sizeof(c6));
+                    OK(getsockname(tr6->sock, (struct sockaddr *)&c6,
+                                   &c6len) == 0 &&
+                       c6.sin6_family == AF_INET6 &&
+                       IN6_IS_ADDR_LOOPBACK(&c6.sin6_addr) &&
+                       ntohs(c6.sin6_port) != 10161,
+                       "portless IPv6 clientaddr clears defaultPort even with USES_PORT=1");
+                    tr6->f_close(tr6);
+                    netsnmp_transport_free(tr6);
+                } else {
+                    OK(0, "portless IPv6 clientaddr opened transport");
+                }
+
+                netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_CLIENT_ADDR_USES_PORT,
+                                       0);
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_CLIENT_ADDR,
+                                      "[::1]:10162");
+                tr6 = netsnmp_tdomain_transport("udp6:[::1]:10161", 0,
+                                                "udp6");
+                if (tr6) {
+                    struct sockaddr_in6 c6;
+                    socklen_t c6len = sizeof(c6);
+
+                    memset(&c6, 0, sizeof(c6));
+                    OK(getsockname(tr6->sock, (struct sockaddr *)&c6,
+                                   &c6len) == 0 &&
+                       c6.sin6_family == AF_INET6 &&
+                       IN6_IS_ADDR_LOOPBACK(&c6.sin6_addr) &&
+                       ntohs(c6.sin6_port) != 10162 &&
+                       ntohs(c6.sin6_port) != 10161,
+                       "IPv6 clientaddr clears port when CLIENT_ADDR_USES_PORT=0");
+                    tr6->f_close(tr6);
+                    netsnmp_transport_free(tr6);
+                } else {
+                    OK(0, "IPv6 clientaddr USES_PORT=0 opened transport");
+                }
+
+                err_seen = 0;
+                logh = netsnmp_register_loghandler(NETSNMP_LOGHANDLER_CALLBACK,
+                                                   LOG_ERR);
+                snmp_register_callback(SNMP_CALLBACK_LIBRARY,
+                                       SNMP_CALLBACK_LOGGING,
+                                       _t041_clientaddr_log_cb, &err_seen);
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_CLIENT_ADDR,
+                                      "[::1]:99999");
+                tr6 = netsnmp_tdomain_transport("udp6:[::1]:10161", 0,
+                                                "udp6");
+                snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                                         SNMP_CALLBACK_LOGGING,
+                                         _t041_clientaddr_log_cb, &err_seen,
+                                         1);
+                netsnmp_remove_loghandler(logh);
+                OK(err_seen == 1,
+                   "invalid IPv6 clientaddr logs parsing failure");
+                if (tr6) {
+                    struct sockaddr_in6 c6;
+                    socklen_t c6len = sizeof(c6);
+
+                    memset(&c6, 0, sizeof(c6));
+                    OK(getsockname(tr6->sock, (struct sockaddr *)&c6,
+                                   &c6len) == 0 &&
+                       c6.sin6_family == AF_INET6 &&
+                       ntohs(c6.sin6_port) != 10161 &&
+                       ntohs(c6.sin6_port) != 161,
+                       "invalid IPv6 clientaddr resets client_ep cleanly");
+                    tr6->f_close(tr6);
+                    netsnmp_transport_free(tr6);
+                } else {
+                    OK(0, "invalid IPv6 clientaddr fallback transport opened");
+                }
+            } else {
+                OK(1, "portless IPv6 clientaddr # SKIP IPv6 loopback unavailable");
+                OK(1, "IPv6 clientaddr USES_PORT=0 # SKIP IPv6 loopback unavailable");
+                OK(1, "invalid IPv6 clientaddr log # SKIP IPv6 loopback unavailable");
+                OK(1, "invalid IPv6 clientaddr reset # SKIP IPv6 loopback unavailable");
+            }
+        }
+#endif
+
+        netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                              NETSNMP_DS_LIB_CLIENT_ADDR, NULL);
+        netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_CLIENT_ADDR_USES_PORT,
+                               prev_uses_port);
+        netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DEFAULT_PORT, prev_def_port);
     }
 #endif
 
