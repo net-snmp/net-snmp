@@ -22,6 +22,23 @@
 #endif
 
 #if defined(NETSNMP_TRANSPORT_UDP_DOMAIN) && !defined(WIN32)
+static const char *t041_expected_clientaddr_ptr = NULL;
+static int         t041_clientaddr_intact_in_open = 0;
+
+static void
+_t041_check_clientaddr_cfg(const char *token, char *line)
+{
+    const char *cur =
+        netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                              NETSNMP_DS_LIB_CLIENT_ADDR);
+
+    (void)token;
+    (void)line;
+    t041_clientaddr_intact_in_open =
+        (cur != NULL && cur == t041_expected_clientaddr_ptr &&
+         strcmp(cur, "127.0.0.2") == 0);
+}
+
 struct t041_conf_env {
     char *prev_snmpconfpath;
     int   prev_dont_persist;
@@ -731,6 +748,120 @@ run_t041(void)
                                NETSNMP_DS_LIB_DEFAULT_PORT, prev_def_port);
         }
 #endif
+
+        /*
+         * 10. snmp_sess_open() localname avoids mutating
+         * NETSNMP_DS_LIB_CLIENT_ADDR (#436)
+         */
+        {
+            char ca_root[] = "/tmp/netsnmp_t041ca_XXXXXX";
+            char ca_hosts[sizeof(ca_root) + 16];
+            char ca_conf_file[sizeof(ca_root) + 48];
+            netsnmp_session sess;
+            void *sessp;
+            const char *before_ptr, *after_ptr;
+            struct t041_conf_env saved_env;
+            int prev_def_port2 =
+                netsnmp_ds_get_int(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_DEFAULT_PORT);
+            int prev_dont_load2 =
+                netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_DONT_LOAD_HOST_FILES);
+            char *prev_conf_dir2 =
+                netsnmp_ds_dup_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_CONFIGURATION_DIR);
+            int has_ca_conf = 0;
+
+            if (mkdtemp(ca_root) != NULL) {
+                snprintf(ca_hosts, sizeof(ca_hosts), "%s/hosts", ca_root);
+                snprintf(ca_conf_file, sizeof(ca_conf_file),
+                         "%s/t041ca.example.conf", ca_hosts);
+                if (mkdir(ca_hosts, 0700) == 0 &&
+                    (cfp = fopen(ca_conf_file, "w")) != NULL) {
+                    fputs("t041checkaddr 1\ntransport udp:127.0.0.1:10161\n",
+                          cfp);
+                    fclose(cfp);
+                    register_config_handler("snmp", "t041checkaddr",
+                                            _t041_check_clientaddr_cfg,
+                                            NULL, NULL);
+                    has_ca_conf = 1;
+                }
+            }
+            OK(has_ca_conf,
+               "created hosts/t041ca.example.conf for non-mutation check");
+
+            netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DEFAULT_PORT, 10161);
+            netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                  NETSNMP_DS_LIB_CLIENT_ADDR, "127.0.0.2");
+            before_ptr = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                               NETSNMP_DS_LIB_CLIENT_ADDR);
+            t041_expected_clientaddr_ptr = before_ptr;
+            t041_clientaddr_intact_in_open = 0;
+
+            snmp_sess_init(&sess);
+#if !defined(NETSNMP_DISABLE_SNMPV2C)
+            sess.version = SNMP_VERSION_2c;
+#elif !defined(NETSNMP_DISABLE_SNMPV1)
+            sess.version = SNMP_VERSION_1;
+#else
+            sess.version = SNMP_VERSION_3;
+            sess.flags |= SNMP_FLAGS_DONT_PROBE;
+#endif
+            sess.peername = NETSNMP_REMOVE_CONST(
+                char *, has_ca_conf ? "t041ca.example" : "udp:127.0.0.1:10161");
+            sess.localname = NETSNMP_REMOVE_CONST(char *, "127.0.0.1");
+            if (has_ca_conf)
+                _t041_enter_host_conf(ca_root, &saved_env);
+            sessp = snmp_sess_open(&sess);
+            if (has_ca_conf)
+                _t041_leave_host_conf(&saved_env);
+            after_ptr = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                              NETSNMP_DS_LIB_CLIENT_ADDR);
+            OK(sessp != NULL,
+               "snmp_sess_open with localname succeeded");
+            OK(!has_ca_conf || t041_clientaddr_intact_in_open,
+               "snmp_sess_open preserves NETSNMP_DS_LIB_CLIENT_ADDR during tdomain open");
+            OK(before_ptr != NULL && before_ptr == after_ptr &&
+               strcmp(after_ptr, "127.0.0.2") == 0,
+               "snmp_sess_open leaves NETSNMP_DS_LIB_CLIENT_ADDR unchanged");
+            if (sessp) {
+                netsnmp_transport *tr = snmp_sess_transport(sessp);
+                struct sockaddr_in sin;
+                socklen_t slen = sizeof(sin);
+
+                memset(&sin, 0, sizeof(sin));
+                OK(tr != NULL &&
+                   getsockname(tr->sock, (struct sockaddr *)&sin, &slen) == 0 &&
+                   sin.sin_family == AF_INET &&
+                   ntohl(sin.sin_addr.s_addr) == INADDR_LOOPBACK &&
+                   ntohs(sin.sin_port) != 10161,
+                   "snmp_sess_open binds socket to localname without defaultPort leak");
+                snmp_sess_close(sessp);
+            }
+
+            if (has_ca_conf) {
+                unregister_config_handler("snmp", "t041checkaddr");
+                unlink(ca_conf_file);
+                rmdir(ca_hosts);
+                rmdir(ca_root);
+            }
+            netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                  NETSNMP_DS_LIB_HOSTNAME, NULL);
+            netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_DONT_LOAD_HOST_FILES,
+                                   prev_dont_load2);
+            if (prev_conf_dir2) {
+                set_configuration_directory(prev_conf_dir2);
+                free(prev_conf_dir2);
+            }
+            netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DEFAULT_PORT, prev_def_port2);
+            netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                  NETSNMP_DS_LIB_CLIENT_ADDR, NULL);
+            netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
+        }
     }
     snmp_shutdown("T041reinit");
 #else

@@ -1796,36 +1796,17 @@ _sess_open(netsnmp_session * in_session)
     _init_snmp();
 
     {
-        char *clientaddr_save = NULL;
+        netsnmp_tdomain_spec tspec;
 
-        if (NULL != in_session->localname) {
-            clientaddr_save =
-                netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
-                                      NETSNMP_DS_LIB_CLIENT_ADDR);
-            if (clientaddr_save)
-                clientaddr_save = strdup(clientaddr_save);
-
-            netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
-                                  NETSNMP_DS_LIB_CLIENT_ADDR,
-                                  in_session->localname);
-        }
-
-        if (in_session->flags & SNMP_FLAGS_STREAM_SOCKET) {
-            transport =
-                netsnmp_tdomain_transport_full("snmp", in_session->peername,
-                                               in_session->local_port, "tcp,tcp6",
-                                               NULL);
-        } else {
-            transport =
-                netsnmp_tdomain_transport_full("snmp", in_session->peername,
-                                               in_session->local_port, NULL,
-                                               NULL);
-        }
-
-        if (NULL != in_session->localname)
-            netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
-                                  NETSNMP_DS_LIB_CLIENT_ADDR, clientaddr_save);
-        free(clientaddr_save);
+        memset(&tspec, 0, sizeof(tspec));
+        tspec.application = "snmp";
+        tspec.target = in_session->peername;
+        if (in_session->local_port)
+            tspec.flags |= NETSNMP_TSPEC_LOCAL;
+        if (in_session->flags & SNMP_FLAGS_STREAM_SOCKET)
+            tspec.default_domain = "tcp,tcp6";
+        tspec.source = in_session->localname;
+        transport = netsnmp_tdomain_transport_tspec(&tspec);
     }
 
     if (transport == NULL) {
