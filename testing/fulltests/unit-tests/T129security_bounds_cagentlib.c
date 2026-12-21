@@ -455,4 +455,43 @@ test_main(void)
 
     snmp_shutdown("T129security");
     shutdown_agent();
+
+    /* build_oid() rejects NULL outputs, overlong prefixes, and handles valid indexes */
+    {
+        oid             prefix[] = { 1, 3, 6 };
+        oid            *out = NULL;
+        size_t          out_len = 99;
+        long            idx = 7;
+        netsnmp_variable_list var;
+
+        memset(&var, 0, sizeof(var));
+        snmp_set_var_typed_value(&var, ASN_INTEGER, &idx, sizeof(idx));
+
+        OK(build_oid(NULL, &out_len, prefix, OID_LENGTH(prefix), &var) ==
+           SNMPERR_GENERR,
+           "build_oid rejects NULL out pointer");
+        OK(build_oid(&out, NULL, prefix, OID_LENGTH(prefix), &var) ==
+           SNMPERR_GENERR,
+           "build_oid rejects NULL out_len pointer");
+        OK(build_oid(&out, &out_len, prefix, MAX_OID_LEN + 1, NULL) ==
+           SNMPERR_GENERR && out == NULL && out_len == 0,
+           "build_oid clears out_len on overlong prefix");
+        {
+            oid full_prefix[MAX_OID_LEN];
+
+            memset(full_prefix, 0, sizeof(full_prefix));
+            out = NULL;
+            out_len = 55;
+            OK(build_oid(&out, &out_len, full_prefix, MAX_OID_LEN, &var) ==
+               SNMPERR_GENERR && out == NULL && out_len == 0,
+               "build_oid clears out_len when build_oid_noalloc overflows");
+        }
+        out_len = 0;
+        OK(build_oid(&out, &out_len, prefix, OID_LENGTH(prefix), &var) ==
+           SNMPERR_SUCCESS && out != NULL && out_len == 4 && out[3] == 7,
+           "build_oid constructs indexed OID accurately");
+        free(out);
+        snmp_reset_var_buffers(&var);
+    }
+
     SOCK_CLEANUP;

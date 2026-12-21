@@ -3772,6 +3772,9 @@ build_oid(oid ** out, size_t * out_len,
 {
     oid             tmpout[MAX_OID_LEN];
 
+    if (!out || !out_len)
+        return SNMPERR_GENERR;
+
     /*
      * xxx-rks: inefficient. try only building segments to find index len:
      *   for (var = indexes; var != NULL; var = var->next_variable) {
@@ -3782,11 +3785,17 @@ build_oid(oid ** out, size_t * out_len,
      * then see if it fits in existing buffer, or realloc buffer.
      */
     if (build_oid_noalloc(tmpout, sizeof(tmpout) / sizeof(tmpout[0]), out_len,
-                          prefix, prefix_len, indexes) != SNMPERR_SUCCESS)
+                          prefix, prefix_len, indexes) != SNMPERR_SUCCESS) {
+        *out_len = 0;
         return SNMPERR_GENERR;
+    }
 
     /** xxx-rks: should free previous value? */
-    snmp_clone_mem((void **) out, (void *) tmpout, *out_len * sizeof(oid));
+    if (snmp_clone_mem((void **) out, (void *) tmpout,
+                       *out_len * sizeof(oid))) {
+        *out_len = 0;
+        return SNMPERR_MALLOC;
+    }
 
     return SNMPERR_SUCCESS;
 }
