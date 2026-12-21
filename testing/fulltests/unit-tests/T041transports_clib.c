@@ -627,6 +627,110 @@ run_t041(void)
         }
         netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
                                NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
+
+#ifdef NETSNMP_TRANSPORT_DTLSUDP_DOMAIN
+        /* 9. dtlsudpDomain honors tspec.source (#436) */
+        {
+            int prev_def_port =
+                netsnmp_ds_get_int(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_DEFAULT_PORT);
+            netsnmp_tdomain_spec dspec;
+            netsnmp_transport *dtls_tr;
+
+            netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DEFAULT_PORT, 10161);
+            memset(&dspec, 0, sizeof(dspec));
+            dspec.application = "snmp";
+            dspec.target = "dtlsudp:127.0.0.1:10161";
+            dspec.source = "127.0.0.1";
+            dtls_tr = netsnmp_tdomain_transport_tspec(&dspec);
+            if (dtls_tr && dtls_tr->base_transport) {
+                struct sockaddr_in dsin, dpeer;
+                socklen_t dlen = sizeof(dsin);
+                socklen_t dplen = sizeof(dpeer);
+
+                memset(&dsin, 0, sizeof(dsin));
+                memset(&dpeer, 0, sizeof(dpeer));
+                OK(getsockname(dtls_tr->base_transport->sock,
+                               (struct sockaddr *)&dsin, &dlen) == 0 &&
+                   dsin.sin_family == AF_INET &&
+                   ntohl(dsin.sin_addr.s_addr) == INADDR_LOOPBACK &&
+                   ntohs(dsin.sin_port) != 10161 &&
+                   getpeername(dtls_tr->base_transport->sock,
+                               (struct sockaddr *)&dpeer, &dplen) == 0 &&
+                   dpeer.sin_family == AF_INET &&
+                   ntohl(dpeer.sin_addr.s_addr) == INADDR_LOOPBACK &&
+                   ntohs(dpeer.sin_port) == 10161,
+                   "dtlsudp tspec.source binds and connects without defaultPort leak");
+            } else {
+                OK(dtls_tr != NULL,
+                   "dtlsudp tspec.source opens base transport");
+            }
+            if (dtls_tr) {
+                dtls_tr->f_close(dtls_tr);
+                netsnmp_transport_free(dtls_tr);
+            }
+
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+            {
+                netsnmp_tdomain_spec dspec6;
+                netsnmp_transport *dtls6_tr;
+
+                memset(&dspec6, 0, sizeof(dspec6));
+                dspec6.application = "snmp";
+                dspec6.target = "dtlsudp:[::1]:10161";
+                dspec6.source = "::1";
+                dtls6_tr = netsnmp_tdomain_transport_tspec(&dspec6);
+                if (dtls6_tr && dtls6_tr->base_transport) {
+                    struct sockaddr_in6 dsin6, dpeer6;
+                    socklen_t dlen6 = sizeof(dsin6);
+                    socklen_t dplen6 = sizeof(dpeer6);
+
+                    memset(&dsin6, 0, sizeof(dsin6));
+                    memset(&dpeer6, 0, sizeof(dpeer6));
+                    OK(getsockname(dtls6_tr->base_transport->sock,
+                                   (struct sockaddr *)&dsin6, &dlen6) == 0 &&
+                       dsin6.sin6_family == AF_INET6 &&
+                       IN6_IS_ADDR_LOOPBACK(&dsin6.sin6_addr) &&
+                       ntohs(dsin6.sin6_port) != 10161 &&
+                       getpeername(dtls6_tr->base_transport->sock,
+                                   (struct sockaddr *)&dpeer6, &dplen6) == 0 &&
+                       dpeer6.sin6_family == AF_INET6 &&
+                       IN6_IS_ADDR_LOOPBACK(&dpeer6.sin6_addr) &&
+                       ntohs(dpeer6.sin6_port) == 10161,
+                       "dtlsudp IPv6 tspec.source binds and connects cleanly");
+                } else {
+                    int probe = socket(AF_INET6, SOCK_DGRAM, 0);
+                    int can_v6 = 0;
+
+                    if (probe >= 0) {
+                        struct sockaddr_in6 p6;
+
+                        memset(&p6, 0, sizeof(p6));
+                        p6.sin6_family = AF_INET6;
+                        p6.sin6_addr = in6addr_loopback;
+                        can_v6 = (bind(probe, (struct sockaddr *)&p6,
+                                       sizeof(p6)) == 0);
+                        close(probe);
+                    }
+                    if (can_v6 || dtls6_tr != NULL) {
+                        OK(0,
+                           "dtlsudp IPv6 tspec.source opens base transport");
+                    } else {
+                        OK(1,
+                           "dtlsudp IPv6 tspec.source # SKIP IPv6 loopback unavailable");
+                    }
+                }
+                if (dtls6_tr) {
+                    dtls6_tr->f_close(dtls6_tr);
+                    netsnmp_transport_free(dtls6_tr);
+                }
+            }
+#endif
+            netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DEFAULT_PORT, prev_def_port);
+        }
+#endif
     }
     snmp_shutdown("T041reinit");
 #else
