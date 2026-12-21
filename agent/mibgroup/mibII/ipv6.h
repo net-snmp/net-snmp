@@ -7,10 +7,16 @@
 #define _MIBGROUP_IPV6_H
 
 #ifdef linux
+#include <stdio.h>
 struct ip6_mib {
     unsigned long   Ipv6DefaultHopLimit;
     unsigned long   Ipv6Forwarding;
 };
+struct if_nameindex;
+extern void netsnmp_ipv6_free_internal_nameindex(struct if_nameindex *ifni,
+                                                 int max);
+extern void netsnmp_ipv6_free_if_nameindex(struct if_nameindex *ifndx);
+extern struct if_nameindex *netsnmp_ipv6_read_if_nameindex(FILE *f);
 #endif
 
 config_require(mibII/ifTable mibII/at);

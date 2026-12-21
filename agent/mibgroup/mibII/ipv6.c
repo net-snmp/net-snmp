@@ -2627,7 +2627,7 @@ var_tcp6(register struct variable * vp,
  * misc functions (against broken kernels ) 
  */
 void
-linux_if_freenameindex(struct if_nameindex *ifndx)
+netsnmp_ipv6_free_if_nameindex(struct if_nameindex *ifndx)
 {
     int             i;
     if (!ifndx)
@@ -2636,22 +2636,30 @@ linux_if_freenameindex(struct if_nameindex *ifndx)
         free(ifndx[i].if_name);
     }
     free(ifndx);
+}
+
+void
+linux_if_freenameindex(struct if_nameindex *ifndx)
+{
+    netsnmp_ipv6_free_if_nameindex(ifndx);
     ifndx = NULL;
 }
 
-#define linux_freeinternalnameindex(ifni, max)  { \
-  int i; 					\
-  for (i=1; i<=max; i++){			\
-    if (ifni[i].if_name) free(ifni[i].if_name);	\
-  }						\
-  free(ifni);					\
+void
+netsnmp_ipv6_free_internal_nameindex(struct if_nameindex *ifni, int max)
+{
+    int i;
+
+    if (!ifni)
+        return;
+    for (i = 1; i <= max; i++)
+        free(ifni[i].if_name);
+    free(ifni);
 }
 
-#define LINUX_PROC_NET_IFINET6 "/proc/net/if_inet6"
 struct if_nameindex *
-linux_if_nameindex(void)
+netsnmp_ipv6_read_if_nameindex(FILE *f)
 {
-    FILE           *f;
     unsigned long   if_index;
     char            if_name[256];
     struct if_nameindex *ifndx = NULL, *iflist = NULL, *tmp;
@@ -2659,69 +2667,89 @@ linux_if_nameindex(void)
     int             maxidx, if_count = 0;
     static int      last_if_count;
 
+    if (!f)
+        return NULL;
+
+    maxidx = -1;
+    while (!feof(f)) {
+        if (fscanf(f, "%*s %lx %*x %*x %*x %255s",
+                   &if_index, if_name) != 2)
+            continue;
+        if (if_index == 0)
+            continue;
+        if_name[sizeof(if_name) - 1] = '\0';
+        /*
+         * Large if_index values can cause the multiplication in the
+         * realloc() statement to overflow. Hence check if_index.
+         */
+        if (if_index > 65536)
+            break;
+        if (maxidx < 0 || maxidx < if_index) {
+            if (last_if_count < if_index)
+                last_if_count = if_index;
+            tmp =
+                realloc(iflist,
+                        (sizeof(struct if_nameindex)) * (last_if_count +
+                                                         2));
+            if (!tmp) {
+                netsnmp_ipv6_free_internal_nameindex(iflist, maxidx);
+                if_count = 0;
+                iflist = NULL;
+                break;
+            }
+            iflist = tmp;
+            for (i = maxidx + 1; i <= if_index; i++)
+                memset(&iflist[i], 0, sizeof(struct if_nameindex));
+            memset(&iflist[if_index + 1], 0,
+                   sizeof(struct if_nameindex));
+            maxidx = if_index;
+        }
+        if (iflist[if_index].if_index == 0) {
+            if_count++;
+            iflist[if_index].if_index = if_index;
+            iflist[if_index].if_name = strdup(if_name);
+            if (!iflist[if_index].if_name) {
+                netsnmp_ipv6_free_internal_nameindex(iflist, maxidx);
+                if_count = 0;
+                iflist = NULL;
+                break;
+            }
+        }
+    }
+    if (if_count > 0) {
+        ifndx = malloc(sizeof(struct if_nameindex) * (if_count + 1));
+        if (!ifndx) {
+            netsnmp_ipv6_free_internal_nameindex(iflist, maxidx);
+            return NULL;
+        }
+        j = 0;
+        for (i = 1; i <= maxidx; i++) {
+            if (iflist[i].if_index > 0 && iflist[i].if_name &&
+                *iflist[i].if_name) {
+                memcpy(&ifndx[j++], &iflist[i],
+                       sizeof(struct if_nameindex));
+            } else {
+                free(iflist[i].if_name);
+            }
+        }
+        ifndx[j].if_index = 0;
+        ifndx[j].if_name = NULL;
+    }
+    free(iflist);
+    return (ifndx);
+}
+
+#define LINUX_PROC_NET_IFINET6 "/proc/net/if_inet6"
+struct if_nameindex *
+linux_if_nameindex(void)
+{
+    FILE           *f;
+    struct if_nameindex *ifndx = NULL;
+
     f = fopen(LINUX_PROC_NET_IFINET6, "r");
     if (f) {
-        if_count = 0;
-        maxidx = -1;
-        while (!feof(f)) {
-            if (fscanf(f, "%*s %lx %*x %*x %*x %255s",
-                       &if_index, if_name) != 2)
-                continue;
-            if (if_index == 0)
-                continue;
-            if_name[sizeof(if_name) - 1] = '\0';
-            /*
-             * Large if_index values can cause the multiplication in the
-             * realloc() statement to overflow. Hence check if_index.
-             */
-            if (if_index > 65536)
-                break;
-            if (maxidx < 0 || maxidx < if_index) {
-                if (last_if_count < if_index)
-                    last_if_count = if_index;
-                tmp =
-                    realloc(iflist,
-                            (sizeof(struct if_nameindex)) * (last_if_count +
-                                                             2));
-                if (!tmp) {
-                    linux_freeinternalnameindex(iflist, if_index);
-                    if_count = 0;
-                    iflist = NULL;
-                    break;
-                }
-                iflist = tmp;
-                for (i = maxidx + 1; i <= if_index; i++)
-                    memset(&iflist[i], 0, sizeof(struct if_nameindex));
-                memset(&iflist[if_index + 1], 0,
-                       sizeof(struct if_nameindex));
-                maxidx = if_index;
-            }
-            if (iflist[if_index].if_index == 0) {
-                if_count++;
-                iflist[if_index].if_index = if_index;
-                iflist[if_index].if_name = strdup(if_name);
-                if (!iflist[if_index].if_name) {
-                    linux_freeinternalnameindex(iflist, if_index);
-                    if_count = 0;
-                    iflist = NULL;
-                    break;
-                }
-            }
-        }
+        ifndx = netsnmp_ipv6_read_if_nameindex(f);
         fclose(f);
-        if (if_count > 0) {
-            ifndx = malloc(sizeof(struct if_nameindex) * (if_count + 1));
-            j = 0;
-            for (i = 1; i <= maxidx; i++) {
-                if (iflist[i].if_index > 0 && *iflist[i].if_name) {
-                    memcpy(&ifndx[j++], &iflist[i],
-                           sizeof(struct if_nameindex));
-                }
-            }
-            ifndx[j].if_index = 0;
-            ifndx[j].if_name = NULL;
-        }
-        free(iflist);
     }
     return (ifndx);
 }

@@ -38,6 +38,10 @@ int test_main(void);
 #include <net-snmp/data_access/arp.h>
 #include "ip-mib/inetNetToMediaTable/inetNetToMediaTable.h"
 #endif
+#if defined(linux) && defined(USING_MIBII_IPV6_MODULE) && \
+    defined(HAVE_IF_NAMEINDEX)
+#include <net/if.h>
+#endif
 #include "struct.h"
 
 static u_char *
@@ -656,6 +660,52 @@ test_main(void)
         access.magic = &dummy_container;
         inetNetToMediaTable_arp_gc(&access);
         OK(1, "inetNetToMediaTable_arp_gc handles NULL lifo container safely");
+    }
+#endif
+
+#if defined(linux) && defined(USING_MIBII_IPV6_MODULE) && \
+    defined(HAVE_IF_NAMEINDEX)
+    /* #894: linux_if_nameindex cleanup must tolerate NULL and sparse indices */
+    {
+        extern void
+        netsnmp_ipv6_free_internal_nameindex(struct if_nameindex *, int);
+        extern void netsnmp_ipv6_free_if_nameindex(struct if_nameindex *);
+        extern struct if_nameindex *netsnmp_ipv6_read_if_nameindex(FILE *);
+        struct if_nameindex *iflist;
+        FILE *fp;
+        struct if_nameindex *ifndx;
+
+        netsnmp_ipv6_free_internal_nameindex(NULL, 5);
+        iflist = calloc(6, sizeof(*iflist));
+        OK(iflist != NULL, "calloc sparse if_nameindex array for maxidx test");
+        if (iflist) {
+            iflist[2].if_index = 2;
+            iflist[2].if_name = strdup("eth2");
+            iflist[5].if_index = 5;
+            iflist[5].if_name = strdup("eth5");
+            netsnmp_ipv6_free_internal_nameindex(iflist, 5);
+        }
+        OK(netsnmp_ipv6_read_if_nameindex(NULL) == NULL,
+           "netsnmp_ipv6_read_if_nameindex rejects NULL FILE pointer");
+
+        fp = tmpfile();
+        OK(fp != NULL, "tmpfile created for netsnmp_ipv6_read_if_nameindex test");
+        if (fp) {
+            fputs("00000000000000000000000000000001 05 80 10 80 eth5\n"
+                  "00000000000000000000000000000001 02 80 10 80 eth2\n"
+                  "00000000000000000000000000000001 00 80 10 80 skip0\n"
+                  "00000000000000000000000000000001 10001 80 10 80 skipbig\n",
+                  fp);
+            rewind(fp);
+            ifndx = netsnmp_ipv6_read_if_nameindex(fp);
+            fclose(fp);
+            OK(ifndx != NULL &&
+               ifndx[0].if_index == 2 && strcmp(ifndx[0].if_name, "eth2") == 0 &&
+               ifndx[1].if_index == 5 && strcmp(ifndx[1].if_name, "eth5") == 0 &&
+               ifndx[2].if_index == 0,
+               "netsnmp_ipv6_read_if_nameindex parses bounded sparse indices");
+            netsnmp_ipv6_free_if_nameindex(ifndx);
+        }
     }
 #endif
 
