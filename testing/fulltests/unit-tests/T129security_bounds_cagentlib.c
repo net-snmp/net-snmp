@@ -16,6 +16,9 @@ int test_main(void);
 #ifdef USING_UCD_SNMP_EXTENSIBLE_MODULE
 #include "ucd-snmp/extensible.h"
 #endif
+#ifdef USING_UTIL_FUNCS_HEADER_SIMPLE_TABLE_MODULE
+#include "util_funcs/header_simple_table.h"
+#endif
 #include "struct.h"
 
 int
@@ -74,6 +77,28 @@ test_main(void)
         OK(relocs != NULL && relocs->miblen == MAX_OID_LEN - 2,
            "extensible_parse_config accepts MAX_OID_LEN - 2 relocatable OID");
         extensible_free_config();
+    }
+#endif
+
+#ifdef USING_UTIL_FUNCS_HEADER_SIMPLE_TABLE_MODULE
+    /* #1204c: header_simple_table() must reject vp->namelen >= MAX_OID_LEN */
+    {
+        struct variable vp;
+        oid name[MAX_OID_LEN];
+        size_t length = 1;
+        size_t var_len = 99;
+        WriteMethod *wm = NULL;
+        int i;
+
+        memset(&vp, 0, sizeof(vp));
+        vp.namelen = MAX_OID_LEN;
+        for (i = 0; i < MAX_OID_LEN; i++) {
+            vp.name[i] = 1;
+            name[i] = 1;
+        }
+        OK(header_simple_table(&vp, name, &length, 0, &var_len, &wm, 1) ==
+           MATCH_FAILED && var_len == 0 && length == 1,
+           "header_simple_table rejects vp->namelen >= MAX_OID_LEN");
     }
 #endif
 
