@@ -50,6 +50,11 @@ t110_step_cleanup(netsnmp_state_machine_input *input,
 #else
 #define T110_CB_VERSION SNMP_VERSION_2c
 #endif
+struct _t110_rpt_ctx {
+    int calls;
+    int last_op;
+};
+
 static int
 t110_timeout_cb(int operation, netsnmp_session *session, int reqid,
                 netsnmp_pdu *pdu, void *magic)
@@ -58,6 +63,19 @@ t110_timeout_cb(int operation, netsnmp_session *session, int reqid,
 
     if (last_op)
         *last_op = operation;
+    return 1;
+}
+
+static int
+t110_report_cb(int operation, netsnmp_session *session, int reqid,
+               netsnmp_pdu *pdu, void *magic)
+{
+    struct _t110_rpt_ctx *ctx = (struct _t110_rpt_ctx *)magic;
+
+    if (ctx) {
+        ctx->calls++;
+        ctx->last_op = operation;
+    }
     return 1;
 }
 #endif
@@ -262,6 +280,93 @@ run_t110(void)
                 snmp_sess_close(cp_sessp);
             snmp_close(srv_ss);
         }
+    }
+
+    /*
+     * 2c. Non-time-window SNMP_MSG_REPORT invokes callback once (OP_SEC_ERROR)
+     * and preserves specific report error code in snmp_synch_response().
+     */
+    {
+        static const oid unknown_user_oid[] = {
+            1, 3, 6, 1, 6, 3, 15, 1, 1, 3, 0
+        };
+        netsnmp_session *srv_ss, *cli_ss, *to_cli_ss;
+        netsnmp_pdu *req_pdu, *rpt_pdu, *resp_pdu = NULL;
+        struct _t110_rpt_ctx rpt_ctx;
+        void *sessp;
+        u_long zero_cnt = 1;
+        int reqid, numfds = 0, block = 1, rc;
+        fd_set fdset;
+        struct timeval timeout;
+
+        srv_ss = netsnmp_callback_open(0, NULL, NULL, NULL);
+        cli_ss = srv_ss ? netsnmp_callback_open(srv_ss->local_port, NULL, NULL,
+                                                NULL) : NULL;
+        to_cli_ss = cli_ss ? netsnmp_callback_open(cli_ss->local_port, NULL,
+                                                   NULL, NULL) : NULL;
+        OK(srv_ss != NULL && cli_ss != NULL && to_cli_ss != NULL,
+           "callback sessions opened for SNMP_MSG_REPORT test");
+        if (cli_ss && to_cli_ss) {
+            cli_ss->version = T110_CB_VERSION;
+            free(cli_ss->community);
+            cli_ss->community = (u_char *)strdup("public");
+            cli_ss->community_len = 6;
+            cli_ss->retries = 0;
+            cli_ss->timeout = 500000;
+            to_cli_ss->version = T110_CB_VERSION;
+            free(to_cli_ss->community);
+            to_cli_ss->community = (u_char *)strdup("public");
+            to_cli_ss->community_len = 6;
+
+            sessp = snmp_sess_pointer(cli_ss);
+            req_pdu = snmp_pdu_create(SNMP_MSG_GET);
+            snmp_add_null_var(req_pdu, test_oid, OID_LENGTH(test_oid));
+            memset(&rpt_ctx, 0, sizeof(rpt_ctx));
+            reqid = snmp_sess_async_send(sessp, req_pdu, t110_report_cb,
+                                         &rpt_ctx);
+            if (!reqid)
+                snmp_free_pdu(req_pdu);
+
+            rpt_pdu = snmp_pdu_create(SNMP_MSG_REPORT);
+            rpt_pdu->version = T110_CB_VERSION;
+            rpt_pdu->reqid = reqid;
+            snmp_pdu_add_variable(rpt_pdu, unknown_user_oid,
+                                  OID_LENGTH(unknown_user_oid),
+                                  ASN_COUNTER, &zero_cnt, sizeof(zero_cnt));
+            snmp_send(to_cli_ss, rpt_pdu);
+
+            FD_ZERO(&fdset);
+            timerclear(&timeout);
+            block = 1;
+            snmp_sess_select_info(sessp, &numfds, &fdset, &timeout, &block);
+            snmp_sess_read(sessp, &fdset);
+            OK(rpt_ctx.calls == 1 &&
+               rpt_ctx.last_op == NETSNMP_CALLBACK_OP_SEC_ERROR,
+               "SNMP_MSG_REPORT invokes async callback once with OP_SEC_ERROR");
+
+            req_pdu = snmp_pdu_create(SNMP_MSG_GET);
+            snmp_add_null_var(req_pdu, test_oid, OID_LENGTH(test_oid));
+            rpt_pdu = snmp_pdu_create(SNMP_MSG_REPORT);
+            rpt_pdu->version = T110_CB_VERSION;
+            rpt_pdu->reqid = req_pdu->reqid;
+            snmp_pdu_add_variable(rpt_pdu, unknown_user_oid,
+                                  OID_LENGTH(unknown_user_oid),
+                                  ASN_COUNTER, &zero_cnt, sizeof(zero_cnt));
+            snmp_send(to_cli_ss, rpt_pdu);
+
+            rc = snmp_synch_response(cli_ss, req_pdu, &resp_pdu);
+            OK(rc == STAT_ERROR && resp_pdu == NULL &&
+               cli_ss->s_snmp_errno == SNMPERR_UNKNOWN_USER_NAME,
+               "snmp_synch_response preserves SNMPERR_UNKNOWN_USER_NAME on REPORT");
+            if (resp_pdu)
+                snmp_free_pdu(resp_pdu);
+        }
+        if (to_cli_ss)
+            snmp_close(to_cli_ss);
+        if (cli_ss)
+            snmp_close(cli_ss);
+        if (srv_ss)
+            snmp_close(srv_ss);
     }
 #endif
 

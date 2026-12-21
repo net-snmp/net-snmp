@@ -237,9 +237,11 @@ snmp_synch_input(int op,
          * If we already have an error in status, then leave it alone.
          */
         if (state->status == STAT_SUCCESS) {
+            rpt_type = (pdu && pdu->command == SNMP_MSG_REPORT) ?
+                snmpv3_get_report_type(pdu) : SNMPERR_GENERR;
             state->status = STAT_ERROR;
-            session->s_snmp_errno = SNMPERR_GENERR;
-            SET_SNMP_ERROR(SNMPERR_GENERR);
+            session->s_snmp_errno = rpt_type;
+            SET_SNMP_ERROR(rpt_type);
         }
     } else if (op == NETSNMP_CALLBACK_OP_DISCONNECT) {
         state->pdu = NULL;
