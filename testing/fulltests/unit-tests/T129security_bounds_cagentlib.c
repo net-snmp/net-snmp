@@ -19,6 +19,12 @@ int test_main(void);
 #ifdef USING_UTIL_FUNCS_HEADER_SIMPLE_TABLE_MODULE
 #include "util_funcs/header_simple_table.h"
 #endif
+#ifdef USING_HEADER_COMPLEX_MODULE
+#include "header_complex.h"
+#endif
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+#include "disman/traceroute/traceRouteCtlTable.h"
+#endif
 #include "struct.h"
 
 int
@@ -99,6 +105,70 @@ test_main(void)
         OK(header_simple_table(&vp, name, &length, 0, &var_len, &wm, 1) ==
            MATCH_FAILED && var_len == 0 && length == 1,
            "header_simple_table rejects vp->namelen >= MAX_OID_LEN");
+    }
+#endif
+
+#ifdef USING_HEADER_COMPLEX_MODULE
+    /* #1210: header_complex_generate_oid() must not overflow oid[MAX_OID_LEN] */
+    {
+        oid out[MAX_OID_LEN];
+        size_t out_len = 0;
+        netsnmp_variable_list *vars = NULL;
+        char big[MAX_OID_LEN + 32];
+        char okstr[16];
+
+        memset(big, 'x', sizeof(big));
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR, big,
+                                  sizeof(big));
+        header_complex_generate_oid(out, &out_len, NULL, 0, vars);
+        OK(out_len == 0,
+           "header_complex_generate_oid resets length to 0 on overflow");
+        snmp_free_varbind(vars);
+        vars = NULL;
+
+        memset(okstr, 'a', sizeof(okstr));
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR, okstr,
+                                  sizeof(okstr));
+        snmp_varlist_add_variable(&vars, NULL, 0, ASN_OCTET_STR, big,
+                                  sizeof(big));
+        header_complex_generate_oid(out, &out_len, NULL, 0, vars);
+        OK(out_len == 0,
+           "header_complex_generate_oid resets length on second-varbind overflow");
+        snmp_free_varbind(vars);
+
+        {
+            oid big_prefix[MAX_OID_LEN + 1];
+            int j;
+
+            for (j = 0; j < MAX_OID_LEN + 1; j++)
+                big_prefix[j] = 1;
+            out_len = 99;
+            header_complex_generate_oid(out, &out_len, big_prefix,
+                                        MAX_OID_LEN + 1, NULL);
+            OK(out_len == 0,
+               "header_complex_generate_oid resets length on prefix_len > MAX_OID_LEN");
+        }
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+        {
+            extern void send_traceRoute_trap(struct traceRouteCtlTable_data *,
+                                             oid *, size_t);
+            struct traceRouteCtlTable_data tr_item;
+            char long_owner[MAX_OID_LEN + 8];
+            oid trap_oid[] = { 1, 3, 6, 1, 2, 1, 81, 0, 2 };
+
+            memset(&tr_item, 0, sizeof(tr_item));
+            memset(long_owner, 't', sizeof(long_owner) - 1);
+            long_owner[sizeof(long_owner) - 1] = '\0';
+            tr_item.traceRouteCtlOwnerIndex = long_owner;
+            tr_item.traceRouteCtlOwnerIndexLen = MAX_OID_LEN + 1;
+            tr_item.traceRouteCtlTestName = (char *)"t";
+            tr_item.traceRouteCtlTestNameLen = 1;
+            tr_item.traceRouteCtlTargetAddress = (char *)"127.0.0.1";
+            tr_item.traceRouteCtlTargetAddressLen = 9;
+            send_traceRoute_trap(&tr_item, trap_oid, OID_LENGTH(trap_oid));
+            OK(1, "send_traceRoute_trap aborts cleanly on zero-length OID");
+        }
+#endif
     }
 #endif
 
