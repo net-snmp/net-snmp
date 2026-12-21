@@ -1,4 +1,4 @@
-/* HEADER Testing DisMan table row lifetime and query re-entrancy (issues 882, 883, 1155) */
+/* HEADER Testing DisMan table row lifetime and query re-entrancy (issues 882, 883, 1155, 1228) */
 
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-features.h>
@@ -7,10 +7,12 @@
 #include <net-snmp/agent/mib_module_config.h>
 
 #if !defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) || \
-    !(defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && \
+    (!(defined(USING_DISMAN_EXPR_EXPEXPRESSION_MODULE) && \
+       defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE)) && \
+     !(defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && \
       defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && \
       !defined(NETSNMP_FEATURE_REMOVE_MTETRIGGER_REMOVEENTRY) && \
-      !defined(NETSNMP_FEATURE_REMOVE_MTEEVENT_REMOVEENTRY))
+      !defined(NETSNMP_FEATURE_REMOVE_MTEEVENT_REMOVEENTRY)))
 printf("1..0 # skip callback transport or DisMan modules disabled\n");
 __did_plan = 1;
 return 0;
@@ -23,6 +25,12 @@ return 0;
 int test_main(void);
 
 #include <net-snmp/library/snmpCallbackDomain.h>
+#ifdef USING_DISMAN_EXPR_EXPEXPRESSION_MODULE
+#include "disman/expr/expExpression.h"
+#endif
+#ifdef USING_DISMAN_EXPR_EXPOBJECT_MODULE
+#include "disman/expr/expObject.h"
+#endif
 #ifdef USING_DISMAN_EVENT_MTETRIGGER_MODULE
 #include "disman/event/mteTrigger.h"
 #endif
@@ -261,6 +269,80 @@ test_main(void)
                            NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
     init_agent("T131disman");
     init_snmp("T131disman");
+
+#if defined(USING_DISMAN_EXPR_EXPEXPRESSION_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE)
+    {
+        static const oid prefix_oid[] = { 1, 3, 6, 1, 99, 98, 79 };
+        struct _t131_nested_ctx ctx;
+        netsnmp_session *ag_srv, *cli_ss;
+        netsnmp_tdata_row *erow, *orow1;
+        struct expExpression *expr;
+        struct expObject *obj;
+
+        init_expr_table_data();
+        init_expObject_table_data();
+
+        memset(&ctx, 0, sizeof(ctx));
+        ag_srv = netsnmp_callback_open(0, _t131_srv_cb, NULL, NULL);
+        if (ag_srv)
+            ag_srv->callback_magic = &ctx;
+
+        /*
+         * 1d_pfx. EXP_OBJ_FLAG_PREFIX clones expr->pvars across repeated
+         *         expExpression_getData() runs without aliasing or double-free.
+         */
+        cli_ss = _t131_open_cb_client(ag_srv);
+        erow = expExpression_createRow("o131", "pvars_re", 0);
+        orow1 = expObject_createRow("o131", "pvars_re", 1, 0);
+        if (erow && erow->data && orow1 && orow1->data && cli_ss) {
+            expr = (struct expExpression *)erow->data;
+            strlcpy(expr->expExpression, "$1", sizeof(expr->expExpression));
+            memcpy(expr->expPrefix, prefix_oid, sizeof(prefix_oid));
+            expr->expPrefix_len = OID_LENGTH(prefix_oid);
+            expr->session = cli_ss;
+            expr->flags |= EXP_FLAG_ACTIVE | EXP_FLAG_VALID;
+
+            obj = (struct expObject *)orow1->data;
+            obj->flags |= EXP_OBJ_FLAG_PREFIX | EXP_OBJ_FLAG_ACTIVE |
+                          EXP_OBJ_FLAG_VALID;
+
+            memset(&ctx, 0, sizeof(ctx));
+            _t131_srv_calls = 0;
+            expExpression_getData(0, expr);
+            OK(_t131_srv_calls >= 1 && expr->pvars != NULL &&
+               obj->vars != NULL && obj->vars != expr->pvars,
+               "expObject_getData clones expr->pvars for EXP_OBJ_FLAG_PREFIX");
+            expExpression_getData(0, expr);
+            OK(_t131_srv_calls >= 2 && expr->pvars != NULL &&
+               obj->vars != NULL && obj->vars != expr->pvars,
+               "expExpression_getData replaces pvars cleanly on re-entry");
+            expExpression_removeEntry(erow);
+            expObject_removeEntry(orow1);
+        } else {
+            if (orow1)
+                expObject_removeEntry(orow1);
+            if (erow)
+                expExpression_removeEntry(erow);
+            if (cli_ss)
+                snmp_close(cli_ss);
+        }
+
+        if (ag_srv)
+            snmp_close(ag_srv);
+        if (expr_table_data) {
+            while ((erow = netsnmp_tdata_row_first(expr_table_data)) != NULL)
+                expExpression_removeEntry(erow);
+            _t131_delete_table(&expr_table_data);
+        }
+        if (expObject_table_data) {
+            while ((orow1 =
+                    netsnmp_tdata_row_first(expObject_table_data)) != NULL)
+                expObject_removeEntry(orow1);
+            _t131_delete_table(&expObject_table_data);
+        }
+    }
+#endif
 
 #if defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && \
     defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && \
