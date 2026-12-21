@@ -6354,7 +6354,7 @@ snmp_sess_async_send_cp(struct session_list *slp, netsnmp_pdu *pdu,
 {
     int             rc;
 
-    if (slp == NULL) {
+    if (slp == NULL || slp->session == NULL) {
         snmp_errno = SNMPERR_BAD_SESSION;       /*MTCRITICAL_RESOURCE */
         return (0);
     }
@@ -6365,7 +6365,8 @@ snmp_sess_async_send_cp(struct session_list *slp, netsnmp_pdu *pdu,
     _netsnmp_sess_pin_read_depth(slp, NULL);
     rc = _sess_async_send(slp, pdu, callback, cb_data, cp_inc);
     if (rc == 0)
-        SET_SNMP_ERROR(slp->session->s_snmp_errno);
+        SET_SNMP_ERROR(slp->session != NULL ? slp->session->s_snmp_errno :
+                       SNMPERR_BAD_SESSION);
     _netsnmp_sess_unpin_read_depth(slp, NULL);
     return rc;
 }

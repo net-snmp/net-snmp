@@ -78,6 +78,58 @@ t110_report_cb(int operation, netsnmp_session *session, int reqid,
     }
     return 1;
 }
+
+struct _t110_close_send_ctx {
+    void *sessp;
+    netsnmp_session *idle_ss;
+    void *idle_sessp;
+    int cb_calls;
+    int send_rc;
+    int err;
+    int detached_rc;
+    int detached_err;
+};
+
+static int
+t110_close_then_send_cb(int operation, netsnmp_session *session, int reqid,
+                        netsnmp_pdu *pdu, void *magic)
+{
+    struct _t110_close_send_ctx *ctx = (struct _t110_close_send_ctx *)magic;
+    static const oid dummy_oid[] = { 1, 3, 6, 1, 2, 1, 1, 1, 0 };
+    netsnmp_pdu *extra, *extra2;
+
+    (void)operation;
+    (void)session;
+    (void)reqid;
+    (void)pdu;
+    if (!ctx || !ctx->sessp)
+        return 1;
+    ctx->cb_calls++;
+    if (ctx->idle_ss && ctx->idle_sessp) {
+        snmp_close(ctx->idle_ss);
+        ctx->idle_ss = NULL;
+        extra2 = snmp_pdu_create(SNMP_MSG_GET);
+        if (extra2) {
+            snmp_add_null_var(extra2, dummy_oid, OID_LENGTH(dummy_oid));
+            snmp_errno = 0;
+            ctx->detached_rc = snmp_sess_send(ctx->idle_sessp, extra2);
+            ctx->detached_err = snmp_errno;
+            if (ctx->detached_rc == 0)
+                snmp_free_pdu(extra2);
+        }
+    }
+    snmp_sess_close(ctx->sessp);
+    extra = snmp_pdu_create(SNMP_MSG_GET);
+    if (extra) {
+        snmp_add_null_var(extra, dummy_oid, OID_LENGTH(dummy_oid));
+        snmp_errno = 0;
+        ctx->send_rc = snmp_sess_send(ctx->sessp, extra);
+        ctx->err = snmp_errno;
+        if (ctx->send_rc == 0)
+            snmp_free_pdu(extra);
+    }
+    return 1;
+}
 #endif
 
 int
@@ -361,6 +413,89 @@ run_t110(void)
             if (resp_pdu)
                 snmp_free_pdu(resp_pdu);
         }
+        if (to_cli_ss)
+            snmp_close(to_cli_ss);
+        if (cli_ss)
+            snmp_close(cli_ss);
+        if (srv_ss)
+            snmp_close(srv_ss);
+    }
+
+    /*
+     * 2d. Sending on a single-session handle after deferred close inside a
+     * callback (slp != NULL, slp->session == NULL) must fail cleanly instead
+     * of dereferencing slp->session in snmp_sess_async_send_cp().
+     */
+    {
+        netsnmp_session *srv_ss, *cli_ss, *to_cli_ss, *idle_ss;
+        netsnmp_pdu *req_pdu, *rsp_pdu;
+        struct _t110_close_send_ctx cs_ctx;
+        void *sessp;
+        int reqid, numfds = 0, block = 1;
+        fd_set fdset;
+        struct timeval timeout;
+
+        srv_ss = netsnmp_callback_open(0, NULL, NULL, NULL);
+        cli_ss = srv_ss ? netsnmp_callback_open(srv_ss->local_port, NULL, NULL,
+                                                NULL) : NULL;
+        to_cli_ss = cli_ss ? netsnmp_callback_open(cli_ss->local_port, NULL,
+                                                   NULL, NULL) : NULL;
+        idle_ss = to_cli_ss ? netsnmp_callback_open(0, NULL, NULL, NULL) : NULL;
+        OK(srv_ss != NULL && cli_ss != NULL && to_cli_ss != NULL &&
+           idle_ss != NULL,
+           "callback sessions opened for deferred/detached close send test");
+        if (cli_ss && to_cli_ss && idle_ss) {
+            cli_ss->version = T110_CB_VERSION;
+            free(cli_ss->community);
+            cli_ss->community = (u_char *)strdup("public");
+            cli_ss->community_len = 6;
+            cli_ss->retries = 0;
+            cli_ss->timeout = 500000;
+            to_cli_ss->version = T110_CB_VERSION;
+            free(to_cli_ss->community);
+            to_cli_ss->community = (u_char *)strdup("public");
+            to_cli_ss->community_len = 6;
+
+            sessp = snmp_sess_pointer(cli_ss);
+            req_pdu = snmp_pdu_create(SNMP_MSG_GET);
+            snmp_add_null_var(req_pdu, test_oid, OID_LENGTH(test_oid));
+            memset(&cs_ctx, 0, sizeof(cs_ctx));
+            cs_ctx.sessp = sessp;
+            cs_ctx.idle_ss = idle_ss;
+            cs_ctx.idle_sessp = snmp_sess_pointer(idle_ss);
+            cs_ctx.send_rc = -1;
+            cs_ctx.detached_rc = -1;
+            reqid = snmp_sess_async_send(sessp, req_pdu,
+                                         t110_close_then_send_cb, &cs_ctx);
+            if (!reqid)
+                snmp_free_pdu(req_pdu);
+
+            rsp_pdu = snmp_pdu_create(SNMP_MSG_RESPONSE);
+            rsp_pdu->version = T110_CB_VERSION;
+            rsp_pdu->reqid = reqid;
+            snmp_add_null_var(rsp_pdu, test_oid, OID_LENGTH(test_oid));
+            snmp_send(to_cli_ss, rsp_pdu);
+
+            FD_ZERO(&fdset);
+            timerclear(&timeout);
+            numfds = 0;
+            block = 1;
+            snmp_select_info(&numfds, &fdset, &timeout, &block);
+            if (block) {
+                timeout.tv_sec = 5;
+                timeout.tv_usec = 0;
+            }
+            if (select(numfds, &fdset, NULL, NULL, &timeout) > 0)
+                snmp_read(&fdset);
+            OK(cs_ctx.cb_calls == 1 && cs_ctx.detached_rc == 0 &&
+               cs_ctx.detached_err == SNMPERR_BAD_SESSION &&
+               cs_ctx.send_rc == 0 && cs_ctx.err == SNMPERR_BAD_SESSION,
+               "snmp_sess_send on detached and deferred-close sessions fails without NULL deref");
+            cli_ss = NULL;
+            idle_ss = cs_ctx.idle_ss;
+        }
+        if (idle_ss)
+            snmp_close(idle_ss);
         if (to_cli_ss)
             snmp_close(to_cli_ss);
         if (cli_ss)
