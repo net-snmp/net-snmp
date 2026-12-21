@@ -354,6 +354,26 @@ init_snmp("snmpd");
 #endif
 
 /*
+ * 5. netsnmp_get_cache_handler() / netsnmp_cache_create() failure handling (#880)
+ */
+{
+    static const oid cache_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 9999, 2 };
+    netsnmp_mib_handler *ch;
+
+    ch = netsnmp_get_cache_handler(30, NULL, NULL, cache_oid, 0);
+    OK(ch == NULL,
+       "netsnmp_get_cache_handler rejects non-NULL rootoid with zero len");
+    ch = netsnmp_get_cache_handler(30, NULL, NULL, cache_oid, -1);
+    OK(ch == NULL,
+       "netsnmp_get_cache_handler rejects negative rootoid_len cleanly");
+    ch = netsnmp_get_cache_handler(30, NULL, NULL, cache_oid,
+                                   OID_LENGTH(cache_oid));
+    OK(ch != NULL && ch->myvoid != NULL,
+       "netsnmp_get_cache_handler succeeds with valid cache OID");
+    netsnmp_handler_free(ch);
+}
+
+/*
  * 6. netsnmp_table_build_result() resets output OID on failure
  */
 #ifndef NETSNMP_FEATURE_REMOVE_TABLE_BUILD_RESULT
