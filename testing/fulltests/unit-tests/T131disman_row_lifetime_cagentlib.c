@@ -12,7 +12,8 @@
      !(defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && \
       defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && \
       !defined(NETSNMP_FEATURE_REMOVE_MTETRIGGER_REMOVEENTRY) && \
-      !defined(NETSNMP_FEATURE_REMOVE_MTEEVENT_REMOVEENTRY)))
+      !defined(NETSNMP_FEATURE_REMOVE_MTEEVENT_REMOVEENTRY)) && \
+     !defined(USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE))
 printf("1..0 # skip callback transport or DisMan modules disabled\n");
 __did_plan = 1;
 return 0;
@@ -43,6 +44,9 @@ int test_main(void);
 #ifdef USING_DISMAN_EVENT_MTEEVENT_MODULE
 #include "disman/event/mteEvent.h"
 #endif
+#ifdef USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE
+#include "disman/schedule/schedCore.h"
+#endif
 
 static int _t131_srv_calls = 0;
 
@@ -52,6 +56,7 @@ struct _t131_nested_ctx {
     netsnmp_tdata_row *expr_row;
     netsnmp_tdata_row *trig_row;
     netsnmp_tdata_row *ev_row;
+    netsnmp_tdata_row *sched_row;
     int                delete_objs;
     int                delete_expr;
     int                del_at_call;
@@ -110,6 +115,14 @@ _t131_srv_cb(int op, netsnmp_session *sess, int reqid, netsnmp_pdu *pdu,
             mteTrigger_removeEntry(ctx->trig_row);
             ctx->trig_row = NULL;
         }
+    }
+#endif
+
+#ifdef USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE
+    if (ctx && (ctx->del_at_call == 0 || _t131_srv_calls >= ctx->del_at_call) &&
+        ctx->sched_row) {
+        schedTable_removeEntry(ctx->sched_row);
+        ctx->sched_row = NULL;
     }
 #endif
 
@@ -1165,6 +1178,102 @@ test_main(void)
             while ((erow = netsnmp_tdata_row_first(event_table_data)) != NULL)
                 mteEvent_removeEntry(erow);
             _t131_delete_table(&event_table_data);
+        }
+    }
+#endif
+
+#ifdef USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE
+    {
+        static const oid sched_oid[] = { 1, 3, 6, 1, 99, 98, 82, 0 };
+        struct _t131_nested_ctx ctx;
+        netsnmp_session *ag_srv, *cli_ss;
+        netsnmp_tdata_row *srow;
+        struct schedTable_entry *sched;
+
+        init_schedule_container();
+
+        memset(&ctx, 0, sizeof(ctx));
+        ag_srv = netsnmp_callback_open(0, _t131_srv_cb, NULL, NULL);
+        if (ag_srv)
+            ag_srv->callback_magic = &ctx;
+
+        /*
+         * 3a. schedTable_removeEntry() must unregister schedCallbackID so
+         *     an active alarm does not fire after entry destruction.
+         */
+        cli_ss = _t131_open_cb_client(ag_srv);
+        srow = schedTable_createEntry("o131", "sched_alarm");
+        OK(srow != NULL && cli_ss != NULL,
+           "created schedTable row for alarm cancellation test");
+        if (srow && srow->data && cli_ss) {
+            unsigned int saved_alarm;
+
+            sched = (struct schedTable_entry *)srow->data;
+            sched->schedType = SCHED_TYPE_PERIODIC;
+            sched->schedInterval = 60;
+            sched->session = cli_ss;
+            sched->flags |= SCHEDULE_FLAG_ENABLED | SCHEDULE_FLAG_ACTIVE |
+                            SCHEDULE_FLAG_VALID;
+            sched_nextTime(sched);
+            saved_alarm = sched->schedCallbackID;
+            schedTable_removeEntry(srow);
+            srow = NULL;
+            OK(saved_alarm != 0 && snmp_alarm_reset(saved_alarm) != 0,
+               "schedTable_removeEntry unregisters scheduled callback alarm");
+        } else {
+            if (srow)
+                schedTable_removeEntry(srow);
+            if (cli_ss)
+                snmp_close(cli_ss);
+        }
+
+        /*
+         * 3b. Nested schedTable_removeEntry() inside netsnmp_query_set() must
+         *     defer freeing entry and closing entry->session until unwind and
+         *     skip post-query error updates and sched_nextTime().
+         */
+        cli_ss = _t131_open_cb_client(ag_srv);
+        srow = schedTable_createEntry("o131", "sched_nested");
+        if (srow && srow->data && cli_ss) {
+            unsigned int saved_alarm;
+
+            sched = (struct schedTable_entry *)srow->data;
+            sched->schedType = SCHED_TYPE_PERIODIC;
+            sched->schedInterval = 60;
+            memcpy(sched->schedVariable, sched_oid, sizeof(sched_oid));
+            sched->schedVariable_len = OID_LENGTH(sched_oid);
+            sched->schedValue = 9;
+            sched->session = cli_ss;
+            sched->flags |= SCHEDULE_FLAG_ENABLED | SCHEDULE_FLAG_ACTIVE |
+                            SCHEDULE_FLAG_VALID;
+            sched_nextTime(sched);
+            saved_alarm = sched->schedCallbackID;
+
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.sched_row = srow;
+            ctx.del_at_call = 1;
+            ctx.set_err = 1;
+            _t131_srv_calls = 0;
+
+            sched_callback(saved_alarm, sched);
+            OK(_t131_srv_calls == 1 && ctx.sched_row == NULL &&
+               saved_alarm != 0 && snmp_alarm_reset(saved_alarm) != 0,
+               "sched_callback handles nested delete inside netsnmp_query_set");
+            if (ctx.sched_row)
+                schedTable_removeEntry(ctx.sched_row);
+        } else {
+            if (srow)
+                schedTable_removeEntry(srow);
+            if (cli_ss)
+                snmp_close(cli_ss);
+        }
+
+        if (ag_srv)
+            snmp_close(ag_srv);
+        if (schedule_table) {
+            while ((srow = netsnmp_tdata_row_first(schedule_table)) != NULL)
+                schedTable_removeEntry(srow);
+            _t131_delete_table(&schedule_table);
         }
     }
 #endif
