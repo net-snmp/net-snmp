@@ -92,6 +92,36 @@ if ISDEFINED USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE; then
     CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.*destroy"
 fi
 
+# #1155: nsVacmAccessTable create/UNDO rollback, authType validation, and vacmAccessStatus destroy UAF
+if ISDEFINED USING_AGENT_NSVACMACCESSTABLE_MODULE &&
+   ISDEFINED USING_MIBII_VACM_VARS_MODULE; then
+    CAPTURE "$SNMPSET $ARGS NET-SNMP-VACM-MIB::nsVacmStatus.\"g1155\".\"c\".3.1.\"read\" i 4 NET-SNMP-VACM-MIB::nsVacmViewName.\"g1155\".\"c\".3.1.\"read\" s v1"
+    CHECK "^NET-SNMP-VACM-MIB::nsVacmViewName.*= STRING: v1$"
+    CAPTURE "$SNMPGET $ARGS NET-SNMP-VACM-MIB::nsVacmViewName.\"g1155\".\"c\".3.1.\"read\""
+    CHECK "= STRING: v1$"
+    # Reject invalid authType tokens (>= 20 bytes / unknown) on all columns without orphan RS_NOTREADY
+    CAPTURE "$SNMPSET $ARGS NET-SNMP-VACM-MIB::nsVacmStatus.\"gbad\".\"c\".3.1.\"twentybyteslongtoken0\" i 4"
+    CHECK "Error in packet"
+    CAPTURE "$SNMPGET $ARGS SNMP-VIEW-BASED-ACM-MIB::vacmAccessStatus.\"gbad\".\"c\".3.1"
+    CHECK "No Such"
+    CAPTURE "$SNMPSET $ARGS NET-SNMP-VACM-MIB::nsVacmViewName.\"g1155\".\"c\".3.1.\"bogus\" s v1"
+    CHECK "Error in packet"
+    CAPTURE "$SNMPSET $ARGS .1.3.6.1.4.1.8072.1.9.1.1.5.0.1.99.3.1.4.114.101.97.100 i 4"
+    CHECK "Error in packet"
+    CAPTURE "$SNMPSET $ARGS NET-SNMP-VACM-MIB::nsVacmStatus.\"g1155\".\"c\".3.4.\"read\" i 4"
+    CHECK "Error in packet"
+    CAPTURE "$SNMPSET $ARGS SNMP-VIEW-BASED-ACM-MIB::vacmAccessStatus.\"g1155\".\"c\".3.1 i 6 NET-SNMP-VACM-MIB::nsVacmViewName.\"g1155\".\"c\".3.1.\"read\" s v2 NET-SNMP-VACM-MIB::nsVacmContextMatch.\"g1155\".\"c\".3.1.\"read\" i 2"
+    CHECK "^SNMP-VIEW-BASED-ACM-MIB::vacmAccessStatus.*= INTEGER: destroy"
+    CAPTURE "$SNMPGET $ARGS SNMP-VIEW-BASED-ACM-MIB::vacmAccessStatus.\"g1155\".\"c\".3.1"
+    CHECK "No Such"
+    if ISDEFINED USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE; then
+        CAPTURE "$SNMPSET $ARGS NET-SNMP-VACM-MIB::nsVacmStatus.\"g1155f\".\"c\".3.1.\"read\" i 4 .1.3.6.1.2.1.88.1.2.5.1.1.1.111.110.111 i 1"
+        CHECK "Error in packet"
+        CAPTURE "$SNMPGET $ARGS SNMP-VIEW-BASED-ACM-MIB::vacmAccessStatus.\"g1155f\".\"c\".3.1"
+        CHECK "No Such"
+    fi
+fi
+
 STOPAGENT
 
 CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "Sanitizer"
