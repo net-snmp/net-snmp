@@ -481,6 +481,27 @@ init_snmp("snmpd");
 }
 #endif
 
+#ifdef USING_SCTP_MIB_SCTPTABLES_COMMON_MODULE
+{
+    extern void sctpAssocTable_delete_invalid(netsnmp_container *);
+    extern void sctpAssocRemAddrTable_delete_invalid(netsnmp_container *);
+    extern void sctpAssocLocalAddrTable_delete_invalid(netsnmp_container *);
+    netsnmp_container *dummy = netsnmp_container_find("binary_array");
+
+    OK(dummy != NULL, "allocated dummy binary_array container for SCTP test");
+    netsnmp_container_free_list();
+    sctpAssocTable_delete_invalid(NULL);
+    sctpAssocRemAddrTable_delete_invalid(NULL);
+    sctpAssocLocalAddrTable_delete_invalid(NULL);
+    sctpAssocTable_delete_invalid(dummy);
+    sctpAssocRemAddrTable_delete_invalid(dummy);
+    sctpAssocLocalAddrTable_delete_invalid(dummy);
+    if (dummy)
+        CONTAINER_FREE(dummy);
+    OK(1, "sctp-mib invalid-row cleanup handles NULL container and lifo alloc failure");
+}
+#endif
+
 snmp_shutdown("snmpd");
 shutdown_agent();
 
