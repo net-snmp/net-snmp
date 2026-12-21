@@ -77,6 +77,17 @@ if ISDEFINED USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE; then
     CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.*createAndWait"
     CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlInitialTtl.\"o\".\"t\" u 0"
     CHECK "wrongValue"
+    # #1155: traceRouteCtlRowStatus destroy+UNDO must preserve traceRouteResults
+    CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlTargetAddressType.\"o\".\"t\" i 1 DISMAN-TRACEROUTE-MIB::traceRouteCtlTargetAddress.\"o\".\"t\" s 127.0.0.1 DISMAN-TRACEROUTE-MIB::traceRouteCtlFrequency.\"o\".\"t\" u 3600 DISMAN-TRACEROUTE-MIB::traceRouteCtlAdminStatus.\"o\".\"t\" i 1"
+    CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteCtlAdminStatus.*enabled"
+    CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.\"o\".\"t\" i 1"
+    CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.*active"
+    if ISDEFINED USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE; then
+        CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.\"o\".\"t\" i 6 .1.3.6.1.2.1.88.1.2.5.1.1.1.111.110.111 i 1"
+        CHECK "Error in packet"
+        CAPTURE "$SNMPGET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteResultsIpTgtAddr.\"o\".\"t\""
+        CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteResultsIpTgtAddr.*127\\.0\\.0\\.1"
+    fi
     CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.\"o\".\"t\" i 6"
     CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.*destroy"
 fi

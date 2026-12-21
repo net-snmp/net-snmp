@@ -67,6 +67,17 @@ extern void     init_resultsTable(struct pingCtlTable_data *item);
 extern int      pingProbeHistoryTable_add(
     struct pingProbeHistoryTable_data *thedata);
 #endif
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+#include "header_complex.h"
+#include "disman/traceroute/traceRouteCtlTable.h"
+#include "disman/traceroute/traceRouteResultsTable.h"
+extern int      traceRouteResultsTable_add(
+    struct traceRouteCtlTable_data *thedata);
+extern int      traceRouteProbeHistoryTable_add(
+    struct traceRouteProbeHistoryTable_data *thedata);
+extern int      traceRouteHopsTable_add(
+    struct traceRouteHopsTable_data *thedata);
+#endif
 
 /* UCD-SNMP config parsers */
 extern void execfix_parse_config(const char *token, char *cptr);
@@ -1162,6 +1173,328 @@ init_snmp("snmpd");
             }
         }
     }
+
+    /*
+     * 5f. Issue 1155: traceRouteCtlRowStatus RS_DESTROY followed by UNDO
+     *     must not free or re-add child tables prematurely.
+     */
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+    {
+        oid tr_oid[] = {
+            1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 27, 2, 'o', '1', 2, 't', 'r'
+        };
+        size_t tr_len = OID_LENGTH(tr_oid);
+        struct traceRouteCtlTable_data *ctl;
+        struct traceRouteResultsTable_data *res;
+        struct traceRouteProbeHistoryTable_data *hist;
+        struct traceRouteHopsTable_data *hop;
+        long val_create = RS_CREATEANDWAIT;
+        long val_destroy = RS_DESTROY;
+        int rc;
+
+        rc = write_traceRouteCtlRowStatus(RESERVE1, (u_char *)&val_create,
+                                          ASN_INTEGER, sizeof(val_create),
+                                          NULL, tr_oid, tr_len);
+        rc |= write_traceRouteCtlRowStatus(RESERVE2, (u_char *)&val_create,
+                                           ASN_INTEGER, sizeof(val_create),
+                                           NULL, tr_oid, tr_len);
+        rc |= write_traceRouteCtlRowStatus(ACTION, (u_char *)&val_create,
+                                           ASN_INTEGER, sizeof(val_create),
+                                           NULL, tr_oid, tr_len);
+        rc |= write_traceRouteCtlRowStatus(COMMIT, (u_char *)&val_create,
+                                           ASN_INTEGER, sizeof(val_create),
+                                           NULL, tr_oid, tr_len);
+        OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL,
+           "created traceRouteCtlTable row for RS_DESTROY undo test");
+
+        ctl = traceRouteCtlTableStorage ?
+            (struct traceRouteCtlTable_data *)traceRouteCtlTableStorage->data :
+            NULL;
+        if (ctl) {
+            res = SNMP_MALLOC_STRUCT(traceRouteResultsTable_data);
+            if (res) {
+                res->traceRouteCtlOwnerIndex = strdup("o1");
+                res->traceRouteCtlOwnerIndexLen = 2;
+                res->traceRouteCtlTestName = strdup("tr");
+                res->traceRouteCtlTestNameLen = 2;
+                res->traceRouteResultsIpTgtAddrType = 1;
+                res->traceRouteResultsIpTgtAddr = strdup("127.0.0.1");
+                res->traceRouteResultsIpTgtAddrLen = 9;
+                res->traceRouteResultsLastGoodPath = (u_char *)strdup("");
+                res->traceRouteResultsLastGoodPathLen = 0;
+                ctl->traceRouteResults = res;
+                traceRouteResultsTable_add(ctl);
+            }
+
+            hist = SNMP_MALLOC_STRUCT(traceRouteProbeHistoryTable_data);
+            if (hist) {
+                hist->traceRouteCtlOwnerIndex = strdup("o1");
+                hist->traceRouteCtlOwnerIndexLen = 2;
+                hist->traceRouteCtlTestName = strdup("tr");
+                hist->traceRouteCtlTestNameLen = 2;
+                hist->traceRouteProbeHistoryIndex = 1;
+                hist->traceRouteProbeHistoryHopIndex = 1;
+                hist->traceRouteProbeHistoryProbeIndex = 1;
+                hist->traceRouteProbeHistoryHAddr = strdup("127.0.0.1");
+                hist->traceRouteProbeHistoryHAddrLen = 9;
+                hist->traceRouteProbeHistoryTime = (u_char *)strdup("");
+                hist->traceRouteProbeHistoryTimeLen = 0;
+                ctl->traceRouteProbeHis = hist;
+                traceRouteProbeHistoryTable_add(hist);
+            }
+
+            hop = SNMP_MALLOC_STRUCT(traceRouteHopsTable_data);
+            if (hop) {
+                hop->traceRouteCtlOwnerIndex = strdup("o1");
+                hop->traceRouteCtlOwnerIndexLen = 2;
+                hop->traceRouteCtlTestName = strdup("tr");
+                hop->traceRouteCtlTestNameLen = 2;
+                hop->traceRouteHopsHopIndex = 1;
+                hop->traceRouteHopsIpTgtAddress = strdup("127.0.0.1");
+                hop->traceRouteHopsIpTgtAddressLen = 9;
+                hop->traceRouteHopsLastGoodProbe = (u_char *)strdup("");
+                hop->traceRouteHopsLastGoodProbeLen = 0;
+                ctl->traceRouteHops = hop;
+                traceRouteHopsTable_add(hop);
+            }
+
+            rc = write_traceRouteCtlRowStatus(RESERVE1, (u_char *)&val_destroy,
+                                              ASN_INTEGER, sizeof(val_destroy),
+                                              NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(RESERVE2, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(ACTION, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(UNDO, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL &&
+               traceRouteResultsTableStorage != NULL &&
+               traceRouteProbeHistoryTableStorage != NULL &&
+               traceRouteHopsTableStorage != NULL,
+               "write_traceRouteCtlRowStatus RS_DESTROY+UNDO preserves child tables");
+
+            rc = write_traceRouteCtlRowStatus(RESERVE1, (u_char *)&val_destroy,
+                                              ASN_INTEGER, sizeof(val_destroy),
+                                              NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(RESERVE2, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(ACTION, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(COMMIT, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage == NULL &&
+               traceRouteResultsTableStorage == NULL &&
+               traceRouteProbeHistoryTableStorage == NULL &&
+               traceRouteHopsTableStorage == NULL,
+               "write_traceRouteCtlRowStatus RS_DESTROY+COMMIT frees row and child tables");
+        }
+
+        /*
+         * Multi-varbind SET: RS_DESTROY + sibling DSField ACTION/UNDO and
+         * simultaneous two-row DESTROY + CREATEANDWAIT rollback.
+         */
+        {
+            oid tr_rs1[] = {
+                1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 27, 2, 'o', '1', 2, 't', '1'
+            };
+            oid tr_ds1[] = {
+                1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 11, 2, 'o', '1', 2, 't', '1'
+            };
+            oid tr_rs2[] = {
+                1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 27, 2, 'o', '1', 2, 't', '2'
+            };
+            size_t rs1_len = OID_LENGTH(tr_rs1);
+            size_t ds1_len = OID_LENGTH(tr_ds1);
+            size_t rs2_len = OID_LENGTH(tr_rs2);
+            long val_cw = RS_CREATEANDWAIT;
+            long val_del = RS_DESTROY;
+            long val_ds = 9;
+
+            rc = write_traceRouteCtlRowStatus(
+                RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                COMMIT, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs1, rs1_len);
+            OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL,
+               "created traceRouteCtlTable row t1 for multi-varbind SET tests");
+
+            rc = write_traceRouteCtlRowStatus(
+                RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlDSField(
+                RESERVE1, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                NULL, tr_ds1, ds1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlDSField(
+                RESERVE2, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                NULL, tr_ds1, ds1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlDSField(
+                ACTION, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                NULL, tr_ds1, ds1_len);
+            OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL,
+               "write_traceRouteCtlRowStatus RS_DESTROY keeps row visible to sibling ACTION");
+            rc |= write_traceRouteCtlRowStatus(
+                UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlDSField(
+                UNDO, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                NULL, tr_ds1, ds1_len);
+            ctl = traceRouteCtlTableStorage ?
+                (struct traceRouteCtlTable_data *)
+                traceRouteCtlTableStorage->data : NULL;
+            OK(rc == SNMP_ERR_NOERROR && ctl != NULL &&
+               ctl->traceRouteCtlDSField == 0,
+               "traceRouteCtlTable RS_DESTROY+sibling UNDO restores field and row");
+
+            rc = write_traceRouteCtlRowStatus(
+                RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs2, rs2_len);
+            rc |= write_traceRouteCtlRowStatus(
+                RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs2, rs2_len);
+            rc |= write_traceRouteCtlRowStatus(
+                ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs2, rs2_len);
+            rc |= write_traceRouteCtlRowStatus(
+                UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                UNDO, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs2, rs2_len);
+            OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL &&
+               traceRouteCtlTableStorage->next == NULL,
+               "traceRouteCtlTable multi-row DESTROY+CREATEANDWAIT UNDO preserves existing row");
+
+            /* RS_DESTROY (VB0) + TargetAddress (VB1) + DSField (VB2) COMMIT */
+            {
+                oid tr_ta1[] = {
+                    1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 4, 2, 'o', '1', 2, 't', '1'
+                };
+                size_t ta1_len = OID_LENGTH(tr_ta1);
+
+                rc = write_traceRouteCtlRowStatus(
+                    RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlTargetAddress(
+                    RESERVE1, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    tr_ta1, ta1_len);
+                rc |= write_traceRouteCtlDSField(
+                    RESERVE1, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, tr_ds1, ds1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlTargetAddress(
+                    RESERVE2, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    tr_ta1, ta1_len);
+                rc |= write_traceRouteCtlDSField(
+                    RESERVE2, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, tr_ds1, ds1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlTargetAddress(
+                    ACTION, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    tr_ta1, ta1_len);
+                rc |= write_traceRouteCtlDSField(
+                    ACTION, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, tr_ds1, ds1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlTargetAddress(
+                    COMMIT, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    tr_ta1, ta1_len);
+                rc |= write_traceRouteCtlDSField(
+                    COMMIT, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, tr_ds1, ds1_len);
+                OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage == NULL,
+                   "traceRouteCtlTable RS_DESTROY+TargetAddress+DSField COMMIT frees row without leak");
+            }
+
+            /* RS_ACTIVE AdminStatus=1 (VB0) + RS_DESTROY (VB1) COMMIT */
+            {
+                oid tr_as1[] = {
+                    1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 19, 2, 'o', '1', 2, 't', '1'
+                };
+                size_t as1_len = OID_LENGTH(tr_as1);
+                long val_go = RS_CREATEANDGO;
+                long val_en = 1;
+
+                rc = write_traceRouteCtlRowStatus(
+                    RESERVE1, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    RESERVE2, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    ACTION, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    COMMIT, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, tr_rs1, rs1_len);
+                OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL,
+                   "created RS_ACTIVE traceRouteCtlTable row t1 for AdminStatus+DESTROY test");
+
+                rc = write_traceRouteCtlAdminStatus(
+                    RESERVE1, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, tr_as1, as1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlAdminStatus(
+                    RESERVE2, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, tr_as1, as1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlAdminStatus(
+                    ACTION, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, tr_as1, as1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlAdminStatus(
+                    COMMIT, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, tr_as1, as1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                OK(rc == SNMP_ERR_NOERROR &&
+                   traceRouteCtlTableStorage == NULL &&
+                   traceRouteResultsTableStorage == NULL,
+                   "traceRouteCtlTable AdminStatus+RS_DESTROY COMMIT skips arming timer before destroy");
+            }
+        }
+    }
+#endif
 }
 #endif
 
