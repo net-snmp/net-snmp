@@ -4244,6 +4244,8 @@ check_getnext_results(netsnmp_agent_session *asp)
     for (i = 0; i <= old_treecache_num; i++) {
         for (request = old_treecache[i].requests_begin; request;
              request = request->next) {
+            if (NULL == request->requestvb)
+                continue;
 
             /*
              * If we have just done the special case AgentX GET, then any
@@ -4336,7 +4338,7 @@ check_getnext_results(netsnmp_agent_session *asp)
             }
 
             if (special && asp->mode == SNMP_MSG_GETBULK &&
-                request->repeat > 0 && request->requestvb &&
+                request->repeat > 0 &&
                 request->requestvb->type != ASN_NULL &&
                 request->requestvb->type != ASN_PRIV_RETRY) {
                 netsnmp_request_info *next_req = request->next;
