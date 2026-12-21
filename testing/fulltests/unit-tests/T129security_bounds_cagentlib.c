@@ -34,6 +34,10 @@ int test_main(void);
 #ifdef USING_HOST_DATA_ACCESS_SWRUN_MODULE
 #include "host/data_access/swrun_private.h"
 #endif
+#ifdef USING_IP_MIB_INETNETTOMEDIATABLE_INETNETTOMEDIATABLE_DATA_ACCESS_MODULE
+#include <net-snmp/data_access/arp.h>
+#include "ip-mib/inetNetToMediaTable/inetNetToMediaTable.h"
+#endif
 #include "struct.h"
 
 static u_char *
@@ -638,6 +642,22 @@ test_main(void)
 
     snmp_shutdown("T129security");
     shutdown_agent();
+
+#ifdef USING_IP_MIB_INETNETTOMEDIATABLE_INETNETTOMEDIATABLE_DATA_ACCESS_MODULE
+    /* #917: ARP GC must tolerate NULL access/magic and NULL lifo container */
+    {
+        struct netsnmp_arp_access_s access;
+        netsnmp_container dummy_container;
+
+        inetNetToMediaTable_arp_gc(NULL);
+        memset(&access, 0, sizeof(access));
+        inetNetToMediaTable_arp_gc(&access);
+        memset(&dummy_container, 0, sizeof(dummy_container));
+        access.magic = &dummy_container;
+        inetNetToMediaTable_arp_gc(&access);
+        OK(1, "inetNetToMediaTable_arp_gc handles NULL lifo container safely");
+    }
+#endif
 
     /* build_oid() rejects NULL outputs, overlong prefixes, and handles valid indexes */
     {
