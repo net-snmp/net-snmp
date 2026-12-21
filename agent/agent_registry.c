@@ -1109,6 +1109,85 @@ netsnmp_subtree_find(const oid *name, size_t len, netsnmp_subtree *subtree,
 /**  @} */
 /* End of Subtrees maintaining code */
 
+static const char *
+_copy_context_name(const char *context, char *buf, size_t buf_size,
+                   char **heap_out, int *copied_ok)
+{
+    size_t          len;
+
+    *heap_out = NULL;
+    if (!context) {
+        *copied_ok = 1;
+        return NULL;
+    }
+    len = strlen(context);
+    if (len < buf_size) {
+        memcpy(buf, context, len + 1);
+        *copied_ok = 1;
+        return buf;
+    }
+    *heap_out = strdup(context);
+    *copied_ok = (*heap_out != NULL);
+    return *heap_out;
+}
+
+static void
+_defer_or_free_ctx_subtree(netsnmp_subtree *sub, const char *context,
+                           int ctx_ok, netsnmp_subtree **deferred_ctx_sub)
+{
+    if (!ctx_ok && *deferred_ctx_sub == NULL && sub->reginfo &&
+        sub->reginfo->contextName == context)
+        *deferred_ctx_sub = sub;
+    else
+        netsnmp_subtree_free(sub);
+}
+
+static int
+unregister_mib_table_row_session(oid * name, size_t len, int priority,
+                                 int var_subid, oid range_ubound,
+                                 oid registration_ubound,
+                                 const char *context,
+                                 netsnmp_session *session);
+
+static void
+_netsnmp_rollback_range_mib(oid *mibloc, size_t mibloclen, int priority,
+                            int range_subid, oid last_subid,
+                            oid range_ubound, const char *context,
+                            netsnmp_session *ss, netsnmp_subtree *sub2,
+                            int old_lookup_cache_val)
+{
+    char            ctx_buf[256];
+    char           *ctx_copy = NULL;
+    const char     *ctx;
+    int             ctx_ok;
+
+    ctx = _copy_context_name(context, ctx_buf, sizeof(ctx_buf), &ctx_copy,
+                             &ctx_ok);
+    if (!ctx_ok)
+        ctx = context;
+    if (sub2 != NULL && !ctx_ok) {
+        if (sub2->prev != NULL || sub2->next != NULL ||
+            netsnmp_subtree_find_first(ctx) == sub2)
+            netsnmp_remove_subtree(sub2);
+        netsnmp_subtree_free(sub2);
+        sub2 = NULL;
+    }
+    if (!ctx_ok)
+        invalidate_lookup_cache(ctx);
+    unregister_mib_table_row_session(mibloc, mibloclen, priority, range_subid,
+                                     last_subid, range_ubound, ctx, ss);
+    if (sub2 != NULL) {
+        if (sub2->prev != NULL || sub2->next != NULL ||
+            netsnmp_subtree_find_first(ctx) == sub2)
+            netsnmp_remove_subtree(sub2);
+        netsnmp_subtree_free(sub2);
+    }
+    netsnmp_set_lookup_cache_size(old_lookup_cache_val);
+    if (ctx_ok)
+        invalidate_lookup_cache(ctx);
+    free(ctx_copy);
+}
+
 /** @defgroup agent_mib_registering Registering and unregistering MIB subtrees.
  *     Adding and removing MIB nodes to the database under their contexts.
  *   @ingroup agent_registry
@@ -1246,12 +1325,11 @@ netsnmp_register_mib(const char *moduleName,
             ++i;
 	    sub2 = netsnmp_subtree_deepcopy(subtree);
 
-	    if (sub2 == NULL) {
-                unregister_mib_table_row_session(
-                    mibloc, mibloclen, priority, range_subid, i - 1,
-                    range_ubound, context, ss);
-                netsnmp_set_lookup_cache_size(old_lookup_cache_val);
-                invalidate_lookup_cache(context);
+            if (sub2 == NULL) {
+                _netsnmp_rollback_range_mib(mibloc, mibloclen, priority,
+                                            range_subid, i - 1, range_ubound,
+                                            context, ss, NULL,
+                                            old_lookup_cache_val);
                 return MIB_REGISTRATION_FAILED;
             }
 
@@ -1272,15 +1350,10 @@ netsnmp_register_mib(const char *moduleName,
 
             res = netsnmp_subtree_load(sub2, context);
             if (res != MIB_REGISTERED_OK) {
-                unregister_mib_table_row_session(
-                    mibloc, mibloclen, priority, range_subid, i - 1,
-                    range_ubound, context, ss);
-                if (sub2->prev != NULL || sub2->next != NULL ||
-                    netsnmp_subtree_find_first(context) == sub2)
-                    netsnmp_remove_subtree(sub2);
-		netsnmp_subtree_free(sub2);
-                netsnmp_set_lookup_cache_size(old_lookup_cache_val);
-                invalidate_lookup_cache(context);
+                _netsnmp_rollback_range_mib(mibloc, mibloclen, priority,
+                                            range_subid, i - 1, range_ubound,
+                                            context, ss, sub2,
+                                            old_lookup_cache_val);
                 return res;
             }
         }
@@ -1860,22 +1933,38 @@ unregister_mib_table_row_session(oid * name, size_t len, int priority,
                                  const char *context,
                                  netsnmp_session *session)
 {
-    netsnmp_subtree *list, *myptr, *futureptr;
+    netsnmp_subtree *list, *myptr, *futureptr, *deferred_ctx_sub = NULL;
     netsnmp_subtree *prev, *child;       /* loop through children */
     struct register_parameters reg_parms;
-    oid             range_lbound = name[var_subid - 1];
+    oid             range_lbound;
     int             unregistered = 0;
+    oid             name_buf[MAX_OID_LEN];
+    char            ctx_buf[256];
+    char           *context_copy = NULL;
+    const char     *ctx;
+    int             ctx_ok;
 
     DEBUGMSGTL(("register_mib", "unregistering "));
     DEBUGMSGOIDRANGE(("register_mib", name, len, var_subid, range_ubound));
     DEBUGMSG(("register_mib", "\n"));
 
+    if (len == 0 || len > MAX_OID_LEN || var_subid < 1 ||
+        (size_t)var_subid > len)
+        return MIB_NO_SUCH_REGISTRATION;
+
+    range_lbound = name[var_subid - 1];
     if (range_lbound > range_ubound)
         return MIB_NO_SUCH_REGISTRATION;
 
+    memcpy(name_buf, name, len * sizeof(oid));
+    ctx = _copy_context_name(context, ctx_buf, sizeof(ctx_buf),
+                             &context_copy, &ctx_ok);
+    if (!ctx_ok)
+        ctx = context;
+
     for (;;) {
-        list = netsnmp_subtree_find(name, len, 
-				netsnmp_subtree_find_first(context), context);
+        list = netsnmp_subtree_find(name_buf, len,
+                                    netsnmp_subtree_find_first(ctx), ctx);
 
         if (list == NULL) {
             goto next_subid;
@@ -1884,8 +1973,8 @@ unregister_mib_table_row_session(oid * name, size_t len, int priority,
         for (child = list, prev = NULL; child != NULL;
              prev = child, child = child->children) {
 
-            if (registration_matches(child, name, len, priority, var_subid,
-                                     registration_ubound, session)) {
+            if (registration_matches(child, name_buf, len, priority,
+                                     var_subid, registration_ubound, session)) {
                 break;          /* found it */
             }
         }
@@ -1894,7 +1983,7 @@ unregister_mib_table_row_session(oid * name, size_t len, int priority,
             goto next_subid;
         }
 
-        netsnmp_subtree_unload(child, prev, context);
+        netsnmp_subtree_unload(child, prev, ctx);
         unregistered = 1;
         myptr = child;          /* remember this for later */
 
@@ -1906,11 +1995,12 @@ unregister_mib_table_row_session(oid * name, size_t len, int priority,
             for (child = list, prev = NULL; child != NULL;
                  prev = child, child = child->children) {
 
-                if (registration_matches(child, name, len, priority,
+                if (registration_matches(child, name_buf, len, priority,
                                          var_subid, registration_ubound,
                                          session)) {
-                    netsnmp_subtree_unload(child, prev, context);
-                    netsnmp_subtree_free(child);
+                    netsnmp_subtree_unload(child, prev, ctx);
+                    _defer_or_free_ctx_subtree(child, context, ctx_ok,
+                                               &deferred_ctx_sub);
                     break;
                 }
             }
@@ -1920,27 +2010,34 @@ unregister_mib_table_row_session(oid * name, size_t len, int priority,
                 break;
             }
         }
-        netsnmp_subtree_free(myptr);
+        _defer_or_free_ctx_subtree(myptr, context, ctx_ok, &deferred_ctx_sub);
 
 next_subid:
-        if (name[var_subid - 1] == range_ubound)
+        if (name_buf[var_subid - 1] == range_ubound)
             break;
-        ++name[var_subid - 1];
+        ++name_buf[var_subid - 1];
     }
 
-    name[var_subid - 1] = range_lbound;
-    if (session != NULL && !unregistered)
+    name_buf[var_subid - 1] = range_lbound;
+    if (session != NULL && !unregistered) {
+        if (deferred_ctx_sub != NULL)
+            netsnmp_subtree_free(deferred_ctx_sub);
+        free(context_copy);
         return MIB_NO_SUCH_REGISTRATION;
+    }
     memset(&reg_parms, 0x0, sizeof(reg_parms));
-    reg_parms.name = name;
+    reg_parms.name = name_buf;
     reg_parms.namelen = len;
     reg_parms.priority = priority;
     reg_parms.range_subid = var_subid;
     reg_parms.range_ubound = registration_ubound;
     reg_parms.flags = 0x00;     /*  this is okay I think  */
-    reg_parms.contextName = context;
+    reg_parms.contextName = ctx;
     snmp_call_callbacks(SNMP_CALLBACK_APPLICATION,
                         SNMPD_CALLBACK_UNREGISTER_OID, &reg_parms);
+    if (deferred_ctx_sub != NULL)
+        netsnmp_subtree_free(deferred_ctx_sub);
+    free(context_copy);
 
     return MIB_UNREGISTERED_OK;
 }
