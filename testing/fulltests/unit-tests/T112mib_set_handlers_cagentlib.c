@@ -16,6 +16,9 @@
 #include <net-snmp/library/vacm.h>
 #include "target/snmpTargetAddrEntry_data.h"
 #include "target/snmpTargetParamsEntry_data.h"
+#ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
+#include "notification/snmpNotifyFilterProfileTable_data.h"
+#endif
 #include "agent/extend.h"
 #include "utilities/execute.h"
 #include "ucd-snmp/pass_common.h"
@@ -55,7 +58,9 @@ extern WriteMethod write_vacmViewStatus;
 extern WriteMethod write_snmpNotifyTag;
 extern WriteMethod write_snmpNotifyRowStatus;
 extern WriteMethod write_snmpNotifyFilterProfileName;
+extern WriteMethod write_snmpNotifyFilterProfileStorType;
 extern WriteMethod write_snmpNotifyFilterProfileRowStatus;
+extern void        set_current_agent_session(netsnmp_agent_session *asp);
 
 /* Extend and Logging handlers */
 extern Netsnmp_Node_Handler handle_nsExtendConfigTable;
@@ -429,6 +434,287 @@ init_snmp("snmpd");
                                                  prof_oid, prof_len);
     OK(rc == SNMP_ERR_NOERROR,
        "write_snmpNotifyFilterProfileRowStatus and Name FREE clean up StorageNew without leak");
+    /* 3d. snmpNotifyFilterProfileTable RS_DESTROY+sibling & multi-row SET */
+    {
+        extern struct snmpNotifyFilterProfileTable_data *
+        snmpNotifyFilterProfileTable_find(const char *name, size_t len);
+        struct snmpNotifyFilterProfileTable_data *fp1, *fp2;
+        oid prof_name[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 1, 'f', '1' };
+        oid prof_st[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 2, 'f', '1' };
+        oid prof_rs2[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 3, 'f', '2' };
+        oid prof_nm2[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 1, 'f', '2' };
+        oid prof_st2[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 2, 'f', '2' };
+        oid prof_rs3[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 3, 'f', '3' };
+        netsnmp_agent_session asp;
+        netsnmp_agent_request_info ainfo;
+        long val_cw = RS_CREATEANDWAIT;
+        long val_del = RS_DESTROY;
+        long st_other = SNMP_STORAGE_OTHER;
+        long st_vol = SNMP_STORAGE_VOLATILE;
+        size_t pname_len = sizeof(prof_name) / sizeof(oid);
+        size_t pst_len = sizeof(prof_st) / sizeof(oid);
+        size_t prs2_len = sizeof(prof_rs2) / sizeof(oid);
+        size_t pnm2_len = sizeof(prof_nm2) / sizeof(oid);
+        size_t pst2_len = sizeof(prof_st2) / sizeof(oid);
+        size_t prs3_len = sizeof(prof_rs3) / sizeof(oid);
+
+        memset(&asp, 0, sizeof(asp));
+        memset(&ainfo, 0, sizeof(ainfo));
+        asp.reqinfo = &ainfo;
+        set_current_agent_session(&asp);
+
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE1, (u_char *)"prof1", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE2, (u_char *)"prof1", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            ACTION, (u_char *)"prof1", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            COMMIT, (u_char *)"prof1", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+        OK(rc == SNMP_ERR_NOERROR,
+           "created snmpNotifyFilterProfileTable row f1");
+
+        /* Multi-row RS_CREATEANDWAIT(f2)+RS_DESTROY(f1) -> UNDO keeps f1 */
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE1, (u_char *)"prof2m", ASN_OCTET_STR, 6,
+            NULL, prof_nm2, pnm2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE2, (u_char *)"prof2m", ASN_OCTET_STR, 6,
+            NULL, prof_nm2, pnm2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            ACTION, (u_char *)"prof2m", ASN_OCTET_STR, 6,
+            NULL, prof_nm2, pnm2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            UNDO, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            UNDO, (u_char *)"prof2m", ASN_OCTET_STR, 6,
+            NULL, prof_nm2, pnm2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+        OK(rc == SNMP_ERR_NOERROR &&
+           snmpNotifyFilterProfileTable_find("f1", 2) != NULL &&
+           snmpNotifyFilterProfileTable_find("f2", 2) == NULL,
+           "snmpNotifyFilterProfileTable CREATE+DESTROY multi-row UNDO succeeds");
+
+        /* Multi-row CREATEANDWAIT(f2)+CREATEANDWAIT(f3) COMMIT + cleanup */
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs3, prs3_len);
+        OK(rc == SNMP_ERR_NOERROR &&
+           snmpNotifyFilterProfileTable_find("f2", 2) != NULL &&
+           snmpNotifyFilterProfileTable_find("f3", 2) != NULL,
+           "snmpNotifyFilterProfileTable multi-row CREATEANDWAIT COMMIT creates both rows");
+
+        /* Multi-row StorType ACTION + UNDO preserves distinct rows */
+        rc = write_snmpNotifyFilterProfileStorType(
+            RESERVE1, (u_char *)&st_other, ASN_INTEGER, sizeof(st_other),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE2, (u_char *)&st_other, ASN_INTEGER, sizeof(st_other),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            ACTION, (u_char *)&st_other, ASN_INTEGER, sizeof(st_other),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            COMMIT, (u_char *)&st_other, ASN_INTEGER, sizeof(st_other),
+            NULL, prof_st, pst_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE1, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE1, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st2, pst2_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE2, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE2, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st2, pst2_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            ACTION, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            ACTION, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st2, pst2_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            UNDO, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            UNDO, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st2, pst2_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+        fp1 = snmpNotifyFilterProfileTable_find("f1", 2);
+        fp2 = snmpNotifyFilterProfileTable_find("f2", 2);
+        OK(rc == SNMP_ERR_NOERROR && fp1 != NULL && fp2 != NULL &&
+           fp1->snmpNotifyFilterProfileStorType == ST_OTHER &&
+           fp2->snmpNotifyFilterProfileStorType == ST_NONVOLATILE,
+           "write_snmpNotifyFilterProfileStorType multi-row UNDO preserves values");
+
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs3, prs3_len);
+        OK(rc == SNMP_ERR_NOERROR,
+           "cleaned up multi-row created snmpNotifyFilterProfileTable rows");
+
+        /* RS_DESTROY (VB0) + Name (VB1) -> UNDO must preserve row and Name */
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE1, (u_char *)"prof2", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE2, (u_char *)"prof2", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            ACTION, (u_char *)"prof2", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            UNDO, (u_char *)"prof2", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+        OK(rc == SNMP_ERR_NOERROR,
+           "snmpNotifyFilterProfileTable RS_DESTROY+Name UNDO preserves row");
+
+        /* RS_DESTROY (VB0) + Name (VB1) + StorType (VB2) -> COMMIT succeeds */
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE1, (u_char *)"prof3", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE1, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE2, (u_char *)"prof3", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE2, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            ACTION, (u_char *)"prof3", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            ACTION, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            COMMIT, (u_char *)"prof3", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            COMMIT, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+        set_current_agent_session(NULL);
+        OK(rc == SNMP_ERR_NOERROR,
+           "snmpNotifyFilterProfileTable RS_DESTROY+Name+StorType COMMIT cleans up");
+    }
 }
 #endif
 

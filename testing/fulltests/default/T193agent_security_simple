@@ -122,6 +122,14 @@ if ISDEFINED USING_AGENT_NSVACMACCESSTABLE_MODULE &&
     fi
 fi
 
+# #1202: two SET varbinds for snmpNotifyFilterProfileName (long then short)
+if ISDEFINED USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_MODULE; then
+    CAPTURE "$SNMPSET $ARGS SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileRowStatus.116.49.50.48.50 i 5 SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileName.116.49.50.48.50 s aaaaaaaaaaaaaaaaaaaa SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileName.116.49.50.48.50 s b"
+    CHECK "^SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileName.*STRING: b$"
+    CAPTURE "$SNMPSET $ARGS SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileRowStatus.116.49.50.48.50 i 6 SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileName.116.49.50.48.50 s c"
+    CHECK "^SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileRowStatus.*INTEGER: destroy"
+fi
+
 STOPAGENT
 
 CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "Sanitizer"
