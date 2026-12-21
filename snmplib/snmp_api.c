@@ -7394,13 +7394,25 @@ _sess_read_accept(struct session_list *slp)
         !(transport->flags & NETSNMP_TRANSPORT_FLAG_LISTEN))
         return -1;
 
+    errno = 0;
+#if defined(WIN32) && !defined(cygwin)
+    WSASetLastError(0);
+#endif
     isp->read_depth++;
     data_sock = transport->f_accept(transport);
     isp->read_depth--;
     if (!NETSNMP_IS_VALID_SOCKET(data_sock)) {
+        int err;
+#if defined(WIN32) && !defined(cygwin)
+        err = WSAGetLastError();
+        if (err == 0)
+            err = errno;
+#else
+        err = errno;
+#endif
         sp->s_snmp_errno = SNMPERR_BAD_RECVFROM;
-        sp->s_errno = errno;
-        snmp_set_detail(strerror(errno));
+        sp->s_errno = err;
+        snmp_set_detail(strerror(err));
         return -1;
     }
     if (isp->stream_closing || isp->close_deferred ||
