@@ -1,0 +1,44 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER "Agent security regressions"
+
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIF NETSNMP_DISABLE_SET_SUPPORT
+SKIPIF NETSNMP_NO_WRITE_SUPPORT
+SKIPIF NETSNMP_DISABLE_MIB_LOADING
+
+SNMPGET="${SNMP_UPDIR}/apps/snmpget"
+SNMPSET="${SNMP_UPDIR}/apps/snmpset"
+SNMPWALK="${SNMP_UPDIR}/apps/snmpwalk"
+[ -x "$SNMPGET" ] && [ -x "$SNMPSET" ] && [ -x "$SNMPWALK" ] || SKIP "snmpget/snmpset/snmpwalk not compiled"
+
+snmp_write_access='all'
+TESTCOMMUNITY=testcommunity
+. ./Sv2cconfig
+
+if ISDEFINED USING_SNMPV3_USMUSER_MODULE; then
+    CONFIGAGENT "exactEngineID 0x80001f88017f000001"
+    # #1242 / #1214: oversized 114-byte engineID in usmUser must be ignored
+    BAD_EID="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    CONFIGAGENT "usmUser 1 3 \"$BAD_EID\" \"u1242\" \"u1242\" 0.0 0.0 \"aa\" 0.0 \"aa\" \"p\""
+fi
+
+STARTAGENT
+
+AGENT="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+ARGS="$SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $AGENT"
+
+# #1242 / #1214: walking usmUserTable must not expose oversized engineID user
+if ISDEFINED USING_SNMPV3_USMUSER_MODULE; then
+    CAPTURE "$SNMPWALK $ARGS SNMP-USER-BASED-SM-MIB::usmUserSecurityName"
+    CHECKCOUNT 0 "u1242"
+fi
+
+STOPAGENT
+
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "Sanitizer"
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "runtime error"
+
+FINISHED

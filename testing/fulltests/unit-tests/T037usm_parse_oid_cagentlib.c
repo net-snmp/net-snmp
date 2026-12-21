@@ -99,4 +99,152 @@
     uptr = usm_parse_user(malformed_user_oid,
                           sizeof(malformed_user_oid) / sizeof(malformed_user_oid[0]));
     OK(uptr == NULL, "usm_parse_user with crafted 0x80000000 OID index returns NULL");
+
+#ifdef NETSNMP_SECMOD_USM
+    /*
+     * 3. Issue 1242 / 1214: usm_generate_OID and USM config parsers must
+     * enforce OID / SnmpEngineID / userName length bounds.
+     */
+    {
+        static const oid prefix[] = { 1, 3, 6, 1, 6, 3, 15, 1, 2, 2, 1, 3 };
+        struct usmUser u;
+        u_char eid120[120];
+        char u_name[] = "u";
+        oid *gen_oid;
+        size_t gen_len = 0;
+
+        memset(&u, 0, sizeof(u));
+        memset(eid120, 'A', sizeof(eid120));
+        u.engineID = eid120;
+        u.name = u_name;
+
+        /* Exact MAX_OID_LEN boundary: 12 + 2 + 113 + 1 = 128 */
+        u.engineIDLen = 113;
+        gen_oid = usm_generate_OID(prefix, OID_LENGTH(prefix), &u, &gen_len);
+        OK(gen_oid != NULL && gen_len == MAX_OID_LEN,
+           "usm_generate_OID accepts exact MAX_OID_LEN index (128)");
+        free(gen_oid);
+
+        /* Overflow boundary: 12 + 2 + 114 + 1 = 129 > MAX_OID_LEN */
+        u.engineIDLen = 114;
+        gen_oid = usm_generate_OID(prefix, OID_LENGTH(prefix), &u, &gen_len);
+        OK(gen_oid == NULL && gen_len == 0,
+           "usm_generate_OID rejects index exceeding MAX_OID_LEN");
+    }
+
+    {
+        netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
+        init_snmp("T037usm_parse_oid");
+
+        {
+            static const u_char ok_eid[5] = { 0x80, 0x00, 0x1f, 0x88, 0x01 };
+            u_char bad_eid114[114];
+            u_char bad_eid33[33];
+            static const u_char bad_eid4[4] = { 'A', 'B', 'C', 'D' };
+            static const u_char hex_eid4[4] = { 0x01, 0x02, 0x03, 0x04 };
+            struct usmUser *scan;
+            char over_line[256];
+            char long33_line[128];
+            char short_line[128];
+            char longname_line[128];
+            char create_over[256];
+            char create_short[128];
+            char create_longname[128];
+            char name33[34];
+            char sec256[257];
+            char longsec_line[384];
+            int found_longname = 0;
+
+            /* usm_parse_config_usmUser validates engineID & userName lengths */
+            memset(bad_eid114, 'B', sizeof(bad_eid114));
+            memset(over_line, 0, sizeof(over_line));
+            strcpy(over_line, "1 3 \"");
+            memset(over_line + strlen(over_line), 'B', sizeof(bad_eid114));
+            strcat(over_line,
+                   "\" \"u1242\" \"u1242\" 0.0 0.0 \"aa\" 0.0 \"aa\" \"p\"");
+            usm_parse_config_usmUser("usmUser", over_line);
+            OK(usm_get_user(bad_eid114, sizeof(bad_eid114), "u1242") == NULL,
+               "usm_parse_config_usmUser rejects 114-byte engineID");
+
+            memset(bad_eid33, 'C', sizeof(bad_eid33));
+            memset(long33_line, 0, sizeof(long33_line));
+            strcpy(long33_line, "1 3 \"");
+            memset(long33_line + strlen(long33_line), 'C', sizeof(bad_eid33));
+            strcat(long33_line,
+                   "\" \"u33\" \"u33\" 0.0 0.0 \"aa\" 0.0 \"aa\" \"p\"");
+            usm_parse_config_usmUser("usmUser", long33_line);
+            OK(usm_get_user(bad_eid33, sizeof(bad_eid33), "u33") == NULL,
+               "usm_parse_config_usmUser rejects 33-byte engineID");
+
+            strcpy(short_line,
+                   "1 3 \"ABCD\" \"u4\" \"u4\" 0.0 0.0 \"aa\" 0.0 \"aa\" \"p\"");
+            usm_parse_config_usmUser("usmUser", short_line);
+            OK(usm_get_user(bad_eid4, sizeof(bad_eid4), "u4") == NULL,
+               "usm_parse_config_usmUser rejects 4-byte engineID");
+
+            memset(name33, 'n', 33);
+            name33[33] = '\0';
+            snprintf(longname_line, sizeof(longname_line),
+                     "1 3 0x80001f8801 \"%s\" \"%s\" 0.0 0.0 \"aa\" 0.0 \"aa\" \"p\"",
+                     name33, name33);
+            usm_parse_config_usmUser("usmUser", longname_line);
+            OK(usm_get_user(ok_eid, sizeof(ok_eid), name33) == NULL,
+               "usm_parse_config_usmUser rejects 33-byte userName");
+
+            memset(sec256, 's', 256);
+            sec256[256] = '\0';
+            snprintf(longsec_line, sizeof(longsec_line),
+                     "1 3 0x80001f8801 \"usec256\" \"%s\" 0.0 0.0 \"aa\" 0.0 \"aa\" \"p\"",
+                     sec256);
+            usm_parse_config_usmUser("usmUser", longsec_line);
+            OK(usm_get_user(ok_eid, sizeof(ok_eid), "usec256") == NULL,
+               "usm_parse_config_usmUser rejects 256-byte secName");
+
+            /* usm_parse_create_usmUser validates -e engineID and userName */
+            memset(bad_eid33, 0x44, sizeof(bad_eid33));
+            strcpy(create_over, "-e 0x");
+            memset(create_over + 5, '4', 66);
+            strcpy(create_over + 5 + 66, " ubad33");
+            usm_parse_create_usmUser("createUser", create_over);
+            OK(usm_get_user(bad_eid33, sizeof(bad_eid33), "ubad33") == NULL,
+               "usm_parse_create_usmUser rejects 33-byte -e engineID");
+
+            strcpy(create_short, "-e 0x01020304 ubad4");
+            usm_parse_create_usmUser("createUser", create_short);
+            OK(usm_get_user(hex_eid4, sizeof(hex_eid4), "ubad4") == NULL,
+               "usm_parse_create_usmUser rejects 4-byte -e engineID");
+
+            snprintf(create_longname, sizeof(create_longname), "%s", name33);
+            usm_parse_create_usmUser("createUser", create_longname);
+            for (scan = usm_get_userList(); scan != NULL; scan = scan->next) {
+                if (scan->name && strcmp(scan->name, name33) == 0)
+                    found_longname = 1;
+            }
+            OK(!found_longname,
+               "usm_parse_create_usmUser rejects 33-byte userName");
+
+            {
+                static const u_char no_user_eid[5] = {
+                    0x80, 0x00, 0x1f, 0x88, 0x02
+                };
+                char missing_user_line[32];
+                u_int eb = 0, et = 0;
+
+                strcpy(missing_user_line, "-e 0x80001f8802");
+                usm_parse_create_usmUser("createUser", missing_user_line);
+                OK(usm_get_user(no_user_eid, sizeof(no_user_eid),
+                                "0x80001f8802") == NULL,
+                   "usm_parse_create_usmUser rejects -e engineID without userName");
+                OK(get_enginetime(no_user_eid, sizeof(no_user_eid),
+                                  &eb, &et, 0) != SNMPERR_SUCCESS,
+                   "rejected -e createUser does not register engineID in etimelist");
+            }
+        }
+
+        snmp_shutdown("T037usm_parse_oid");
+    }
+#else
+    OK(1, "USM OID and config bounds tests # SKIP NETSNMP_SECMOD_USM not defined");
+#endif
 }
