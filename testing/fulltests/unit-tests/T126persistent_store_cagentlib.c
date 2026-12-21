@@ -2254,20 +2254,44 @@ run_t126(void)
         netsnmp_tdata_delete_table(expr_table_data);
         expr_table_data = NULL;
     }
+
     /*
-     * 13b. expExpression_createEntry() rejects index strings exceeding
-     *      EXP_STR1_LEN without overflowing fixed-size owner/name buffers.
+     * 13b. parse_expression() and expExpression_createEntry() reject
+     *      index strings exceeding EXP_STR1_LEN without reading past ename[].
      */
     {
         char            long_name[EXP_STR1_LEN + 2];
+        char            max_name[EXP_STR1_LEN + 1];
+        char            long_line[EXP_STR1_LEN + 64];
+        char            max_line[EXP_STR1_LEN + 64];
+        struct expExpression *ee;
 
         memset(long_name, 'A', EXP_STR1_LEN + 1);
         long_name[EXP_STR1_LEN + 1] = '\0';
+        memset(max_name, 'B', EXP_STR1_LEN);
+        max_name[EXP_STR1_LEN] = '\0';
+        snprintf(long_line, sizeof(long_line), "%s .1.3.6.1.2.1.1.1.0",
+                 long_name);
+        snprintf(max_line, sizeof(max_line), "%s .1.3.6.1.2.1.1.1.0",
+                 max_name);
 
         init_expr_table_data();
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+        init_expObject_table_data();
+#endif
+        parse_expression("expression", long_line);
+        OK(netsnmp_tdata_row_first(expr_table_data) == NULL,
+           "parse_expression rejects expression name longer than EXP_STR1_LEN");
         OK(expExpression_createEntry(long_name, "ok", 0) == NULL &&
            expExpression_createEntry("ok", long_name, 0) == NULL,
            "expExpression_createEntry rejects owner/name longer than EXP_STR1_LEN");
+
+        parse_expression("expression", max_line);
+        ee = expExpression_getEntry("snmpd.conf", max_name);
+        OK(ee != NULL,
+           "parse_expression accepts EXP_STR1_LEN expression name");
+        if (ee)
+            expExpression_disable(ee);
 
         while (expr_table_data &&
                netsnmp_tdata_row_first(expr_table_data) != NULL)
@@ -2275,6 +2299,16 @@ run_t126(void)
 #ifndef NETSNMP_FEATURE_REMOVE_TABLE_TDATA_DELETE_TABLE
         netsnmp_tdata_delete_table(expr_table_data);
         expr_table_data = NULL;
+#endif
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+        while (expObject_table_data &&
+               netsnmp_tdata_row_first(expObject_table_data) != NULL)
+            expObject_removeEntry(netsnmp_tdata_row_first(expObject_table_data));
+#ifndef NETSNMP_FEATURE_REMOVE_TABLE_TDATA_DELETE_TABLE
+        netsnmp_tdata_delete_table(expObject_table_data);
+        expObject_table_data = NULL;
+#endif
 #endif
     }
 #endif
