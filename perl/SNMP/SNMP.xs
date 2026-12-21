@@ -325,6 +325,7 @@ static SV* __push_cb_args2 _((SV * sv, SV * esv, SV * tsv));
 static int __call_callback _((SV * sv, int flags));
 static char* __av_elem_pv _((AV * av, I32 key, char *dflt));
 static AV* _xs_av_elem_array _((AV * av, I32 key));
+static netsnmp_pdu* _xs_pdu_create _((int command, SV *err_str_sv, SV *err_num_sv));
 
 #define USE_NUMERIC_OIDS 0x08
 #define NON_LEAF_NAME 0x04
@@ -2723,6 +2724,20 @@ _xs_av_elem_array(AV *av, I32 key)
    return (AV *)SvRV(*elem);
 }
 
+static netsnmp_pdu *
+_xs_pdu_create(int command, SV *err_str_sv, SV *err_num_sv)
+{
+   netsnmp_pdu *pdu = snmp_pdu_create(command);
+
+   if (!pdu) {
+      if (err_str_sv)
+         sv_setpv(err_str_sv, (char *)snmp_api_errstring(SNMPERR_MALLOC));
+      if (err_num_sv)
+         sv_setiv(err_num_sv, SNMPERR_MALLOC);
+   }
+   return pdu;
+}
+
 static int
 not_here(const char *s)
 {
@@ -3493,7 +3508,11 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
               sv_setiv(*err_ind_svp, 0);
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 
-              pdu = snmp_pdu_create(SNMP_MSG_SET);
+              pdu = _xs_pdu_create(SNMP_MSG_SET, *err_str_svp, *err_num_svp);
+              if (!pdu) {
+                 XPUSHs(&sv_undef);
+                 goto done;
+              }
 
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
@@ -3709,7 +3728,11 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
                  sprintval_flag = USE_SPRINT_VALUE;
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_GET);
+              pdu = _xs_pdu_create(SNMP_MSG_GET, *err_str_svp, *err_num_svp);
+              if (!pdu) {
+                 XPUSHs(&sv_undef);
+                 goto done;
+              }
 
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
@@ -3917,7 +3940,11 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
                  sprintval_flag = USE_SPRINT_VALUE;
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_GETNEXT);
+              pdu = _xs_pdu_create(SNMP_MSG_GETNEXT, *err_str_svp, *err_num_svp);
+              if (!pdu) {
+                 XPUSHs(&sv_undef);
+                 goto done;
+              }
 
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
@@ -4144,7 +4171,11 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
                  sprintval_flag = USE_SPRINT_VALUE;
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_GETBULK);
+              pdu = _xs_pdu_create(SNMP_MSG_GETBULK, *err_str_svp, *err_num_svp);
+              if (!pdu) {
+                 XPUSHs(&sv_undef);
+                 goto done;
+              }
 
 	      pdu->errstat = nonrepeaters;
 	      pdu->errindex = maxrepetitions;
@@ -4639,7 +4670,9 @@ snmp_trapV1(sess_ref,enterprise,agent,generic,specific,uptime,varlist_ref)
               sv_setiv(*err_ind_svp, 0);
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_TRAP);
+              pdu = _xs_pdu_create(SNMP_MSG_TRAP, *err_str_svp, *err_num_svp);
+              if (!pdu)
+                 goto err;
 
               if (SvROK(varlist_ref)) {
                  if (SvTYPE(SvRV(varlist_ref)) != SVt_PVAV)
@@ -4781,7 +4814,9 @@ snmp_trapV2(sess_ref,uptime,trap_oid,varlist_ref)
               sv_setiv(*err_ind_svp, 0);
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_TRAP2);
+              pdu = _xs_pdu_create(SNMP_MSG_TRAP2, *err_str_svp, *err_num_svp);
+              if (!pdu)
+                 goto err;
 
               if (SvROK(varlist_ref)) {
                   if (SvTYPE(SvRV(varlist_ref)) != SVt_PVAV)
@@ -4928,7 +4963,9 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
               sv_setiv(*err_ind_svp, 0);
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_INFORM);
+              pdu = _xs_pdu_create(SNMP_MSG_INFORM, *err_str_svp, *err_num_svp);
+              if (!pdu)
+                 goto err;
 
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
