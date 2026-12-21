@@ -29,11 +29,11 @@ BEGIN {
     eval "use Cwd qw(abs_path)";
 }
 use Test;
-BEGIN { plan tests => 20}
+BEGIN { plan tests => 22}
 use SNMP;
 require "t/startagent.pl";
 use vars qw($agent_host $agent_port $auth_pass $bad_auth_pass $bad_priv_pass
-            $bad_sec_name $bad_version $comm $priv_pass $sec_name);
+            $bad_sec_name $bad_version $comm $comm2 $priv_pass $sec_name);
 
 $SNMP::debugging = 0;
 
@@ -352,6 +352,12 @@ ok(defined($s6));
         $gone_ok = 0 if defined SNMP::_inform($s_gone, '0', 'coldStart', [],
                                              undef);
         ok($gone_ok && !exists($s_gone->{SessPtr}));
+
+        # Non-array varlist references must be rejected cleanly by trapV1/trapV2
+        my $bad_var = !defined(SNMP::_trapV1($s2, '1.3.6.1.4.1.8072',
+                                             '127.0.0.1', 0, 0, 0, { a => 1 })) &&
+                      !defined(SNMP::_trapV2($s2, '0', 'coldStart', { a => 1 }));
+        ok($bad_var);
     }
 
     # SNMP_API_SINGLE stream-disconnect MainLoop must preserve caller-owned
@@ -395,6 +401,58 @@ ok(defined($s6));
         } else {
             skip("TCP transport or IO::Socket::INET unavailable", 1);
         }
+    }
+
+    # Sparse varlist holes and non-array elements must not dereference NULL
+    # or treat hashes/scalars as AVs across XS request/response handlers.
+    {
+        my $sp_v1 = new SNMP::Session(
+            DestHost   => $agent_host,
+            RemotePort => $agent_port,
+            Version    => 1,
+            Community  => $comm,
+            Timeout    => 50000,
+            Retries    => 0);
+        my $sp_v2 = new SNMP::Session(
+            DestHost   => $agent_host,
+            RemotePort => $agent_port,
+            Version    => 2,
+            Community  => $comm2,
+            Timeout    => 50000,
+            Retries    => 0);
+        my @sparse_bad;
+        $sparse_bad[1] = { bad => 1 };
+        my @sparse_mix;
+        $sparse_mix[0] = ['sysDescr', 0];
+        $sparse_mix[2] = ['sysContact', 0];
+
+        my $sparse_ok = 1;
+        if (!$sp_v1 || !$sp_v2) {
+            $sparse_ok = 0;
+        } else {
+            my @g = SNMP::_get($sp_v2, 0, \@sparse_mix, undef);
+            $sparse_ok = 0 unless @g == 2 && defined($g[0]) && !defined($g[1]);
+
+            my @g_hash = SNMP::_get($sp_v2, 0, [{ bad => 1 }, ['sysDescr', 0]],
+                                    undef);
+            $sparse_ok = 0 unless @g_hash == 1 && !defined($g_hash[0]);
+
+            my @gn = SNMP::_getnext($sp_v2, \@sparse_mix, undef);
+            $sparse_ok = 0 unless @gn == 2 && defined($gn[0]) && !defined($gn[1]);
+
+            my @gb = SNMP::_getbulk($sp_v2, 0, 1, \@sparse_mix, undef);
+            $sparse_ok = 0 unless @gb >= 1 && defined($gb[0]);
+
+            my @bw = SNMP::_bulkwalk($sp_v2, 0, 1, \@sparse_bad, undef);
+            $sparse_ok = 0 unless !defined($bw[0]) && $sp_v2->{ErrorNum};
+
+            SNMP::_set($sp_v2, \@sparse_bad, undef);
+            SNMP::_trapV1($sp_v1, '1.3.6.1.4.1.8072', 'localhost', 6, 1, '0',
+                          \@sparse_bad);
+            SNMP::_trapV2($sp_v2, '0', 'coldStart', \@sparse_bad);
+            SNMP::_inform($sp_v2, '0', 'coldStart', \@sparse_bad, undef);
+        }
+        ok($sparse_ok);
     }
 
     SNMP::_api_mode($prev_mode);

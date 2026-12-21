@@ -324,6 +324,7 @@ static SV* __push_cb_args2 _((SV * sv, SV * esv, SV * tsv));
 #define __push_cb_args(a,b) __push_cb_args2(a,b,NULL)
 static int __call_callback _((SV * sv, int flags));
 static char* __av_elem_pv _((AV * av, I32 key, char *dflt));
+static AV* _xs_av_elem_array _((AV * av, I32 key));
 
 #define USE_NUMERIC_OIDS 0x08
 #define NON_LEAF_NAME 0x04
@@ -2709,7 +2710,17 @@ __av_elem_pv(AV *av, I32 key, char *dflt)
 {
    SV **elem = av_fetch(av, key, 0);
 
-   return (elem && SvOK(*elem)) ? SvPV(*elem, na) : dflt;
+   return (elem && *elem && SvOK(*elem)) ? SvPV(*elem, na) : dflt;
+}
+
+static AV *
+_xs_av_elem_array(AV *av, I32 key)
+{
+   SV **elem = av_fetch(av, key, 0);
+
+   if (!elem || !*elem || !SvROK(*elem) || SvTYPE(SvRV(*elem)) != SVt_PVAV)
+      return NULL;
+   return (AV *)SvRV(*elem);
 }
 
 static int
@@ -3447,7 +3458,6 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
 	{
 #ifndef NETSNMP_NO_WRITE_SUPPORT
            AV *varlist;
-           SV **varbind_ref;
            SV **varbind_val_f;
            AV *varbind;
 	   I32 varlist_len;
@@ -3472,7 +3482,7 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
            New (0, oid_arr, MAX_OID_LEN, oid);
 
            if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
-               SvROK(varlist_ref)) {
+               SvROK(varlist_ref) && SvTYPE(SvRV(varlist_ref)) == SVt_PVAV) {
 
 	      use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
@@ -3488,9 +3498,8 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
                     tag_pv = __av_elem_pv(varbind, VARBIND_TAG_F,NULL);
                     tp=__tag2oid(tag_pv,
                                  __av_elem_pv(varbind, VARBIND_IID_F,NULL),
@@ -3649,7 +3658,6 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
         PPCODE:
         {
            AV *varlist;
-           SV **varbind_ref;
            AV *varbind;
            I32 varlist_len;
            I32 varlist_ind;
@@ -3683,7 +3691,7 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
            New (0, oid_arr, MAX_OID_LEN, oid);
 
            if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
-               SvROK(varlist_ref)) {
+               SvROK(varlist_ref) && SvTYPE(SvRV(varlist_ref)) == SVt_PVAV) {
 
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
@@ -3706,10 +3714,9 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
                     char *tag_pv;
-                    varbind = (AV*) SvRV(*varbind_ref);
 
                     tag_pv = __av_elem_pv(varbind, VARBIND_TAG_F, ".0");
                     tp = __tag2oid(tag_pv,
@@ -3780,9 +3787,8 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
                   vars && (varlist_ind <= varlist_len);
                   vars = vars->next_variable, varlist_ind++) {
                  int local_getlabel_flag = getlabel_flag;
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
 
                     *str_buf = '.';
                     *(str_buf+1) = '\0';
@@ -3856,7 +3862,6 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
         PPCODE:
         {
            AV *varlist;
-           SV **varbind_ref;
            AV *varbind;
            I32 varlist_len;
            I32 varlist_ind;
@@ -3894,7 +3899,7 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
            New (0, oid_arr, MAX_OID_LEN, oid);
 
            if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
-               SvROK(varlist_ref)) {
+               SvROK(varlist_ref) && SvTYPE(SvRV(varlist_ref)) == SVt_PVAV) {
 
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
@@ -3917,10 +3922,9 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
                     char *tag_pv;
-                    varbind = (AV*) SvRV(*varbind_ref);
 
                     /* If the varbind includes the module prefix, capture it for use later */
                     strlcpy(tmp_buf_prefix, __av_elem_pv(varbind, VARBIND_TAG_F, ".0"), STR_BUF_SIZE);
@@ -4004,9 +4008,8 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
                   vars && (varlist_ind <= varlist_len);
                   vars = vars->next_variable, varlist_ind++) {
                  int local_getlabel_flag = getlabel_flag;
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
 
                     *str_buf = '.';
                     *(str_buf+1) = '\0';
@@ -4089,7 +4092,6 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
 	PPCODE:
 	{
            AV *varlist;
-           SV **varbind_ref;
            AV *varbind;
 	   I32 varlist_len;
 	   I32 varlist_ind;
@@ -4124,7 +4126,7 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
 	   New (0, oid_arr, MAX_OID_LEN, oid);
 
            if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
-               SvROK(varlist_ref)) {
+               SvROK(varlist_ref) && SvTYPE(SvRV(varlist_ref)) == SVt_PVAV) {
 
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
@@ -4150,10 +4152,9 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
                     char *tag_pv;
-                    varbind = (AV*) SvRV(*varbind_ref);
                     tag_pv = __av_elem_pv(varbind, VARBIND_TAG_F, "0");
                     __tag2oid(tag_pv,
                               __av_elem_pv(varbind, VARBIND_IID_F, NULL),
@@ -4309,7 +4310,6 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
 	PPCODE:
 	{
            AV *varlist;
-           SV **varbind_ref;
            AV *varbind;
 	   I32 varlist_len;
 	   I32 varlist_ind;
@@ -4330,7 +4330,7 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
            int best_guess;
 
            if (!_xs_resolve_session(sess_ref, &ss, NULL) ||
-               !SvROK(varlist_ref)) {
+               !SvROK(varlist_ref) || SvTYPE(SvRV(varlist_ref)) != SVt_PVAV) {
               if (verbose)
                  warn("bulkwalk: Bad session or varlist reference!\n");
 
@@ -4423,15 +4423,13 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
 	      /* Get the request varbind from the varlist, parse it out to
 	      ** tag and index, and copy it to the req_oid[] array slots.
 	      */
-	      varbind_ref = av_fetch(varlist, varlist_ind, 0);
-	      if (!SvROK(*varbind_ref)) {
+	      varbind = _xs_av_elem_array(varlist, varlist_ind);
+	      if (!varbind) {
 		 sv_setpv(*err_str_svp, \
 		       (char*)snmp_api_errstring(SNMPERR_BAD_NAME));
 		 sv_setiv(*err_num_svp, SNMPERR_BAD_NAME);
 		 goto err;
 	      }
-
-	      varbind = (AV*) SvRV(*varbind_ref);
 	      __tag2oid(__av_elem_pv(varbind, VARBIND_TAG_F, "0"),
 			__av_elem_pv(varbind, VARBIND_IID_F, NULL),
 			oid_arr, &oid_arr_len, NULL, best_guess);
@@ -4609,7 +4607,6 @@ snmp_trapV1(sess_ref,enterprise,agent,generic,specific,uptime,varlist_ref)
 	PPCODE:
 	{
            AV *varlist;
-           SV **varbind_ref;
            SV **varbind_val_f;
            AV *varbind;
 	   I32 varlist_len;
@@ -4645,12 +4642,13 @@ snmp_trapV1(sess_ref,enterprise,agent,generic,specific,uptime,varlist_ref)
               pdu = snmp_pdu_create(SNMP_MSG_TRAP);
 
               if (SvROK(varlist_ref)) {
-              varlist = (AV*) SvRV(varlist_ref);
+                 if (SvTYPE(SvRV(varlist_ref)) != SVt_PVAV)
+                    goto err;
+                 varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
 
                     tp=__tag2oid(__av_elem_pv(varbind, VARBIND_TAG_F, NULL),
                                  __av_elem_pv(varbind, VARBIND_IID_F, NULL),
@@ -4751,7 +4749,6 @@ snmp_trapV2(sess_ref,uptime,trap_oid,varlist_ref)
 	PPCODE:
 	{
            AV *varlist;
-           SV **varbind_ref;
            SV **varbind_val_f;
            AV *varbind;
 	   I32 varlist_len;
@@ -4787,6 +4784,8 @@ snmp_trapV2(sess_ref,uptime,trap_oid,varlist_ref)
               pdu = snmp_pdu_create(SNMP_MSG_TRAP2);
 
               if (SvROK(varlist_ref)) {
+                  if (SvTYPE(SvRV(varlist_ref)) != SVt_PVAV)
+                     goto err;
                   varlist = (AV*) SvRV(varlist_ref);
                   varlist_len = av_len(varlist);
               } else {
@@ -4814,9 +4813,8 @@ snmp_trapV2(sess_ref,uptime,trap_oid,varlist_ref)
 	      /******************************************************/
 
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
 
                     tp=__tag2oid(__av_elem_pv(varbind, VARBIND_TAG_F,NULL),
                                  __av_elem_pv(varbind, VARBIND_IID_F,NULL),
@@ -4895,7 +4893,6 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
 	PPCODE:
 	{
            AV *varlist;
-           SV **varbind_ref;
            SV **varbind_val_f;
            AV *varbind;
 	   I32 varlist_len;
@@ -4920,7 +4917,7 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
            New (0, oid_arr, MAX_OID_LEN, oid);
 
            if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
-               SvROK(varlist_ref)) {
+               SvROK(varlist_ref) && SvTYPE(SvRV(varlist_ref)) == SVt_PVAV) {
 
               use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
@@ -4956,9 +4953,8 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
 	      /******************************************************/
 
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
 
                     tp=__tag2oid(__av_elem_pv(varbind, VARBIND_TAG_F,NULL),
                                  __av_elem_pv(varbind, VARBIND_IID_F,NULL),
