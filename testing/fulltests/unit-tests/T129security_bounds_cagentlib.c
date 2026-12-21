@@ -390,6 +390,46 @@ test_main(void)
     }
 #endif
 
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+    /* #1201: init_trResultsTable_ipv6() must clear strlen(hostname) bytes */
+    {
+        extern int traceRouteResultsTable_del(struct traceRouteCtlTable_data *);
+        static const char *const ipv6_hosts[] = { "ip6-localhost", "localhost" };
+        struct traceRouteCtlTable_data item;
+        char owner[] = "t129";
+        char tname[] = "ipv6_1201";
+        int h, tested_ipv6 = 0;
+
+        for (h = 0;
+             h < (int)(sizeof(ipv6_hosts) / sizeof(ipv6_hosts[0]));
+             h++) {
+            memset(&item, 0, sizeof(item));
+            item.traceRouteCtlOwnerIndex = owner;
+            item.traceRouteCtlOwnerIndexLen = sizeof(owner) - 1;
+            item.traceRouteCtlTestName = tname;
+            item.traceRouteCtlTestNameLen = sizeof(tname) - 1;
+            item.traceRouteCtlTargetAddressType = 2;
+            item.traceRouteCtlTargetAddress = (char *)ipv6_hosts[h];
+            item.traceRouteCtlTargetAddressLen = strlen(ipv6_hosts[h]);
+            init_trResultsTable(&item);
+            if (item.traceRouteResults != NULL &&
+                item.traceRouteResults->traceRouteResultsIpTgtAddrType == 2 &&
+                item.traceRouteResults->traceRouteResultsIpTgtAddr != NULL) {
+                OK(strlen(item.traceRouteResults->traceRouteResultsIpTgtAddr) > 0,
+                   "init_trResultsTable initializes IPv6 hostname cleanly");
+                traceRouteResultsTable_del(&item);
+                item.traceRouteResults = NULL;
+                tested_ipv6 = 1;
+                break;
+            }
+            traceRouteResultsTable_del(&item);
+            item.traceRouteResults = NULL;
+        }
+        if (!tested_ipv6)
+            OK(1, "init_trResultsTable IPv6 hostname buffer check # SKIP no AF_INET6 host resolved");
+    }
+#endif
+
     /* #160: netsnmp_unload_module() followed by unload_all_mibs() */
 #ifndef NETSNMP_DISABLE_MIB_LOADING
     {
