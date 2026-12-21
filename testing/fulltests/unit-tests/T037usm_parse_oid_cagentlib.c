@@ -3,9 +3,18 @@
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-includes.h>
 #include <net-snmp/agent/net-snmp-agent-includes.h>
+#include <net-snmp/agent/mib_module_config.h>
+#ifdef USING_SNMPV3_USMUSER_MODULE
 #include <snmpv3/usmUser.h>
+#endif
 
+#if !defined(USING_SNMPV3_USMUSER_MODULE) && !defined(NETSNMP_SECMOD_USM)
+printf("1..0 # skip USM and usmUser module disabled\n");
+__did_plan = 1;
+return 0;
+#else
 {
+#ifdef USING_SNMPV3_USMUSER_MODULE
     unsigned char *engineID = NULL, *name = NULL;
     size_t engineIDLen = 0, nameLen = 0;
     struct usmUser *uptr = NULL;
@@ -99,11 +108,12 @@
     uptr = usm_parse_user(malformed_user_oid,
                           sizeof(malformed_user_oid) / sizeof(malformed_user_oid[0]));
     OK(uptr == NULL, "usm_parse_user with crafted 0x80000000 OID index returns NULL");
+#endif /* USING_SNMPV3_USMUSER_MODULE */
 
 #ifdef NETSNMP_SECMOD_USM
     /*
-     * 3. Issue 1242 / 1214: usm_generate_OID and USM config parsers must
-     * enforce OID / SnmpEngineID / userName length bounds.
+     * 3. Issue 1242 / 1214: usm_generate_OID, var_usmUser, and USM config
+     * parsers must enforce OID / SnmpEngineID / userName length bounds.
      */
     {
         static const oid prefix[] = { 1, 3, 6, 1, 6, 3, 15, 1, 2, 2, 1, 3 };
@@ -136,6 +146,78 @@
         netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
                                NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
         init_snmp("T037usm_parse_oid");
+
+#if defined(USING_SNMPV3_USMUSER_MODULE) && !defined(NETSNMP_NO_WRITE_SUPPORT)
+        {
+            static const oid secname_col[12] = {
+                1, 3, 6, 1, 6, 3, 15, 1, 2, 2, 1, 3
+            };
+            static const u_char ok_eid[5] = { 0x80, 0x00, 0x1f, 0x88, 0x01 };
+            u_char bad_eid114[114];
+            struct variable vp;
+            oid req_name[MAX_OID_LEN];
+            size_t req_len, var_len = 0;
+            WriteMethod *write_method = NULL;
+            struct usmUser *u_over, *u_ok;
+            u_char *ret;
+
+            /* Inject oversized user directly and verify var_usmUser skips it */
+            u_over = usm_create_user();
+            OK(u_over != NULL, "usm_create_user for oversized test succeeds");
+            if (u_over) {
+                u_over->engineIDLen = sizeof(bad_eid114);
+                u_over->engineID = malloc(sizeof(bad_eid114));
+                memset(u_over->engineID, 'A', sizeof(bad_eid114));
+                u_over->name = strdup("overuser1242");
+                u_over->secName = strdup("overuser1242");
+                u_over->userStatus = RS_ACTIVE;
+                usm_add_user(u_over);
+            }
+
+            u_ok = usm_create_user();
+            OK(u_ok != NULL,
+               "usm_create_user for valid fallback user succeeds");
+            if (u_ok) {
+                u_ok->engineIDLen = sizeof(ok_eid);
+                u_ok->engineID = netsnmp_memdup(ok_eid, sizeof(ok_eid));
+                u_ok->name = strdup("okuser1242");
+                u_ok->secName = strdup("okuser1242");
+                u_ok->userStatus = RS_ACTIVE;
+                usm_add_user(u_ok);
+            }
+
+            memset(&vp, 0, sizeof(vp));
+            vp.magic = USMUSERSECURITYNAME;
+            vp.type = ASN_OCTET_STR;
+            vp.acl = NETSNMP_OLDAPI_RONLY;
+            vp.findVar = var_usmUser;
+            vp.namelen = OID_LENGTH(secname_col);
+            memcpy(vp.name, secname_col, sizeof(secname_col));
+
+            /* Step past u_ok into u_over so var_usmUser skips u_over */
+            memcpy(req_name, secname_col, sizeof(secname_col));
+            req_len = OID_LENGTH(secname_col);
+            ret = var_usmUser(&vp, req_name, &req_len, 0, &var_len,
+                              &write_method);
+            OK(ret != NULL && var_len == strlen("okuser1242") &&
+               memcmp(ret, "okuser1242", var_len) == 0 &&
+               req_len <= MAX_OID_LEN,
+               "var_usmUser returns valid okuser1242 first");
+            ret = var_usmUser(&vp, req_name, &req_len, 0, &var_len,
+                              &write_method);
+            OK(ret == NULL,
+               "var_usmUser skips oversized u_over after u_ok");
+
+            if (u_over) {
+                usm_remove_user(u_over);
+                usm_free_user(u_over);
+            }
+            if (u_ok) {
+                usm_remove_user(u_ok);
+                usm_free_user(u_ok);
+            }
+        }
+#endif
 
         {
             static const u_char ok_eid[5] = { 0x80, 0x00, 0x1f, 0x88, 0x01 };
@@ -248,3 +330,4 @@
     OK(1, "USM OID and config bounds tests # SKIP NETSNMP_SECMOD_USM not defined");
 #endif
 }
+#endif
