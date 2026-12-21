@@ -25,6 +25,10 @@ if ISDEFINED USING_SNMPV3_USMUSER_MODULE; then
     CONFIGAGENT "usmUser 1 3 \"$BAD_EID\" \"u1242\" \"u1242\" 0.0 0.0 \"aa\" 0.0 \"aa\" \"p\""
 fi
 
+if ISDEFINED USING_UTILITIES_OVERRIDE_MODULE; then
+    CONFIGAGENT "override -rw .1.3.6.1.4.1.8072.9999.1.0 integer 42"
+fi
+
 STARTAGENT
 
 AGENT="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
@@ -34,6 +38,19 @@ ARGS="$SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $AGENT"
 if ISDEFINED USING_SNMPV3_USMUSER_MODULE; then
     CAPTURE "$SNMPWALK $ARGS SNMP-USER-BASED-SM-MIB::usmUserSecurityName"
     CHECKCOUNT 0 "u1242"
+fi
+
+# #1211: removed override -rw must not persist across SIGHUP
+if ISDEFINED USING_UTILITIES_OVERRIDE_MODULE; then
+    if ISDEFINED HAVE_SIGHUP; then
+        CAPTURE "$SNMPGET $ARGS .1.3.6.1.4.1.8072.9999.1.0"
+        CHECK "INTEGER: 42"
+        grep -v "override -rw .1.3.6.1.4.1.8072.9999.1.0" "$SNMP_CONFIG_FILE" > "$SNMP_TMPDIR/snmpd.conf.new"
+        mv "$SNMP_TMPDIR/snmpd.conf.new" "$SNMP_CONFIG_FILE"
+        HUPAGENT
+        CAPTURE "$SNMPGET $ARGS .1.3.6.1.4.1.8072.9999.1.0"
+        CHECK "No Such"
+    fi
 fi
 
 STOPAGENT
