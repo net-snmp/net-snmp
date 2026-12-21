@@ -228,8 +228,8 @@ netsnmp_arch_swrun_container_load( netsnmp_container *container, u_int flags)
             netsnmp_swrun_entry_free(entry);
             continue;
         }
-        entry->hrSWRunPerfMem  = atol( cp );       /* rss   */
-        entry->hrSWRunPerfMem *= (pagesize/1024);  /* in kB */
+        entry->hrSWRunPerfMem =
+            netsnmp_swrun_pages_to_kb(strtoll(cp, NULL, 10), pagesize); /* kB */
         CONTAINER_INSERT(container, entry);
     }
     closedir( procdir );

@@ -31,6 +31,9 @@ int test_main(void);
 #ifdef USING_DISMAN_EVENT_MTEEVENT_MODULE
 #include "disman/event/mteEvent.h"
 #endif
+#ifdef USING_HOST_DATA_ACCESS_SWRUN_MODULE
+#include "host/data_access/swrun_private.h"
+#endif
 #include "struct.h"
 
 static u_char *
@@ -620,6 +623,18 @@ test_main(void)
         snmp_reset_var_buffers(&newvar);
         snmp_reset_var_buffers(&reqvb);
     }
+
+#ifdef USING_HOST_DATA_ACCESS_SWRUN_MODULE
+    /* #885: hrSWRunPerfMem scaling must not overflow signed 32-bit int */
+    {
+        OK(netsnmp_swrun_pages_to_kb(10, 4096) == 40,
+           "netsnmp_swrun_pages_to_kb scales normal page count cleanly");
+        OK(netsnmp_swrun_pages_to_kb(-1, 4096) == 0,
+           "netsnmp_swrun_pages_to_kb clamps negative page count to 0");
+        OK(netsnmp_swrun_pages_to_kb(0x40000000LL, 4096) == 2147483647,
+           "netsnmp_swrun_pages_to_kb clamps overflowing 32-bit product");
+    }
+#endif
 
     snmp_shutdown("T129security");
     shutdown_agent();
