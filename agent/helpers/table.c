@@ -1079,16 +1079,25 @@ netsnmp_check_getnext_reply(netsnmp_request_info *request,
     oid      myname[MAX_OID_LEN];
     size_t   myname_len;
 
-    build_oid_noalloc(myname, MAX_OID_LEN, &myname_len,
-                      prefix, prefix_len, newvar);
+    if (!request || !request->requestvb || !newvar || !outvar)
+        return 0;
+    if (!prefix && prefix_len > 0)
+        return 0;
+
+    if (build_oid_noalloc(myname, MAX_OID_LEN, &myname_len,
+                          prefix, prefix_len, newvar) != SNMPERR_SUCCESS ||
+        myname_len < prefix_len)
+        return 0;
     /*
      * is the build of the new indexes less than our current result 
      */
-    if ((!(*outvar) || snmp_oid_compare(myname + prefix_len,
-                                        myname_len - prefix_len,
-                                        (*outvar)->name + prefix_len,
-                                        (*outvar)->name_length -
-                                        prefix_len) < 0)) {
+    if (!(*outvar) ||
+        ((*outvar)->name_length >= prefix_len ?
+         snmp_oid_compare(myname + prefix_len, myname_len - prefix_len,
+                          (*outvar)->name + prefix_len,
+                          (*outvar)->name_length - prefix_len) < 0 :
+         snmp_oid_compare(myname, myname_len,
+                          (*outvar)->name, (*outvar)->name_length) < 0)) {
         /*
          * and greater than the requested oid 
          */
@@ -1099,21 +1108,32 @@ netsnmp_check_getnext_reply(netsnmp_request_info *request,
              * the new result must be better than the old 
              */
 #ifdef ONLY_WORKS_WITH_ONE_VARBIND
-            if (!*outvar)
+            if (!*outvar) {
                 *outvar = snmp_clone_varbind(newvar);
-	    else
-                /* 
+                if (!*outvar)
+                    return 0;
+            } else {
+                /*
                  * TODO: walk the full varbind list, setting
                  *       *all* the values - not just the first.
                  */
                 snmp_set_var_typed_value(*outvar, newvar->type,
-				newvar->val.string, newvar->val_len);
+                                         newvar->val.string, newvar->val_len);
+            }
 #else  /* Interim replacement approach - less efficient, but it works! */
-            if (*outvar)
-                snmp_free_varbind(*outvar);
-            *outvar = snmp_clone_varbind(newvar);
+            {
+                netsnmp_variable_list *cloned = snmp_clone_varbind(newvar);
+
+                if (!cloned)
+                    return 0;
+                if (*outvar)
+                    snmp_free_varbind(*outvar);
+                *outvar = cloned;
+            }
 #endif
-            snmp_set_var_objid(*outvar, myname, myname_len);
+            if (snmp_set_var_objid(*outvar, myname, myname_len) !=
+                SNMPERR_SUCCESS)
+                return 0;
 
             return 1;
         }

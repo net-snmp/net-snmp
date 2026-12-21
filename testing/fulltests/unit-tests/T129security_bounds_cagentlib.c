@@ -573,6 +573,54 @@ test_main(void)
 #endif
     }
 
+    /* #871: netsnmp_check_getnext_reply() bounds and NULL/clone checks */
+    {
+        oid req_oid[] = { 1, 3, 6, 1, 2, 1 };
+        oid prefix_oid[MAX_OID_LEN];
+        netsnmp_request_info reqinfo;
+        netsnmp_variable_list reqvb, newvar, *outvar = NULL;
+        long idx = 5;
+        size_t i;
+
+        for (i = 0; i < MAX_OID_LEN; i++)
+            prefix_oid[i] = 2;
+
+        memset(&reqinfo, 0, sizeof(reqinfo));
+        memset(&reqvb, 0, sizeof(reqvb));
+        memset(&newvar, 0, sizeof(newvar));
+        reqinfo.requestvb = &reqvb;
+        snmp_set_var_objid(&reqvb, req_oid, OID_LENGTH(req_oid));
+        snmp_set_var_typed_value(&newvar, ASN_INTEGER, &idx, sizeof(idx));
+
+        OK(netsnmp_check_getnext_reply(&reqinfo, prefix_oid, MAX_OID_LEN,
+                                       &newvar, &outvar) == 0 &&
+           outvar == NULL,
+           "netsnmp_check_getnext_reply rejects overlong build_oid_noalloc");
+        OK(netsnmp_check_getnext_reply(&reqinfo, NULL, 1, &newvar, &outvar) == 0,
+           "netsnmp_check_getnext_reply rejects NULL prefix with non-zero len");
+        OK(netsnmp_check_getnext_reply(&reqinfo, prefix_oid, 4,
+                                       &newvar, &outvar) == 1 &&
+           outvar != NULL && outvar->name_length == 5,
+           "netsnmp_check_getnext_reply clones valid getnext reply");
+        idx = 3;
+        snmp_set_var_typed_value(&newvar, ASN_INTEGER, &idx, sizeof(idx));
+        OK(netsnmp_check_getnext_reply(&reqinfo, prefix_oid, 4,
+                                       &newvar, &outvar) == 1 &&
+           outvar != NULL && outvar->name_length == 5 &&
+           outvar->name[4] == 3,
+           "netsnmp_check_getnext_reply replaces with better outvar >= prefix_len");
+        req_oid[1] = 1;
+        snmp_set_var_objid(&reqvb, req_oid, 2);
+        prefix_oid[0] = 1;
+        OK(netsnmp_check_getnext_reply(&reqinfo, prefix_oid, 6,
+                                       &newvar, &outvar) == 1 &&
+           outvar != NULL && outvar->name_length == 7,
+           "netsnmp_check_getnext_reply handles outvar name_length < prefix_len");
+        snmp_free_varbind(outvar);
+        snmp_reset_var_buffers(&newvar);
+        snmp_reset_var_buffers(&reqvb);
+    }
+
     snmp_shutdown("T129security");
     shutdown_agent();
 
