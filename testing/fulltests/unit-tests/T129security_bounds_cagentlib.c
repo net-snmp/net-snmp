@@ -25,6 +25,12 @@ int test_main(void);
 #ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
 #include "disman/traceroute/traceRouteCtlTable.h"
 #endif
+#ifdef USING_DISMAN_EVENT_MTEOBJECTS_MODULE
+#include "disman/event/mteObjects.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTEEVENT_MODULE
+#include "disman/event/mteEvent.h"
+#endif
 #include "struct.h"
 
 static u_char *
@@ -267,6 +273,81 @@ test_main(void)
         snmp_reset_var_buffers(&vb);
         netsnmp_handler_registration_free(reginfo);
     }
+
+#if defined(USING_DISMAN_EVENT_MTEOBJECTS_MODULE) && \
+    !defined(NETSNMP_FEATURE_REMOVE_TABLE_TDATA_DELETE_TABLE)
+    /* #1200: mteObjects_vblist() must not overflow oid[MAX_OID_LEN] */
+    {
+        netsnmp_tdata_row *row;
+        struct mteObject *obj;
+        netsnmp_variable_list *vbl = NULL;
+        oid sfx[50];
+        int i;
+
+        for (i = 0; i < 50; i++)
+            sfx[i] = 1;
+        init_objects_table_data();
+        row = mteObjects_createEntry("t129", "o1200", 1, 0);
+        if (row && row->data) {
+            obj = (struct mteObject *)row->data;
+            for (i = 0; i < 100; i++)
+                obj->mteObjectID[i] = 1;
+            obj->mteObjectID_len = 100;
+            obj->flags |= MTE_OBJECT_FLAG_WILD | MTE_OBJECT_FLAG_VALID |
+                MTE_OBJECT_FLAG_ACTIVE;
+            snmp_varlist_add_variable(&vbl, obj->mteObjectID, 1, ASN_NULL,
+                                      NULL, 0);
+            mteObjects_vblist(vbl, "t129", "o1200", sfx, 50);
+            OK(vbl != NULL && vbl->next_variable == NULL,
+               "mteObjects_vblist skips overflowing wildcard suffix safely");
+            mteObjects_removeEntry(row);
+        } else {
+            OK(0, "mteObjects_createEntry succeeded");
+        }
+        snmp_free_varbind(vbl);
+        if (objects_table_data) {
+            netsnmp_tdata_delete_table(objects_table_data);
+            objects_table_data = NULL;
+        }
+    }
+#endif
+
+    /* #1200b: _mteEvent_fire_set() must not overflow oid[MAX_OID_LEN] */
+#if defined(USING_DISMAN_EVENT_MTEEVENT_MODULE) && \
+    !defined(NETSNMP_NO_WRITE_SUPPORT) && \
+    !defined(NETSNMP_FEATURE_REMOVE_MTEEVENT_REMOVEENTRY) && \
+    !defined(NETSNMP_FEATURE_REMOVE_TABLE_TDATA_DELETE_TABLE)
+    {
+        extern int _mteEvent_fire_set(struct mteEvent *, struct mteTrigger *,
+                                      oid *, size_t);
+        netsnmp_tdata_row *erow;
+        struct mteEvent *ev;
+        oid sfx[50];
+        int i;
+
+        for (i = 0; i < 50; i++)
+            sfx[i] = 1;
+        init_event_table_data();
+        erow = mteEvent_createEntry("t129", "e1200", 0);
+        if (erow && erow->data) {
+            ev = (struct mteEvent *)erow->data;
+            for (i = 0; i < 100; i++)
+                ev->mteSetOID[i] = 1;
+            ev->mteSetOID_len = 100;
+            ev->flags |= MTE_SET_FLAG_OBJWILD | MTE_EVENT_FLAG_ENABLED |
+                MTE_EVENT_FLAG_ACTIVE | MTE_EVENT_FLAG_VALID;
+            OK(_mteEvent_fire_set(ev, NULL, sfx, 50) == -1,
+               "_mteEvent_fire_set skips overflowing wildcard suffix safely");
+            mteEvent_removeEntry(erow);
+        } else {
+            OK(0, "mteEvent_createEntry succeeded");
+        }
+        if (event_table_data) {
+            netsnmp_tdata_delete_table(event_table_data);
+            event_table_data = NULL;
+        }
+    }
+#endif
 
     /* #160: netsnmp_unload_module() followed by unload_all_mibs() */
 #ifndef NETSNMP_DISABLE_MIB_LOADING
