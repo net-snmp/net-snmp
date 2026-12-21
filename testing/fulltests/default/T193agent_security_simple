@@ -130,15 +130,30 @@ if ISDEFINED USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_MODULE; then
     CHECK "^SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileRowStatus.*INTEGER: destroy"
 fi
 
-# #1178: TLSTM active-row check
+# #1178 & #1162: TLSTM active-row check and destroy+column COMMIT
 if ISDEFINED USING_TLSTM_MIB_SNMPTLSTMCERTTOTSNTABLE_SNMPTLSTMCERTTOTSNTABLE_MODULE; then
     CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.1 i 4 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNFingerprint.1 x 02000102030405060708090a0b0c0d0e0f10111213 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNMapType.1 o .1.3.6.1.2.1.198.1.1.1 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNData.1 s alice"
     CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.1 = INTEGER: createAndGo"
     # Active-row modification of mapType must fail (#1178)
     CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNMapType.1 o .1.3.6.1.2.1.198.1.1.2"
     CHECK "notWritable"
-    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.1 i 6"
+    # Destroy row + touch storageType in same SET must not NULL-deref (#1162)
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.1 i 2"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.1 = INTEGER: notInService"
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.1 i 6 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNStorageType.1 i 3"
     CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.1 = INTEGER: destroy"
+    # Active -> notInService + empty Data must transition to notReady (#1162)
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.2 i 4 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNMapType.2 o .1.3.6.1.2.1.198.1.1.1 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNData.2 s bob SNMP-TLS-TM-MIB::snmpTlstmCertToTSNFingerprint.2 x 02000102030405060708090a0b0c0d0e0f10111214"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.2 = INTEGER: createAndGo"
+    NEWOUTPUTFILE
+    $DYNAMIC_ANALYZER "$SNMPSET" $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.2 i 2 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNData.2 s "" > "$junkoutputfile" 2>&1
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.2 = INTEGER: notInService"
+    CHECKCOUNT 0 "Sanitizer"
+    CHECKCOUNT 0 "runtime error"
+    CAPTURE "$SNMPGET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.2"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.2 = INTEGER: notReady"
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.2 i 6"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.2 = INTEGER: destroy"
 fi
 
 STOPAGENT
