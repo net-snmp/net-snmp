@@ -3825,7 +3825,7 @@ _isolate_invalid_subtree_requests(netsnmp_agent_session *asp, int idx,
     asp->treecache[idx].requests_end = surv_tail;
     if (NULL == asp->treecache[idx].subtree ||
         NULL == asp->treecache[idx].subtree->reginfo)
-        asp->treecache[idx].subtree = surv_head->subtree;
+        asp->treecache[idx].subtree = surv_head ? surv_head->subtree : NULL;
 
     if (asp->treecache_num + 1 >= asp->treecache_len &&
         !_treecache_expand(asp)) {
