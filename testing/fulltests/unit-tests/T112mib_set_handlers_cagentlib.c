@@ -98,6 +98,12 @@ extern int      traceRouteHopsTable_add(
     struct traceRouteHopsTable_data *thedata);
 #endif
 
+#if defined(USING_SNMP_USM_DH_OBJECTS_MIB_USMDHUSERKEYTABLE_MODULE) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+#include "snmp-usm-dh-objects-mib/usmDHUserKeyTable/usmDHUserKeyTable.h"
+#endif
+
+
 /* UCD-SNMP config parsers */
 extern void execfix_parse_config(const char *token, char *cptr);
 extern void procfix_parse_config(const char *token, char *cptr);
@@ -2135,6 +2141,107 @@ do { \
 
 #ifdef T112_TEST_MFD_TABLE
 #undef T112_TEST_MFD_TABLE
+#endif
+
+/*
+ * 8. usmDHUserKeyTable multi-varbind key-change UNDO must restore both keys
+ *    and lengths without overwriting or double-clearing on Own* undo.
+ */
+#if defined(USING_SNMP_USM_DH_OBJECTS_MIB_USMDHUSERKEYTABLE_MODULE) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+{
+    static const u_char eng[] = { 0x80, 0x00, 0x1f, 0x88, 0x01 };
+    static const u_char orig_auth[20] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+        11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+    };
+    static const u_char orig_priv[16] = {
+        21, 22, 23, 24, 25, 26, 27, 28,
+        29, 30, 31, 32, 33, 34, 35, 36
+    };
+    struct usmUser *u;
+    usmDHUserKeyTable_rowreq_ctx *dh_ctx;
+
+    u = usm_create_user();
+    dh_ctx = usmDHUserKeyTable_allocate_rowreq_ctx(NULL, NULL);
+    if (u && dh_ctx) {
+        dh_ctx->undo = usmDHUserKeyTable_allocate_data();
+        u->engineID = (u_char *)netsnmp_memdup(eng, sizeof(eng));
+        u->engineIDLen = sizeof(eng);
+        u->name = strdup("t112dh");
+        u->secName = strdup("t112dh");
+        u->authKey = (u_char *)netsnmp_memdup(orig_auth, sizeof(orig_auth));
+        u->authKeyLen = sizeof(orig_auth);
+        u->privKey = (u_char *)netsnmp_memdup(orig_priv, sizeof(orig_priv));
+        u->privKeyLen = sizeof(orig_priv);
+        if (dh_ctx->undo && u->engineID && u->name && u->secName &&
+            u->authKey && u->privKey) {
+            int r1, r2;
+
+            usm_add_user(u);
+            memcpy(dh_ctx->tbl_idx.usmUserEngineID, eng, sizeof(eng));
+            dh_ctx->tbl_idx.usmUserEngineID_len = sizeof(eng);
+            memcpy(dh_ctx->tbl_idx.usmUserName, "t112dh", 6);
+            dh_ctx->tbl_idx.usmUserName_len = 6;
+
+            r1 = usmDHUserAuthKeyChange_undo_setup(dh_ctx);
+            SNMP_FREE(u->authKey);
+            u->authKey = (u_char *)malloc(12);
+            if (u->authKey) {
+                memset(u->authKey, 0x33, 12);
+                u->authKeyLen = 12;
+            }
+            r2 = usmDHUserOwnAuthKeyChange_undo_setup(dh_ctx);
+            SNMP_FREE(u->authKey);
+            u->authKey = (u_char *)malloc(8);
+            if (u->authKey) {
+                memset(u->authKey, 0x44, 8);
+                u->authKeyLen = 8;
+            }
+            usmDHUserAuthKeyChange_undo(dh_ctx);
+            usmDHUserOwnAuthKeyChange_undo(dh_ctx);
+            OK(r1 == MFD_SUCCESS && r2 == MFD_SUCCESS &&
+               u->authKey != NULL && u->authKeyLen == sizeof(orig_auth) &&
+               memcmp(u->authKey, orig_auth, sizeof(orig_auth)) == 0 &&
+               dh_ctx->undo->authKey == NULL,
+               "usmDHUserKeyTable multi-varbind Auth+OwnAuth UNDO restores authKey");
+
+            r1 = usmDHUserPrivKeyChange_undo_setup(dh_ctx);
+            SNMP_FREE(u->privKey);
+            u->privKey = (u_char *)malloc(10);
+            if (u->privKey) {
+                memset(u->privKey, 0x55, 10);
+                u->privKeyLen = 10;
+            }
+            r2 = usmDHUserOwnPrivKeyChange_undo_setup(dh_ctx);
+            SNMP_FREE(u->privKey);
+            u->privKey = (u_char *)malloc(6);
+            if (u->privKey) {
+                memset(u->privKey, 0x66, 6);
+                u->privKeyLen = 6;
+            }
+            usmDHUserPrivKeyChange_undo(dh_ctx);
+            usmDHUserOwnPrivKeyChange_undo(dh_ctx);
+            OK(r1 == MFD_SUCCESS && r2 == MFD_SUCCESS &&
+               u->privKey != NULL && u->privKeyLen == sizeof(orig_priv) &&
+               memcmp(u->privKey, orig_priv, sizeof(orig_priv)) == 0 &&
+               dh_ctx->undo->privKey == NULL,
+               "usmDHUserKeyTable multi-varbind Priv+OwnPriv UNDO restores privKey");
+
+            usm_remove_user(u);
+        } else {
+            OK(0, "allocated usmDHUserKeyTable test user and undo context");
+        }
+        usm_free_user(u);
+        usmDHUserKeyTable_release_rowreq_ctx(dh_ctx);
+    } else {
+        if (u)
+            usm_free_user(u);
+        if (dh_ctx)
+            usmDHUserKeyTable_release_rowreq_ctx(dh_ctx);
+        OK(0, "usmDHUserKeyTable test allocation succeeded");
+    }
+}
 #endif
 
 free_config();
