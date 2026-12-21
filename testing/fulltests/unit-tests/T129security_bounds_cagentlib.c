@@ -27,6 +27,17 @@ int test_main(void);
 #endif
 #include "struct.h"
 
+#ifdef NETSNMP_USE_LIBWRAP
+static char *
+_t129_null_fmtaddr(netsnmp_transport *t, const void *data, int len)
+{
+    (void)t;
+    (void)data;
+    (void)len;
+    return NULL;
+}
+#endif
+
 int
 test_main(void)
 {
@@ -169,6 +180,18 @@ test_main(void)
             OK(1, "send_traceRoute_trap aborts cleanly on zero-length OID");
         }
 #endif
+    }
+#endif
+
+#ifdef NETSNMP_USE_LIBWRAP
+    /* #889: netsnmp_agent_check_packet() handles NULL addr_string under libwrap */
+    {
+        netsnmp_transport mock_t;
+
+        memset(&mock_t, 0, sizeof(mock_t));
+        mock_t.f_fmtaddr = _t129_null_fmtaddr;
+        OK(netsnmp_agent_check_packet(NULL, &mock_t, NULL, 0) >= 0,
+           "netsnmp_agent_check_packet handles NULL f_fmtaddr under libwrap");
     }
 #endif
 
