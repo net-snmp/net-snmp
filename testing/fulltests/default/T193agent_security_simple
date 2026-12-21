@@ -53,6 +53,24 @@ if ISDEFINED USING_UTILITIES_OVERRIDE_MODULE; then
     fi
 fi
 
+# #1155: pingCtlRowStatus destroy+UNDO must preserve pingResults
+if ISDEFINED USING_DISMAN_PING_PINGCTLTABLE_MODULE; then
+    CAPTURE "$SNMPSET $ARGS DISMAN-PING-MIB::pingCtlRowStatus.\"o\".\"p\" i 5"
+    CHECK "^DISMAN-PING-MIB::pingCtlRowStatus.*createAndWait"
+    CAPTURE "$SNMPSET $ARGS DISMAN-PING-MIB::pingCtlTargetAddressType.\"o\".\"p\" i 1 DISMAN-PING-MIB::pingCtlTargetAddress.\"o\".\"p\" s 127.0.0.1 DISMAN-PING-MIB::pingCtlFrequency.\"o\".\"p\" u 3600 DISMAN-PING-MIB::pingCtlAdminStatus.\"o\".\"p\" i 1"
+    CHECK "^DISMAN-PING-MIB::pingCtlAdminStatus.*enabled"
+    CAPTURE "$SNMPSET $ARGS DISMAN-PING-MIB::pingCtlRowStatus.\"o\".\"p\" i 1"
+    CHECK "^DISMAN-PING-MIB::pingCtlRowStatus.*active"
+    if ISDEFINED USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE; then
+        CAPTURE "$SNMPSET $ARGS DISMAN-PING-MIB::pingCtlRowStatus.\"o\".\"p\" i 6 .1.3.6.1.2.1.88.1.2.5.1.1.1.111.110.111 i 1"
+        CHECK "Error in packet"
+        CAPTURE "$SNMPGET $ARGS DISMAN-PING-MIB::pingResultsIpTargetAddress.\"o\".\"p\""
+        CHECK "^DISMAN-PING-MIB::pingResultsIpTargetAddress.*127\\.0\\.0\\.1"
+    fi
+    CAPTURE "$SNMPSET $ARGS DISMAN-PING-MIB::pingCtlRowStatus.\"o\".\"p\" i 6"
+    CHECK "^DISMAN-PING-MIB::pingCtlRowStatus.*destroy"
+fi
+
 STOPAGENT
 
 CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "Sanitizer"

@@ -60,6 +60,13 @@ extern WriteMethod write_pingCtlRowStatus;
 #include "disman/nslookup/lookupResultsTable.h"
 extern int      lookupResultsTable_add(struct lookupTable_data *thedata);
 #endif
+#ifdef USING_DISMAN_PING_PINGCTLTABLE_MODULE
+#include "header_complex.h"
+#include "disman/ping/pingCtlTable.h"
+extern void     init_resultsTable(struct pingCtlTable_data *item);
+extern int      pingProbeHistoryTable_add(
+    struct pingProbeHistoryTable_data *thedata);
+#endif
 
 /* UCD-SNMP config parsers */
 extern void execfix_parse_config(const char *token, char *cptr);
@@ -849,6 +856,312 @@ init_snmp("snmpd");
         }
     }
 #endif
+
+    /*
+     * 5e. Issue 1155: RS_DESTROY followed by UNDO must not free/re-add
+     *     pingResults / pingProbeHistory prematurely.
+     */
+    {
+        oid ping_oid2[] = {
+            1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 23, 2, 'o', '1', 2, 'p', '2'
+        };
+        struct pingCtlTable_data *ctl;
+        struct pingProbeHistoryTable_data *hist;
+        long val_create = RS_CREATEANDWAIT;
+        long val_destroy = RS_DESTROY;
+        int rc;
+
+        rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_create, ASN_INTEGER,
+                                    sizeof(val_create), NULL,
+                                    ping_oid2, OID_LENGTH(ping_oid2));
+        rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_create, ASN_INTEGER,
+                                     sizeof(val_create), NULL,
+                                     ping_oid2, OID_LENGTH(ping_oid2));
+        rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_create, ASN_INTEGER,
+                                     sizeof(val_create), NULL,
+                                     ping_oid2, OID_LENGTH(ping_oid2));
+        rc |= write_pingCtlRowStatus(COMMIT, (u_char *)&val_create, ASN_INTEGER,
+                                     sizeof(val_create), NULL,
+                                     ping_oid2, OID_LENGTH(ping_oid2));
+        OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL,
+           "created pingCtlTable row for RS_DESTROY undo test");
+
+        ctl = pingCtlTableStorage ?
+            (struct pingCtlTable_data *)pingCtlTableStorage->data : NULL;
+        if (ctl) {
+            SNMP_FREE(ctl->pingCtlTargetAddress);
+            ctl->pingCtlTargetAddress = strdup("127.0.0.1");
+            ctl->pingCtlTargetAddressLen = ctl->pingCtlTargetAddress ? 9 : 0;
+            init_resultsTable(ctl);
+
+            hist = SNMP_MALLOC_STRUCT(pingProbeHistoryTable_data);
+            if (hist) {
+                hist->pingCtlOwnerIndex = strdup("o1");
+                hist->pingCtlOwnerIndexLen = 2;
+                hist->pingCtlTestName = strdup("p2");
+                hist->pingCtlTestNameLen = 2;
+                hist->pingProbeHistoryIndex = 1;
+                hist->pingProbeHistoryTime = (u_char *)strdup("");
+                hist->pingProbeHistoryTimeLen = 0;
+                ctl->pingProbeHis = hist;
+                pingProbeHistoryTable_add(hist);
+            }
+
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_destroy,
+                                        ASN_INTEGER, sizeof(val_destroy), NULL,
+                                        ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(UNDO, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL &&
+               pingResultsTableStorage != NULL &&
+               pingProbeHistoryTableStorage != NULL,
+               "write_pingCtlRowStatus RS_DESTROY+UNDO preserves child tables");
+
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_destroy,
+                                        ASN_INTEGER, sizeof(val_destroy), NULL,
+                                        ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(COMMIT, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage == NULL &&
+               pingResultsTableStorage == NULL &&
+               pingProbeHistoryTableStorage == NULL,
+               "write_pingCtlRowStatus RS_DESTROY+COMMIT frees row and child tables");
+        }
+
+        /*
+         * Multi-varbind SET: RS_DESTROY + sibling column ACTION/UNDO keeps
+         * row intact in ACTION; simultaneous RS_DESTROY + CREATEANDWAIT rolls
+         * back without clobbering static StorageNew/StorageDel state.
+         */
+        {
+            oid p_rs1[] = {
+                1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 23, 2, 'o', '1', 2, 'm', '1'
+            };
+            oid p_ds1[] = {
+                1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 22, 2, 'o', '1', 2, 'm', '1'
+            };
+            oid p_rs2[] = {
+                1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 23, 2, 'o', '1', 2, 'm', '2'
+            };
+            size_t prs1_len = OID_LENGTH(p_rs1);
+            size_t pds1_len = OID_LENGTH(p_ds1);
+            size_t prs2_len = OID_LENGTH(p_rs2);
+            long val_cw = RS_CREATEANDWAIT;
+            long val_del = RS_DESTROY;
+            long val_ds = 7;
+
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_cw,
+                                        ASN_INTEGER, sizeof(val_cw), NULL,
+                                        p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(COMMIT, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs1, prs1_len);
+            OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL,
+               "created pingCtlTable row m1 for multi-varbind SET tests");
+
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_del,
+                                        ASN_INTEGER, sizeof(val_del), NULL,
+                                        p_rs1, prs1_len);
+            rc |= write_pingCtlDSField(RESERVE1, (u_char *)&val_ds,
+                                       ASN_UNSIGNED, sizeof(val_ds), NULL,
+                                       p_ds1, pds1_len);
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlDSField(RESERVE2, (u_char *)&val_ds,
+                                       ASN_UNSIGNED, sizeof(val_ds), NULL,
+                                       p_ds1, pds1_len);
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlDSField(ACTION, (u_char *)&val_ds,
+                                       ASN_UNSIGNED, sizeof(val_ds), NULL,
+                                       p_ds1, pds1_len);
+            OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL,
+               "write_pingCtlRowStatus RS_DESTROY keeps row visible to sibling ACTION");
+            rc |= write_pingCtlRowStatus(UNDO, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlDSField(UNDO, (u_char *)&val_ds,
+                                       ASN_UNSIGNED, sizeof(val_ds), NULL,
+                                       p_ds1, pds1_len);
+            ctl = pingCtlTableStorage ?
+                (struct pingCtlTable_data *)pingCtlTableStorage->data : NULL;
+            OK(rc == SNMP_ERR_NOERROR && ctl != NULL &&
+               ctl->pingCtlDSField == 0,
+               "pingCtlTable RS_DESTROY+sibling UNDO restores field and row");
+
+            /* Two RowStatus varbinds in one SET: DESTROY m1 + CREATE m2 */
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_del,
+                                        ASN_INTEGER, sizeof(val_del), NULL,
+                                        p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(RESERVE1, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs2, prs2_len);
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs2, prs2_len);
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs2, prs2_len);
+            rc |= write_pingCtlRowStatus(UNDO, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(UNDO, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs2, prs2_len);
+            OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL &&
+               pingCtlTableStorage->next == NULL,
+               "pingCtlTable multi-row DESTROY+CREATEANDWAIT UNDO preserves existing row");
+
+            /* Duplicate same-OID RESERVE2 rejection + FREE cleanup */
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_cw,
+                                        ASN_INTEGER, sizeof(val_cw), NULL,
+                                        p_rs2, prs2_len);
+            OK(rc == SNMP_ERR_NOERROR,
+               "pingCtlRowStatus duplicate prep RESERVE1 succeeds");
+            rc = write_pingCtlRowStatus(RESERVE2, (u_char *)&val_cw,
+                                        ASN_INTEGER, sizeof(val_cw), NULL,
+                                        p_rs2, prs2_len);
+            OK(rc == SNMP_ERR_NOERROR,
+               "pingCtlRowStatus first RESERVE2 succeeds");
+            rc = write_pingCtlRowStatus(RESERVE2, (u_char *)&val_del,
+                                        ASN_INTEGER, sizeof(val_del), NULL,
+                                        p_rs2, prs2_len);
+            OK(rc == SNMP_ERR_INCONSISTENTVALUE,
+               "pingCtlRowStatus rejects duplicate OID in RESERVE2");
+            write_pingCtlRowStatus(FREE, (u_char *)&val_cw, ASN_INTEGER,
+                                   sizeof(val_cw), NULL, p_rs2, prs2_len);
+            write_pingCtlRowStatus(FREE, (u_char *)&val_del, ASN_INTEGER,
+                                   sizeof(val_del), NULL, p_rs2, prs2_len);
+
+            /* RS_DESTROY (VB0) + TargetAddress (VB1) + DSField (VB2) COMMIT */
+            {
+                oid p_ta1[] = {
+                    1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 4, 2, 'o', '1', 2, 'm', '1'
+                };
+                size_t pta1_len = OID_LENGTH(p_ta1);
+
+                rc = write_pingCtlRowStatus(
+                    RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlTargetAddress(
+                    RESERVE1, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    p_ta1, pta1_len);
+                rc |= write_pingCtlDSField(
+                    RESERVE1, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, p_ds1, pds1_len);
+                rc |= write_pingCtlRowStatus(
+                    RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlTargetAddress(
+                    RESERVE2, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    p_ta1, pta1_len);
+                rc |= write_pingCtlDSField(
+                    RESERVE2, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, p_ds1, pds1_len);
+                rc |= write_pingCtlRowStatus(
+                    ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlTargetAddress(
+                    ACTION, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    p_ta1, pta1_len);
+                rc |= write_pingCtlDSField(
+                    ACTION, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, p_ds1, pds1_len);
+                rc |= write_pingCtlRowStatus(
+                    COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlTargetAddress(
+                    COMMIT, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    p_ta1, pta1_len);
+                rc |= write_pingCtlDSField(
+                    COMMIT, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, p_ds1, pds1_len);
+                OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage == NULL,
+                   "pingCtlTable RS_DESTROY+TargetAddress+DSField COMMIT frees row without leak");
+            }
+
+            /* RS_ACTIVE AdminStatus=1 (VB0) + RS_DESTROY (VB1) COMMIT */
+            {
+                oid p_as1[] = {
+                    1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 8, 2, 'o', '1', 2, 'm', '1'
+                };
+                size_t pas1_len = OID_LENGTH(p_as1);
+                long val_go = RS_CREATEANDGO;
+                long val_en = 1;
+
+                rc = write_pingCtlRowStatus(
+                    RESERVE1, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlRowStatus(
+                    RESERVE2, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlRowStatus(
+                    ACTION, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlRowStatus(
+                    COMMIT, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, p_rs1, prs1_len);
+                OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL,
+                   "created RS_ACTIVE pingCtlTable row m1 for AdminStatus+DESTROY test");
+
+                rc = write_pingCtlAdminStatus(
+                    RESERVE1, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, p_as1, pas1_len);
+                rc |= write_pingCtlRowStatus(
+                    RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlAdminStatus(
+                    RESERVE2, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, p_as1, pas1_len);
+                rc |= write_pingCtlRowStatus(
+                    RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlAdminStatus(
+                    ACTION, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, p_as1, pas1_len);
+                rc |= write_pingCtlRowStatus(
+                    ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlAdminStatus(
+                    COMMIT, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, p_as1, pas1_len);
+                rc |= write_pingCtlRowStatus(
+                    COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage == NULL &&
+                   pingResultsTableStorage == NULL,
+                   "pingCtlTable AdminStatus+RS_DESTROY COMMIT skips arming timer before destroy");
+            }
+        }
+    }
 }
 #endif
 
