@@ -46,7 +46,7 @@ BEGIN {
 }
 
 use Test;
-BEGIN {plan tests => 20}
+BEGIN {plan tests => 23}
 use SNMP;
 
 require "t/startagent.pl";
@@ -79,6 +79,58 @@ $result = $sess->get([["sysDescr","0"]], [\&cb1, $sess]);
 ok($result);
 
 SNMP::MainLoop();
+
+# #901: __snmp_xs_cb() must handle NULL pdu on NETSNMP_CALLBACK_OP_DISCONNECT
+my $has_tcp = 0;
+{
+    my $srcdir = $ENV{'NETSNMP_SRC_DIR'} || "../..";
+    for my $cf ("../../include/net-snmp/net-snmp-config.h",
+                "$srcdir/include/net-snmp/net-snmp-config.h") {
+        if (open(my $cfh, '<', $cf)) {
+            while (<$cfh>) {
+                if (/#define\s+NETSNMP_TRANSPORT_TCP_DOMAIN\b/) {
+                    $has_tcp = 1;
+                    last;
+                }
+            }
+            close($cfh);
+            last;
+        }
+    }
+}
+if ($has_tcp && eval { require IO::Socket::INET; 1 }) {
+    my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1',
+                                    Listen    => 1,
+                                    Proto     => 'tcp');
+    ok(defined($srv));
+    my $port = $srv ? $srv->sockport() : 0;
+    my $disconnected = 0;
+    my $tcp_sess = $port ? new SNMP::Session(
+        DestHost   => "tcp:127.0.0.1:$port",
+        Version    => 1,
+        Community  => $comm,
+        Timeout    => 500000,
+        Retries    => 0) : undef;
+    ok(defined($tcp_sess));
+    if ($tcp_sess) {
+        $tcp_sess->SNMP::_catch([sub {
+            $disconnected++;
+            SNMP::finish();
+        }]);
+        $tcp_sess->get([["sysDescr", "0"]], sub { });
+        if (my $peer = $srv->accept()) {
+            close($peer);
+        }
+        SNMP::MainLoop(2, sub { SNMP::finish(); });
+    }
+    close($srv) if $srv;
+    ok($disconnected >= 1);
+    $tcp_sess = undef;
+} else {
+    skip("TCP transport or IO::Socket::INET unavailable", 1);
+    skip("TCP transport or IO::Socket::INET unavailable", 1);
+    skip("TCP transport or IO::Socket::INET unavailable", 1);
+}
 
 snmptest_cleanup();
 
