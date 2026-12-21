@@ -937,7 +937,7 @@ netsnmp_table_build_result(netsnmp_handler_registration *reginfo,
 
     netsnmp_variable_list *var;
 
-    if (!reqinfo || !table_info)
+    if (!reginfo || !reqinfo || !reqinfo->requestvb || !table_info)
         return SNMPERR_GENERR;
 
     var = reqinfo->requestvb;
@@ -945,12 +945,20 @@ netsnmp_table_build_result(netsnmp_handler_registration *reginfo,
     if (var->name != var->name_loc)
         free(var->name);
     var->name = NULL;
+    var->name_length = 0;
 
     if (netsnmp_table_build_oid(reginfo, reqinfo, table_info) !=
-        SNMPERR_SUCCESS)
+        SNMPERR_SUCCESS) {
+        var->name = var->name_loc;
+        var->name_length = 0;
         return SNMPERR_GENERR;
+    }
 
-    snmp_set_var_typed_value(var, type, result, result_len);
+    if (snmp_set_var_typed_value(var, type, result, result_len) !=
+        SNMPERR_SUCCESS) {
+        var->val_len = 0;
+        return SNMPERR_GENERR;
+    }
 
     return SNMPERR_SUCCESS;
 }
