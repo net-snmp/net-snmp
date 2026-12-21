@@ -1810,62 +1810,90 @@ unregister_mib_context_session(oid * name, size_t len, int priority,
                                const char *context,
                                netsnmp_session *session)
 {
-    netsnmp_subtree *list, *myptr = NULL;
+    netsnmp_subtree *list, *myptr = NULL, *deferred_ctx_sub = NULL;
     netsnmp_subtree *prev, *child, *next; /* loop through children */
     struct register_parameters reg_parms;
     int old_lookup_cache_val = netsnmp_get_lookup_cache_size();
     int unregistering = 1;
-    int orig_subid_val = -1;
+    oid range_lbound = 0;
+    int has_range = 0;
+    int unregistered = 0;
+    int res = MIB_UNREGISTERED_OK;
+    oid name_buf[MAX_OID_LEN];
+    char ctx_buf[256];
+    char *context_copy = NULL;
+    const char *ctx;
+    int ctx_ok;
+
+    if (name == NULL || len == 0 || len > MAX_OID_LEN)
+        return MIB_NO_SUCH_REGISTRATION;
+
+    if (range_subid != 0) {
+        if (range_subid < 0 || (size_t)range_subid > len)
+            return MIB_NO_SUCH_REGISTRATION;
+        range_lbound = name[range_subid - 1];
+        if (range_lbound > range_ubound)
+            return MIB_NO_SUCH_REGISTRATION;
+        has_range = 1;
+    }
+
+    memcpy(name_buf, name, len * sizeof(oid));
+    ctx = _copy_context_name(context, ctx_buf, sizeof(ctx_buf),
+                             &context_copy, &ctx_ok);
+    if (!ctx_ok)
+        ctx = context;
 
     netsnmp_set_lookup_cache_size(0);
 
-    if ((range_subid > 0) &&  ((size_t)range_subid <= len))
-        orig_subid_val = name[range_subid-1];
-
-    while(unregistering){
+    while (unregistering) {
         DEBUGMSGTL(("register_mib", "unregistering "));
-        DEBUGMSGOIDRANGE(("register_mib", name, len, range_subid, range_ubound));
+        DEBUGMSGOIDRANGE(("register_mib", name_buf, len, range_subid,
+                          range_ubound));
         DEBUGMSG(("register_mib", "\n"));
 
-        list = netsnmp_subtree_find(name, len, netsnmp_subtree_find_first(context),
-                    context);
+        list = netsnmp_subtree_find(name_buf, len,
+                                    netsnmp_subtree_find_first(ctx), ctx);
         if (list == NULL) {
-            return MIB_NO_SUCH_REGISTRATION;
+            res = MIB_NO_SUCH_REGISTRATION;
+            goto cleanup;
         }
 
         for (child = list, prev = NULL; child != NULL;
-            prev = child, child = child->children) {
-            if (registration_matches(child, name, len, priority, range_subid,
-                                     range_ubound, session)) {
+             prev = child, child = child->children) {
+            if (registration_matches(child, name_buf, len, priority,
+                                     range_subid, range_ubound, session)) {
                 break;              /* found it */
-             }
+            }
         }
 
         if (child == NULL) {
-            return MIB_NO_SUCH_REGISTRATION;
+            res = MIB_NO_SUCH_REGISTRATION;
+            goto cleanup;
         }
 
-        netsnmp_subtree_unload(child, prev, context);
-        myptr = child;              /* remember this for later */
+        netsnmp_subtree_unload(child, prev, ctx);
+        unregistered = 1;
+        myptr = child;              /* remember this for next list sweep */
 
         /*
-        *  Now handle any occurrences in the following subtrees,
-        *      as a result of splitting this range.  Due to the
-        *      nature of the way such splits work, the first
-        *      subtree 'slice' that doesn't refer to the given
-        *      name marks the end of the original region.
-        *
-        *  This should also serve to register ranges.
-        */
-
+         * Now handle any occurrences in the following subtrees,
+         * as a result of splitting this range.  Due to the
+         * nature of the way such splits work, the first
+         * subtree 'slice' that doesn't refer to the given
+         * name marks the end of the original region.
+         *
+         * This should also serve to register ranges.
+         */
         for (list = myptr->next; list != NULL; list = next) {
             next = list->next; /* list gets freed sometimes; cache next */
             for (child = list, prev = NULL; child != NULL;
-                prev = child, child = child->children) {
-                if (registration_matches(child, name, len, priority,
-                                         range_subid, range_ubound, session)) {
-                    netsnmp_subtree_unload(child, prev, context);
-                    netsnmp_subtree_free(child);
+                 prev = child, child = child->children) {
+                if (registration_matches(child, name_buf, len, priority,
+                                         range_subid, range_ubound,
+                                         session)) {
+                    netsnmp_subtree_unload(child, prev, ctx);
+                    _defer_or_free_ctx_subtree(child, context, ctx_ok,
+                                               &deferred_ctx_sub);
                     break;
                 }
             }
@@ -1873,38 +1901,46 @@ unregister_mib_context_session(oid * name, size_t len, int priority,
                 break;
         }
 
+        _defer_or_free_ctx_subtree(myptr, context, ctx_ok, &deferred_ctx_sub);
+        myptr = NULL;
+
         /* Maybe we are in a range... */
-        if (orig_subid_val != -1){
-            if (++name[range_subid-1] >= orig_subid_val+range_ubound)
-                {
-                unregistering=0;
-                name[range_subid-1] = orig_subid_val;
-                }
-        }
-        else {
-            unregistering=0;
+        if (has_range) {
+            if (name_buf[range_subid - 1] == range_ubound)
+                unregistering = 0;
+            else
+                ++name_buf[range_subid - 1];
+        } else {
+            unregistering = 0;
         }
     }
 
+    if (has_range)
+        name_buf[range_subid - 1] = range_lbound;
+
     memset(&reg_parms, 0x0, sizeof(reg_parms));
-    reg_parms.name = name;
+    reg_parms.name = name_buf;
     reg_parms.namelen = len;
     reg_parms.priority = priority;
     reg_parms.range_subid = range_subid;
     reg_parms.range_ubound = range_ubound;
     reg_parms.flags = 0x00;     /*  this is okay I think  */
-    reg_parms.contextName = context;
+    reg_parms.contextName = ctx;
     snmp_call_callbacks(SNMP_CALLBACK_APPLICATION,
                         SNMPD_CALLBACK_UNREGISTER_OID, &reg_parms);
 
+cleanup:
     /*
-     * netsnmp_subtree_free() may free the 'context' pointer. Hence, call
-     * invalidate_lookup_cache() before calling netsnmp_subtree_free().
+     * netsnmp_subtree_free() may free the 'context' pointer when !ctx_ok.
+     * Hence, call invalidate_lookup_cache() before freeing deferred_ctx_sub.
      */
-    invalidate_lookup_cache(context);
-    netsnmp_subtree_free(myptr);
+    if (unregistered)
+        invalidate_lookup_cache(ctx);
+    if (deferred_ctx_sub != NULL)
+        netsnmp_subtree_free(deferred_ctx_sub);
+    free(context_copy);
     netsnmp_set_lookup_cache_size(old_lookup_cache_val);
-    return MIB_UNREGISTERED_OK;
+    return res;
 }
 
 int
