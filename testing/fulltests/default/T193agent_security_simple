@@ -71,6 +71,16 @@ if ISDEFINED USING_DISMAN_PING_PINGCTLTABLE_MODULE; then
     CHECK "^DISMAN-PING-MIB::pingCtlRowStatus.*destroy"
 fi
 
+# #1221: traceRouteCtlInitialTtl = 0 must be rejected
+if ISDEFINED USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE; then
+    CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.\"o\".\"t\" i 5"
+    CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.*createAndWait"
+    CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlInitialTtl.\"o\".\"t\" u 0"
+    CHECK "wrongValue"
+    CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.\"o\".\"t\" i 6"
+    CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.*destroy"
+fi
+
 STOPAGENT
 
 CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "Sanitizer"
