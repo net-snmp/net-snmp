@@ -13,6 +13,34 @@
 #include <net-snmp/library/file_utils.h>
 #include <net-snmp/library/text_utils.h>
 #include <net-snmp/library/dir_utils.h>
+#include <net-snmp/library/callback.h>
+
+struct t043_cb_ctx {
+    int calls;
+    int nested_call_rc;
+    int nested_reg_rc;
+};
+
+static int
+t043_log_cb(int majorID, int minorID, void *serverarg, void *clientarg)
+{
+    struct t043_cb_ctx *ctx = (struct t043_cb_ctx *)clientarg;
+
+    (void)majorID;
+    (void)minorID;
+    (void)serverarg;
+    if (!ctx)
+        return 0;
+    ctx->calls++;
+    if (ctx->calls == 1) {
+        ctx->nested_call_rc = snmp_call_callbacks(
+            SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_LOGGING, NULL);
+        ctx->nested_reg_rc = netsnmp_register_callback(
+            SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_LOGGING, t043_log_cb,
+            NULL, 0);
+    }
+    return 0;
+}
 
 static int
 t043_line_cb(netsnmp_line_info *line_info, void *mem,
@@ -188,6 +216,27 @@ run_t043(void)
         rc = netsnmp_gethostbyname_v4("nonexistent.invalid.", &addr);
         OK(rc == -1,
            "netsnmp_gethostbyname_v4 returns -1 for unresolvable host");
+    }
+
+    /* 5. Re-entrant logging callback lock returns GENERR (#402) */
+    {
+        struct t043_cb_ctx cb_ctx = { 0, 0, 0 };
+        int rc;
+
+        rc = snmp_register_callback(SNMP_CALLBACK_LIBRARY,
+                                    SNMP_CALLBACK_LOGGING, t043_log_cb,
+                                    &cb_ctx);
+        OK(rc == SNMPERR_SUCCESS,
+           "snmp_register_callback registers logging callback");
+        rc = snmp_call_callbacks(SNMP_CALLBACK_LIBRARY,
+                                 SNMP_CALLBACK_LOGGING, NULL);
+        OK(rc == SNMPERR_SUCCESS && cb_ctx.calls == 1 &&
+           cb_ctx.nested_call_rc == SNMPERR_GENERR &&
+           cb_ctx.nested_reg_rc == SNMPERR_GENERR,
+           "re-entrant _callback_lock(LOGGING) returns GENERR cleanly");
+        snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                                 SNMP_CALLBACK_LOGGING, t043_log_cb,
+                                 &cb_ctx, 1);
     }
 
     snmp_shutdown("T043utils_logging");
