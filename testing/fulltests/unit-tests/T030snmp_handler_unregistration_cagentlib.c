@@ -228,6 +228,38 @@ unregister:
         }
     }
 
+#ifndef NETSNMP_FEATURE_REMOVE_UNREGISTER_MIB_TABLE_ROW
+    {
+        oid valid_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 2, 4, 1, 1, 5, 1 };
+        int orig_dbg = snmp_get_do_debugging();
+
+        snmp_set_do_debugging(1);
+        debug_register_tokens("register_mib");
+        OK(netsnmp_unregister_mib_table_row(NULL, 1, DEFAULT_MIB_PRIORITY, 1,
+                                            1, NULL) ==
+           MIB_NO_SUCH_REGISTRATION,
+           "netsnmp_unregister_mib_table_row rejects NULL name under debug logging");
+        OK(netsnmp_unregister_mib_table_row(valid_oid, 0, DEFAULT_MIB_PRIORITY,
+                                            1, 1, NULL) ==
+           MIB_NO_SUCH_REGISTRATION,
+           "netsnmp_unregister_mib_table_row rejects zero len under debug logging");
+        OK(netsnmp_unregister_mib_table_row(valid_oid, OID_LENGTH(valid_oid),
+                                            DEFAULT_MIB_PRIORITY, 0, 1, NULL) ==
+           MIB_NO_SUCH_REGISTRATION,
+           "netsnmp_unregister_mib_table_row rejects zero var_subid under debug logging");
+        OK(netsnmp_unregister_mib_table_row(valid_oid, OID_LENGTH(valid_oid),
+                                            DEFAULT_MIB_PRIORITY, -1, 1, NULL) ==
+           MIB_NO_SUCH_REGISTRATION,
+           "netsnmp_unregister_mib_table_row rejects negative var_subid under debug logging");
+        OK(netsnmp_unregister_mib_table_row(valid_oid, 2, DEFAULT_MIB_PRIORITY,
+                                            5, 5, NULL) ==
+           MIB_NO_SUCH_REGISTRATION,
+           "netsnmp_unregister_mib_table_row rejects out-of-bounds var_subid under debug logging");
+        debug_disable_token_logs("register_mib");
+        snmp_set_do_debugging(orig_dbg);
+    }
+#endif
+
 shutdown:
     clear_context();
     snmp_shutdown("snmp");

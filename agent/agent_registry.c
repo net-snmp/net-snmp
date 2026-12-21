@@ -1980,11 +1980,7 @@ unregister_mib_table_row_session(oid * name, size_t len, int priority,
     const char     *ctx;
     int             ctx_ok;
 
-    DEBUGMSGTL(("register_mib", "unregistering "));
-    DEBUGMSGOIDRANGE(("register_mib", name, len, var_subid, range_ubound));
-    DEBUGMSG(("register_mib", "\n"));
-
-    if (len == 0 || len > MAX_OID_LEN || var_subid < 1 ||
+    if (name == NULL || len == 0 || len > MAX_OID_LEN || var_subid < 1 ||
         (size_t)var_subid > len)
         return MIB_NO_SUCH_REGISTRATION;
 
@@ -1993,6 +1989,10 @@ unregister_mib_table_row_session(oid * name, size_t len, int priority,
         return MIB_NO_SUCH_REGISTRATION;
 
     memcpy(name_buf, name, len * sizeof(oid));
+
+    DEBUGMSGTL(("register_mib", "unregistering "));
+    DEBUGMSGOIDRANGE(("register_mib", name_buf, len, var_subid, range_ubound));
+    DEBUGMSG(("register_mib", "\n"));
     ctx = _copy_context_name(context, ctx_buf, sizeof(ctx_buf),
                              &context_copy, &ctx_ok);
     if (!ctx_ok)
