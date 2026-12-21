@@ -17,8 +17,80 @@
 #ifdef NETSNMP_TRANSPORT_UNIX_DOMAIN
 #include <signal.h>
 #endif
+#ifdef HAVE_SYS_STAT_H
+#include <sys/stat.h>
+#endif
 
 #if defined(NETSNMP_TRANSPORT_UDP_DOMAIN) && !defined(WIN32)
+struct t041_conf_env {
+    char *prev_snmpconfpath;
+    int   prev_dont_persist;
+    int   prev_disable_load;
+    int   prev_disable_pload;
+    int   prev_disable_psave;
+};
+
+static void
+_t041_enter_host_conf(const char *conf_root, struct t041_conf_env *saved)
+{
+    const char *env_cp = getenv("SNMPCONFPATH");
+
+    saved->prev_snmpconfpath = env_cp ? strdup(env_cp) : NULL;
+    saved->prev_dont_persist =
+        netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DONT_PERSIST_STATE);
+    saved->prev_disable_load =
+        netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DISABLE_CONFIG_LOAD);
+    saved->prev_disable_pload =
+        netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DISABLE_PERSISTENT_LOAD);
+    saved->prev_disable_psave =
+        netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DISABLE_PERSISTENT_SAVE);
+
+    set_configuration_directory(conf_root);
+    netsnmp_setenv("SNMPCONFPATH", conf_root, 1);
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DONT_PERSIST_STATE, 0);
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DISABLE_CONFIG_LOAD, 0);
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DISABLE_PERSISTENT_LOAD, 1);
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DISABLE_PERSISTENT_SAVE, 1);
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DONT_LOAD_HOST_FILES, 0);
+}
+
+static void
+_t041_leave_host_conf(struct t041_conf_env *saved)
+{
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DISABLE_PERSISTENT_SAVE,
+                           saved->prev_disable_psave);
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DISABLE_PERSISTENT_LOAD,
+                           saved->prev_disable_pload);
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DISABLE_CONFIG_LOAD,
+                           saved->prev_disable_load);
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DONT_PERSIST_STATE,
+                           saved->prev_dont_persist);
+    if (saved->prev_snmpconfpath) {
+        netsnmp_setenv("SNMPCONFPATH", saved->prev_snmpconfpath, 1);
+        free(saved->prev_snmpconfpath);
+        saved->prev_snmpconfpath = NULL;
+    } else {
+#ifdef HAVE_UNSETENV
+        unsetenv("SNMPCONFPATH");
+#else
+        netsnmp_setenv("SNMPCONFPATH", "/dev/null", 1);
+#endif
+    }
+}
+
 static int
 _t041_clientaddr_log_cb(int majorID, int minorID, void *serverarg,
                         void *clientarg)
@@ -38,6 +110,7 @@ _t041_clientaddr_log_cb(int majorID, int minorID, void *serverarg,
 int
 run_t041(void)
 {
+    SOCK_STARTUP;
     netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
                            NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
     init_snmp("T041transports");
@@ -467,4 +540,102 @@ run_t041(void)
     }
 #endif
 
+#if defined(NETSNMP_TRANSPORT_UDP_DOMAIN) && !defined(WIN32)
+    /* 8. FQDN transport lookup preserves default store state (#479) */
+    {
+        char conf_root[] = "/tmp/netsnmp_t041fqdn_XXXXXX";
+        char hosts_dir[sizeof(conf_root) + 16];
+        char conf_file[sizeof(conf_root) + 48];
+        FILE *cfp;
+        int has_conf = 0;
+        char *prev_conf_dir =
+            netsnmp_ds_dup_string(NETSNMP_DS_LIBRARY_ID,
+                                  NETSNMP_DS_LIB_CONFIGURATION_DIR);
+        int prev_dont_load =
+            netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_DONT_LOAD_HOST_FILES);
+        const char *host_after;
+        netsnmp_transport *fqdn_tr;
+
+        if (mkdtemp(conf_root) != NULL) {
+            snprintf(hosts_dir, sizeof(hosts_dir), "%s/hosts", conf_root);
+            snprintf(conf_file, sizeof(conf_file),
+                     "%s/t041fqdn.example.conf", hosts_dir);
+            if (mkdir(hosts_dir, 0700) == 0 &&
+                (cfp = fopen(conf_file, "w")) != NULL) {
+                fputs("transport udp:127.0.0.1:0\n", cfp);
+                fclose(cfp);
+                has_conf = 1;
+            }
+        }
+        OK(has_conf, "created hosts/t041fqdn.example.conf for FQDN test");
+
+        if (has_conf) {
+            struct t041_conf_env saved_env;
+
+            _t041_enter_host_conf(conf_root, &saved_env);
+            netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                  NETSNMP_DS_LIB_HOSTNAME, "preserved_host");
+            fqdn_tr = netsnmp_tdomain_transport("t041fqdn.example", 0, "udp");
+            OK(fqdn_tr != NULL,
+               "netsnmp_tdomain_transport resolves FQDN via hosts/*.conf");
+            host_after = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                               NETSNMP_DS_LIB_HOSTNAME);
+            OK(host_after != NULL && strcmp(host_after, "preserved_host") == 0,
+               "FQDN transport lookup restores NETSNMP_DS_LIB_HOSTNAME");
+            if (fqdn_tr) {
+                fqdn_tr->f_close(fqdn_tr);
+                netsnmp_transport_free(fqdn_tr);
+            }
+            netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                  NETSNMP_DS_LIB_HOSTNAME, NULL);
+            _t041_leave_host_conf(&saved_env);
+        }
+
+        snmp_shutdown("T041transports");
+        netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
+        init_snmp("T041reinit");
+        if (has_conf) {
+            netsnmp_transport *re_tr;
+            struct t041_conf_env saved_env;
+
+            _t041_enter_host_conf(conf_root, &saved_env);
+            re_tr = netsnmp_tdomain_transport("t041fqdn.example", 0, "udp");
+            _t041_leave_host_conf(&saved_env);
+            netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
+            OK(re_tr != NULL,
+               "netsnmp_tdomain_transport resolves FQDN cleanly after shutdown/re-init");
+            OK(netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                     NETSNMP_DS_LIB_HOSTNAME) == NULL,
+               "re-init FQDN lookup leaves NETSNMP_DS_LIB_HOSTNAME unset");
+            if (re_tr) {
+                re_tr->f_close(re_tr);
+                netsnmp_transport_free(re_tr);
+            }
+            unlink(conf_file);
+            rmdir(hosts_dir);
+            rmdir(conf_root);
+        }
+        netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DONT_LOAD_HOST_FILES,
+                               prev_dont_load);
+        if (prev_conf_dir) {
+            set_configuration_directory(prev_conf_dir);
+            free(prev_conf_dir);
+        }
+        netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
+    }
+    snmp_shutdown("T041reinit");
+#else
     snmp_shutdown("T041transports");
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
+    init_snmp("T041reinit");
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
+    snmp_shutdown("T041reinit");
+#endif
+    SOCK_CLEANUP;

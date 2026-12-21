@@ -383,7 +383,7 @@ netsnmp_transport *
 netsnmp_udpipv4base_transport(const struct netsnmp_ep *ep, int local)
 {
     struct netsnmp_ep client_ep;
-    const char *client_addr;
+    char *client_addr;
 
     memset(&client_ep, 0, sizeof(client_ep));
     client_ep.a.sin.sin_family = AF_INET;
@@ -391,13 +391,14 @@ netsnmp_udpipv4base_transport(const struct netsnmp_ep *ep, int local)
     if (local)
         goto out;
 
-    client_addr = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+    client_addr = netsnmp_ds_dup_string(NETSNMP_DS_LIBRARY_ID,
                                         NETSNMP_DS_LIB_CLIENT_ADDR);
     if (!client_addr)
         goto out;
 
     if (!_resolve_v4_source(&client_ep, client_addr))
         snmp_log(LOG_ERR, "Parsing clientaddr %s failed\n", client_addr);
+    free(client_addr);
 
 out:
     return netsnmp_udpipv4base_transport_with_source(ep, local, &client_ep);

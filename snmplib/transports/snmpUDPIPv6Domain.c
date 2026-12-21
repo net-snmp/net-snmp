@@ -818,7 +818,7 @@ netsnmp_transport *
 netsnmp_udp6_transport(const struct netsnmp_ep *ep, int local)
 {
     struct netsnmp_ep client_ep;
-    const char *client_addr;
+    char *client_addr;
 
     memset(&client_ep, 0, sizeof(client_ep));
     client_ep.a.sin6.sin6_family = AF_INET6;
@@ -826,13 +826,14 @@ netsnmp_udp6_transport(const struct netsnmp_ep *ep, int local)
     if (local)
         goto out;
 
-    client_addr = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+    client_addr = netsnmp_ds_dup_string(NETSNMP_DS_LIBRARY_ID,
                                         NETSNMP_DS_LIB_CLIENT_ADDR);
     if (!client_addr)
         goto out;
 
     if (!_resolve_v6_source(&client_ep, client_addr))
         snmp_log(LOG_ERR, "Parsing clientaddr %s failed\n", client_addr);
+    free(client_addr);
 
 out:
     return netsnmp_udp6_transport_with_source(ep, local, &client_ep);

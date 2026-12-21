@@ -76,6 +76,7 @@
 #include <net-snmp/library/snmp_api.h>
 #include <net-snmp/library/snmp_service.h>
 #include <net-snmp/library/read_config.h>
+#include <net-snmp/library/mt_support.h>
 
 netsnmp_feature_child_of(transport_all, libnetsnmp);
 
@@ -514,6 +515,9 @@ netsnmp_tdomain_init(void)
 /* include the configure generated list of constructor calls */
 #include "transports/snmp_transport_inits.h"
 
+    netsnmp_ds_register_config(ASN_OCTET_STR, "snmp", "transport",
+                               NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_HOSTNAME);
     netsnmp_tdomain_dump();
 
 
@@ -678,29 +682,18 @@ netsnmp_tdomain_transport_tspec(netsnmp_tdomain_spec *tspec)
     if (!netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
                                 NETSNMP_DS_LIB_DONT_LOAD_HOST_FILES) &&
         netsnmp_is_fqdn(str)) {
-        static int have_added_handler = 0;
         char *newhost;
         struct config_line *config_handlers;
         struct config_files file_names;
         char *prev_hostname;
 
-        /* register a "transport" specifier */
-        if (!have_added_handler) {
-            have_added_handler = 1;
-            netsnmp_ds_register_config(ASN_OCTET_STR,
-                                       "snmp", "transport",
-                                       NETSNMP_DS_LIBRARY_ID,
-                                       NETSNMP_DS_LIB_HOSTNAME);
-        }
-
+        snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
         /* we save on specific setting that we don't allow to change
            from one transport creation to the next; ie, we don't want
            the "transport" specifier to be a default.  It should be a
            single invocation use only */
-        prev_hostname = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+        prev_hostname = netsnmp_ds_dup_string(NETSNMP_DS_LIBRARY_ID,
                                               NETSNMP_DS_LIB_HOSTNAME);
-        if (prev_hostname)
-            prev_hostname = strdup(prev_hostname);
 
         /* read in the hosts/STRING.conf files */
         config_handlers = read_config_get_handlers("snmp");
@@ -712,17 +705,20 @@ netsnmp_tdomain_transport_tspec(netsnmp_tdomain_spec *tspec)
                     buf));
         read_config_files_of_type(EITHER_CONFIG, &file_names);
 
-        if (NULL !=
-            (newhost = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
-                                             NETSNMP_DS_LIB_HOSTNAME))) {
+        newhost = netsnmp_ds_dup_string(NETSNMP_DS_LIBRARY_ID,
+                                        NETSNMP_DS_LIB_HOSTNAME);
+        if (NULL != newhost) {
             strlcpy(buf, newhost, sizeof(buf));
             str = buf;
         }
 
-        netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
-                              NETSNMP_DS_LIB_HOSTNAME,
-                              prev_hostname);
-        SNMP_FREE(prev_hostname);
+        if (prev_hostname || newhost)
+            netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                  NETSNMP_DS_LIB_HOSTNAME,
+                                  prev_hostname);
+        free(newhost);
+        free(prev_hostname);
+        snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
     }
 
     /* First try - assume that there is a domain in str (domain:target) */
