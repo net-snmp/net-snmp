@@ -9,6 +9,9 @@
     return test_main();
 }
 
+#ifdef HAVE_LIMITS_H
+#include <limits.h>
+#endif
 #include <net-snmp/net-snmp-features.h>
 #include <net-snmp/agent/mib_module_config.h>
 #include <net-snmp/agent/agent_module_config.h>
@@ -16,6 +19,9 @@
 #include <net-snmp/library/vacm.h>
 #include "target/snmpTargetAddrEntry_data.h"
 #include "target/snmpTargetParamsEntry_data.h"
+#ifdef USING_TARGET_TARGET_MODULE
+#include "target/target.h"
+#endif
 #ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
 #include "notification/snmpNotifyFilterProfileTable_data.h"
 #endif
@@ -272,6 +278,77 @@ init_snmp("snmpd");
                                           sizeof(val), NULL, params_oid, params_oid_len);
     OK(rc == SNMP_ERR_NOERROR && get_paramEntry2("p1", 2) == NULL,
        "write_snmpTargetParamsRowStatus RS_DESTROY deletes row p1");
+
+#if defined(USING_TARGET_TARGET_MODULE) && !defined(NETSNMP_DISABLE_SNMPV2C) && \
+    defined(NETSNMP_TRANSPORT_UDP_DOMAIN)
+    /* #884: get_target_sessions() must not overflow timeout * 10000 */
+    {
+        struct targetAddrTable_struct *t884;
+        struct targetParamTable_struct *p884;
+        netsnmp_session *sess;
+        u_char taddr[6] = { 127, 0, 0, 1, 0, 162 };
+
+        t884 = snmpTargetAddrTable_create();
+        p884 = snmpTargetParamTable_create();
+        OK(t884 != NULL && p884 != NULL,
+           "allocated target entries for timeout overflow test (#884)");
+        if (t884 && p884) {
+            SNMP_FREE(t884->nameData);
+            t884->nameData = strdup("t884");
+            t884->nameLen = 4;
+            memcpy(t884->tDomain, netsnmpUDPDomain,
+                   netsnmpUDPDomain_len * sizeof(oid));
+            t884->tDomainLen = netsnmpUDPDomain_len;
+            SNMP_FREE(t884->tAddress);
+            t884->tAddress = malloc(sizeof(taddr));
+            memcpy(t884->tAddress, taddr, sizeof(taddr));
+            t884->tAddressLen = sizeof(taddr);
+            t884->timeout = 2147483647;
+            t884->retryCount = 1;
+            SNMP_FREE(t884->tagListData);
+            t884->tagListData = strdup("tag884");
+            t884->tagListLen = 6;
+            SNMP_FREE(t884->paramsData);
+            t884->paramsData = strdup("p884");
+            t884->paramsLen = 4;
+            t884->storageType = ST_VOLATILE;
+            t884->rowStatus = RS_ACTIVE;
+            snmpTargetAddrTable_add(t884);
+
+            SNMP_FREE(p884->paramNameData);
+            p884->paramNameData = strdup("p884");
+            p884->paramNameLen = 4;
+            p884->mpModel = SNMP_VERSION_2c;
+            p884->secModel = SNMP_SEC_MODEL_SNMPv2c;
+            SNMP_FREE(p884->secNameData);
+            p884->secNameData = strdup("pub");
+            p884->secNameLen = 3;
+            p884->secLevel = SNMP_SEC_LEVEL_NOAUTH;
+            p884->storageType = ST_VOLATILE;
+            p884->rowStatus = RS_ACTIVE;
+            snmpTargetParamTable_add(p884);
+
+            sess = get_target_sessions(t884->tagListData, NULL, NULL);
+            {
+#if LONG_MAX / 10000L >= 2147483647L
+                long expected_timeout = 2147483647L * 10000L;
+#else
+                long expected_timeout = LONG_MAX;
+#endif
+                OK(sess != NULL && sess->timeout == expected_timeout,
+                   "get_target_sessions scales or clamps max int timeout without overflow");
+            }
+            t884->close_sess = 1;
+            snmpTargetAddrTable_remove(t884);
+            snmpTargetParamTable_remove(p884);
+        } else {
+            if (t884)
+                snmpTargetAddrTable_dispose(t884);
+            if (p884)
+                snmpTargetParamTable_dispose(p884);
+        }
+    }
+#endif
 }
 #endif
 
