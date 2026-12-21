@@ -449,6 +449,38 @@ init_snmp("snmpd");
 }
 #endif
 
+#ifdef USING_AGENTX_MASTER_MODULE
+{
+    extern void agentx_parse_agentx_timeout(const char *token, char *cptr);
+    int prev_ax_timeout =
+        netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                           NETSNMP_DS_AGENT_AGENTX_TIMEOUT);
+    char t_neg[] = "-5";
+    char t_large[] = "1h";
+    char t_valid[] = "5";
+
+    netsnmp_ds_set_int(NETSNMP_DS_APPLICATION_ID,
+                       NETSNMP_DS_AGENT_AGENTX_TIMEOUT, 12345);
+    agentx_parse_agentx_timeout("agentXTimeout", t_neg);
+    OK(netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                          NETSNMP_DS_AGENT_AGENTX_TIMEOUT) == 12345,
+       "agentx_parse_agentx_timeout rejects negative values other than -1");
+
+    agentx_parse_agentx_timeout("agentXTimeout", t_large);
+    OK(netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                          NETSNMP_DS_AGENT_AGENTX_TIMEOUT) == INT_MAX,
+       "agentx_parse_agentx_timeout clamps 1h instead of wrapping negative");
+
+    agentx_parse_agentx_timeout("agentXTimeout", t_valid);
+    OK(netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                          NETSNMP_DS_AGENT_AGENTX_TIMEOUT) == 5000000,
+       "agentx_parse_agentx_timeout converts 5s to microseconds");
+
+    netsnmp_ds_set_int(NETSNMP_DS_APPLICATION_ID,
+                       NETSNMP_DS_AGENT_AGENTX_TIMEOUT, prev_ax_timeout);
+}
+#endif
+
 snmp_shutdown("snmpd");
 shutdown_agent();
 
