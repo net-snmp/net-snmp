@@ -71,6 +71,16 @@ CAPTURE "snmptable -v 2c -c testcommunity 127.0.0.1"
 CHECKVALUEISNT "$?" "0" "snmptable without table OID fails"
 CHECK "USAGE: snmptable"
 
+OID_128=".1"
+oid_cnt=1
+while [ "$oid_cnt" -lt 128 ]; do
+  OID_128="${OID_128}.1"
+  oid_cnt=`expr "$oid_cnt" + 1`
+done
+CAPTURE "snmptable -v 2c -c testcommunity 127.0.0.1 $OID_128"
+CHECKVALUEISNT "$?" "0" "snmptable rejects 128-subid OID without OOB access"
+CHECK "Table OID length invalid"
+
 if [ -x "${SNMP_UPDIR}/apps/snmpdelta" ]; then
   CAPTURE "snmpdelta -Cp"
   CHECKVALUEISNT "$?" "0" "snmpdelta -Cp without arg fails"

@@ -538,6 +538,12 @@ get_field_names(void)
 #endif /* NETSNMP_DISABLE_MIB_LOADING */
     int             going = 1;
 
+    if (rootlen == 0 || rootlen >= MAX_OID_LEN - 1) {
+        fprintf(stderr, "Table OID length invalid: %lu\n",
+                (unsigned long)rootlen);
+        exit(1);
+    }
+
 #ifndef NETSNMP_DISABLE_MIB_LOADING
     tbl = get_tree(root, rootlen, get_tree_head());
     if (tbl) {
