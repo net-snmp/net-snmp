@@ -140,7 +140,47 @@ typedef struct tree SnmpMibNode;
 typedef struct snmp_xs_cb_data {
     SV* perl_cb;
     SV* sess_ref;
+    int in_send;
 } snmp_xs_cb_data;
+
+static void
+_free_xs_cb_data(snmp_xs_cb_data *data)
+{
+    if (!data)
+        return;
+    if (!PL_dirty) {
+        ENTER;
+        SAVETMPS;
+        if (data->perl_cb)
+            SvREFCNT_dec(data->perl_cb);
+        if (data->sess_ref)
+            SvREFCNT_dec(data->sess_ref);
+        FREETMPS;
+        LEAVE;
+    }
+    free(data);
+}
+
+static snmp_xs_cb_data *
+_alloc_xs_cb_data(SV *perl_callback, SV *sess_ref, int copy_sv,
+                  SV *err_str_sv, SV *err_num_sv)
+{
+    snmp_xs_cb_data *xs_cb_data;
+
+    xs_cb_data = (snmp_xs_cb_data *)malloc(sizeof(snmp_xs_cb_data));
+    if (!xs_cb_data) {
+        if (err_str_sv)
+            sv_setpv(err_str_sv, "Out of memory");
+        if (err_num_sv)
+            sv_setiv(err_num_sv, SNMPERR_MALLOC);
+        return NULL;
+    }
+    xs_cb_data->perl_cb = newSVsv(perl_callback);
+    xs_cb_data->sess_ref = copy_sv ?
+        newSVsv(sess_ref) : newRV_inc(SvRV(sess_ref));
+    xs_cb_data->in_send = 0;
+    return xs_cb_data;
+}
 
 static void __recalc_timeout _((struct timeval*,struct timeval*,
                                 struct timeval*,struct timeval*, int* ));
@@ -1249,20 +1289,37 @@ __snmp_xs_cb(int op, netsnmp_session *ss, int reqid, netsnmp_pdu *pdu,
   int old_numeric, old_printfull, old_format;
   netsnmp_transport *transport = NULL;
 
-  SV* cb = ((struct snmp_xs_cb_data*)cb_data)->perl_cb;
-  SV* sess_ref = ((struct snmp_xs_cb_data*)cb_data)->sess_ref;
-  SV **err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
-  SV **err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
-  SV **err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
+  SV* cb;
+  SV* sess_ref;
+  SV **err_str_svp;
+  SV **err_num_svp;
+  SV **err_ind_svp;
+  int free_cb;
+  int in_send;
+
+  if (!cb_data)
+    return 1;
+  cb = ((struct snmp_xs_cb_data*)cb_data)->perl_cb;
+  sess_ref = ((struct snmp_xs_cb_data*)cb_data)->sess_ref;
+  free_cb = (cb_data != ss->callback_magic);
+  in_send = ((struct snmp_xs_cb_data*)cb_data)->in_send;
 
   if (!__is_final_callback_op(op))
     return 1;
 
+  err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
+  err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
+  err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
+
   ENTER;
   SAVETMPS;
 
-  if (cb_data != ss->callback_magic)
-    free(cb_data);
+  if (free_cb) {
+    if (in_send)
+      ((struct snmp_xs_cb_data*)cb_data)->in_send = 2;
+    else
+      free(cb_data);
+  }
 
   if (pdu) {
     sv_setpv(*err_str_svp, (char*)snmp_errstring(pdu->errstat));
@@ -1422,8 +1479,8 @@ __snmp_xs_cb(int op, netsnmp_session *ss, int reqid, netsnmp_pdu *pdu,
     break;
   default:;
   } /* switch op */
-  if (cb_data != ss->callback_magic)
-    sv_2mortal(cb);
+  sv_2mortal((free_cb && !in_send) ? cb : SvREFCNT_inc(cb));
+  sv_2mortal((free_cb && !in_send) ? sess_ref : SvREFCNT_inc(sess_ref));
   cb = __push_cb_args2(cb,
                  (SvTRUE(varlist_ref) ? sv_2mortal(varlist_ref):varlist_ref),
 	         (SvTRUE(traplist_ref) ? sv_2mortal(traplist_ref):traplist_ref));
@@ -1431,8 +1488,6 @@ __snmp_xs_cb(int op, netsnmp_session *ss, int reqid, netsnmp_pdu *pdu,
 
   FREETMPS;
   LEAVE;
-  if (cb_data != ss->callback_magic)
-    sv_2mortal(sess_ref);
   return 1;
 }
 
@@ -2575,6 +2630,67 @@ int snmp_api_mode( int mode )
 	return api_mode;
 }
 
+static SV *
+_xs_send_async_pdu(void *ss, netsnmp_pdu *pdu, SV *perl_callback,
+                   SV *sess_ref, int copy_sv, SV *err_str_sv,
+                   SV *err_num_sv)
+{
+    snmp_xs_cb_data *xs_cb_data;
+    int status;
+
+    xs_cb_data = _alloc_xs_cb_data(perl_callback, sess_ref, copy_sv,
+                                   err_str_sv, err_num_sv);
+    if (!xs_cb_data) {
+        snmp_free_pdu(pdu);
+        return &sv_undef;
+    }
+    xs_cb_data->in_send = 1;
+    if (api_mode == SNMP_API_SINGLE) {
+        status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
+                                      (void *)xs_cb_data);
+    } else {
+        status = snmp_async_send(ss, pdu, __snmp_xs_cb,
+                                 (void *)xs_cb_data);
+    }
+    if (status != 0) {
+        if (xs_cb_data->in_send == 2)
+            _free_xs_cb_data(xs_cb_data);
+        else
+            xs_cb_data->in_send = 0;
+        return sv_2mortal(newSViv(status));
+    }
+
+    snmp_free_pdu(pdu);
+    _free_xs_cb_data(xs_cb_data);
+    {
+        SV **sess_ptr_sv = NULL;
+
+        if (sess_ref && SvROK(sess_ref) &&
+            SvTYPE(SvRV(sess_ref)) == SVt_PVHV)
+            sess_ptr_sv = hv_fetch((HV *)SvRV(sess_ref), "SessPtr", 7, 0);
+        if (sess_ptr_sv && *sess_ptr_sv && SvROK(*sess_ptr_sv)) {
+            void *live_ss = INT2PTR(void *, SvIV((SV *)SvRV(*sess_ptr_sv)));
+            SV **es = hv_fetch((HV *)SvRV(sess_ref), "ErrorStr", 8, 1);
+            SV **en = hv_fetch((HV *)SvRV(sess_ref), "ErrorNum", 8, 1);
+            SV **ei = hv_fetch((HV *)SvRV(sess_ref), "ErrorInd", 8, 1);
+
+            if (live_ss && es && *es && en && *en && ei && *ei)
+                snmp_return_err(live_ss, *es, *en, *ei);
+        }
+    }
+    return &sv_undef;
+}
+
+#define _XS_PUSH_ASYNC_PDU(ss, pdu, cb, sref, copy, estr, enum_sv) \
+    do {                                                           \
+        SV *async_ret;                                             \
+        PUTBACK;                                                   \
+        async_ret = _xs_send_async_pdu((ss), (pdu), (cb), (sref),  \
+                                       (copy), (estr), (enum_sv)); \
+        SPAGAIN;                                                   \
+        XPUSHs(async_ret);                                         \
+    } while (0)
+
 MODULE = SNMP		PACKAGE = SNMP		PREFIX = snmp
 
 void
@@ -3124,7 +3240,6 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
 	   oid *oid_arr;
 	   size_t oid_arr_len = MAX_OID_LEN;
            char *tag_pv;
-           snmp_xs_cb_data *xs_cb_data;
            SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
@@ -3217,30 +3332,9 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
               } /* for all the vars */
 
               if (SvTRUE(perl_callback)) {
-                  xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newRV_inc(SvRV(sess_ref));
-
-		if(api_mode == SNMP_API_SINGLE)
-		{
-                 status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		} else {
-                 status = snmp_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		}
-                 if (status != 0) {
-                    XPUSHs(sv_2mortal(newSViv(status))); /* push the reqid?? */
-                 } else {
-                    snmp_free_pdu(pdu);
-                    SvREFCNT_dec(xs_cb_data->perl_cb);
-                    SvREFCNT_dec(xs_cb_data->sess_ref);
-                    free(xs_cb_data);
-                    snmp_return_err(ss, *err_str_svp, *err_num_svp, *err_ind_svp);
-                    XPUSHs(&sv_undef);
-                 }
-		 goto done;
+                 _XS_PUSH_ASYNC_PDU(ss, pdu, perl_callback, sess_ref, 0,
+                                    *err_str_svp, *err_num_svp);
+                 goto done;
               }
 
 	      status = __send_sync_pdu(ss, pdu, &response,
@@ -3297,18 +3391,17 @@ snmp_catch(sess_ref, perl_callback)
 
               if (SvTRUE(perl_callback)) {
                  snmp_xs_cb_data *xs_cb_data;
-                 xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newRV_inc(SvRV(sess_ref));
-
-                 # it might be more efficient to pass the varbind_ref to
-                 # __snmp_xs_cb as part of perl_callback so it is not freed
-                 # and reconstructed for each call
-                 ss->callback = __snmp_xs_cb;
-                 ss->callback_magic = xs_cb_data;
-                 sv_2mortal(newSViv(1));
-                 goto done;
+                 xs_cb_data = _alloc_xs_cb_data(perl_callback, sess_ref, 0,
+                                                *err_str_svp, *err_num_svp);
+                 if (xs_cb_data) {
+                    # it might be more efficient to pass the varbind_ref to
+                    # __snmp_xs_cb as part of perl_callback so it is not freed
+                    # and reconstructed for each call
+                    ss->callback = __snmp_xs_cb;
+                    ss->callback_magic = xs_cb_data;
+                    sv_2mortal(newSViv(1));
+                    goto done;
+                 }
               }
            }
            sv_2mortal(newSViv(0));
@@ -3339,7 +3432,6 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
            SV *tmp_sv;
            int type;
 	   char tmp_type_str[MAX_TYPE_NAME_LEN];
-           snmp_xs_cb_data *xs_cb_data;
            SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
@@ -3413,30 +3505,9 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
               } /* for all the vars */
 
               if (perl_callback && SvTRUE(perl_callback)) {
-                  xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newSVsv(sess_ref);
-
-		if(api_mode == SNMP_API_SINGLE)
-		{
-		 status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
-					  (void*)xs_cb_data);
-		} else {
-                 status = snmp_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		}
-                 if (status != 0) {
-                    XPUSHs(sv_2mortal(newSViv(status))); /* push the reqid?? */
-                 } else {
-                    snmp_free_pdu(pdu);
-                    SvREFCNT_dec(xs_cb_data->perl_cb);
-                    SvREFCNT_dec(xs_cb_data->sess_ref);
-                    free(xs_cb_data);
-		    snmp_return_err(ss, *err_str_svp, *err_num_svp, *err_ind_svp);
-                    XPUSHs(&sv_undef);
-                 }
-		 goto done;
+                 _XS_PUSH_ASYNC_PDU(ss, pdu, perl_callback, sess_ref, 1,
+                                    *err_str_svp, *err_num_svp);
+                 goto done;
               }
 
 	      status = __send_sync_pdu(ss, pdu, &response,
@@ -3570,7 +3641,6 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
            SV *tmp_sv;
            int type;
 	   char tmp_type_str[MAX_TYPE_NAME_LEN];
-           snmp_xs_cb_data *xs_cb_data;
            SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
@@ -3659,30 +3729,9 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
               } /* for all the vars */
 
               if (SvTRUE(perl_callback)) {
-                  xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newSVsv(sess_ref);
-
-		if(api_mode == SNMP_API_SINGLE)
-		{
-                 status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		} else {
-                 status = snmp_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		}
-                 if (status != 0) {
-                    XPUSHs(sv_2mortal(newSViv(status))); /* push the reqid?? */
-                 } else {
-                    snmp_free_pdu(pdu);
-                    SvREFCNT_dec(xs_cb_data->perl_cb);
-                    SvREFCNT_dec(xs_cb_data->sess_ref);
-                    free(xs_cb_data);
-                    snmp_return_err(ss, *err_str_svp, *err_num_svp, *err_ind_svp);
-                    XPUSHs(&sv_undef);
-                 }
-		 goto done;
+                 _XS_PUSH_ASYNC_PDU(ss, pdu, perl_callback, sess_ref, 1,
+                                    *err_str_svp, *err_num_svp);
+                 goto done;
               }
 
 	      status = __send_sync_pdu(ss, pdu, &response,
@@ -3827,7 +3876,6 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
            SV *tmp_sv;
            int type;
 	   char tmp_type_str[MAX_TYPE_NAME_LEN];
-           snmp_xs_cb_data *xs_cb_data;
            SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
@@ -3906,30 +3954,9 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
               } /* for all the vars */
 
               if (SvTRUE(perl_callback)) {
-                  xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newSVsv(sess_ref);
-
-		if(api_mode == SNMP_API_SINGLE)
-		{
-                 status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		} else {
-                 status = snmp_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		}
-                 if (status != 0) {
-                    XPUSHs(sv_2mortal(newSViv(status))); /* push the reqid?? */
-                 } else {
-                    snmp_free_pdu(pdu);
-                    SvREFCNT_dec(xs_cb_data->perl_cb);
-                    SvREFCNT_dec(xs_cb_data->sess_ref);
-                    free(xs_cb_data);
-                    snmp_return_err(ss, *err_str_svp, *err_num_svp, *err_ind_svp);
-                    XPUSHs(&sv_undef);
-                 }
-		 goto done;
+                 _XS_PUSH_ASYNC_PDU(ss, pdu, perl_callback, sess_ref, 1,
+                                    *err_str_svp, *err_num_svp);
+                 goto done;
               }
 
 	      status = __send_sync_pdu(ss, pdu, &response,
@@ -4674,7 +4701,6 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
            struct tree *tp;
 	   oid *oid_arr;
 	   size_t oid_arr_len = MAX_OID_LEN;
-           snmp_xs_cb_data *xs_cb_data;
            SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
@@ -4779,30 +4805,9 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
 
 
               if (SvTRUE(perl_callback)) {
-                  xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newRV_inc(SvRV(sess_ref));
-
-		if(api_mode == SNMP_API_SINGLE)
-		{
-                 status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		} else {
-                 status = snmp_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		}
-                 if (status != 0) {
-                    XPUSHs(sv_2mortal(newSViv(status))); /* push the reqid?? */
-                 } else {
-                    snmp_free_pdu(pdu);
-                    SvREFCNT_dec(xs_cb_data->perl_cb);
-                    SvREFCNT_dec(xs_cb_data->sess_ref);
-                    free(xs_cb_data);
-                    snmp_return_err(ss, *err_str_svp, *err_num_svp, *err_ind_svp);
-                    XPUSHs(&sv_undef);
-                 }
-		 goto done;
+                 _XS_PUSH_ASYNC_PDU(ss, pdu, perl_callback, sess_ref, 0,
+                                    *err_str_svp, *err_num_svp);
+                 goto done;
               }
 
 	      status = __send_sync_pdu(ss, pdu, &response,

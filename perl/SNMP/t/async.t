@@ -46,11 +46,11 @@ BEGIN {
 }
 
 use Test;
-BEGIN {plan tests => 23}
+BEGIN {plan tests => 28}
 use SNMP;
 
 require "t/startagent.pl";
-use vars qw($agent_host $agent_port $comm);
+use vars qw($agent_host $agent_port $comm $bad_sec_name);
 
 
 sub cb1; # forward reference
@@ -130,6 +130,118 @@ if ($has_tcp && eval { require IO::Socket::INET; 1 }) {
     skip("TCP transport or IO::Socket::INET unavailable", 1);
     skip("TCP transport or IO::Socket::INET unavailable", 1);
     skip("TCP transport or IO::Socket::INET unavailable", 1);
+}
+
+if ($has_tcp && eval { require IO::Socket::INET; require Socket; 1 }) {
+    local $SIG{PIPE} = 'IGNORE';
+    my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1',
+                                    Listen    => 3,
+                                    Proto     => 'tcp');
+    my $port = $srv ? $srv->sockport() : 0;
+    my ($keep_cb, $keep_rc) = (0, 1);
+    my $s_keep = $port ? new SNMP::Session(
+        DestHost   => "tcp:127.0.0.1:$port",
+        Version    => 1,
+        Community  => $comm,
+        Timeout    => 500000,
+        Retries    => 0) : undef;
+    if ($s_keep && (my $p1 = $srv->accept())) {
+        setsockopt($p1, Socket::SOL_SOCKET(), Socket::SO_LINGER(),
+                   pack("II", 1, 0));
+        close($p1);
+        for (1..10) {
+            select(undef, undef, undef, 0.02);
+            $keep_rc = $s_keep->get([["sysDescr", "0"]], sub {
+                $keep_cb++;
+            });
+            last unless defined($keep_rc);
+        }
+    }
+    ok($s_keep && !defined($keep_rc) && $keep_cb >= 1 &&
+       $s_keep->{ErrorNum} != 0);
+
+    my ($drop_cb, $drop_rc) = (0, 1);
+    my $s_drop = $port ? new SNMP::Session(
+        DestHost   => "tcp:127.0.0.1:$port",
+        Version    => 1,
+        Community  => $comm,
+        Timeout    => 500000,
+        Retries    => 0) : undef;
+    if ($s_drop && (my $p2 = $srv->accept())) {
+        setsockopt($p2, Socket::SOL_SOCKET(), Socket::SO_LINGER(),
+                   pack("II", 1, 0));
+        close($p2);
+        for (1..10) {
+            select(undef, undef, undef, 0.02);
+            $drop_rc = $s_drop->get([["sysDescr", "0"]], sub {
+                $drop_cb++;
+                delete $s_drop->{SessPtr};
+            });
+            last unless defined($drop_rc);
+        }
+    }
+    ok($s_drop && !defined($drop_rc) && $drop_cb == 1 &&
+       !exists($s_drop->{SessPtr}));
+
+    my ($grow_cb, $grow_rc, $grow_n) = (0, 1, 0);
+    my $s_grow = $port ? new SNMP::Session(
+        DestHost   => "tcp:127.0.0.1:$port",
+        Version    => 1,
+        Community  => $comm,
+        Timeout    => 500000,
+        Retries    => 0) : undef;
+    if ($s_grow && (my $p3 = $srv->accept())) {
+        setsockopt($p3, Socket::SOL_SOCKET(), Socket::SO_LINGER(),
+                   pack("II", 1, 0));
+        close($p3);
+        for (1..10) {
+            select(undef, undef, undef, 0.02);
+            $grow_rc = $s_grow->get([["sysDescr", "0"]], sub {
+                $grow_cb++;
+                $grow_n = sub { scalar @_ }->(1..10000);
+            });
+            last unless defined($grow_rc);
+        }
+    }
+    close($srv) if $srv;
+    ok($s_grow && !defined($grow_rc) && $grow_cb >= 1 && $grow_n == 10000);
+} else {
+    skip("TCP transport or IO::Socket::INET unavailable", 1);
+    skip("TCP transport or IO::Socket::INET unavailable", 1);
+    skip("TCP transport or IO::Socket::INET unavailable", 1);
+}
+
+# SNMPv3 REPORT must invoke the Perl callback exactly once (OP_SEC_ERROR)
+# without double-freeing xs_cb_data or corrupting synch report errno.
+{
+    my $rpt_cb = 0;
+    my $s_rpt = new SNMP::Session(DestHost   => $agent_host,
+                                  Version    => 3,
+                                  SecLevel   => 'noAuthNoPriv',
+                                  SecName    => $bad_sec_name,
+                                  RemotePort => $agent_port,
+                                  Timeout    => 500000,
+                                  Retries    => 0);
+    if (defined($s_rpt)) {
+        $s_rpt->get([["sysDescr", "0"]], sub {
+            $rpt_cb++;
+            SNMP::finish();
+        });
+        SNMP::MainLoop(2, sub { SNMP::finish(); });
+    }
+    ok(defined($s_rpt) && $rpt_cb == 1);
+
+    my $s_sync_rpt = new SNMP::Session(DestHost   => $agent_host,
+                                       Version    => 3,
+                                       SecLevel   => 'noAuthNoPriv',
+                                       SecName    => $bad_sec_name,
+                                       RemotePort => $agent_port,
+                                       Timeout    => 500000,
+                                       Retries    => 0);
+    my $v3_val = defined($s_sync_rpt) ?
+        $s_sync_rpt->get([["sysDescr", "0"]]) : 'unexpected';
+    ok(defined($s_sync_rpt) && !defined($v3_val) &&
+       $s_sync_rpt->{ErrorStr} =~ /Unknown user name/i);
 }
 
 snmptest_cleanup();
