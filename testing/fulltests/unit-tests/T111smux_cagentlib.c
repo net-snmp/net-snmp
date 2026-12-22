@@ -10,7 +10,9 @@ return test_main();
 }
 
 #include <errno.h>
+#include <fcntl.h>
 #include <net-snmp/library/large_fd_set.h>
+#include <net-snmp/library/snmp_alarm.h>
 #include "smux/smux.h"
 
 extern void smux_parse_peer_auth(const char *token, char *cptr);
@@ -668,6 +670,181 @@ init_snmp("snmpd");
             if (client) {
                 client->f_close(client);
                 netsnmp_transport_free(client);
+            }
+            if (listener) {
+                listener->f_close(listener);
+                netsnmp_transport_free(listener);
+            }
+        }
+#endif
+
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) &&                                  \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT)
+        {
+            /*
+             * 4. smux_accept() authentication timeout alarm tracking
+             */
+            netsnmp_transport *listener = NULL;
+            struct sockaddr_in sin;
+            socklen_t          sinlen = sizeof(sin);
+            char               addr[64];
+
+            snmp_alarm_unregister_all();
+            memset(&sin, 0, sizeof(sin));
+            listener = netsnmp_tdomain_transport("tcp:127.0.0.1:0", 1, "tcp");
+            OK(listener != NULL &&
+                   getsockname(listener->sock, (struct sockaddr *)&sin,
+                               &sinlen) == 0,
+               "SMUX auth alarm listener socket");
+            if (listener && sin.sin_port != 0) {
+                netsnmp_transport *c1, *c2, *c3, *c4;
+                NETSNMP_SOCKET     fd1, fd2, fd3, fd4;
+                struct snmp_alarm *a;
+                unsigned int       id1 = 0, id2 = 0, id3 = 0, id4 = 0;
+
+                snprintf(addr, sizeof(addr), "tcp:127.0.0.1:%d",
+                         ntohs(sin.sin_port));
+
+                /* 4a. Authentication cancels the pending auth alarm. */
+                c1 = netsnmp_tdomain_transport(addr, 0, "tcp");
+                fd1 = c1 ? _t111_smux_accept_wait(listener->sock, 1000000)
+                         : NETSNMP_INVALID_SOCKET;
+                a = sa_find_next();
+                if (a)
+                    id1 = a->clientreg;
+                if (NETSNMP_IS_VALID_SOCKET(fd1) &&
+                    smux_snmp_select_list_add(fd1)) {
+                    u_char pkt[64], *p = pkt + 2;
+                    size_t rem = sizeof(pkt) - 2;
+                    long   ver = 0;
+                    oid    peer_oid[] = { 1, 3, 6, 1, 4, 1, 99999, 111 };
+                    int    ready1, proc1;
+
+                    p = asn_build_int(p, &rem, ASN_INTEGER, &ver, sizeof(ver));
+                    p = asn_build_objid(p, &rem, ASN_OBJECT_ID, peer_oid,
+                                        OID_LENGTH(peer_oid));
+                    p = asn_build_string(p, &rem, ASN_OCTET_STR,
+                                         (u_char *)"testpeer", 8);
+                    p = asn_build_string(p, &rem, ASN_OCTET_STR,
+                                         (u_char *)"secret", 6);
+                    pkt[0] = SMUX_OPEN;
+                    pkt[1] = (u_char)(p - (pkt + 2));
+                    ready1 = write(c1->sock, pkt, (size_t)(p - pkt)) ==
+                                 (ssize_t)(p - pkt) &&
+                             _t111_smux_wait_readable(fd1, 1000000) > 0;
+                    OK(ready1 && smux_process(fd1) == 0 && id1 != 0 &&
+                           sa_find_next() == NULL,
+                       "smux_process cancels auth timeout alarm after "
+                       "authentication");
+                    c1->f_close(c1);
+                    netsnmp_transport_free(c1);
+                    c1 = NULL;
+                    proc1 = _t111_smux_wait_readable(fd1, 1000000) > 0
+                                ? smux_process(fd1)
+                                : 0;
+                    if (proc1 != -1)
+                        close(fd1);
+                    smux_snmp_select_list_del(fd1);
+                } else {
+                    if (NETSNMP_IS_VALID_SOCKET(fd1))
+                        close(fd1);
+                    OK(0, "smux_process cancels auth timeout alarm after "
+                          "authentication");
+                }
+                if (c1) {
+                    c1->f_close(c1);
+                    netsnmp_transport_free(c1);
+                }
+
+                /* 4b. Peer disconnect cancels the pending auth alarm. */
+                c2 = netsnmp_tdomain_transport(addr, 0, "tcp");
+                fd2 = c2 ? _t111_smux_accept_wait(listener->sock, 1000000)
+                         : NETSNMP_INVALID_SOCKET;
+                a = sa_find_next();
+                if (a)
+                    id2 = a->clientreg;
+                if (c2) {
+                    c2->f_close(c2);
+                    netsnmp_transport_free(c2);
+                }
+                if (NETSNMP_IS_VALID_SOCKET(fd2) &&
+                    smux_snmp_select_list_add(fd2)) {
+                    int ready2 = _t111_smux_wait_readable(fd2, 1000000) > 0;
+                    int proc2 = ready2 ? smux_process(fd2) : 0;
+                    int no_alarm2 = (sa_find_next() == NULL);
+                    int del2 = smux_snmp_select_list_del(fd2);
+
+                    OK(ready2 && proc2 == -1 && id2 != 0 && no_alarm2 &&
+                           del2 == 1,
+                       "smux_peer_cleanup cancels auth timeout alarm on "
+                       "disconnect");
+                    if (proc2 != -1)
+                        close(fd2);
+                } else {
+                    if (NETSNMP_IS_VALID_SOCKET(fd2))
+                        close(fd2);
+                    OK(0, "smux_peer_cleanup cancels auth timeout alarm on "
+                          "disconnect");
+                }
+
+                /* 4c. Select-list removal cancels the auth alarm. */
+                c4 = netsnmp_tdomain_transport(addr, 0, "tcp");
+                fd4 = c4 ? _t111_smux_accept_wait(listener->sock, 1000000)
+                         : NETSNMP_INVALID_SOCKET;
+                a = sa_find_next();
+                if (a)
+                    id4 = a->clientreg;
+                if (NETSNMP_IS_VALID_SOCKET(fd4) &&
+                    smux_snmp_select_list_add(fd4)) {
+                    OK(smux_snmp_select_list_del(fd4) == 1 && id4 != 0 &&
+                           sa_find_next() == NULL,
+                       "smux_snmp_select_list_del cancels auth timeout alarm");
+                    close(fd4);
+                } else {
+                    if (NETSNMP_IS_VALID_SOCKET(fd4))
+                        close(fd4);
+                    OK(0,
+                       "smux_snmp_select_list_del cancels auth timeout alarm");
+                }
+                if (c4) {
+                    c4->f_close(c4);
+                    netsnmp_transport_free(c4);
+                }
+
+                /* 4d. Firing timeout cleans up unauthenticated peer. */
+                c3 = netsnmp_tdomain_transport(addr, 0, "tcp");
+                fd3 = c3 ? _t111_smux_accept_wait(listener->sock, 1000000)
+                         : NETSNMP_INVALID_SOCKET;
+                a = sa_find_next();
+                if (a)
+                    id3 = a->clientreg;
+                if (NETSNMP_IS_VALID_SOCKET(fd3) &&
+                    smux_snmp_select_list_add(fd3)) {
+                    if (a) {
+                        a->t_nextM.tv_sec -= 10;
+                        run_alarms();
+                        errno = 0;
+                        OK(id3 != 0 && sa_find_next() == NULL &&
+                               smux_snmp_select_list_get_length() == 0 &&
+                               fcntl(fd3, F_GETFD) == -1 && errno == EBADF,
+                           "smux_auth_timeout_cb cleans up idle "
+                           "unauthenticated peer");
+                    } else {
+                        smux_snmp_select_list_del(fd3);
+                        close(fd3);
+                        OK(0, "smux_auth_timeout_cb cleans up idle "
+                              "unauthenticated peer");
+                    }
+                } else {
+                    if (NETSNMP_IS_VALID_SOCKET(fd3))
+                        close(fd3);
+                    OK(0, "smux_auth_timeout_cb cleans up idle "
+                          "unauthenticated peer");
+                }
+                if (c3) {
+                    c3->f_close(c3);
+                    netsnmp_transport_free(c3);
+                }
             }
             if (listener) {
                 listener->f_close(listener);

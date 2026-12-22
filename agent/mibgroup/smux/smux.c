@@ -650,11 +650,71 @@ smux_count_peers(void)
     return n;
 }
 
+#define NUM_SOCKETS 32
+
+NETSNMP_IMPORT struct snmp_alarm *sa_find_specific(unsigned int clientreg);
+
+struct smux_auth_alarm {
+    NETSNMP_SOCKET fd;
+    unsigned int   alarm_id;
+};
+
+static struct smux_auth_alarm auth_alarms[NUM_SOCKETS];
+
+static void
+smux_auth_alarm_cancel(NETSNMP_SOCKET fd)
+{
+    int i;
+
+    for (i = 0; i < NUM_SOCKETS; i++) {
+        if (auth_alarms[i].alarm_id && auth_alarms[i].fd == fd) {
+            unsigned int alarm_id = auth_alarms[i].alarm_id;
+
+            auth_alarms[i].alarm_id = 0;
+            auth_alarms[i].fd = NETSNMP_INVALID_SOCKET;
+            snmp_alarm_unregister(alarm_id);
+        }
+    }
+}
+
+static void
+smux_auth_alarm_set(NETSNMP_SOCKET fd, unsigned int alarm_id)
+{
+    int i, slot = -1;
+
+    smux_auth_alarm_cancel(fd);
+    if (!alarm_id)
+        return;
+
+    for (i = 0; i < NUM_SOCKETS; i++) {
+        if (!auth_alarms[i].alarm_id) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && !sa_find_specific(auth_alarms[i].alarm_id))
+            slot = i;
+    }
+    if (slot >= 0) {
+        auth_alarms[slot].fd = fd;
+        auth_alarms[slot].alarm_id = alarm_id;
+    } else {
+        snmp_alarm_unregister(alarm_id);
+    }
+}
+
 static void
 smux_auth_timeout_cb(unsigned int clientreg, void *clientarg)
 {
     NETSNMP_SOCKET fd = (NETSNMP_SOCKET)(uintptr_t)clientarg;
     int i, found = 0;
+
+    for (i = 0; i < NUM_SOCKETS; i++) {
+        if (auth_alarms[i].alarm_id == clientreg) {
+            auth_alarms[i].alarm_id = 0;
+            auth_alarms[i].fd = NETSNMP_INVALID_SOCKET;
+            break;
+        }
+    }
 
     for (i = 0; i < smux_snmp_select_list_get_length(); i++) {
         if (smux_snmp_select_list_get_SD_from_List(i) == fd) {
@@ -666,12 +726,10 @@ smux_auth_timeout_cb(unsigned int clientreg, void *clientarg)
         DEBUGMSGTL(("smux",
                     "[smux_auth_timeout] closing idle unauthenticated fd %"
                     NETSNMP_FMT_SKT "\n", fd));
-        close(fd);
+        smux_peer_cleanup(fd);
         smux_snmp_select_list_del(fd);
     }
 }
-
-#define NUM_SOCKETS	32
 
 NETSNMP_SOCKET
 smux_accept(NETSNMP_SOCKET sd)
@@ -710,7 +768,19 @@ smux_accept(NETSNMP_SOCKET sd)
         return NETSNMP_INVALID_SOCKET;
     }
 
-    snmp_alarm_register(5, 0, smux_auth_timeout_cb, (void *)(intptr_t)fd);
+    {
+        unsigned int alarm_id;
+
+        alarm_id = snmp_alarm_register(5, 0, smux_auth_timeout_cb,
+                                       (void *)(uintptr_t)fd);
+        if (alarm_id == 0)
+            snmp_log(LOG_ERR,
+                     "[smux_accept] failed to register auth timeout alarm for "
+                     "fd %" NETSNMP_FMT_SKT "\n",
+                     fd);
+        else
+            smux_auth_alarm_set(fd, alarm_id);
+    }
 
     return fd;
 }
@@ -783,6 +853,7 @@ smux_process(NETSNMP_SOCKET sock)
             return -1;
         }
 
+        smux_auth_alarm_cancel(sock);
         DEBUGMSGTL(("smux", "[smux_process] authenticated peer on fd %" NETSNMP_FMT_SKT "\n", sock));
 
         /*
@@ -1945,8 +2016,9 @@ smux_peer_cleanup(NETSNMP_SOCKET sd)
     netsnmp_handler_registration *reg;
 
     /*
-     * close the descriptor 
+     * cancel any pending authentication timeout and close the descriptor
      */
+    smux_auth_alarm_cancel(sd);
     close(sd);
 
     /*
@@ -2281,6 +2353,7 @@ int smux_snmp_select_list_add(NETSNMP_SOCKET sd)
       sdlist[sdlen++] = sd;
       return(1);
    }
+   smux_auth_alarm_cancel(sd);
    return(0);
 }
 
@@ -2299,6 +2372,7 @@ int smux_snmp_select_list_del(NETSNMP_SOCKET sd)
    }
    if (found)
    {
+      smux_auth_alarm_cancel(sd);
       sdlen--;
       return(1);
    }
