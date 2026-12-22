@@ -229,6 +229,7 @@ else {
 # 
 print("# Attempt to use the bulkwalk method to get a few variables from the SNMP agent.\n");
 print("# test 4\n");
+my $async_done = 0;
 sub async_cb1 {
     my ($vars, $list) = @_;
     ok(defined $list && ref($list) =~ m/ARRAY/);
@@ -306,6 +307,7 @@ sub async_cb1 {
       ok(0);
     }
 
+    $async_done = 1;
     SNMP::finish();
 }
 
@@ -314,8 +316,9 @@ $vars = new SNMP::VarList ( ['sysUpTime'], ['ifNumber'], # NON-repeaters
 
 @list = $s1->bulkwalk(2, 256, $vars, [ \&async_cb1, $vars ] );
 ok($s1->{ErrorNum} == 0);
-SNMP::MainLoop();
-ok(1);
+my $timed_out = 0;
+SNMP::MainLoop(10, sub { $timed_out = 1; SNMP::finish(); });
+ok($async_done && !$timed_out);
 
 snmptest_cleanup();
 

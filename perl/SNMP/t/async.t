@@ -46,7 +46,7 @@ BEGIN {
 }
 
 use Test;
-BEGIN {plan tests => 36}
+BEGIN {plan tests => 38}
 use SNMP;
 
 require "t/startagent.pl";
@@ -75,10 +75,13 @@ my $result = $sess->get([["HooHaaHooHaa","0"]], [\&cbDummy, $sess]);
 ok(!defined($result));
 
 # this get should work
+my $cb7_done = 0;
 $result = $sess->get([["sysDescr","0"]], [\&cb1, $sess]);
 ok($result);
 
-SNMP::MainLoop();
+my $cb7_timed_out = 0;
+SNMP::MainLoop(10, sub { $cb7_timed_out = 1; SNMP::finish(); });
+ok($cb7_done && !$cb7_timed_out);
 
 # #901: __snmp_xs_cb() must handle NULL pdu on NETSNMP_CALLBACK_OP_DISCONNECT
 my $has_tcp = 0;
@@ -343,6 +346,7 @@ sub cb1{
     ok($type eq 'OCTETSTR');
     my $res = $sess->getnext([["sysDescr",0]], [\&cb2, $sess]);
     ok ($res);
+    SNMP::finish() unless $res;
 } # end of cb1
 
 sub cb2{
@@ -354,6 +358,7 @@ sub cb2{
     ok($vlist->[0][0] eq 'sysObjectID');
     my $res = $sess->get([[".1.3.6.1.2.1.1.1.0"]], [\&cb3, $sess]);
     ok($res);
+    SNMP::finish() unless $res;
 } # end of cb2
 
 sub cb3{
@@ -366,6 +371,7 @@ sub cb3{
 
     my $res = $sess->getnext([["sysDescr",0]], [\&cb4, $sess]);
     ok($res);
+    SNMP::finish() unless $res;
 } # end of cb3
 
 sub cb4{
@@ -374,6 +380,8 @@ sub cb4{
 
     ok(defined $vlist);
     my $res = $sess->set("sysDescr.0", "hahaha", [\&cb5, $sess]);
+    ok(defined $res);
+    SNMP::finish() unless defined($res);
 } # end of cb4
 
 sub cb5{
@@ -384,6 +392,7 @@ sub cb5{
 
     my $res = $sess->set("sysORID.1", ".1.3.6.1.2.1.1.1", [\&cb6, $sess]);
     ok(defined $res);
+    SNMP::finish() unless defined($res);
 } # end of cb5
 
 sub cb6{
@@ -422,6 +431,7 @@ sub cb6{
 			   );
     my $res = $sess->get($vars, [\&cb7, $sess]);
     ok(defined $res);
+    SNMP::finish() unless defined($res);
 } # end of cb6
 
 sub cb7{
@@ -434,6 +444,7 @@ sub cb7{
 
     ok(@{$vlist} == 23);
 
+    $cb7_done = 1;
     SNMP::finish();
 } # end of cb7
 
