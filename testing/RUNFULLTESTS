@@ -39,7 +39,7 @@ GetOptions(\%opts,
 $opts{'srcdir'} = abs_path($opts{'srcdir'});
 $opts{'builddir'} = abs_path($opts{'builddir'});
 # Set exeext.
-$opts{'exeext'} = join(readpipe($opts{'builddir'} . '/net-snmp-config --exeext'));
+chomp($opts{'exeext'} = readpipe($opts{'builddir'} . '/net-snmp-config --exeext'));
 
 $ENV{'RES_OPTIONS'} = 'timeout:1 attempts:1';
 
@@ -228,7 +228,7 @@ sub decide_exec {
     if (!defined($app_extension)) {
 	return undef;
     }
-    $app_extension =~ s/$opts{'exeext'}\$//;
+    $app_extension =~ s/\Q$opts{'exeext'}\E$// if length($opts{'exeext'});
 
     # 2) we have a RUN_TYPE file in the same directory
     if (exists($support{'run'}{$app_extension}{$groupname})) {
