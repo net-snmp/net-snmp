@@ -5284,21 +5284,46 @@ snmp_mainloop_finish()
 # see MainLoop() in SNMP.pm for more details
 #-----------------------------------------------------------------------------
 void
-snmp_main_loop(timeout_sec,timeout_usec,perl_callback,ss=(SnmpSession*)NULL)
+snmp_main_loop(timeout_sec,timeout_usec,perl_callback,sess_sv=NULL)
 	int 	timeout_sec
 	int 	timeout_usec
 	SV *	perl_callback
-	void *  ss
+	SV *    sess_sv
 	CODE:
 	{
-        int numfds, fd_count;
+        int numfds, fd_count, active;
         fd_set fdset;
         struct timeval time_val, *tvp;
         struct timeval last_time, *ltvp;
         struct timeval ctimeout, *ctvp;
         struct timeval interval, *itvp;
         int block;
+        void *ss = NULL;
+        int is_single;
 	SV *cb;
+
+        if (sess_sv != NULL) {
+           if (SvROK(sess_sv) && SvTYPE(SvRV(sess_sv)) == SVt_PVHV) {
+              (void)_xs_resolve_session(sess_sv, &ss, NULL);
+           } else if (SvROK(sess_sv) &&
+                      sv_derived_from(sess_sv, "SnmpSessionPtr")) {
+              ss = INT2PTR(void *, SvIV((SV *)SvRV(sess_sv)));
+           }
+           if (ss == NULL ||
+               (!_is_single_sess(ss) && snmp_sess_pointer(ss) == NULL)) {
+              if (SvTRUE(perl_get_sv("SNMP::verbose", 0x01 | 0x04)))
+                 warn("error:snmp_main_loop: invalid session argument\n");
+              return;
+           }
+           is_single = _is_single_sess(ss);
+        } else {
+           is_single = (api_mode == SNMP_API_SINGLE);
+           if (is_single) {
+              if (SvTRUE(perl_get_sv("SNMP::verbose", 0x01 | 0x04)))
+                 warn("error:snmp_main_loop: NULL session in single-session mode\n");
+              return;
+           }
+        }
 
  	mainloop_finish = 0;
 
@@ -5312,19 +5337,29 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,ss=(SnmpSession*)NULL)
         netsnmp_get_monotonic_clock(ltvp);
 	timersub(ltvp, itvp, ltvp);
         while (1) {
-           if (api_mode == SNMP_API_SINGLE)
-              snmp_sess_poll(ss);
-           else
+           if (is_single) {
+              if (!_is_single_sess(ss))
+                 break;
+              snmp_sess_poll((struct session_list *)(void *)ss);
+              if (!_is_single_sess(ss))
+                 break;
+           } else {
+              if (ss != NULL && snmp_sess_pointer(ss) == NULL)
+                 break;
               snmp_poll();
+           }
            numfds = 0;
            FD_ZERO(&fdset);
            block = 1;
            tvp = &time_val;
            timerclear(tvp);
-           if (api_mode == SNMP_API_SINGLE)
-              snmp_sess_select_info(ss,&numfds, &fdset, tvp, &block);
+           if (is_single)
+              active = snmp_sess_select_info((struct session_list *)(void *)ss,
+                                             &numfds, &fdset, tvp, &block);
            else
-              snmp_select_info(&numfds, &fdset, tvp, &block);
+              active = snmp_select_info(&numfds, &fdset, tvp, &block);
+           if (is_single && active == 0 && block == 1)
+              break;
            __recalc_timeout(tvp,ctvp,ltvp,itvp,&block);
 # printf("pre-select: numfds = %ld, block = %ld\n", numfds, block);
            if (block == 1) tvp = NULL; /* block without timeout */
@@ -5333,8 +5368,8 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,ss=(SnmpSession*)NULL)
            if (fd_count > 0) {
               ENTER;
               SAVETMPS;
-              if (api_mode == SNMP_API_SINGLE)
-                 snmp_sess_read(ss, &fdset);
+              if (is_single)
+                 snmp_sess_read((struct session_list *)(void *)ss, &fdset);
               else
                  snmp_read(&fdset);
               FREETMPS;
@@ -5344,8 +5379,8 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,ss=(SnmpSession*)NULL)
 		 SPAGAIN;
 		 ENTER;
 		 SAVETMPS;
-                 if (api_mode == SNMP_API_SINGLE)
-                    snmp_sess_timeout(ss);
+                 if (is_single)
+                    snmp_sess_timeout((struct session_list *)(void *)ss);
                  else
                     snmp_timeout();
                  if (!timerisset(ctvp)) {

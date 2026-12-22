@@ -46,7 +46,7 @@ BEGIN {
 }
 
 use Test;
-BEGIN {plan tests => 28}
+BEGIN {plan tests => 35}
 use SNMP;
 
 require "t/startagent.pl";
@@ -130,6 +130,61 @@ if ($has_tcp && eval { require IO::Socket::INET; 1 }) {
     skip("TCP transport or IO::Socket::INET unavailable", 1);
     skip("TCP transport or IO::Socket::INET unavailable", 1);
     skip("TCP transport or IO::Socket::INET unavailable", 1);
+}
+
+# #900: MainLoop() in SNMP_API_SINGLE mode must handle NULL and valid sessions
+{
+    SNMP::_api_mode(SNMP::SNMP_API_SINGLE());
+    SNMP::MainLoop();
+    ok(1);
+
+    my $single_done = 0;
+    my $s_single = new SNMP::Session(DestHost   => $agent_host,
+                                     Version    => 1,
+                                     Community  => $comm,
+                                     RemotePort => $agent_port);
+    $s_single->get([["sysDescr", "0"]], sub { $single_done++; SNMP::finish(); });
+    SNMP::MainLoop($s_single, 2, sub { SNMP::finish(); });
+    ok($single_done == 1);
+
+    # Invalid/missing/destroyed session handles must return cleanly without croaking.
+    SNMP::_main_loop(0, 0, undef, undef);
+    ok(1);
+
+    my $bad_sess = new SNMP::Session(DestHost   => $agent_host,
+                                     Version    => 1,
+                                     Community  => $comm,
+                                     RemotePort => $agent_port);
+    delete $bad_sess->{SessPtr};
+    SNMP::MainLoop($bad_sess);
+    ok(1);
+
+    # Closed session (after explicit undef) and forged pointer handles.
+    my $tmp_sess = new SNMP::Session(DestHost   => $agent_host,
+                                     Version    => 1,
+                                     Community  => $comm,
+                                     RemotePort => $agent_port);
+    my $closed_addr = ${$tmp_sess->{SessPtr}};
+    undef $tmp_sess;
+    my $destroyed = bless(\$closed_addr, 'SnmpSessionPtr');
+    SNMP::_main_loop(0, 0, undef, $destroyed);
+    ok(1);
+
+    my $forged = bless(\do { my $x = 12345 }, 'SnmpSessionPtr');
+    SNMP::_main_loop(0, 0, undef, $forged);
+    ok(1);
+
+    my $close_done = 0;
+    my $s_close = new SNMP::Session(DestHost   => $agent_host,
+                                    Version    => 1,
+                                    Community  => $comm,
+                                    RemotePort => $agent_port);
+    $s_close->get([["sysDescr", "0"]], sub {
+        $close_done++;
+        delete $s_close->{SessPtr};
+    });
+    SNMP::MainLoop($s_close, 2, sub { SNMP::finish(); });
+    ok($close_done == 1);
 }
 
 if ($has_tcp && eval { require IO::Socket::INET; require Socket; 1 }) {
@@ -227,7 +282,7 @@ if ($has_tcp && eval { require IO::Socket::INET; require Socket; 1 }) {
             $rpt_cb++;
             SNMP::finish();
         });
-        SNMP::MainLoop(2, sub { SNMP::finish(); });
+        SNMP::MainLoop($s_rpt, 2, sub { SNMP::finish(); });
     }
     ok(defined($s_rpt) && $rpt_cb == 1);
 

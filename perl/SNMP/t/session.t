@@ -29,7 +29,7 @@ BEGIN {
     eval "use Cwd qw(abs_path)";
 }
 use Test;
-BEGIN { plan tests => 16}
+BEGIN { plan tests => 17}
 use SNMP;
 require "t/startagent.pl";
 use vars qw($agent_host $agent_port $auth_pass $bad_auth_pass $bad_priv_pass
@@ -210,6 +210,51 @@ ok(defined($s6));
     undef $guard;
     $s_trad->SNMP::_catch(undef);
     ok($dtor_reentered == 1);
+
+    {
+        my ($probe_sock, $rx_port);
+        eval {
+            require IO::Socket::INET;
+            $probe_sock = IO::Socket::INET->new(LocalAddr => '127.0.0.1',
+                                                LocalPort => 0,
+                                                Proto     => 'udp');
+            if ($probe_sock) {
+                $rx_port = $probe_sock->sockport();
+                close($probe_sock);
+            }
+        };
+        my ($s_peer, $s_reply) = ('', '');
+        my $rx = $rx_port ? new SNMP::Session(DestHost   => "127.0.0.1:$rx_port",
+                                              LocalPort  => $rx_port,
+                                              Version    => 2,
+                                              Community  => 'public',
+                                              Timeout    => 1000000,
+                                              Retries    => 0) : undef;
+        my $tx = $rx_port ? new SNMP::Session(DestHost   => '127.0.0.1',
+                                              RemotePort => $rx_port,
+                                              Version    => 2,
+                                              Community  => 'public',
+                                              Timeout    => 500000,
+                                              Retries    => 0) : undef;
+        if ($rx && $tx) {
+            $rx->SNMP::_catch(sub {
+                my $traplist = shift;
+                $s_peer = defined($traplist->[1]) ? $traplist->[1] : '';
+                SNMP::finish();
+            });
+            $tx->inform(uptime => 123, trapoid => 'coldStart',
+                        [['sysContact', 0, 'a']], sub {
+                $s_reply = defined($_[0]) ? 'ok' : '';
+                SNMP::finish();
+            });
+            SNMP::MainLoop($rx, 2);
+            SNMP::MainLoop($tx, 2);
+        }
+        undef $rx;
+        undef $tx;
+        skip(!$rx_port ? "IO::Socket::INET unavailable" : "",
+             length($s_peer) > 0 && $s_reply eq 'ok');
+    }
 
     ok(SNMP::_catch(undef, sub { }) == 0 &&
        SNMP::_catch([], sub { }) == 0 &&
