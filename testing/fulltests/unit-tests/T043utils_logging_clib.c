@@ -239,4 +239,27 @@ run_t043(void)
                                  &cb_ctx, 1);
     }
 
+    /* 6. netsnmp_remove_loghandler disables enabled handler (logh_enabled) */
+    {
+        netsnmp_log_handler *lh;
+
+        OK(snmp_get_do_logging() == 0,
+           "snmp_get_do_logging is 0 before registering test handler");
+        lh = netsnmp_register_loghandler(NETSNMP_LOGHANDLER_CALLBACK, LOG_ERR);
+        OK(lh != NULL && snmp_get_do_logging() != 0,
+           "netsnmp_register_loghandler enables logging");
+        if (lh) {
+            netsnmp_remove_loghandler(lh);
+            OK(snmp_get_do_logging() == 0,
+               "netsnmp_remove_loghandler decrements logh_enabled");
+        }
+        lh = netsnmp_register_loghandler(NETSNMP_LOGHANDLER_CALLBACK, LOG_ERR);
+        if (lh) {
+            netsnmp_disable_this_loghandler(lh);
+            netsnmp_remove_loghandler(lh);
+            OK(snmp_get_do_logging() == 0,
+               "netsnmp_remove_loghandler is safe after explicit disable");
+        }
+    }
+
     snmp_shutdown("T043utils_logging");
