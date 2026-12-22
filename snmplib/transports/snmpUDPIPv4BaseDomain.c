@@ -174,14 +174,14 @@ netsnmp_udpipv4base_transport_bind(netsnmp_transport *t,
         if (setsockopt(t->sock, SOL_IP, IP_PKTINFO, &sockopt, sizeof sockopt) == -1) {
             DEBUGMSGTL(("netsnmp_udpbase", "couldn't set IP_PKTINFO: %s\n",
                         strerror(errno)));
-            return 1;
+            goto err;
         }
         DEBUGMSGTL(("netsnmp_udpbase", "set IP_PKTINFO\n"));
 #elif defined(HAVE_IP_RECVDSTADDR)
         if (setsockopt(t->sock, IPPROTO_IP, IP_RECVDSTADDR, &sockopt, sizeof sockopt) == -1) {
             DEBUGMSGTL(("netsnmp_udp", "couldn't set IP_RECVDSTADDR: %s\n",
                         strerror(errno)));
-            return 1;
+            goto err;
         }
         DEBUGMSGTL(("netsnmp_udp", "set IP_RECVDSTADDR\n"));
 #elif defined(WIN32)

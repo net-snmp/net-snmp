@@ -513,6 +513,45 @@ run_t041(void)
 #endif
 #endif
 
+#if defined(NETSNMP_TRANSPORT_UDP_DOMAIN) &&                                  \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT) && !defined(WIN32) &&                 \
+    (defined(HAVE_IP_PKTINFO) || defined(HAVE_IP_RECVDSTADDR))
+    {
+        struct netsnmp_ep  ep;
+        netsnmp_transport *t;
+        int                fds[2];
+
+        memset(&ep, 0, sizeof(ep));
+        ep.a.sin.sin_family = AF_INET;
+        ep.a.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        t = netsnmp_udpipv4base_transport_init(&ep, 1);
+        OK(t != NULL, "netsnmp_udpipv4base_transport_init allocates transport "
+                      "for setsockopt fail check");
+        if (t && pipe(fds) == 0) {
+            int saved_fd = fds[0];
+
+            close(fds[1]);
+            t->sock = saved_fd;
+            OK(netsnmp_udpipv4base_transport_bind(t, &ep,
+                                                  NETSNMP_TSPEC_LOCAL) != 0,
+               "netsnmp_udpipv4base_transport_bind fails on setsockopt error");
+            OK(!NETSNMP_IS_VALID_SOCKET(t->sock),
+               "netsnmp_udpipv4base_transport_bind invalidates socket on "
+               "setsockopt error");
+            errno = 0;
+            OK(close(saved_fd) == -1 && errno == EBADF,
+               "netsnmp_udpipv4base_transport_bind closes socket FD on "
+               "setsockopt error");
+            netsnmp_transport_free(t);
+        } else if (t) {
+            OK(1, "pipe() unavailable # SKIP");
+            OK(1, "pipe() unavailable # SKIP");
+            OK(1, "pipe() unavailable # SKIP");
+            netsnmp_transport_free(t);
+        }
+    }
+#endif
+
     /* 7. UDP source endpoint parsing clears defaultPort and logs bad clientaddr */
 #if defined(NETSNMP_TRANSPORT_UDP_DOMAIN) && !defined(WIN32)
     {
