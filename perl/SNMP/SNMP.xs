@@ -5350,7 +5350,9 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,sess_sv=NULL)
            }
         }
 
- 	mainloop_finish = 0;
+        ENTER;
+        SAVEINT(mainloop_finish);
+        mainloop_finish = 0;
 
 	itvp = &interval;
 	itvp->tv_sec = timeout_sec;
@@ -5456,6 +5458,7 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,sess_sv=NULL)
 
         }
 done:
+        LEAVE;
         XSRETURN_EMPTY;
 	}
 

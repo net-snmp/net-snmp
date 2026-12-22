@@ -46,7 +46,7 @@ BEGIN {
 }
 
 use Test;
-BEGIN {plan tests => 39}
+BEGIN {plan tests => 41}
 use SNMP;
 
 require "t/startagent.pl";
@@ -252,6 +252,58 @@ if (eval { require IO::Socket::INET; 1 }) {
     ok(@ml_ret_null == 0 && @ml_ret_bad == 0 && @ml_ret_done == 0 &&
        $ret_outer_cb == 2 && $ret_inner_cb == 1 &&
        !$ret_outer_to && !$ret_inner_to);
+
+    # Nested MainLoop(): inner finish() must not abort outer loop, and inner
+    # exit without finish() must not clear outer finish().
+    my ($inner1_done, $inner1_to, $outer1_cb2, $outer1_to) = (0, 0, 0, 0);
+    my $s_outer1 = new SNMP::Session(DestHost   => $agent_host,
+                                     Version    => 1,
+                                     Community  => $comm,
+                                     RemotePort => $agent_port);
+    my $s_inner1 = new SNMP::Session(DestHost   => $agent_host,
+                                     Version    => 1,
+                                     Community  => $comm,
+                                     RemotePort => $agent_port);
+    $s_outer1->get([["sysDescr", "0"]], sub {
+        $s_inner1->get([["sysDescr", "0"]], sub {
+            $inner1_done++;
+            SNMP::finish();
+        });
+        SNMP::MainLoop($s_inner1, 2, sub { $inner1_to = 1; SNMP::finish(); });
+        $s_outer1->get([["sysDescr", "0"]], sub {
+            $outer1_cb2++;
+            SNMP::finish();
+        });
+    });
+    SNMP::MainLoop($s_outer1, 2, sub { $outer1_to = 1; SNMP::finish(); });
+    ok($inner1_done == 1 && !$inner1_to && $outer1_cb2 == 1 && !$outer1_to);
+
+    my ($outer2_cb1, $outer2_cb2, $outer2_to, $idle_done, $idle_to) =
+        (0, 0, 0, 0, 0);
+    my $s_outer2 = new SNMP::Session(DestHost   => $agent_host,
+                                     Version    => 1,
+                                     Community  => $comm,
+                                     RemotePort => $agent_port);
+    my $s_idle = new SNMP::Session(DestHost   => $agent_host,
+                                   Version    => 1,
+                                   Community  => $comm,
+                                   RemotePort => $agent_port);
+    $s_outer2->get([["sysDescr", "0"]], sub {
+        $outer2_cb1++;
+        SNMP::finish();
+        $s_outer2->get([["sysDescr", "0"]], sub {
+            $outer2_cb2++;
+            SNMP::finish();
+        });
+        $s_idle->get([["sysDescr", "0"]], sub {
+            $idle_done++;
+            delete $s_idle->{SessPtr};
+        });
+        SNMP::MainLoop($s_idle, 2, sub { $idle_to = 1; SNMP::finish(); });
+    });
+    SNMP::MainLoop($s_outer2, 2, sub { $outer2_to = 1; SNMP::finish(); });
+    ok($outer2_cb1 == 1 && $idle_done == 1 && !$idle_to &&
+       $outer2_cb2 == 0 && !$outer2_to);
 }
 
 if ($has_tcp && eval { require IO::Socket::INET; require Socket; 1 }) {
