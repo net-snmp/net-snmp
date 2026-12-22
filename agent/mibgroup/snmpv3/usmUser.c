@@ -1465,7 +1465,7 @@ write_usmUserStorageType(int action,
                          size_t var_val_len,
                          u_char * statP, oid * name, size_t name_len)
 {
-    long            long_ret = *((long *) var_val);
+    long            long_ret;
     static long     oldValue;
     struct usmUser *uptr;
     static int      resetOnFail;
@@ -1477,15 +1477,26 @@ write_usmUserStorageType(int action,
                         "write to usmUserStorageType not ASN_INTEGER\n"));
             return SNMP_ERR_WRONGTYPE;
         }
-        if (var_val_len != sizeof(long)) {
+        if (var_val == NULL || var_val_len != sizeof(long_ret)) {
             DEBUGMSGTL(("usmUser",
                         "write to usmUserStorageType: bad length\n"));
             return SNMP_ERR_WRONGLENGTH;
         }
+        long_ret = *((long *) var_val);
         if (long_ret < 1 || long_ret > 5) {
             return SNMP_ERR_WRONGVALUE;
         }
     } else if (action == RESERVE2) {
+        if (var_val_type != ASN_INTEGER) {
+            return SNMP_ERR_WRONGTYPE;
+        }
+        if (var_val == NULL || var_val_len != sizeof(long_ret)) {
+            return SNMP_ERR_WRONGLENGTH;
+        }
+        long_ret = *((long *) var_val);
+        if (long_ret < 1 || long_ret > 5) {
+            return SNMP_ERR_WRONGVALUE;
+        }
         if ((uptr = usm_parse_user(name, name_len)) == NULL) {
             return SNMP_ERR_INCONSISTENTNAME;
         }

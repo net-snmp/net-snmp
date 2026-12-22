@@ -111,6 +111,12 @@ if ISDEFINED USING_SNMPV3_USMUSER_MODULE; then
     CHECK "active"
     CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u291new\""
     CHECK "No Such Instance"
+
+    # Reject wrong-type, short, or NULL usmUserStorageType SET values
+    CAPTURE "$SNMPSET -Ir $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" s x"
+    CHECK "wrongType"
+    CAPTURE "$SNMPSET -Ir $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" n x"
+    CHECK "wrongType"
 fi
 
 
