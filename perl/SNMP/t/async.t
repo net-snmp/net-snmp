@@ -46,7 +46,7 @@ BEGIN {
 }
 
 use Test;
-BEGIN {plan tests => 35}
+BEGIN {plan tests => 36}
 use SNMP;
 
 require "t/startagent.pl";
@@ -130,6 +130,32 @@ if ($has_tcp && eval { require IO::Socket::INET; 1 }) {
     skip("TCP transport or IO::Socket::INET unavailable", 1);
     skip("TCP transport or IO::Socket::INET unavailable", 1);
     skip("TCP transport or IO::Socket::INET unavailable", 1);
+}
+
+# Overdue request (*block == 0, tvp == {0, 0}) must not wait for MainLoop timeout.
+if (eval { require IO::Socket::INET; 1 }) {
+    my $sink = IO::Socket::INET->new(Proto     => 'udp',
+                                     LocalAddr => '127.0.0.1');
+    my $sink_port = $sink ? $sink->sockport() : 0;
+    my ($ov_cb, $ov_to) = (0, 0);
+    my $s_ov = $sink_port ? new SNMP::Session(DestHost   => '127.0.0.1',
+                                              Version    => 1,
+                                              Community  => $comm,
+                                              RemotePort => $sink_port,
+                                              Timeout    => 1000,
+                                              Retries    => 1) : undef;
+    my $ov_sent = defined($s_ov) ?
+        $s_ov->get([["sysDescr", "0"]], sub { $ov_cb++; SNMP::finish(); }) :
+        undef;
+    if (defined($ov_sent)) {
+        select(undef, undef, undef, 0.02);
+        SNMP::MainLoop(5, sub { $ov_to = 1; SNMP::finish(); });
+    }
+    close($sink) if $sink;
+    $s_ov = undef;
+    ok(defined($ov_sent) && $ov_cb == 1 && $ov_to == 0);
+} else {
+    skip("IO::Socket::INET unavailable", 1);
 }
 
 # #900: MainLoop() in SNMP_API_SINGLE mode must handle NULL and valid sessions

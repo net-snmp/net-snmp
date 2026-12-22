@@ -455,8 +455,10 @@ struct timeval* itvp;
 int *block;
 {
    struct timeval now;
+   int orig_block;
 
    if (!timerisset(itvp)) return;  /* interval zero means loop forever */
+   orig_block = *block;
    *block = 0;
    netsnmp_get_monotonic_clock(&now);
 
@@ -479,8 +481,8 @@ int *block;
       ctvp->tv_usec = 10;
    }
 
-   /* if snmp timeout > callback timeout or no more requests to process */
-   if (timercmp(tvp, ctvp, >) || !timerisset(tvp)) {
+   /* if no SNMP timer is active or snmp timeout > callback timeout */
+   if (orig_block || timercmp(tvp, ctvp, >)) {
       *tvp = *ctvp; /* use the smaller non-zero timeout */
       timerclear(ctvp); /* used as a flag to let callback fire on timeout */
    }
