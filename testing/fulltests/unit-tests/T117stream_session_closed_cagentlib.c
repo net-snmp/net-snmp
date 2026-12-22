@@ -2,8 +2,11 @@
 
 #if !defined(USING_TARGET_TARGET_MODULE) || \
     !defined(USING_UCD_SNMP_PROXY_MODULE) || \
-    !defined(NETSNMP_TRANSPORT_TCP_DOMAIN)
-printf("1..0 # skip target, proxy or TCP transport not enabled\n");
+    !defined(NETSNMP_TRANSPORT_TCP_DOMAIN) || \
+    defined(NETSNMP_DISABLE_SNMPV2C) || \
+    defined(NETSNMP_NO_LISTEN_SUPPORT) || \
+    defined(WIN32)
+printf("1..0 # skip target, proxy, SNMPv2c or TCP listener not supported\n");
 __did_plan = 1;
 return 0;
 #else
