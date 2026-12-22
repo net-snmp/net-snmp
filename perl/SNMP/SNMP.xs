@@ -5362,17 +5362,22 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,sess_sv=NULL)
         netsnmp_get_monotonic_clock(ltvp);
 	timersub(ltvp, itvp, ltvp);
         while (1) {
-           if (is_single) {
-              if (!_is_single_sess(ss))
-                 break;
+           if (is_single ? !_is_single_sess(ss)
+                         : (ss != NULL && snmp_sess_pointer(ss) == NULL))
+              break;
+           ENTER;
+           SAVETMPS;
+           if (is_single)
               snmp_sess_poll((struct session_list *)(void *)ss);
-              if (!_is_single_sess(ss))
-                 break;
-           } else {
-              if (ss != NULL && snmp_sess_pointer(ss) == NULL)
-                 break;
+           else
               snmp_poll();
-           }
+           FREETMPS;
+           LEAVE;
+           if (mainloop_finish)
+              goto done;
+           if (is_single ? !_is_single_sess(ss)
+                         : (ss != NULL && snmp_sess_pointer(ss) == NULL))
+              break;
            numfds = 0;
            FD_ZERO(&fdset);
            block = 1;
