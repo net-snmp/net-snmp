@@ -29,7 +29,7 @@ BEGIN {
     eval "use Cwd qw(abs_path)";
 }
 use Test;
-BEGIN { plan tests => 17}
+BEGIN { plan tests => 20}
 use SNMP;
 require "t/startagent.pl";
 use vars qw($agent_host $agent_port $auth_pass $bad_auth_pass $bad_priv_pass
@@ -303,6 +303,98 @@ ok(defined($s6));
         my $rc_re = $s_re->SNMP::_catch(sub { });
         $s_re->SNMP::_catch(undef);
         ok($rc_re == 1 && $inner_dtor == 1);
+    }
+
+    # All XS entry points must validate SessPtr instead of dereferencing NULL
+    # or non-hash references.
+    {
+        my $null_ptr = 0;
+        my $bad_ok = 1;
+        for my $bad (undef, [], {}, { SessPtr => undef },
+                     { SessPtr => \$null_ptr }) {
+            $bad_ok = 0 if defined SNMP::_update_session($bad, '2c', 'public',
+                                                       '127.0.0.1', 0, 1,
+                                                       1000000);
+            $bad_ok = 0 if defined SNMP::_set($bad, [['sysContact', 0, 'x']],
+                                              undef);
+            $bad_ok = 0 if defined SNMP::_get($bad, 0, [['sysDescr', 0]],
+                                              undef);
+            $bad_ok = 0 if defined SNMP::_getnext($bad, [['sysDescr', 0]],
+                                                  undef);
+            $bad_ok = 0 if defined SNMP::_getbulk($bad, 0, 1,
+                                                  [['sysDescr', 0]], undef);
+            my @bw = SNMP::_bulkwalk($bad, 0, 1, [['sysDescr', 0]], undef);
+            $bad_ok = 0 if @bw && defined $bw[0];
+            $bad_ok = 0 if defined SNMP::_trapV1($bad, '1.3.6.1.4.1.8072',
+                                                 '127.0.0.1', 0, 0, 0, []);
+            $bad_ok = 0 if defined SNMP::_trapV2($bad, '0', 'coldStart', []);
+            $bad_ok = 0 if defined SNMP::_inform($bad, '0', 'coldStart', [],
+                                                 undef);
+        }
+        ok($bad_ok);
+
+        my $s_gone = new SNMP::Session(DestHost => $agent_host,
+                                       Version => 1,
+                                       Community => $comm,
+                                       RemotePort => $agent_port);
+        delete $s_gone->{SessPtr};
+        my $gone_ok = 1;
+        $gone_ok = 0 if defined $s_gone->update(Timeout => 1500000);
+        $gone_ok = 0 if defined $s_gone->set([['sysContact', 0, 'x']]);
+        $gone_ok = 0 if defined $s_gone->get(['sysDescr', 0]);
+        $gone_ok = 0 if defined $s_gone->getnext(['sysDescr', 0]);
+        $gone_ok = 0 if defined $s_gone->getbulk(0, 1, [['sysDescr', 0]]);
+        my @bw_gone = $s_gone->bulkwalk(0, 1, [['sysDescr', 0]]);
+        $gone_ok = 0 if @bw_gone && defined $bw_gone[0];
+        $gone_ok = 0 if defined SNMP::_trapV1($s_gone, '1.3.6.1.4.1.8072',
+                                              '127.0.0.1', 0, 0, 0, []);
+        $gone_ok = 0 if defined SNMP::_trapV2($s_gone, '0', 'coldStart', []);
+        $gone_ok = 0 if defined SNMP::_inform($s_gone, '0', 'coldStart', [],
+                                             undef);
+        ok($gone_ok && !exists($s_gone->{SessPtr}));
+    }
+
+    # SNMP_API_SINGLE stream-disconnect MainLoop must preserve caller-owned
+    # single sessions across snmp_sess_select_info() without double-free.
+    {
+        my $has_tcp = 0;
+        for my $cfg ("../../include/net-snmp/net-snmp-config.h",
+                     "../include/net-snmp/net-snmp-config.h",
+                     "include/net-snmp/net-snmp-config.h") {
+            if (open(my $cfh, "<", $cfg)) {
+                while (<$cfh>) {
+                    if (/#define\s+NETSNMP_TRANSPORT_TCP_DOMAIN\b/) {
+                        $has_tcp = 1;
+                        last;
+                    }
+                }
+                close($cfh);
+                last;
+            }
+        }
+        if ($has_tcp && eval { require IO::Socket::INET; 1 }) {
+            my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1',
+                                            Listen    => 1,
+                                            Proto     => 'tcp');
+            my $port = $srv ? $srv->sockport() : 0;
+            my $disc = 0;
+            my $tcp_s = $port ? new SNMP::Session(
+                DestHost   => "tcp:127.0.0.1:$port",
+                Version    => 1,
+                Community  => $comm,
+                Timeout    => 500000,
+                Retries    => 0) : undef;
+            if ($tcp_s && (my $peer = $srv->accept())) {
+                $tcp_s->SNMP::_catch([sub { $disc++; }]);
+                close($peer);
+                SNMP::MainLoop($tcp_s, 2, sub { SNMP::finish(); });
+            }
+            close($srv) if $srv;
+            ok($tcp_s && $disc >= 1 && exists($tcp_s->{SessPtr}));
+            undef $tcp_s;
+        } else {
+            skip("TCP transport or IO::Socket::INET unavailable", 1);
+        }
     }
 
     SNMP::_api_mode($prev_mode);

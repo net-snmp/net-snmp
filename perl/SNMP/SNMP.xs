@@ -2063,11 +2063,16 @@ _bulkwalk_send_pdu(walk_context *context)
    ** In either case, return a NULL pointer on error or failure.
    */
 
-   SV **sess_ptr_sv = hv_fetch((HV*)SvRV(context->sess_ref), "SessPtr", 7, 1);
-   void *ss = (void *)SvIV((SV*)SvRV(*sess_ptr_sv));
-   SV **err_str_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorStr", 8, 1);
-   SV **err_num_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorNum", 8, 1);
-   SV **err_ind_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorInd", 8, 1);
+   void *ss;
+   SV **err_str_svp;
+   SV **err_num_svp;
+   SV **err_ind_svp;
+
+   if (!_xs_resolve_session(context->sess_ref, &ss, NULL))
+      return NULL;
+   err_str_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorStr", 8, 1);
+   err_num_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorNum", 8, 1);
+   err_ind_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorInd", 8, 1);
 
    /* Create a new PDU and send the remaining set of requests to the agent. */
    pdu = snmp_pdu_create(SNMP_MSG_GETBULK);
@@ -2200,7 +2205,7 @@ _bulkwalk_recv_pdu(walk_context *context, netsnmp_pdu *pdu)
    int		i;
    AV		*varbind;
    SV		*rv;
-   SV **sess_ptr_sv = hv_fetch((HV*)SvRV(context->sess_ref), "SessPtr", 7, 1);
+   SV **sess_ptr_sv = hv_fetch((HV*)SvRV(context->sess_ref), "SessPtr", 7, 0);
    SV **err_str_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorStr", 8, 1);
    SV **err_num_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorNum", 8, 1);
    SV **err_ind_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorInd", 8, 1);
@@ -3453,7 +3458,6 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
 	   oid *oid_arr;
 	   size_t oid_arr_len = MAX_OID_LEN;
            char *tag_pv;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -3467,11 +3471,10 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
 
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref) && SvROK(varlist_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
+               SvROK(varlist_ref)) {
 
 	      use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -3660,7 +3663,6 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
            SV *tmp_sv;
            int type;
 	   char tmp_type_str[MAX_TYPE_NAME_LEN];
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -3680,10 +3682,9 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
 	   
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref) && SvROK(varlist_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
+               SvROK(varlist_ref)) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -3869,7 +3870,6 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
            SV *tmp_sv;
            int type;
 	   char tmp_type_str[MAX_TYPE_NAME_LEN];
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -3893,10 +3893,9 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
 	   
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref) && SvROK(varlist_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
+               SvROK(varlist_ref)) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -4104,7 +4103,6 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
            SV *tmp_sv;
            int type;
 	   char tmp_type_str[MAX_TYPE_NAME_LEN];
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -4125,10 +4123,9 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
 
 	   New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref) && SvROK(varlist_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
+               SvROK(varlist_ref)) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -4320,7 +4317,6 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
            netsnmp_pdu *pdu = NULL;
 	   oid oid_arr[MAX_OID_LEN];
 	   size_t oid_arr_len;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -4333,15 +4329,14 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
 	   int okay;				/* Did bulkwalk complete okay */
            int best_guess;
 
-	   if (!SvROK(sess_ref) || !SvROK(varlist_ref)) {
-	      if (verbose)
-		 warn("bulkwalk: Bad session or varlist reference!\n");
+           if (!_xs_resolve_session(sess_ref, &ss, NULL) ||
+               !SvROK(varlist_ref)) {
+              if (verbose)
+                 warn("bulkwalk: Bad session or varlist reference!\n");
 
-	      XSRETURN_UNDEF;
-	   }
+              XSRETURN_UNDEF;
+           }
 
-	   sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	   ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
 	   err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
 	   err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
 	   err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -4366,8 +4361,8 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
 	   context->perl_cb  = newSVsv(perl_callback);
 	   context->sess_ref = newSVsv(sess_ref);
 
-	   DBPRT(3,(DBOUT "bulkwalk: sess_ref = 0x%p, sess_ptr_sv = 0x%p, ss = 0x%p\n",
-						    sess_ref, sess_ptr_sv, ss));
+           DBPRT(3,(DBOUT "bulkwalk: sess_ref = 0x%p, ss = 0x%p\n",
+                                                    sess_ref, ss));
 
            context->getlabel_f  = NO_FLAGS;	/* long/numeric name flags */
            context->sprintval_f = USE_BASIC;	/* Don't do fancy printing */
@@ -4624,23 +4619,21 @@ snmp_trapV1(sess_ref,enterprise,agent,generic,specific,uptime,varlist_ref)
            struct tree *tp;
 	   oid *oid_arr;
 	   size_t oid_arr_len = MAX_OID_LEN;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
            int type;
            int res;
            int verbose = SvIV(perl_get_sv("SNMP::verbose", 0x01 | 0x04));
-           int use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
+           int use_enums;
            struct enum_list *ep;
            int best_guess;
 	   
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL)) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
+              use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -4768,23 +4761,21 @@ snmp_trapV2(sess_ref,uptime,trap_oid,varlist_ref)
            struct tree *tp;
 	   oid *oid_arr;
 	   size_t oid_arr_len = MAX_OID_LEN;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
            int type;
            int res;
            int verbose = SvIV(perl_get_sv("SNMP::verbose", 0x01 | 0x04));
-           int use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
+           int use_enums;
            struct enum_list *ep;
            int best_guess;
 	   
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL)) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
+              use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -4915,7 +4906,6 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
            struct tree *tp;
 	   oid *oid_arr;
 	   size_t oid_arr_len = MAX_OID_LEN;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -4923,16 +4913,16 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
            int type;
            int res;
            int verbose = SvIV(perl_get_sv("SNMP::verbose", 0x01 | 0x04));
-           int use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
+           int use_enums;
            struct enum_list *ep;
            int best_guess;
 	   
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref) && SvROK(varlist_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
+               SvROK(varlist_ref)) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
+              use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
