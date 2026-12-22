@@ -24,6 +24,18 @@ extern u_char *var_smux_get(oid *root, size_t root_len, oid *name,
 #if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) &&                                  \
     !defined(NETSNMP_NO_LISTEN_SUPPORT)
 static int
+_t111_log_clobber_cb(int majorID, int minorID, void *serverarg,
+                     void *clientarg)
+{
+    (void)majorID;
+    (void)minorID;
+    (void)serverarg;
+    (void)clientarg;
+    errno = ENOTTY;
+    return 0;
+}
+
+static int
 _t111_smux_wait_readable(NETSNMP_SOCKET fd, long timeout_usec)
 {
     struct timeval       tmo, deadline, now, tv;
@@ -611,6 +623,35 @@ init_snmp("snmpd");
 
             memset(&sin, 0, sizeof(sin));
             listener = netsnmp_tdomain_transport("tcp:127.0.0.1:0", 1, "tcp");
+            if (listener) {
+                netsnmp_log_handler *logh;
+                NETSNMP_SOCKET       no_peer;
+
+                logh = netsnmp_register_loghandler(NETSNMP_LOGHANDLER_CALLBACK,
+                                                   LOG_ERR);
+                if (logh) {
+                    logh->token = strdup("t111-errno");
+                    snmp_register_callback(SNMP_CALLBACK_LIBRARY,
+                                           SNMP_CALLBACK_LOGGING,
+                                           _t111_log_clobber_cb, NULL);
+                    errno = 0;
+                    no_peer = smux_accept(listener->sock);
+                    OK(!NETSNMP_IS_VALID_SOCKET(no_peer) &&
+                           (errno == EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+                            || errno == EWOULDBLOCK
+#endif
+                            ),
+                       "smux_accept preserves errno when accept() fails");
+                    if (NETSNMP_IS_VALID_SOCKET(no_peer))
+                        close(no_peer);
+                    snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                                             SNMP_CALLBACK_LOGGING,
+                                             _t111_log_clobber_cb, NULL, 1);
+                    netsnmp_disable_this_loghandler(logh);
+                    netsnmp_remove_loghandler(logh);
+                }
+            }
             if (listener &&
                 getsockname(listener->sock, (struct sockaddr *) &sin,
                             &sinlen) == 0) {

@@ -689,7 +689,10 @@ smux_accept(NETSNMP_SOCKET sd)
     errno = 0;
     fd = accept(sd, (struct sockaddr *) &in_socket, &alen);
     if (!NETSNMP_IS_VALID_SOCKET(fd)) {
+        int err = errno;
+
         snmp_log_perror("[smux_accept] accept failed");
+        errno = err;
         return NETSNMP_INVALID_SOCKET;
     }
 
