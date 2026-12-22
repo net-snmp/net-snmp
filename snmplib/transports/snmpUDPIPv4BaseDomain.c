@@ -159,15 +159,17 @@ netsnmp_udpipv4base_transport_bind(netsnmp_transport *t,
                                    const struct netsnmp_ep *ep, int flags)
 {
     const struct sockaddr_in *addr = &ep->a.sin;
-#if defined(HAVE_IP_PKTINFO) || defined(HAVE_IP_RECVDSTADDR) || defined(WIN32)
+#if (defined(HAVE_IP_PKTINFO) || defined(HAVE_IP_RECVDSTADDR) ||              \
+     defined(WIN32)) &&                                                       \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT)
     int                sockopt = 1;
 #endif
     int                rc;
 
     if (flags & NETSNMP_TSPEC_LOCAL) {
 #ifdef NETSNMP_NO_LISTEN_SUPPORT
-        return NULL;
-#endif /* NETSNMP_NO_LISTEN_SUPPORT */
+        goto err;
+#else /* NETSNMP_NO_LISTEN_SUPPORT */
 #if defined(HAVE_IP_PKTINFO) && !defined(WIN32)
         if (setsockopt(t->sock, SOL_IP, IP_PKTINFO, &sockopt, sizeof sockopt) == -1) {
             DEBUGMSGTL(("netsnmp_udpbase", "couldn't set IP_PKTINFO: %s\n",
@@ -191,6 +193,7 @@ netsnmp_udpipv4base_transport_bind(netsnmp_transport *t,
             DEBUGMSGTL(("netsnmp_udpbase", "set IP_PKTINFO\n"));
         }
 #endif
+#endif /* NETSNMP_NO_LISTEN_SUPPORT */
     }
 
     DEBUGIF("netsnmp_udpbase") {

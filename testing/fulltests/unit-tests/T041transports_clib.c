@@ -14,6 +14,9 @@
 #ifdef NETSNMP_TRANSPORT_ALIAS_DOMAIN
 #include <net-snmp/library/snmpAliasDomain.h>
 #endif
+#ifdef NETSNMP_TRANSPORT_UDP_DOMAIN
+#include <net-snmp/library/snmpUDPIPv4BaseDomain.h>
+#endif
 #ifdef NETSNMP_TRANSPORT_UNIX_DOMAIN
 #include <net-snmp/library/snmpSocketBaseDomain.h>
 #include <signal.h>
@@ -441,6 +444,42 @@ run_t041(void)
         debug_disable_token_logs("netsnmp_tcp6");
         snmp_set_do_debugging(orig_dbg);
     }
+#endif
+
+#ifdef NETSNMP_NO_LISTEN_SUPPORT
+#ifdef NETSNMP_TRANSPORT_UDP_DOMAIN
+    {
+        struct netsnmp_ep  ep;
+        netsnmp_transport *t;
+
+        memset(&ep, 0, sizeof(ep));
+        ep.a.sin.sin_family = AF_INET;
+        ep.a.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        OK(netsnmp_transport_open_server("t041", "udp:127.0.0.1:0") == NULL,
+           "netsnmp_transport_open_server rejects UDP listener when "
+           "no-listen");
+        t = netsnmp_udpipv4base_transport_init(&ep, 1);
+        OK(t != NULL, "netsnmp_udpipv4base_transport_init allocates transport "
+                      "for no-listen bind check");
+        if (t) {
+            t->sock =
+                netsnmp_udpipv4base_transport_socket(NETSNMP_TSPEC_LOCAL);
+            OK(NETSNMP_IS_VALID_SOCKET(t->sock),
+               "netsnmp_udpipv4base_transport_socket opens socket for bind "
+               "check");
+            if (NETSNMP_IS_VALID_SOCKET(t->sock)) {
+                OK(netsnmp_udpipv4base_transport_bind(
+                       t, &ep, NETSNMP_TSPEC_LOCAL) != 0,
+                   "netsnmp_udpipv4base_transport_bind returns non-zero when "
+                   "no-listen");
+                OK(!NETSNMP_IS_VALID_SOCKET(t->sock),
+                   "netsnmp_udpipv4base_transport_bind closes socket on "
+                   "no-listen failure");
+            }
+            netsnmp_transport_free(t);
+        }
+    }
+#endif
 #endif
 
     /* 7. UDP source endpoint parsing clears defaultPort and logs bad clientaddr */
