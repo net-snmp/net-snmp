@@ -100,12 +100,18 @@ _x509_store_num_objects(X509_STORE *store)
      * OpenSSL 3.3.
      */
     STACK_OF(X509_OBJECT) *objs = X509_STORE_get1_objects(store);
-    int             num;
+    int             i, num;
 
     if (!objs)
         return 0;
     num = sk_X509_OBJECT_num(objs);
-    sk_X509_OBJECT_pop_free(objs, X509_OBJECT_free);
+    for (i = 0; i < num; i++) {
+        X509_OBJECT    *obj = sk_X509_OBJECT_value(objs, i);
+
+        if (obj)
+            X509_OBJECT_free(obj);
+    }
+    sk_X509_OBJECT_free(objs);
     return num;
 #else
     return sk_X509_OBJECT_num(X509_STORE_get0_objects(store));
