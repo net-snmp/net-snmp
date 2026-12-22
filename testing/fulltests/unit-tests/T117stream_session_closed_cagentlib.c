@@ -10,11 +10,72 @@ printf("1..0 # skip target, proxy, SNMPv2c or TCP listener not supported\n");
 __did_plan = 1;
 return 0;
 #else
+int test_main(void);
+return test_main();
+}
+
+#include <errno.h>
+#include <net-snmp/library/large_fd_set.h>
 #include "target/snmpTargetAddrEntry_data.h"
 #include "target/snmpTargetParamsEntry_data.h"
 #include "target/target.h"
 #include "ucd-snmp/proxy.h"
 
+static NETSNMP_SOCKET
+_t117_accept_wait(netsnmp_transport *lis, long timeout_usec)
+{
+    struct timeval       tmo, deadline, now, tv;
+    netsnmp_large_fd_set fds;
+    NETSNMP_SOCKET       fd = NETSNMP_INVALID_SOCKET;
+
+    if (!lis || !NETSNMP_IS_VALID_SOCKET(lis->sock) || !lis->f_accept)
+        return NETSNMP_INVALID_SOCKET;
+
+    tmo.tv_sec = timeout_usec / 1000000L;
+    tmo.tv_usec = timeout_usec % 1000000L;
+    netsnmp_get_monotonic_clock(&now);
+    NETSNMP_TIMERADD(&now, &tmo, &deadline);
+    netsnmp_large_fd_set_init(&fds, FD_SETSIZE);
+    for (;;) {
+        int sret;
+
+        netsnmp_get_monotonic_clock(&now);
+        if (!timercmp(&now, &deadline, <))
+            timerclear(&tv);
+        else
+            NETSNMP_TIMERSUB(&deadline, &now, &tv);
+        if (timercmp(&tv, &tmo, >))
+            tv = tmo;
+
+        NETSNMP_LARGE_FD_ZERO(&fds);
+        NETSNMP_LARGE_FD_SET(lis->sock, &fds);
+        sret =
+            netsnmp_large_fd_set_select(lis->sock + 1, &fds, NULL, NULL, &tv);
+        if (sret > 0) {
+            errno = 0;
+            fd = lis->f_accept(lis);
+            if (NETSNMP_IS_VALID_SOCKET(fd))
+                break;
+            if (errno != EINTR && errno != EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+                && errno != EWOULDBLOCK
+#endif
+            )
+                break;
+        } else if (sret == 0 || errno != EINTR) {
+            break;
+        }
+        netsnmp_get_monotonic_clock(&now);
+        if (!timercmp(&now, &deadline, <))
+            break;
+    }
+    netsnmp_large_fd_set_cleanup(&fds);
+    return fd;
+}
+
+int
+test_main(void)
+{
 static oid      tcp_domain[] = { 1, 3, 6, 1, 2, 1, 100, 1, 5 };
 static oid      proxy_oid[] = { 1, 3, 6, 1, 3, 117 };
 static char     tags[] = "t117";
@@ -78,12 +139,10 @@ snmpTargetAddrTable_add(addr);
 
 s1 = get_target_sessions(tags, NULL, NULL);
 OK(s1 != NULL && s1 == addr->sess, "get_target_sessions opens a session");
-if (listener)
-    cfd1 = listener->f_accept(listener);
+cfd1 = _t117_accept_wait(listener, 1000000);
 
 proxy_parse_config("proxy", proxy_line);
-if (listener)
-    cfd2 = listener->f_accept(listener);
+cfd2 = _t117_accept_wait(listener, 1000000);
 subtree = netsnmp_subtree_find(proxy_oid, OID_LENGTH(proxy_oid), NULL, "");
 handler = subtree ?
     netsnmp_find_handler_by_name(subtree->reginfo, "proxy") : NULL;
