@@ -1562,9 +1562,11 @@ netsnmp_agent_listen_on(const char *port)
 int
 init_master_agent(void)
 {
+#ifndef NETSNMP_NO_LISTEN_SUPPORT
     char           *cptr;
     char           *buf = NULL;
     char           *st;
+#endif
 
     /* default to a default cache size */
     netsnmp_set_lookup_cache_size(-1);
