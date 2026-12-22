@@ -75,12 +75,25 @@ CPPFLAGS="-D_GNU_SOURCE -D_ALL_SOURCE -D_THREAD_SAFE -D__EXTENSIONS__ $CPPFLAGS"
 m4_include([configure.d/config_net_snmp_config_h])
 m4_include([configure.d/config_project_with_enable])
 ##
-# Protect against CFLAGS with -Werror which causes failures for some tests
-#   (e.g. it causes type mismatches in the AC_CV_FUNCS call)
+# Protect against CFLAGS warning options (such as -Werror) which can cause
+# configure checks to fail or suppress configure -Werror probes.
 ##
-noerr_CFLAGS="$CFLAGS"
-CFLAGS=`echo $CFLAGS | sed 's/-Werror[[^ ]]*//g'`
-CFLAGS_without_Werror=$CFLAGS
+warn_CFLAGS=
+filtered_CFLAGS=
+for cflag in $CFLAGS; do
+    case "$cflag" in
+        -Wa,*|-Wl,*|-Wp,*)
+            filtered_CFLAGS="${filtered_CFLAGS:+$filtered_CFLAGS }$cflag"
+            ;;
+        -w|-W*)
+            warn_CFLAGS="${warn_CFLAGS:+$warn_CFLAGS }$cflag"
+            ;;
+        *)
+            filtered_CFLAGS="${filtered_CFLAGS:+$filtered_CFLAGS }$cflag"
+            ;;
+    esac
+done
+CFLAGS="$filtered_CFLAGS"
 export CFLAGS
 m4_include([configure.d/config_project_manual])
 m4_include([configure.d/config_os_progs])
@@ -105,9 +118,11 @@ m4_include([configure.d/config_os_struct_members])
 m4_include([configure.d/config_os_misc4])
 AC_CACHE_SAVE
 ##
-# Add back in the original CFLAGS setting
+# Re-append any stripped warning flags to CFLAGS in original order
 ##
-CFLAGS="$noerr_CFLAGS ${CFLAGS#$CFLAGS_without_Werror}"
+if test -n "$warn_CFLAGS"; then
+    CFLAGS="${CFLAGS:+$CFLAGS }$warn_CFLAGS"
+fi
 export CFLAGS
 
 #
