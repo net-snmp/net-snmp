@@ -557,6 +557,7 @@ netsnmp_udp6_transport_init(const struct netsnmp_ep *ep, int flags)
     return t;
 }
 
+#ifndef NETSNMP_NO_LISTEN_SUPPORT
 static void
 set_ipv6_v6only_sockopt(NETSNMP_SOCKET sd)
 {
@@ -587,6 +588,7 @@ set_ipv6_recvpktinfo_sockopt(NETSNMP_SOCKET sd)
     }
 #endif
 }
+#endif /* NETSNMP_NO_LISTEN_SUPPORT */
 
 int
 netsnmp_udp6_transport_bind(netsnmp_transport *t,
