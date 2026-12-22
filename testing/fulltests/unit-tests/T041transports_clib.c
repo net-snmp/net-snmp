@@ -381,7 +381,8 @@ run_t041(void)
 
     /* Non-blocking TCP/TCPv6 listener accept() preserves EAGAIN under debug */
 #if (defined(NETSNMP_TRANSPORT_TCP_DOMAIN) || \
-     defined(NETSNMP_TRANSPORT_TCPIPV6_DOMAIN)) && !defined(WIN32)
+     defined(NETSNMP_TRANSPORT_TCPIPV6_DOMAIN)) && \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT) && !defined(WIN32)
     {
         int orig_dbg = snmp_get_do_debugging();
         NETSNMP_SOCKET nb_fd;
