@@ -23,7 +23,7 @@ BEGIN {
 }
 use Test;
 
-BEGIN { plan test => 64; }
+BEGIN { plan test => 66; }
 
 use SNMP;
 
@@ -319,6 +319,22 @@ ok($s1->{ErrorNum} == 0);
 my $timed_out = 0;
 SNMP::MainLoop(10, sub { $timed_out = 1; SNMP::finish(); });
 ok($async_done && !$timed_out);
+
+# _bulkwalk_recv_pdu() error path must restore numeric/symbolic OID settings.
+my @bw_err = $s1->bulkwalk(1, 0, ['.2']);
+ok(@bw_err == 1 && !defined($bw_err[0]) && $s1->{ErrorNum} != 0);
+
+my $s_sym = new SNMP::Session(
+    'DestHost'     => $agent_host,
+    'Community'    => $comm2,
+    'RemotePort'   => $agent_port,
+    'Version'      => '2c',
+    'UseNumeric'   => 0,
+    'UseLongNames' => 0
+);
+my $sym_vb = new SNMP::Varbind(['sysDescr', '0']);
+my $sym_val = defined($s_sym) ? $s_sym->get($sym_vb) : undef;
+ok(defined($sym_val) && $sym_vb->tag eq 'sysDescr');
 
 snmptest_cleanup();
 

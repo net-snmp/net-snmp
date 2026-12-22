@@ -2205,6 +2205,7 @@ _bulkwalk_recv_pdu(walk_context *context, netsnmp_pdu *pdu)
    int		getlabel_flag;
    int		type;
    int		pix;
+   int          ret = -1;
    int		len;
    int		i;
    AV		*varbind;
@@ -2521,6 +2522,9 @@ _bulkwalk_recv_pdu(walk_context *context, netsnmp_pdu *pdu)
       goto err;
    }
 
+   ret = pix;
+
+   err:
    /* Reset the library's behavior for numeric/symbolic OID's. */
    if (context->getlabel_f & USE_NUMERIC_OIDS) {
       netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_PRINT_NUMERIC_OIDS, old_numeric);
@@ -2528,10 +2532,7 @@ _bulkwalk_recv_pdu(walk_context *context, netsnmp_pdu *pdu)
       netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_OID_OUTPUT_FORMAT, old_format);
    }
 
-   return pix;
-
-   err:
-   return -1;
+   return ret;
 
 }
 
