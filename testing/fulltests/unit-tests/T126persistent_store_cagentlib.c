@@ -425,8 +425,8 @@ t126_shutdown_cb(int majorID, int minorID, void *serve, void *client)
 int
 run_t126(void)
 {
-    char            pfile[256];
-    char            pdir[256];
+    char           *pfile = NULL;
+    char           *pdir = NULL;
     char           *content;
 #if defined(USING_IF_MIB_IFXTABLE_IFXTABLE_MODULE) && !defined(NETSNMP_NO_WRITE_SUPPORT)
     netsnmp_container *ifx_c = NULL;
@@ -492,8 +492,18 @@ run_t126(void)
 
     SOCK_STARTUP;
 
-    snprintf(pdir, sizeof(pdir), "/tmp/netsnmp_t126_%d", (int)getpid());
-    snprintf(pfile, sizeof(pfile), "%s/t126.conf", pdir);
+    if (asprintf(&pdir, "/tmp/netsnmp_t126_%d", (int)getpid()) < 0)
+        pdir = NULL;
+    if (!pdir || asprintf(&pfile, "%s/t126.conf", pdir) < 0)
+        pfile = NULL;
+    OK(pdir != NULL && pfile != NULL,
+       "allocate persistent directory and file paths");
+    if (!pdir || !pfile) {
+        free(pfile);
+        free(pdir);
+        SOCK_CLEANUP;
+        return 1;
+    }
     unlink(pfile);
     set_persistent_directory(pdir);
     netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_APPTYPE,
@@ -2559,6 +2569,8 @@ run_t126(void)
     shutdown_agent();
     unlink(pfile);
     rmdir(pdir);
+    free(pfile);
+    free(pdir);
 #if defined(USING_IF_MIB_IFXTABLE_IFXTABLE_MODULE) && !defined(NETSNMP_NO_WRITE_SUPPORT)
     if (ifx_c)
         CONTAINER_FREE(ifx_c);
