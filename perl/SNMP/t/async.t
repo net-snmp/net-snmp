@@ -108,6 +108,7 @@ if ($has_tcp && eval { require IO::Socket::INET; 1 }) {
     ok(defined($srv));
     my $port = $srv ? $srv->sockport() : 0;
     my $disconnected = 0;
+    my $tcp_timed_out = 0;
     my $tcp_sess = $port ? new SNMP::Session(
         DestHost   => "tcp:127.0.0.1:$port",
         Version    => 1,
@@ -124,10 +125,10 @@ if ($has_tcp && eval { require IO::Socket::INET; 1 }) {
         if (my $peer = $srv->accept()) {
             close($peer);
         }
-        SNMP::MainLoop(2, sub { SNMP::finish(); });
+        SNMP::MainLoop(2, sub { $tcp_timed_out = 1; SNMP::finish(); });
     }
     close($srv) if $srv;
-    ok($disconnected >= 1);
+    ok($disconnected >= 1 && !$tcp_timed_out);
     $tcp_sess = undef;
 } else {
     skip("TCP transport or IO::Socket::INET unavailable", 1);
@@ -167,14 +168,14 @@ if (eval { require IO::Socket::INET; 1 }) {
     SNMP::MainLoop();
     ok(1);
 
-    my $single_done = 0;
+    my ($single_done, $single_timed_out) = (0, 0);
     my $s_single = new SNMP::Session(DestHost   => $agent_host,
                                      Version    => 1,
                                      Community  => $comm,
                                      RemotePort => $agent_port);
     $s_single->get([["sysDescr", "0"]], sub { $single_done++; SNMP::finish(); });
-    SNMP::MainLoop($s_single, 2, sub { SNMP::finish(); });
-    ok($single_done == 1);
+    SNMP::MainLoop($s_single, 2, sub { $single_timed_out = 1; SNMP::finish(); });
+    ok($single_done == 1 && !$single_timed_out);
 
     # Invalid/missing/destroyed session handles must return cleanly without croaking.
     SNMP::_main_loop(0, 0, undef, undef);
@@ -203,7 +204,7 @@ if (eval { require IO::Socket::INET; 1 }) {
     SNMP::_main_loop(0, 0, undef, $forged);
     ok(1);
 
-    my $close_done = 0;
+    my ($close_done, $close_timed_out) = (0, 0);
     my $s_close = new SNMP::Session(DestHost   => $agent_host,
                                     Version    => 1,
                                     Community  => $comm,
@@ -212,8 +213,8 @@ if (eval { require IO::Socket::INET; 1 }) {
         $close_done++;
         delete $s_close->{SessPtr};
     });
-    SNMP::MainLoop($s_close, 2, sub { SNMP::finish(); });
-    ok($close_done == 1);
+    SNMP::MainLoop($s_close, 2, sub { $close_timed_out = 1; SNMP::finish(); });
+    ok($close_done == 1 && !$close_timed_out);
 }
 
 if ($has_tcp && eval { require IO::Socket::INET; require Socket; 1 }) {
@@ -298,7 +299,7 @@ if ($has_tcp && eval { require IO::Socket::INET; require Socket; 1 }) {
 # SNMPv3 REPORT must invoke the Perl callback exactly once (OP_SEC_ERROR)
 # without double-freeing xs_cb_data or corrupting synch report errno.
 {
-    my $rpt_cb = 0;
+    my ($rpt_cb, $rpt_timed_out) = (0, 0);
     my $s_rpt = new SNMP::Session(DestHost   => $agent_host,
                                   Version    => 3,
                                   SecLevel   => 'noAuthNoPriv',
@@ -311,9 +312,9 @@ if ($has_tcp && eval { require IO::Socket::INET; require Socket; 1 }) {
             $rpt_cb++;
             SNMP::finish();
         });
-        SNMP::MainLoop($s_rpt, 2, sub { SNMP::finish(); });
+        SNMP::MainLoop($s_rpt, 2, sub { $rpt_timed_out = 1; SNMP::finish(); });
     }
-    ok(defined($s_rpt) && $rpt_cb == 1);
+    ok(defined($s_rpt) && $rpt_cb == 1 && !$rpt_timed_out);
 
     my $s_sync_rpt = new SNMP::Session(DestHost   => $agent_host,
                                        Version    => 3,
