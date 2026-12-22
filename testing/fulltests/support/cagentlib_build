@@ -59,7 +59,8 @@ cat >>"$2.c" <<EOF
 EOF
 
 # ... and compile it.
+. "$(dirname "$0")/cbuild_werror_flags.sh"
 build_cmd=$(${builddir}/net-snmp-config --build-command)
 ext_libs=$(${builddir}/net-snmp-config --external-libs)
-${builddir}/libtool --mode=link $build_cmd -I$builddir/include -I$srcdir/include -I$srcdir/agent/mibgroup -o "$2" "$2.c" ${3:+"$3"} ${builddir}/snmplib/libnetsnmp.la ${builddir}/agent/libnetsnmpagent.la ${builddir}/agent/libnetsnmpmibs.la $ext_libs
+${builddir}/libtool --mode=link $build_cmd ${werror_flags} -I$builddir/include -I$srcdir/include -I$srcdir/agent/mibgroup -o "$2" "$2.c" ${3:+"$3"} ${builddir}/snmplib/libnetsnmp.la ${builddir}/agent/libnetsnmpagent.la ${builddir}/agent/libnetsnmpmibs.la $ext_libs
 echo "$2"
