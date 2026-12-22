@@ -480,6 +480,37 @@ run_t041(void)
         }
     }
 #endif
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+    {
+        struct netsnmp_ep  ep;
+        netsnmp_transport *t;
+
+        memset(&ep, 0, sizeof(ep));
+        ep.a.sin6.sin6_family = AF_INET6;
+        ep.a.sin6.sin6_addr.s6_addr[15] = 1;
+        t = netsnmp_transport_alloc();
+        OK(t != NULL, "netsnmp_transport_alloc allocates transport for UDPv6 "
+                      "no-listen bind check");
+        if (t) {
+            t->sock = netsnmp_udp6_transport_socket(NETSNMP_TSPEC_LOCAL);
+            if (NETSNMP_IS_VALID_SOCKET(t->sock)) {
+                OK(netsnmp_udp6_transport_bind(t, &ep, NETSNMP_TSPEC_LOCAL) !=
+                       0,
+                   "netsnmp_udp6_transport_bind returns non-zero when "
+                   "no-listen");
+                OK(!NETSNMP_IS_VALID_SOCKET(t->sock),
+                   "netsnmp_udp6_transport_bind closes socket on no-listen "
+                   "failure");
+            } else {
+                OK(1, "netsnmp_udp6_transport_bind # SKIP IPv6 socket "
+                      "unavailable");
+                OK(1, "netsnmp_udp6_transport_bind close # SKIP IPv6 socket "
+                      "unavailable");
+            }
+            netsnmp_transport_free(t);
+        }
+    }
+#endif
 #endif
 
     /* 7. UDP source endpoint parsing clears defaultPort and logs bad clientaddr */

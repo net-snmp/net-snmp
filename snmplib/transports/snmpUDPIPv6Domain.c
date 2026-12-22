@@ -610,7 +610,7 @@ netsnmp_udp6_transport_bind(netsnmp_transport *t,
         set_ipv6_v6only_sockopt(t->sock);
         set_ipv6_recvpktinfo_sockopt(t->sock);
 #else /* NETSNMP_NO_LISTEN_SUPPORT */
-        return -1;
+        goto err;
 #endif /* NETSNMP_NO_LISTEN_SUPPORT */
     }
 
