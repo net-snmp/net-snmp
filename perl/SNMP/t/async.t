@@ -46,7 +46,7 @@ BEGIN {
 }
 
 use Test;
-BEGIN {plan tests => 38}
+BEGIN {plan tests => 39}
 use SNMP;
 
 require "t/startagent.pl";
@@ -215,6 +215,43 @@ if (eval { require IO::Socket::INET; 1 }) {
     });
     SNMP::MainLoop($s_close, 2, sub { $close_timed_out = 1; SNMP::finish(); });
     ok($close_done == 1 && !$close_timed_out);
+
+    # snmp_main_loop() must return an empty list (XSRETURN_EMPTY) rather than
+    # leaving input arguments (including a closed SessPtr SV) on the stack.
+    my @ml_ret_null = SNMP::MainLoop();
+    my @ml_ret_bad = SNMP::_main_loop(0, 0, undef, $bad_sess);
+    my ($ret_outer_cb, $ret_inner_cb, $ret_outer_to, $ret_inner_to) =
+        (0, 0, 0, 0);
+    my $s_ret_outer = new SNMP::Session(DestHost   => $agent_host,
+                                        Version    => 1,
+                                        Community  => $comm,
+                                        RemotePort => $agent_port);
+    my $s_ret_inner = new SNMP::Session(DestHost   => $agent_host,
+                                        Version    => 1,
+                                        Community  => $comm,
+                                        RemotePort => $agent_port);
+    $s_ret_outer->get([["sysDescr", "0"]], sub {
+        $ret_outer_cb++;
+        $s_ret_outer->get([["sysDescr", "0"]], sub {
+            $ret_outer_cb++;
+            SNMP::finish();
+        });
+        $s_ret_inner->get([["sysDescr", "0"]], sub {
+            $ret_inner_cb++;
+            delete $s_ret_inner->{SessPtr};
+        });
+        SNMP::MainLoop($s_ret_inner, 2, sub {
+            $ret_inner_to = 1;
+            SNMP::finish();
+        });
+    });
+    my @ml_ret_done = SNMP::MainLoop($s_ret_outer, 2, sub {
+        $ret_outer_to = 1;
+        SNMP::finish();
+    });
+    ok(@ml_ret_null == 0 && @ml_ret_bad == 0 && @ml_ret_done == 0 &&
+       $ret_outer_cb == 2 && $ret_inner_cb == 1 &&
+       !$ret_outer_to && !$ret_inner_to);
 }
 
 if ($has_tcp && eval { require IO::Socket::INET; require Socket; 1 }) {

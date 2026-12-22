@@ -5338,7 +5338,7 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,sess_sv=NULL)
                (!_is_single_sess(ss) && snmp_sess_pointer(ss) == NULL)) {
               if (SvTRUE(perl_get_sv("SNMP::verbose", 0x01 | 0x04)))
                  warn("error:snmp_main_loop: invalid session argument\n");
-              return;
+              XSRETURN_EMPTY;
            }
            is_single = _is_single_sess(ss);
         } else {
@@ -5346,7 +5346,7 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,sess_sv=NULL)
            if (is_single) {
               if (SvTRUE(perl_get_sv("SNMP::verbose", 0x01 | 0x04)))
                  warn("error:snmp_main_loop: NULL session in single-session mode\n");
-              return;
+              XSRETURN_EMPTY;
            }
         }
 
@@ -5456,7 +5456,7 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,sess_sv=NULL)
 
         }
 done:
-        return;
+        XSRETURN_EMPTY;
 	}
 
 
