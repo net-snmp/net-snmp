@@ -117,6 +117,24 @@ if ISDEFINED USING_SNMPV3_USMUSER_MODULE; then
     CHECK "wrongType"
     CAPTURE "$SNMPSET -Ir $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" n x"
     CHECK "wrongType"
+
+    # Multi-varbind usmUserStorageType FREE/UNDO isolation
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" i 2"
+    CHECK "volatile"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" i 3 SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165b\" i 2 SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u_notready\" i 5"
+    CHECK "wrongValue"
+    CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\""
+    CHECK "volatile"
+    CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165b\""
+    CHECK "nonVolatile"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" i 3 SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165b\" i 2 SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u_notready\" i 2"
+    CHECK "inconsistentValue"
+    CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\""
+    CHECK "volatile"
+    CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165b\""
+    CHECK "nonVolatile"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" i 3"
+    CHECK "nonVolatile"
 fi
 
 

@@ -766,7 +766,8 @@ struct usm_key_undo {
     oid            *index;      /* engineID and user name part of the OID. */
     size_t          index_len;
     int             priv;       /* 0: authKey, 1: privKey, 2: authProto,
-                                 * 3: privProto, 4: userStatus. */
+                                 * 3: privProto, 4: userStatus,
+                                 * 5: userStorageType. */
     int             done;       /* Whether COMMIT or UNDO has been processed. */
     u_char         *old_key;
     size_t          old_key_len;
@@ -1466,12 +1467,10 @@ write_usmUserStorageType(int action,
                          u_char * statP, oid * name, size_t name_len)
 {
     long            long_ret;
-    static long     oldValue;
     struct usmUser *uptr;
-    static int      resetOnFail;
+    struct usm_key_undo *u;
 
     if (action == RESERVE1) {
-        resetOnFail = 0;
         if (var_val_type != ASN_INTEGER) {
             DEBUGMSGTL(("usmUser",
                         "write to usmUserStorageType not ASN_INTEGER\n"));
@@ -1503,9 +1502,11 @@ write_usmUserStorageType(int action,
         if ((long_ret == ST_VOLATILE || long_ret == ST_NONVOLATILE) &&
             (uptr->userStorageType == ST_VOLATILE ||
              uptr->userStorageType == ST_NONVOLATILE)) {
-            oldValue = uptr->userStorageType;
+            int rc = _usm_save_int_undo(name, name_len, 5, long_ret,
+                                        uptr->userStorageType, 0);
+            if (rc != SNMP_ERR_NOERROR)
+                return rc;
             uptr->userStorageType = long_ret;
-            resetOnFail = 1;
         } else {
             /*
              * From RFC2574:
@@ -1545,9 +1546,17 @@ write_usmUserStorageType(int action,
                 return SNMP_ERR_WRONGVALUE;
             }
         }
+    } else if (action == COMMIT) {
+        if (name_len >= USM_MIB_LENGTH &&
+            (u = usm_find_key_undo(name, name_len, 5)) != NULL)
+            u->done = 1;
     } else if (action == UNDO || action == FREE) {
-        if ((uptr = usm_parse_user(name, name_len)) != NULL && resetOnFail) {
-            uptr->userStorageType = oldValue;
+        if (name_len >= USM_MIB_LENGTH &&
+            (u = usm_find_key_undo(name, name_len, 5)) != NULL &&
+            !u->done) {
+            if ((uptr = usm_parse_user(name, name_len)) != NULL)
+                uptr->userStorageType = u->old_status;
+            u->done = 1;
         }
     }
     return SNMP_ERR_NOERROR;
