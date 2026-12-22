@@ -497,7 +497,7 @@ init_snmp("snmpd");
         OK(cycled == SMUXMAXPEERS,
            "peers authenticated, then closed after a reload");
 
-#ifdef NETSNMP_TRANSPORT_TCP_DOMAIN
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) && !defined(NETSNMP_NO_LISTEN_SUPPORT)
         {
             netsnmp_transport *listener, *client = NULL;
             struct sockaddr_in sin;
