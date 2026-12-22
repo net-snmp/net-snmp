@@ -173,6 +173,8 @@ case "$MODE" in
 	;;
 esac
 
+CFLAGS="${CFLAGS:+$CFLAGS }-Werror"
+
 options=()
 options+=(-C)
 options+=(--enable-developer)
