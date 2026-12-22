@@ -1,4 +1,9 @@
 #!/bin/sh
 
-${builddir}/libtool --mode=link `${builddir}/net-snmp-config --build-command` -I$builddir/include -I$srcdir/include -o $2 $1 ${builddir}/snmplib/libnetsnmp.la `${builddir}/net-snmp-config --external-libs`
-echo $2
+set -e
+
+rm -f "$2"
+build_cmd=$(${builddir}/net-snmp-config --build-command)
+ext_libs=$(${builddir}/net-snmp-config --external-libs)
+${builddir}/libtool --mode=link $build_cmd -I$builddir/include -I$srcdir/include -o "$2" "$1" ${builddir}/snmplib/libnetsnmp.la $ext_libs
+echo "$2"

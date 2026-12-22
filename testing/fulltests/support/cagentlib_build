@@ -1,8 +1,10 @@
 #!/bin/sh
 
+set -e
+
 # build the C test file ...
 
-rm -f "$2.c"
+rm -f "$2" "$2.c"
 cat >>"$2.c" <<EOF
 /* net-snmp standard headers */
 #include <net-snmp/net-snmp-config.h>
@@ -57,5 +59,7 @@ cat >>"$2.c" <<EOF
 EOF
 
 # ... and compile it.
-${builddir}/libtool --mode=link `${builddir}/net-snmp-config --build-command` -I$builddir/include -I$srcdir/include -I$srcdir/agent/mibgroup -o $2 $2.c ${3:+"$3"} ${builddir}/snmplib/libnetsnmp.la ${builddir}/agent/libnetsnmpagent.la ${builddir}/agent/libnetsnmpmibs.la `${builddir}/net-snmp-config --external-libs`
-echo $2
+build_cmd=$(${builddir}/net-snmp-config --build-command)
+ext_libs=$(${builddir}/net-snmp-config --external-libs)
+${builddir}/libtool --mode=link $build_cmd -I$builddir/include -I$srcdir/include -I$srcdir/agent/mibgroup -o "$2" "$2.c" ${3:+"$3"} ${builddir}/snmplib/libnetsnmp.la ${builddir}/agent/libnetsnmpagent.la ${builddir}/agent/libnetsnmpmibs.la $ext_libs
+echo "$2"

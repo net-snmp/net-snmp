@@ -126,7 +126,8 @@ if ($opts{'f'}) {
     open(F, $opts{'failed-file'});
     while (<F>) {
 	chomp;
-	push @tests, build_test($_);
+	my $built = build_test($_);
+	push @tests, $built if defined($built);
     }
 } else {
     @tests = gather_tests($opts{'groups'}, $opts{'r'}, $opts{'exclude'});
@@ -311,7 +312,8 @@ sub push_or_skip {
 	next if (defined($excl_regexp) && $file =~ /$excl_regexp/i);
 	next if (defined($incl_regexp) && $file !~ /$incl_regexp/i);
 	DEBUG("  Adding file $file\n");
-	push @$array, build_test($file);
+	my $built = build_test($file);
+	push @$array, $built if defined($built);
     }
 }
 
@@ -457,19 +459,29 @@ sub call_build_script {
 	system("$opts{'srcdir'}/mkinstalldirs $newpath");
     }
 
+    unlink($maybenewfile);
+
     my $lastline;
     DEBUG("BUILDING: $scriptname $filename $maybenewfile\n");
-    open(B,"$scriptname $filename $maybenewfile|");
+    open(B, "$scriptname $filename $maybenewfile|") ||
+	DIE("Failed to run build script $scriptname for $filename: $!\n");
     while (<B>) {
 	$lastline = $_;
     }
-    close(B);
+    if (!close(B)) {
+	DIE("Build script $scriptname failed for $filename (status $?)\n");
+    }
+    $lastline = '' unless defined($lastline);
     chomp($lastline);
 
     DEBUG("  result: $lastline\n");
-    return undef if ($lastline eq 'fail');
+    DIE("Build script $scriptname failed for $filename\n")
+	if ($lastline eq 'fail');
     return undef if ($lastline eq 'skip');
     return $filename if ($lastline eq '');
+    if (! -e $lastline) {
+	DIE("Build script $scriptname did not produce $lastline\n");
+    }
     $sources{$lastline} = $filename;        # remember where we came from
     return $lastline;
 }
