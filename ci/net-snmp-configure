@@ -67,6 +67,24 @@ scriptdir=$(cd "$(dirname "$0")" && pwd)
 branch_name="$1"
 shift
 
+extra_args=()
+for arg in "$@"; do
+    case "$arg" in
+	CFLAGS=*)
+	    CFLAGS="${CFLAGS:+$CFLAGS }${arg#CFLAGS=}"
+	    ;;
+	CPPFLAGS=*)
+	    CPPFLAGS="${CPPFLAGS:+$CPPFLAGS }${arg#CPPFLAGS=}"
+	    ;;
+	LDFLAGS=*)
+	    LDFLAGS="${LDFLAGS:+$LDFLAGS }${arg#LDFLAGS=}"
+	    ;;
+	*)
+	    extra_args+=("$arg")
+	    ;;
+    esac
+done
+
 case "$MODE" in
     Android)
 	;;
@@ -89,9 +107,9 @@ case "$MODE" in
 			 done)"
 	echo "libsensorsver=$libsensorsver"
 
-	if echo "$*" | grep -q wolfssl; then
+	if echo "${extra_args[*]}" | grep -q wolfssl; then
 	    have_ssl=true
-	elif ! echo "$*" | grep -Eq 'with-openssl=(no|internal)|without-openssl'; then
+	elif ! echo "${extra_args[*]}" | grep -Eq 'with-openssl=(no|internal)|without-openssl'; then
 	    have_ssl=true
 	fi
 	echo "have_ssl=$have_ssl"
@@ -513,4 +531,4 @@ set -x
             --with-security-modules="${security_modules[*]}"	 \
 	    --with-mib-modules="${mibs[*]}" \
 	    ${CC:+CC="$CC"} \
-	    CFLAGS="$CFLAGS" CPPFLAGS="$CPPFLAGS" LDFLAGS="$LDFLAGS" "$@"
+	    CFLAGS="$CFLAGS" CPPFLAGS="$CPPFLAGS" LDFLAGS="$LDFLAGS" "${extra_args[@]}"
