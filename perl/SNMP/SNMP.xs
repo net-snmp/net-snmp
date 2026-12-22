@@ -1869,6 +1869,31 @@ _bulkwalk_done(walk_context *context)
    return is_done;		/* Did the walk complete? */
 }
 
+static void
+_free_walk_context(walk_context *context)
+{
+   int i;
+
+   if (!context)
+      return;
+   _context_del(context);
+   if (!PL_dirty) {
+      if (context->perl_cb)
+         SvREFCNT_dec(context->perl_cb);
+      if (context->sess_ref)
+         SvREFCNT_dec(context->sess_ref);
+      if (context->req_oids && context->nreq_oids) {
+         for (i = 0; i < context->nreq_oids; i++) {
+            if (context->req_oids[i].vars)
+               SvREFCNT_dec((SV *)context->req_oids[i].vars);
+         }
+      }
+   }
+   if (context->req_oids)
+      Safefree(context->req_oids);
+   Safefree(context);
+}
+
 /* Callback registered with SNMP.  Return 1 from this callback to cause the
 ** current request to be deleted from the retransmit queue.
 */
@@ -1920,8 +1945,18 @@ _bulkwalk_async_cb(int		op,
    /* Ignore any future packets for this reqid. */
    context->exp_reqid = -1;
 
+   if (PL_dirty || !context->sess_ref || !SvROK(context->sess_ref) ||
+       SvTYPE(SvRV(context->sess_ref)) != SVt_PVHV) {
+      _free_walk_context(context);
+      return 1;
+   }
+
    err_str_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorStr", 8, 1);
    err_num_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorNum", 8, 1);
+   if (!err_str_svp || !*err_str_svp || !err_num_svp || !*err_num_svp) {
+      _free_walk_context(context);
+      return 1;
+   }
 
    switch (op) {
       case NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE:
@@ -4515,21 +4550,7 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
 
 	/* Handle error cases and clean up after ourselves. */
         err:
-	   if (context) {
-	      _context_del(context);
-	      if (context->perl_cb)
-	         SvREFCNT_dec(context->perl_cb);
-	      if (context->sess_ref)
-	         SvREFCNT_dec(context->sess_ref);
-	      if (context->req_oids && context->nreq_oids) {
-	         bt_entry = context->req_oids;
-	         for (i = 0; i < context->nreq_oids; i++, bt_entry++)
-		    SvREFCNT_dec((SV *)bt_entry->vars);
-	      }
-	      if (context->req_oids)
-	         Safefree(context->req_oids);
-	      Safefree(context);
-	   }
+	   _free_walk_context(context);
 	   if (pdu)
 	      snmp_free_pdu(pdu);
 
