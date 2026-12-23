@@ -522,6 +522,19 @@ test_main(void)
            "netsnmp_table_build_oid_from_index accepts exact MAX_OID_LEN");
         snmp_reset_var_buffers(&vb);
 
+        reginfo.rootoid_len = MAX_OID_LEN - 2;
+        table_info.index_oid_len = 0;
+        OK(netsnmp_table_build_oid_from_index(&reginfo, &reqinfo, &table_info) ==
+           SNMPERR_SUCCESS && vb.name_length == MAX_OID_LEN,
+           "netsnmp_table_build_oid_from_index handles MAX_OID_LEN - 2 root with empty index");
+        snmp_reset_var_buffers(&vb);
+
+        table_info.index_oid_len = 1;
+        OK(netsnmp_table_build_oid_from_index(&reginfo, &reqinfo, &table_info) ==
+           SNMPERR_GENERR,
+           "netsnmp_table_build_oid_from_index rejects MAX_OID_LEN - 2 root with non-empty index");
+        snmp_reset_var_buffers(&vb);
+
 #ifndef NETSNMP_FEATURE_REMOVE_TABLE_CONTAINER
         {
             netsnmp_table_registration_info tabreg;

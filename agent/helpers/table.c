@@ -1022,7 +1022,6 @@ netsnmp_table_build_oid_from_index(netsnmp_handler_registration *reginfo,
     if (!reginfo || !reqinfo || !reqinfo->requestvb || !table_info)
         return SNMPERR_GENERR;
     if (reginfo->rootoid_len > MAX_OID_LEN - 2 ||
-        table_info->index_oid_len > MAX_OID_LEN - 2 - reginfo->rootoid_len ||
         (reginfo->rootoid_len > 0 && !reginfo->rootoid))
         return SNMPERR_GENERR;
 
@@ -1032,9 +1031,14 @@ netsnmp_table_build_oid_from_index(netsnmp_handler_registration *reginfo,
         memcpy(tmpoid, reginfo->rootoid, len * sizeof(oid));
     tmpoid[len++] = 1;          /* .Entry */
     tmpoid[len++] = table_info->colnum; /* .column */
-    memcpy(&tmpoid[len], table_info->index_oid,
-           table_info->index_oid_len * sizeof(oid));
-    len += table_info->index_oid_len;
+    if (table_info->index_oid_len > 0) {
+        if (len >= MAX_OID_LEN ||
+            table_info->index_oid_len > MAX_OID_LEN - len)
+            return SNMPERR_GENERR;
+        memcpy(&tmpoid[len], table_info->index_oid,
+               table_info->index_oid_len * sizeof(oid));
+        len += table_info->index_oid_len;
+    }
     if (snmp_set_var_objid(var, tmpoid, len) != SNMPERR_SUCCESS)
         return SNMPERR_GENERR;
 
