@@ -34,6 +34,7 @@
 #include <malloc.h>
 #endif
 #include <ctype.h>
+#include <limits.h>
 #include <sys/types.h>
 #ifdef HAVE_NETINET_IN_H
 #include <netinet/in.h>
@@ -929,10 +930,10 @@ _vacm_select_simple_group(const char *model, const char *secname,
         return 0;
 
     strlcpy(base, grpname, sizeof(base));
-    for (idx = 1; idx != 0; idx++) {
+    for (idx = 1; idx < UINT_MAX; idx++) {
         snprintf(grpname, grpname_size, "%.21s_%u", base, idx);
         if (!_vacm_group_name_in_use(grpname))
-            return 0;
+            break;
     }
     return 0;
 }
