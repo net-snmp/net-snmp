@@ -4,6 +4,7 @@
 #include <net-snmp/net-snmp-features.h>
 #include <net-snmp/net-snmp-includes.h>
 #include <net-snmp/agent/net-snmp-agent-includes.h>
+#include <net-snmp/agent/agent_callbacks.h>
 #include <net-snmp/agent/mib_module_config.h>
 
 #if !defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) || \
@@ -38,6 +39,9 @@ int test_main(void);
 #ifdef USING_DISMAN_EXPR_EXPOBJECT_MODULE
 #include "disman/expr/expObject.h"
 #endif
+#ifdef USING_DISMAN_EXPR_EXPOBJECTTABLE_MODULE
+#include "disman/expr/expObjectTable.h"
+#endif
 #ifdef USING_DISMAN_EXPR_EXPVALUE_MODULE
 #include "disman/expr/expValue.h"
 #endif
@@ -55,6 +59,22 @@ int test_main(void);
 #endif
 
 static int _t131_srv_calls = 0;
+
+#if !defined(NETSNMP_NO_WRITE_SUPPORT) && !defined(NETSNMP_DISABLE_SET_SUPPORT)
+static int
+_t131_reconfig_scalar_cb(netsnmp_mib_handler *handler,
+                          netsnmp_handler_registration *reginfo,
+                          netsnmp_agent_request_info *reqinfo,
+                          netsnmp_request_info *requests)
+{
+    (void)handler;
+    (void)reginfo;
+    (void)requests;
+    if (reqinfo->mode == MODE_SET_COMMIT)
+        free_config();
+    return SNMP_ERR_NOERROR;
+}
+#endif
 
 struct _t131_nested_ctx {
     netsnmp_tdata_row *obj_row;
@@ -909,6 +929,116 @@ test_main(void)
         snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
                                  SNMP_CALLBACK_STORE_DATA,
                                  store_expETable, NULL, 1);
+#endif
+
+#if defined(USING_DISMAN_EXPR_EXPOBJECTTABLE_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE) && \
+    !defined(NETSNMP_NO_WRITE_SUPPORT) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+        /*
+         * 1f. Multi-varbind SET combining free_config() (free_expression())
+         *     with expObjectTable column updates or RS_DESTROY must re-resolve
+         *     rows by index in MODE_SET_COMMIT instead of dereferencing or
+         *     double-freeing cached TABLE_CONTAINER_ROW pointers.
+         */
+        {
+            extern int handle_pdu(netsnmp_agent_session *asp);
+            extern netsnmp_agent_session *netsnmp_processing_set;
+            static const oid reconfig_oid[] = {
+                1, 3, 6, 1, 2, 1, 1, 99, 0
+            };
+            static const oid obj_stype_oid[] = {
+                1, 3, 6, 1, 2, 1, 90, 1, 2, 3, 1, 4,
+                4, 'o', '1', '3', '1',
+                8, 'o', 'b', 'j', '_', 'r', 'e', 'l', 'o', 1
+            };
+            static const oid obj_dwild_oid[] = {
+                1, 3, 6, 1, 2, 1, 90, 1, 2, 3, 1, 6,
+                4, 'o', '1', '3', '1',
+                8, 'o', 'b', 'j', '_', 'r', 'e', 'l', 'o', 1
+            };
+            static const oid obj_dest_oid[] = {
+                1, 3, 6, 1, 2, 1, 90, 1, 2, 3, 1, 10,
+                4, 'o', '1', '3', '1',
+                9, 'o', 'b', 'j', '_', 'r', 'e', 'l', 'o', '2', 1
+            };
+            netsnmp_handler_registration *sreg;
+            netsnmp_tdata_row *orow_d;
+            netsnmp_pdu *opdu;
+            netsnmp_agent_session *oasp;
+            long val_reconf = 1, val_stype = 2, val_dwild = TV_TRUE;
+            long val_destroy = RS_DESTROY;
+
+            init_expObjectTable();
+            init_expExpressionConf();
+            sreg = netsnmp_create_handler_registration(
+                "t131_reconfig_expobj", _t131_reconfig_scalar_cb,
+                reconfig_oid, OID_LENGTH(reconfig_oid), HANDLER_CAN_RWRITE);
+            OK(sreg != NULL && netsnmp_register_handler(sreg) == SNMP_ERR_NOERROR,
+               "registered trigger scalar for expObjectTable COMMIT test");
+
+            orow1 = expObject_createRow("o131", "obj_relo", 1, 1);
+            orow_d = expObject_createRow("o131", "obj_relo2", 1, 1);
+            if (orow1 && orow1->data && orow_d && orow_d->data) {
+                ((struct expObject *)orow1->data)->flags |=
+                    EXP_OBJ_FLAG_VALID | EXP_OBJ_FLAG_ACTIVE;
+                ((struct expObject *)orow_d->data)->flags |=
+                    EXP_OBJ_FLAG_VALID | EXP_OBJ_FLAG_ACTIVE;
+
+                opdu = snmp_pdu_create(SNMP_MSG_SET);
+                if (opdu) {
+#ifdef NETSNMP_DISABLE_SNMPV2C
+                    opdu->version = SNMP_VERSION_3;
+#else
+                    opdu->version = SNMP_VERSION_2c;
+#endif
+                    opdu->flags |= UCD_MSG_FLAG_ALWAYS_IN_VIEW;
+                    snmp_pdu_add_variable(opdu, reconfig_oid,
+                                          OID_LENGTH(reconfig_oid),
+                                          ASN_INTEGER, &val_reconf,
+                                          sizeof(val_reconf));
+                    snmp_pdu_add_variable(opdu, obj_stype_oid,
+                                          OID_LENGTH(obj_stype_oid),
+                                          ASN_INTEGER, &val_stype,
+                                          sizeof(val_stype));
+                    snmp_pdu_add_variable(opdu, obj_dwild_oid,
+                                          OID_LENGTH(obj_dwild_oid),
+                                          ASN_INTEGER, &val_dwild,
+                                          sizeof(val_dwild));
+                    snmp_pdu_add_variable(opdu, obj_dest_oid,
+                                          OID_LENGTH(obj_dest_oid),
+                                          ASN_INTEGER, &val_destroy,
+                                          sizeof(val_destroy));
+                    oasp = init_agent_snmp_session(NULL, opdu);
+                    snmp_free_pdu(opdu);
+                } else {
+                    oasp = NULL;
+                }
+                if (oasp) {
+                    int rc = handle_pdu(oasp);
+
+                    OK(rc == SNMP_ERR_NOERROR &&
+                       oasp->status == SNMP_ERR_NOERROR &&
+                       netsnmp_tdata_row_first(expObject_table_data) == NULL,
+                       "expObjectTable MODE_SET_COMMIT survives free_config deletion");
+                    if (netsnmp_processing_set == oasp)
+                        netsnmp_processing_set = NULL;
+                    free_agent_snmp_session(oasp);
+                } else {
+                    OK(0, "setup expObjectTable free_config COMMIT test");
+                }
+            } else {
+                OK(0, "create expObject rows for free_config COMMIT test");
+            }
+            if (sreg)
+                netsnmp_unregister_handler(sreg);
+            unregister_config_handler(NULL, "expression");
+            unregister_config_handler(NULL, "_expETable");
+            snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                                     SNMP_CALLBACK_STORE_DATA,
+                                     store_expETable, NULL, 1);
+            shutdown_expObjectTable();
+        }
 #endif
 
         if (ag_srv)
