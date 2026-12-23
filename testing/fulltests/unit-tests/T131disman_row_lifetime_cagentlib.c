@@ -29,6 +29,9 @@ int test_main(void);
 #ifdef USING_DISMAN_EXPR_EXPEXPRESSION_MODULE
 #include "disman/expr/expExpression.h"
 #endif
+#ifdef USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE
+#include "disman/expr/expExpressionConf.h"
+#endif
 #ifdef USING_DISMAN_EXPR_EXPEXPRESSIONTABLE_MODULE
 #include "disman/expr/expExpressionTable.h"
 #endif
@@ -62,6 +65,7 @@ struct _t131_nested_ctx {
     netsnmp_tdata_row *sched_row;
     int                delete_objs;
     int                delete_expr;
+    int                delete_cfg;
     int                del_at_call;
     int                set_err;
     int                err_at_call;
@@ -103,6 +107,13 @@ _t131_srv_cb(int op, netsnmp_session *sess, int reqid, netsnmp_pdu *pdu,
         ctx->delete_expr = 0;
         expExpression_removeEntry(ctx->expr_row);
         ctx->expr_row = NULL;
+    }
+#endif
+#ifdef USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE
+    if (ctx && (ctx->del_at_call == 0 || _t131_srv_calls >= ctx->del_at_call) &&
+        ctx->delete_cfg) {
+        ctx->delete_cfg = 0;
+        free_config();
     }
 #endif
 #if defined(USING_DISMAN_EVENT_MTETRIGGER_MODULE) && \
@@ -676,6 +687,52 @@ test_main(void)
             if (cli_ss)
                 snmp_close(cli_ss);
         }
+
+#if defined(USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE) && \
+    !defined(NETSNMP_DISABLE_MIB_LOADING)
+        /*
+         * 1e. parse_expression() logs before expExpression_enable() so
+         *     synchronous deletion inside expExpression_getData() causes
+         *     no UAF read.
+         */
+        init_expr_table_data();
+        init_expObject_table_data();
+        init_expExpressionConf();
+        cli_ss = _t131_open_cb_client(ag_srv);
+        OK(cli_ss != NULL, "created callback client for parse_expression UAF");
+        if (cli_ss) {
+            char cfg_del[] = "cfg_del iso.3.6.1.2.1.1.3.0";
+            int orig_dbg;
+
+            netsnmp_query_set_default_session(cli_ss);
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.delete_cfg = 1;
+            _t131_srv_calls = 0;
+            orig_dbg = snmp_get_do_debugging();
+            debug_register_tokens("disman:expr:conf");
+            snmp_set_do_debugging(1);
+            parse_expression("expression", cfg_del);
+            snmp_set_do_debugging(orig_dbg);
+            OK(_t131_srv_calls >= 1 &&
+               expExpression_getEntry("snmpd.conf", "cfg_del") == NULL,
+               "parse_expression survives synchronous delete with debug on");
+
+            while (expr_table_data &&
+                   (erow = netsnmp_tdata_row_first(expr_table_data)) != NULL)
+                expExpression_removeEntry(erow);
+            while (expObject_table_data &&
+                   (orow1 = netsnmp_tdata_row_first(expObject_table_data)) !=
+                   NULL)
+                expObject_removeEntry(orow1);
+            netsnmp_query_set_default_session(NULL);
+            snmp_close(cli_ss);
+        }
+        unregister_config_handler(NULL, "expression");
+        unregister_config_handler(NULL, "_expETable");
+        snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                                 SNMP_CALLBACK_STORE_DATA,
+                                 store_expETable, NULL, 1);
+#endif
 
         if (ag_srv)
             snmp_close(ag_srv);

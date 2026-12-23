@@ -299,10 +299,10 @@ parse_expression(const char *token, char *line)
     entry->expValueType     = type;
     entry->flags |= EXP_FLAG_VALID
                  |  EXP_FLAG_ACTIVE;
-    expExpression_enable( entry );
+    free(orows);
     DEBUGMSG(("disman:expr:conf", "(%s, %s)\n", ename,
                                                 entry->expExpression));
-    free(orows);
+    expExpression_enable( entry );
     return;
 
 fail:
