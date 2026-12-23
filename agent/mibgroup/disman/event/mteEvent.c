@@ -484,7 +484,8 @@ _mteEvent_fire_set( struct mteEvent   *entry,      /* The event to fire */
     if (entry->mteSetOID_len > MAX_OID_LEN)
         return -1;
     memset(set_oid, 0, sizeof(set_oid));
-    memcpy(set_oid, entry->mteSetOID, entry->mteSetOID_len*sizeof(oid));
+    if (entry->mteSetOID_len > 0)
+        memcpy(set_oid, entry->mteSetOID, entry->mteSetOID_len*sizeof(oid));
     set_len = entry->mteSetOID_len;
 
     /*
@@ -494,7 +495,7 @@ _mteEvent_fire_set( struct mteEvent   *entry,      /* The event to fire */
      */
     if (sfx_len &&
         entry->flags & MTE_SET_FLAG_OBJWILD) {
-        if (sfx_len > MAX_OID_LEN - set_len)
+        if (set_len >= MAX_OID_LEN || sfx_len > MAX_OID_LEN - set_len)
             return -1;
         memcpy( &set_oid[set_len], suffix, sfx_len*sizeof(oid));
         set_len += sfx_len;

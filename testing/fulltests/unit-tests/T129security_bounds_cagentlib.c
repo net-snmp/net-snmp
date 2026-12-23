@@ -384,6 +384,9 @@ test_main(void)
                 MTE_EVENT_FLAG_ACTIVE | MTE_EVENT_FLAG_VALID;
             OK(_mteEvent_fire_set(ev, NULL, sfx, 50) == -1,
                "_mteEvent_fire_set skips overflowing wildcard suffix safely");
+            ev->mteSetOID_len = MAX_OID_LEN;
+            OK(_mteEvent_fire_set(ev, NULL, sfx, 1) == -1,
+               "_mteEvent_fire_set skips suffix when mteSetOID_len == MAX_OID_LEN");
             mteEvent_removeEntry(erow);
         } else {
             OK(0, "mteEvent_createEntry succeeded");
