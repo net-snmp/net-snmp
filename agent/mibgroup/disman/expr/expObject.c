@@ -97,7 +97,11 @@ expObject_createRow( const char *expOwner, const char *expName, long expIndex, i
     /*
      * ... and insert the row into the table container.
      */
-    netsnmp_tdata_add_row(expObject_table_data, row);
+    if (netsnmp_tdata_add_row(expObject_table_data, row) != SNMPERR_SUCCESS) {
+        netsnmp_tdata_delete_row(row);
+        SNMP_FREE(entry);
+        return NULL;
+    }
     return row;
 }
 

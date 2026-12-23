@@ -126,7 +126,11 @@ expExpression_createRow(const char *expOwner, const char *expName, int fixed)
     /*
      * ... and insert the row into the table container.
      */
-    netsnmp_tdata_add_row(expr_table_data, row);
+    if (netsnmp_tdata_add_row(expr_table_data, row) != SNMPERR_SUCCESS) {
+        netsnmp_tdata_delete_row(row);
+        SNMP_FREE(entry);
+        return NULL;
+    }
     DEBUGMSGTL(("disman:expr:table", "Expression entry created (%s, %s)\n",
                                       expOwner, expName));
     return row;

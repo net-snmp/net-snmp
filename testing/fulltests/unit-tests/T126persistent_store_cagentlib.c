@@ -395,6 +395,35 @@ t126_read_file(const char *path)
     return content;
 }
 
+#if defined(USING_DISMAN_EXPR_EXPEXPRESSION_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE)
+static void
+t126_cleanup_expr_tables(void)
+{
+    while (expr_table_data &&
+           netsnmp_tdata_row_first(expr_table_data) != NULL)
+        expExpression_removeEntry(netsnmp_tdata_row_first(expr_table_data));
+#ifndef NETSNMP_FEATURE_REMOVE_TABLE_TDATA_DELETE_TABLE
+    if (expr_table_data) {
+        netsnmp_tdata_delete_table(expr_table_data);
+        expr_table_data = NULL;
+    }
+#endif
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+    while (expObject_table_data &&
+           netsnmp_tdata_row_first(expObject_table_data) != NULL)
+        expObject_removeEntry(netsnmp_tdata_row_first(expObject_table_data));
+#ifndef NETSNMP_FEATURE_REMOVE_TABLE_TDATA_DELETE_TABLE
+    if (expObject_table_data) {
+        netsnmp_tdata_delete_table(expObject_table_data);
+        expObject_table_data = NULL;
+    }
+#endif
+#endif
+}
+#endif
+
 static int
 t126_shutdown_cb(int majorID, int minorID, void *serve, void *client)
 {
@@ -2437,6 +2466,36 @@ run_t126(void)
 #endif
     }
 #endif
+
+    /*
+     * 13d. expExpression_createRow() and expObject_createRow() clean up and
+     *      return NULL when netsnmp_tdata_add_row() rejects a duplicate index.
+     */
+    {
+        netsnmp_tdata_row *erow1;
+
+        init_expr_table_data();
+        erow1 = expExpression_createRow("snmpd.conf", "dup_row", 1);
+        OK(erow1 != NULL &&
+           expExpression_createRow("snmpd.conf", "dup_row", 1) == NULL &&
+           expExpression_getEntry("snmpd.conf", "dup_row") ==
+           (erow1 ? (struct expExpression *)erow1->data : NULL),
+           "expExpression_createRow returns NULL on duplicate index");
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+        {
+            netsnmp_tdata_row *orow1;
+
+            init_expObject_table_data();
+            orow1 = expObject_createRow("snmpd.conf", "dup_row", 1, 1);
+            OK(orow1 != NULL &&
+               expObject_createRow("snmpd.conf", "dup_row", 1, 1) == NULL &&
+               expObject_getFirst("snmpd.conf", "dup_row") == orow1,
+               "expObject_createRow returns NULL on duplicate index");
+        }
+#endif
+        t126_cleanup_expr_tables();
+    }
 #endif
 
 #if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
