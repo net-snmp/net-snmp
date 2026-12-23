@@ -5,6 +5,12 @@ printf("1..0 # skip SMUX not enabled\n");
 __did_plan = 1;
 return 0;
 #else
+int test_main(void);
+return test_main();
+}
+
+#include <errno.h>
+#include <net-snmp/library/large_fd_set.h>
 #include "smux/smux.h"
 
 extern void smux_parse_peer_auth(const char *token, char *cptr);
@@ -15,6 +21,104 @@ extern u_char *var_smux_get(oid *root, size_t root_len, oid *name,
                             size_t *length, int exact, size_t *var_len,
                             u_char *var_type);
 
+#if defined(NETSNMP_TRANSPORT_TCP_DOMAIN) &&                                  \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT)
+static int
+_t111_smux_wait_readable(NETSNMP_SOCKET fd, long timeout_usec)
+{
+    struct timeval       tmo, deadline, now, tv;
+    netsnmp_large_fd_set fds;
+    int                  sret = 0;
+
+    if (!NETSNMP_IS_VALID_SOCKET(fd))
+        return -1;
+
+    if (timeout_usec < 0)
+        timeout_usec = 0;
+    tmo.tv_sec = timeout_usec / 1000000L;
+    tmo.tv_usec = timeout_usec % 1000000L;
+    netsnmp_get_monotonic_clock(&now);
+    NETSNMP_TIMERADD(&now, &tmo, &deadline);
+    netsnmp_large_fd_set_init(&fds, FD_SETSIZE);
+    for (;;) {
+        netsnmp_get_monotonic_clock(&now);
+        if (!timercmp(&now, &deadline, <))
+            timerclear(&tv);
+        else
+            NETSNMP_TIMERSUB(&deadline, &now, &tv);
+        if (timercmp(&tv, &tmo, >))
+            tv = tmo;
+
+        NETSNMP_LARGE_FD_ZERO(&fds);
+        NETSNMP_LARGE_FD_SET(fd, &fds);
+        sret = netsnmp_large_fd_set_select(fd + 1, &fds, NULL, NULL, &tv);
+        if (sret >= 0 || errno != EINTR)
+            break;
+        netsnmp_get_monotonic_clock(&now);
+        if (!timercmp(&now, &deadline, <)) {
+            sret = 0;
+            break;
+        }
+    }
+    netsnmp_large_fd_set_cleanup(&fds);
+    return sret;
+}
+
+static NETSNMP_SOCKET
+_t111_smux_accept_wait(NETSNMP_SOCKET lis, long timeout_usec)
+{
+    struct timeval tmo, deadline, now, tv;
+    NETSNMP_SOCKET fd = NETSNMP_INVALID_SOCKET;
+
+    if (!NETSNMP_IS_VALID_SOCKET(lis))
+        return NETSNMP_INVALID_SOCKET;
+
+    if (timeout_usec < 0)
+        timeout_usec = 0;
+    tmo.tv_sec = timeout_usec / 1000000L;
+    tmo.tv_usec = timeout_usec % 1000000L;
+    netsnmp_get_monotonic_clock(&now);
+    NETSNMP_TIMERADD(&now, &tmo, &deadline);
+    for (;;) {
+        long rem_usec;
+        int  sret;
+
+        netsnmp_get_monotonic_clock(&now);
+        if (!timercmp(&now, &deadline, <)) {
+            rem_usec = 0;
+        } else {
+            NETSNMP_TIMERSUB(&deadline, &now, &tv);
+            if (timercmp(&tv, &tmo, >))
+                tv = tmo;
+            rem_usec = (long)tv.tv_sec * 1000000L + (long)tv.tv_usec;
+        }
+
+        sret = _t111_smux_wait_readable(lis, rem_usec);
+        if (sret > 0) {
+            errno = 0;
+            fd = smux_accept(lis);
+            if (NETSNMP_IS_VALID_SOCKET(fd))
+                break;
+            if (errno != EINTR && errno != EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+                && errno != EWOULDBLOCK
+#endif
+            )
+                break;
+        } else {
+            break;
+        }
+        netsnmp_get_monotonic_clock(&now);
+        if (!timercmp(&now, &deadline, <))
+            break;
+    }
+    return fd;
+}
+#endif
+
+int
+test_main(void)
+{
 SOCK_STARTUP;
 
 init_agent("snmpd");
@@ -515,7 +619,7 @@ init_snmp("snmpd");
                 client = netsnmp_tdomain_transport(addr, 0, "tcp");
             }
             if (client)
-                fd = smux_accept(listener->sock);
+                fd = _t111_smux_accept_wait(listener->sock, 1000000);
             OK(NETSNMP_IS_VALID_SOCKET(fd),
                "smux_accept admits a peer after peers closed after reloads");
             if (NETSNMP_IS_VALID_SOCKET(fd))
