@@ -408,14 +408,16 @@ _mteEvent_fire_notify( struct mteEvent   *entry,     /* The event to fire  */
                                      suffix, sfx_len );
     }
 
-    DEBUGMSGTL(("disman:event:fire", "Adding trigger objects (general)\n"));
-    mteObjects_vblist( var, trigger->mteTriggerOOwner,
-                             trigger->mteTriggerObjects,
-                             suffix, sfx_len );
-    DEBUGMSGTL(("disman:event:fire", "Adding trigger objects (specific)\n"));
-    mteObjects_vblist( var, trigger->mteTriggerXOwner,
-                             trigger->mteTriggerXObjects,
-                             suffix, sfx_len );
+    if (trigger) {
+        DEBUGMSGTL(("disman:event:fire", "Adding trigger objects (general)\n"));
+        mteObjects_vblist( var, trigger->mteTriggerOOwner,
+                                 trigger->mteTriggerObjects,
+                                 suffix, sfx_len );
+        DEBUGMSGTL(("disman:event:fire", "Adding trigger objects (specific)\n"));
+        mteObjects_vblist( var, trigger->mteTriggerXOwner,
+                                 trigger->mteTriggerXObjects,
+                                 suffix, sfx_len );
+    }
 
     if (strictOrdering) {
         DEBUGMSGTL(("disman:event:fire", "Adding event objects (last)\n"));
@@ -432,8 +434,10 @@ _mteEvent_fire_notify( struct mteEvent   *entry,     /* The event to fire  */
     v2 = var->next_variable;
     if (entry->session)
         s = entry->session;
-    else
+    else if (trigger)
         s = trigger->session;
+    else
+        s = NULL;
     netsnmp_query_get( v2, s );
     if (entry->deleted || (trigger && trigger->deleted)) {
         snmp_free_varbind(var);
@@ -444,7 +448,7 @@ _mteEvent_fire_notify( struct mteEvent   *entry,     /* The event to fire  */
      * ... add any "internal" objects...
      * (skipped by the processing above, and best handled directly)
      */
-    if (strcmp(entry->mteNotifyOwner, "_snmpd") == 0) {
+    if (trigger && strcmp(entry->mteNotifyOwner, "_snmpd") == 0) {
         DEBUGMSGTL(("disman:event:fire", "Adding event objects (internal)\n"));
         if ( !strictOrdering ) {
             mteObjects_internal_vblist(var, entry->mteNotifyObjects, trigger, s);
@@ -453,7 +457,7 @@ _mteEvent_fire_notify( struct mteEvent   *entry,     /* The event to fire  */
                 ;
             mteObjects_internal_vblist(v2, entry->mteNotifyObjects, trigger, s);
         }
-        if (entry->deleted || (trigger && trigger->deleted)) {
+        if (entry->deleted || trigger->deleted) {
             snmp_free_varbind(var);
             return 0;
         }
@@ -513,7 +517,7 @@ _mteEvent_fire_set( struct mteEvent   *entry,      /* The event to fire */
     if (entry->session)
         return netsnmp_query_set( &var, entry->session );
     else
-        return netsnmp_query_set( &var, trigger->session );
+        return netsnmp_query_set( &var, trigger ? trigger->session : NULL );
 
     /* XXX - Need to check result */
 }

@@ -371,6 +371,8 @@ mteObjects_internal_vblist( netsnmp_variable_list *vblist,
     /*
      * Construct the varbinds for this (internal) event...
      */
+    if (!trigger)
+        return 1;
     if (!strcmp(oname, "_triggerFire")) {
 
         snmp_varlist_add_variable( &var,

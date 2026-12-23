@@ -44,6 +44,9 @@ int test_main(void);
 #ifdef USING_DISMAN_EVENT_MTEEVENT_MODULE
 #include "disman/event/mteEvent.h"
 #endif
+#ifdef USING_DISMAN_EVENT_MTEOBJECTS_MODULE
+#include "disman/event/mteObjects.h"
+#endif
 #ifdef USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE
 #include "disman/schedule/schedCore.h"
 #endif
@@ -711,6 +714,9 @@ test_main(void)
 
         init_trigger_table_data();
         init_event_table_data();
+#ifdef USING_DISMAN_EVENT_MTEOBJECTS_MODULE
+        init_objects_table_data();
+#endif
 
         memset(&ctx, 0, sizeof(ctx));
         ag_srv = netsnmp_callback_open(0, _t131_srv_cb, NULL, NULL);
@@ -892,6 +898,138 @@ test_main(void)
                 snmp_close(cli_ss);
         }
 #endif
+
+        /*
+         * 2d-2. Direct mteEvent_fire() and mteObjects_internal_vblist() with
+         *       trigger == NULL (and entry->session == NULL) must not
+         *       dereference NULL trigger pointers.
+         */
+        cli_ss = _t131_open_cb_client(ag_srv);
+        erow = mteEvent_createEntry("o131", "ev_notif_null", 0);
+        OK(erow != NULL && erow->data != NULL && cli_ss != NULL,
+           "created mteEvent row for NULL trigger test");
+        if (erow && erow->data && cli_ss) {
+            char owner[] = "o131";
+            char ev_notif_null[] = "ev_notif_null";
+
+            ev = (struct mteEvent *)erow->data;
+            ev->mteEventActions = MTE_EVENT_NOTIFICATION;
+            memcpy(ev->mteNotification, trap_oid, sizeof(trap_oid));
+            ev->mteNotification_len = OID_LENGTH(trap_oid);
+            strlcpy(ev->mteNotifyOwner, "_snmpd", sizeof(ev->mteNotifyOwner));
+            strlcpy(ev->mteNotifyObjects, "_triggerFire",
+                    sizeof(ev->mteNotifyObjects));
+            ev->session = cli_ss;
+            ev->flags |= MTE_EVENT_FLAG_ENABLED | MTE_EVENT_FLAG_ACTIVE |
+                         MTE_EVENT_FLAG_VALID;
+
+            OK(mteEvent_fire(owner, ev_notif_null, NULL, NULL, 0) == 1,
+               "mteEvent_fire handles internal notification with NULL trigger");
+            mteEvent_removeEntry(erow);
+            erow = NULL;
+
+#ifdef USING_DISMAN_EVENT_MTEOBJECTS_MODULE
+            {
+                char trig_fire[] = "_triggerFire";
+                char ev_notif_obj[] = "ev_notif_obj";
+                netsnmp_variable_list vb;
+                netsnmp_tdata_row *orow;
+                struct mteObject *obj;
+
+                memset(&vb, 0, sizeof(vb));
+                OK(mteObjects_internal_vblist(&vb, trig_fire, NULL,
+                                              NULL) == 1 &&
+                   vb.next_variable == NULL,
+                   "mteObjects_internal_vblist rejects NULL trigger safely");
+
+                orow = mteObjects_createEntry(owner, "obj_null", 1, 0);
+                erow = mteEvent_createEntry(owner, ev_notif_obj, 0);
+                OK(orow != NULL && orow->data != NULL &&
+                   erow != NULL && erow->data != NULL,
+                   "created mteObjects/mteEvent rows for NULL trigger query");
+                if (orow && orow->data && erow && erow->data) {
+                    obj = (struct mteObject *)orow->data;
+                    memcpy(obj->mteObjectID, set_oid, sizeof(set_oid));
+                    obj->mteObjectID_len = OID_LENGTH(set_oid);
+                    obj->flags |= MTE_OBJECT_FLAG_VALID |
+                                  MTE_OBJECT_FLAG_ACTIVE;
+
+                    ev = (struct mteEvent *)erow->data;
+                    ev->mteEventActions = MTE_EVENT_NOTIFICATION;
+                    memcpy(ev->mteNotification, trap_oid, sizeof(trap_oid));
+                    ev->mteNotification_len = OID_LENGTH(trap_oid);
+                    strlcpy(ev->mteNotifyOwner, owner,
+                            sizeof(ev->mteNotifyOwner));
+                    strlcpy(ev->mteNotifyObjects, "obj_null",
+                            sizeof(ev->mteNotifyObjects));
+                    ev->session = NULL;
+                    ev->flags |= MTE_EVENT_FLAG_ENABLED |
+                                 MTE_EVENT_FLAG_ACTIVE |
+                                 MTE_EVENT_FLAG_VALID;
+
+                    memset(&ctx, 0, sizeof(ctx));
+                    _t131_srv_calls = 0;
+                    netsnmp_query_set_default_session(cli_ss);
+                    OK(mteEvent_fire(owner, ev_notif_obj, NULL, NULL,
+                                     0) == 1 && _t131_srv_calls == 1,
+                       "mteEvent_fire handles object query with NULL trigger/session");
+                    netsnmp_query_set_default_session(NULL);
+                    _t131_srv_calls = 0;
+                    OK(mteEvent_fire(owner, ev_notif_obj, NULL, NULL,
+                                     0) == 1 && _t131_srv_calls == 0,
+                       "mteEvent_fire handles NULL trigger without default session");
+                }
+                if (erow) {
+                    mteEvent_removeEntry(erow);
+                    erow = NULL;
+                }
+                if (orow)
+                    mteObjects_removeEntry(orow);
+            }
+#endif
+
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+            {
+                char ev_set_null[] = "ev_set_null";
+
+                erow = mteEvent_createEntry(owner, ev_set_null, 0);
+                OK(erow != NULL && erow->data != NULL,
+                   "created mteEvent SET row for NULL trigger/session test");
+                if (erow && erow->data) {
+                    ev = (struct mteEvent *)erow->data;
+                    ev->mteEventActions = MTE_EVENT_SET;
+                    memcpy(ev->mteSetOID, set_oid, sizeof(set_oid));
+                    ev->mteSetOID_len = OID_LENGTH(set_oid);
+                    ev->mteSetValue = 9;
+                    ev->session = NULL;
+                    ev->flags |= MTE_EVENT_FLAG_ENABLED |
+                                 MTE_EVENT_FLAG_ACTIVE |
+                                 MTE_EVENT_FLAG_VALID;
+
+                    memset(&ctx, 0, sizeof(ctx));
+                    netsnmp_query_set_default_session(cli_ss);
+                    OK(mteEvent_fire(owner, ev_set_null, NULL, NULL, 0) == 1 &&
+                       ctx.set_calls == 1,
+                       "mteEvent_fire handles SET event with NULL trigger/session");
+                    netsnmp_query_set_default_session(NULL);
+                    ctx.set_calls = 0;
+                    OK(mteEvent_fire(owner, ev_set_null, NULL, NULL, 0) == 1 &&
+                       ctx.set_calls == 0,
+                       "mteEvent_fire handles SET event without default session");
+                }
+                if (erow) {
+                    mteEvent_removeEntry(erow);
+                    erow = NULL;
+                }
+            }
+#endif
+            snmp_close(cli_ss);
+        } else {
+            if (erow)
+                mteEvent_removeEntry(erow);
+            if (cli_ss)
+                snmp_close(cli_ss);
+        }
 
         /*
          * 2e. MTE_TRIGGER_FLAG_DWILD with missing discontinuity entry inserts
@@ -1179,6 +1317,15 @@ test_main(void)
                 mteEvent_removeEntry(erow);
             _t131_delete_table(&event_table_data);
         }
+#ifdef USING_DISMAN_EVENT_MTEOBJECTS_MODULE
+        if (objects_table_data) {
+            netsnmp_tdata_row *orow;
+
+            while ((orow = netsnmp_tdata_row_first(objects_table_data)) != NULL)
+                mteObjects_removeEntry(orow);
+            _t131_delete_table(&objects_table_data);
+        }
+#endif
     }
 #endif
 
