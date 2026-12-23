@@ -17,6 +17,32 @@
 
 netsnmp_feature_require(iquery);
 
+/* Free fixed expressions configured via snmpd.conf before reload. */
+static void
+free_expression(void)
+{
+    netsnmp_tdata_row    *row, *next;
+    struct expExpression *entry;
+    struct expObject     *object;
+
+    for (row = expr_table_data ? netsnmp_tdata_row_first(expr_table_data) : NULL;
+         row; row = next) {
+        next = netsnmp_tdata_row_next(expr_table_data, row);
+        entry = (struct expExpression *)row->data;
+        if (entry && (entry->flags & EXP_FLAG_FIXED))
+            expExpression_removeEntry(row);
+    }
+
+    for (row = expObject_table_data ?
+               netsnmp_tdata_row_first(expObject_table_data) : NULL;
+         row; row = next) {
+        next = netsnmp_tdata_row_next(expObject_table_data, row);
+        object = (struct expObject *)row->data;
+        if (object && (object->flags & EXP_OBJ_FLAG_FIXED))
+            expObject_removeEntry(row);
+    }
+}
+
 /* Initializes the expExpressionConf module */
 void
 init_expExpressionConf(void)
@@ -27,7 +53,8 @@ init_expExpressionConf(void)
      * Register config handler for user-level (fixed) expressions...
      *    XXX - TODO
      */
-    snmpd_register_config_handler("expression", parse_expression, NULL, NULL);
+    snmpd_register_config_handler("expression", parse_expression,
+                                  free_expression, NULL);
 
     /*
      * ... and persistent storage of dynamically configured entries.

@@ -422,6 +422,16 @@ t126_cleanup_expr_tables(void)
 #endif
 #endif
 }
+
+static void
+t126_unreg_expr_conf(void)
+{
+    unregister_config_handler(NULL, "expression");
+    unregister_config_handler(NULL, "_expETable");
+    snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                             SNMP_CALLBACK_STORE_DATA,
+                             store_expETable, NULL, 1);
+}
 #endif
 
 static int
@@ -2494,6 +2504,36 @@ run_t126(void)
                "expObject_createRow returns NULL on duplicate index");
         }
 #endif
+        t126_cleanup_expr_tables();
+    }
+
+    /*
+     * 13e. free_config() frees fixed snmpd.conf expressions and objects
+     *      while preserving dynamically created entries.
+     */
+    {
+        init_expExpressionConf();
+        OK(expExpression_createRow("snmpd.conf", "fix_drop", 1) != NULL &&
+           expExpression_createRow("o126", "dyn_keep", 0) != NULL,
+           "created fixed and dynamic expExpression rows before free_config");
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+        init_expObject_table_data();
+        OK(expObject_createRow("snmpd.conf", "fix_drop", 1, 1) != NULL &&
+           expObject_createRow("o126", "dyn_keep", 1, 0) != NULL,
+           "created fixed and dynamic expObject rows before free_config");
+#endif
+        free_config();
+        OK(expExpression_getEntry("snmpd.conf", "fix_drop") == NULL &&
+           expExpression_getEntry("o126", "dyn_keep") != NULL,
+           "free_config removes fixed expressions and keeps dynamic entries");
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+        OK(expObject_getFirst("snmpd.conf", "fix_drop") == NULL &&
+           expObject_getFirst("o126", "dyn_keep") != NULL,
+           "free_config removes fixed expObjects and keeps dynamic entries");
+#endif
+        t126_unreg_expr_conf();
         t126_cleanup_expr_tables();
     }
 #endif
