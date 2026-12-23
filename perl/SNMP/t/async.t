@@ -46,7 +46,7 @@ BEGIN {
 }
 
 use Test;
-BEGIN {plan tests => 42}
+BEGIN {plan tests => 43}
 use SNMP;
 
 require "t/startagent.pl";
@@ -330,6 +330,59 @@ if ($has_tcp && eval { require IO::Socket::INET; 1 }) {
     SNMP::MainLoop($s_outer2, 2, sub { $outer2_to = 1; SNMP::finish(); });
     ok($outer2_cb1 == 1 && $idle_done == 1 && !$idle_to &&
        $outer2_cb2 == 0 && !$outer2_to);
+
+    # case 0: skip perl_callback after snmp_sess_timeout() calls finish().
+    if (eval { require IO::Socket::INET; 1 }) {
+        my $sink = IO::Socket::INET->new(Proto     => 'udp',
+                                         LocalAddr => '127.0.0.1');
+        my $sink_port = $sink ? $sink->sockport() : 0;
+        my ($cb_after_finish, $req_timed_out, $send_ok, $wd_hit) =
+            (0, 0, 1, 0);
+        if ($sink_port) {
+            for my $to_us (150, 210, 280, 360, 450, 700, 1000, 1500, 2500) {
+                my ($sent, $done, $ticks) = (0, 0, 0);
+                my $loop_start = time();
+                my $s_to = new SNMP::Session(DestHost   => '127.0.0.1',
+                                             Version    => 1,
+                                             Community  => $comm,
+                                             RemotePort => $sink_port,
+                                             Timeout    => $to_us,
+                                             Retries    => 0);
+                last unless defined($s_to);
+                SNMP::_main_loop(0, 1000, sub {
+                    if ($done) {
+                        $cb_after_finish = 1;
+                        SNMP::finish();
+                        return;
+                    }
+                    if (++$ticks > 2000 || time() - $loop_start >= 2) {
+                        $wd_hit = 1;
+                        SNMP::finish();
+                        return;
+                    }
+                    if (!$sent) {
+                        $sent = 1;
+                        select(undef, undef, undef, 0.01);
+                        my $res = $s_to->get([["sysDescr", "0"]], sub {
+                            $done = 1;
+                            $req_timed_out++;
+                            SNMP::finish();
+                        });
+                        if (!defined($res)) {
+                            $send_ok = 0;
+                            SNMP::finish();
+                        }
+                    }
+                }, $s_to->{SessPtr});
+                $s_to = undef;
+                last if $cb_after_finish || !$send_ok || $wd_hit;
+            }
+        }
+        close($sink) if $sink;
+        ok($send_ok && !$wd_hit && $req_timed_out > 0 && !$cb_after_finish);
+    } else {
+        skip("IO::Socket::INET unavailable", 1);
+    }
 }
 
 if ($has_tcp && eval { require IO::Socket::INET; require Socket; 1 }) {

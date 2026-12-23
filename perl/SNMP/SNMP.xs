@@ -5420,6 +5420,14 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,sess_sv=NULL)
                     snmp_sess_timeout((struct session_list *)(void *)ss);
                  else
                     snmp_timeout();
+                 if (mainloop_finish ||
+                     (is_single ? !_is_single_sess(ss)
+                                : (ss != NULL &&
+                                   snmp_sess_pointer(ss) == NULL))) {
+                    FREETMPS;
+                    LEAVE;
+                    goto done;
+                 }
                  if (!timerisset(ctvp)) {
                     if (SvTRUE(perl_callback)) {
                        /* sv_2mortal(perl_callback); */
