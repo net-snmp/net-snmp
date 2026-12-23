@@ -395,8 +395,8 @@ out:
 }
 
 
-void
-expExpression_enable( struct expExpression *entry )
+static void
+_expExpression_enable(struct expExpression *entry, int defer)
 {
     if (!entry || entry->deleted)
         return;
@@ -414,15 +414,27 @@ expExpression_enable( struct expExpression *entry )
     }
 
     if (entry->expDeltaInterval) {
-        if (netsnmp_processing_set)
+        if (defer)
             entry->oneshot_reg =
                 snmp_alarm_register(0, 0, expExpression_getData, entry);
         entry->alarm = snmp_alarm_register(
                            entry->expDeltaInterval, SA_REPEAT,
                            expExpression_getData, entry );
-        if (!netsnmp_processing_set)
+        if (!defer)
             expExpression_getData( entry->alarm, (void*)entry );
     }
+}
+
+void
+expExpression_enable( struct expExpression *entry )
+{
+    _expExpression_enable(entry, netsnmp_processing_set != NULL);
+}
+
+void
+expExpression_enable_deferred(struct expExpression *entry)
+{
+    _expExpression_enable(entry, 1);
 }
 
 void

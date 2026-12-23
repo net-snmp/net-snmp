@@ -2,6 +2,7 @@
 #define EXPEXPRESSIONCONF_H
 
 void    init_expExpressionConf(void);
+void    shutdown_expExpressionConf(void);
 
 void          parse_expression(const char *, char *);
 void          parse_expETable( const char *, char *);

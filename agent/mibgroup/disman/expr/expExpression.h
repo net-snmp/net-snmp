@@ -10,6 +10,7 @@
 #define EXP_FLAG_FIXED   0x02    /* for snmpd.conf persistence   */
 #define EXP_FLAG_VALID   0x04    /* for row creation/undo        */
 #define EXP_FLAG_SYSUT   0x08    /* sysUpTime.0 discontinuity    */
+#define EXP_FLAG_DEFER   0x10    /* defer enable past read_conf  */
 
     /*
      * Standard lengths for various Expression-MIB OCTET STRING objects:
@@ -85,6 +86,7 @@ struct expExpression *expExpression_getFirstEntry( void );
 struct expExpression *expExpression_getNextEntry(const char *, const char *);
 
 void                  expExpression_enable(  struct expExpression *);
+void                  expExpression_enable_deferred(struct expExpression *);
 void                  expExpression_disable( struct expExpression *);
 void                  expExpression_release( struct expExpression *);
 

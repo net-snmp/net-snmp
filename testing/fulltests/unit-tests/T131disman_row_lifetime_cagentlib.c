@@ -893,10 +893,14 @@ test_main(void)
             char cfg_del[] = "cfg_del iso.3.6.1.2.1.1.3.0";
             char cfg_set[] = "cfg_set iso.3.6.1.2.1.1.3.0";
             char cfg_set_del[] = "cfg_set_del iso.3.6.1.2.1.1.3.0";
+            char cfg_reconf[] = "cfg_reconf iso.3.6.1.2.1.1.3.0";
+            char cfg_rdel[] = "cfg_rdel iso.3.6.1.2.1.1.3.0";
             int orig_dbg;
 #else
             char cfg_set[] = "cfg_set 1+1";
             char cfg_set_del[] = "cfg_set_del 1+1";
+            char cfg_reconf[] = "cfg_reconf 1+1";
+            char cfg_rdel[] = "cfg_rdel 1+1";
 #endif
 
             netsnmp_query_set_default_session(cli_ss);
@@ -955,6 +959,47 @@ test_main(void)
                _t131_srv_calls == 0,
                "free_config cancels parse_expression deferred oneshot");
 
+            memset(&ctx, 0, sizeof(ctx));
+            _t131_srv_calls = 0;
+            snmp_call_callbacks(SNMP_CALLBACK_LIBRARY,
+                                SNMP_CALLBACK_PRE_READ_CONFIG, NULL);
+            parse_expression("expression", cfg_reconf);
+            expr = expExpression_getEntry("snmpd.conf", "cfg_reconf");
+            OK(_t131_srv_calls == 0 && expr != NULL && expr->alarm == 0 &&
+               expr->oneshot_reg == 0 && (expr->flags & EXP_FLAG_DEFER),
+               "parse_expression defers enable during read_configs");
+
+            snmp_call_callbacks(SNMP_CALLBACK_LIBRARY,
+                                SNMP_CALLBACK_POST_READ_CONFIG, NULL);
+            saved_oneshot = expr ? expr->oneshot_reg : 0;
+            OK(_t131_srv_calls == 0 && expr != NULL &&
+               !(expr->flags & EXP_FLAG_DEFER) && expr->alarm != 0 &&
+               saved_oneshot != 0,
+               "POST_READ_CONFIG arms deferred oneshot without polling");
+
+            _t131_wait_and_run_alarms();
+#ifndef NETSNMP_DISABLE_MIB_LOADING
+            OK(expr != NULL && expr->oneshot_reg == 0 &&
+               snmp_alarm_reset(saved_oneshot) != 0 && _t131_srv_calls >= 1,
+               "POST_READ_CONFIG deferred oneshot samples after read_configs");
+#else
+            OK(expr != NULL && expr->oneshot_reg == 0 &&
+               snmp_alarm_reset(saved_oneshot) != 0,
+               "POST_READ_CONFIG deferred oneshot completes after read_configs");
+#endif
+
+            _t131_srv_calls = 0;
+            snmp_call_callbacks(SNMP_CALLBACK_LIBRARY,
+                                SNMP_CALLBACK_PRE_READ_CONFIG, NULL);
+            parse_expression("expression", cfg_rdel);
+            free_config();
+            snmp_call_callbacks(SNMP_CALLBACK_LIBRARY,
+                                SNMP_CALLBACK_POST_READ_CONFIG, NULL);
+            _t131_wait_and_run_alarms();
+            OK(expExpression_getEntry("snmpd.conf", "cfg_rdel") == NULL &&
+               _t131_srv_calls == 0,
+               "free_config cancels deferred expression before POST_READ_CONFIG");
+
             while (expr_table_data &&
                    (erow = netsnmp_tdata_row_first(expr_table_data)) != NULL)
                 expExpression_removeEntry(erow);
@@ -965,11 +1010,7 @@ test_main(void)
             netsnmp_query_set_default_session(NULL);
             snmp_close(cli_ss);
         }
-        unregister_config_handler(NULL, "expression");
-        unregister_config_handler(NULL, "_expETable");
-        snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
-                                 SNMP_CALLBACK_STORE_DATA,
-                                 store_expETable, NULL, 1);
+        shutdown_expExpressionConf();
 #endif
 
 #if defined(USING_DISMAN_EXPR_EXPOBJECTTABLE_MODULE) && \
@@ -1073,11 +1114,7 @@ test_main(void)
             }
             if (sreg)
                 netsnmp_unregister_handler(sreg);
-            unregister_config_handler(NULL, "expression");
-            unregister_config_handler(NULL, "_expETable");
-            snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
-                                     SNMP_CALLBACK_STORE_DATA,
-                                     store_expETable, NULL, 1);
+            shutdown_expExpressionConf();
             shutdown_expObjectTable();
         }
 #endif

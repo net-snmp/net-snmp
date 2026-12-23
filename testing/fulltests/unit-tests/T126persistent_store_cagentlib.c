@@ -427,11 +427,7 @@ t126_cleanup_expr_tables(void)
 static void
 t126_unreg_expr_conf(void)
 {
-    unregister_config_handler(NULL, "expression");
-    unregister_config_handler(NULL, "_expETable");
-    snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
-                             SNMP_CALLBACK_STORE_DATA,
-                             store_expETable, NULL, 1);
+    shutdown_expExpressionConf();
 }
 
 struct t126_expr_log_ctx {

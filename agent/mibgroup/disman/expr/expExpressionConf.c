@@ -17,6 +17,46 @@
 
 netsnmp_feature_require(iquery);
 
+static int _expExpression_reading_config;
+
+static int
+_expExpression_pre_read_config(int majorID, int minorID,
+                               void *serverarg, void *clientarg)
+{
+    (void)majorID;
+    (void)minorID;
+    (void)serverarg;
+    (void)clientarg;
+    _expExpression_reading_config = 1;
+    return SNMPERR_SUCCESS;
+}
+
+static int
+_expExpression_post_read_config(int majorID, int minorID,
+                                void *serverarg, void *clientarg)
+{
+    netsnmp_tdata_row *row, *next;
+
+    (void)majorID;
+    (void)minorID;
+    (void)serverarg;
+    (void)clientarg;
+    _expExpression_reading_config = 0;
+    for (row = expr_table_data ?
+             netsnmp_tdata_row_first(expr_table_data) : NULL;
+         row; row = next) {
+        struct expExpression *entry =
+            (struct expExpression *)netsnmp_tdata_row_entry(row);
+
+        next = netsnmp_tdata_row_next(expr_table_data, row);
+        if (!entry || !(entry->flags & EXP_FLAG_DEFER))
+            continue;
+        entry->flags &= ~EXP_FLAG_DEFER;
+        expExpression_enable_deferred(entry);
+    }
+    return SNMPERR_SUCCESS;
+}
+
 /* Free fixed expressions configured via snmpd.conf before reload. */
 static void
 free_expression(void)
@@ -66,6 +106,28 @@ init_expExpressionConf(void)
      */
     snmp_register_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA,
                            store_expETable, NULL);
+    snmp_register_callback(SNMP_CALLBACK_LIBRARY,
+                           SNMP_CALLBACK_PRE_READ_CONFIG,
+                           _expExpression_pre_read_config, NULL);
+    snmp_register_callback(SNMP_CALLBACK_LIBRARY,
+                           SNMP_CALLBACK_POST_READ_CONFIG,
+                           _expExpression_post_read_config, NULL);
+}
+
+void
+shutdown_expExpressionConf(void)
+{
+    _expExpression_reading_config = 0;
+    unregister_config_handler(NULL, "expression");
+    unregister_config_handler(NULL, "_expETable");
+    snmp_unregister_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA,
+                             store_expETable, NULL, 1);
+    snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                             SNMP_CALLBACK_PRE_READ_CONFIG,
+                             _expExpression_pre_read_config, NULL, 1);
+    snmp_unregister_callback(SNMP_CALLBACK_LIBRARY,
+                             SNMP_CALLBACK_POST_READ_CONFIG,
+                             _expExpression_post_read_config, NULL, 1);
 }
 
 
@@ -302,7 +364,10 @@ parse_expression(const char *token, char *line)
     free(orows);
     DEBUGMSG(("disman:expr:conf", "(%s, %s)\n", ename,
                                                 entry->expExpression));
-    expExpression_enable( entry );
+    if (_expExpression_reading_config)
+        entry->flags |= EXP_FLAG_DEFER;
+    else
+        expExpression_enable(entry);
     return;
 
 fail:
