@@ -125,12 +125,16 @@ parse_expression(const char *token, char *line)
     char   ename[EXP_STR1_LEN+1];
     oid    name_buf[MAX_OID_LEN];
     size_t name_len;
-    char *cp, *cp2;
+    char *cp, *cp2, *end;
+    netsnmp_tdata_row *row, *orow;
+    netsnmp_tdata_row **orows = NULL;
+    size_t num_orows = 0, max_orows = 0;
     struct expExpression *entry;
     struct expObject     *object;
     netsnmp_session *sess = NULL;
     int    type=EXPVALTYPE_COUNTER;
     int    i=1;
+    int    n;
 
     DEBUGMSGTL(("disman:expr:conf", "Parsing expression config...  "));
 
@@ -200,17 +204,21 @@ parse_expression(const char *token, char *line)
     }
     if (!expr_table_data)
         init_expr_table_data();
-    if (!expr_table_data)
+    if (!expObject_table_data)
+        init_expObject_table_data();
+    if (!expr_table_data || !expObject_table_data)
         goto err;
     if (expExpression_getEntry("snmpd.conf", ename)) {
         config_perror("duplicate expression name");
         goto err;
     }
-    entry = expExpression_createEntry( "snmpd.conf", ename, 1 );
-    if (!entry)
+    row = expExpression_createRow("snmpd.conf", ename, 1);
+    if (!row)
         goto err;
+    entry = (struct expExpression *)row->data;
 
     cp2 = entry->expExpression;
+    end = entry->expExpression + sizeof(entry->expExpression) - 1;
     while (cp && *cp) {
         /*
          * Copy everything that can't possibly be a MIB
@@ -218,8 +226,12 @@ parse_expression(const char *token, char *line)
          */
         /*   XXX - TODO - Handle string literals */
         if (!isalpha(*cp & 0xFF)) {
-           *cp2++ = *cp++;
-           continue;
+            if (cp2 >= end) {
+                config_perror("expression too long");
+                goto fail;
+            }
+            *cp2++ = *cp++;
+            continue;
         }
         /*
          * ... and copy the defined functions across as well
@@ -233,9 +245,30 @@ parse_expression(const char *token, char *line)
          */
         name_len = MAX_OID_LEN;
         cp = copy_nword(cp, buf, SPRINT_MAX_LEN);
-        snmp_parse_oid( buf, name_buf, &name_len );
-        object = expObject_createEntry( "snmpd.conf", ename, i, 1 );
-        memcpy( object->expObjectID, name_buf, name_len*sizeof(oid));
+        if (!snmp_parse_oid(buf, name_buf, &name_len)) {
+            config_perror("unknown expression object");
+            goto fail;
+        }
+        if (num_orows == max_orows) {
+            size_t new_max = max_orows ? max_orows * 2 : 4;
+            netsnmp_tdata_row **tmp =
+                realloc(orows, new_max * sizeof(*orows));
+
+            if (!tmp) {
+                config_perror("out of memory parsing expression");
+                goto fail;
+            }
+            orows = tmp;
+            max_orows = new_max;
+        }
+        orow = expObject_createRow("snmpd.conf", ename, i, 1);
+        if (!orow) {
+            config_perror("failed to create expression object entry");
+            goto fail;
+        }
+        orows[num_orows++] = orow;
+        object = (struct expObject *)orow->data;
+        memcpy(object->expObjectID, name_buf, name_len * sizeof(oid));
         object->expObjectID_len = name_len;
         object->flags |= EXP_OBJ_FLAG_VALID
                       |  EXP_OBJ_FLAG_ACTIVE
@@ -244,15 +277,19 @@ parse_expression(const char *token, char *line)
          * The first such object can also be used as the
          * expExpressionPrefix
          */
-        if ( i == 1 ) {
-            memcpy( entry->expPrefix, name_buf, name_len*sizeof(oid));
+        if (i == 1) {
+            memcpy(entry->expPrefix, name_buf, name_len * sizeof(oid));
             entry->expPrefix_len = name_len;
             object->flags |= EXP_OBJ_FLAG_PREFIX;
         }
-        snprintf(cp2, sizeof(entry->expExpression) - (cp2 - entry->expExpression), "$%d", i++);
-        while (*cp2)
-            cp2++;  /* Skip over this parameter */
+        n = snprintf(cp2, (size_t)(end - cp2 + 1), "$%d", i++);
+        if (n < 0 || (size_t)n > (size_t)(end - cp2)) {
+            config_perror("expression too long");
+            goto fail;
+        }
+        cp2 += n;
     }
+    *cp2 = '\0';
 
     if (sess)
         entry->session      = sess;
@@ -265,8 +302,14 @@ parse_expression(const char *token, char *line)
     expExpression_enable( entry );
     DEBUGMSG(("disman:expr:conf", "(%s, %s)\n", ename,
                                                 entry->expExpression));
+    free(orows);
     return;
 
+fail:
+    while (num_orows > 0)
+        expObject_removeEntry(orows[--num_orows]);
+    free(orows);
+    expExpression_removeEntry(row);
 err:
     if (sess)
         snmp_close(sess);

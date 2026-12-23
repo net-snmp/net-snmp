@@ -2720,6 +2720,103 @@ run_t126(void)
         t126_cleanup_expr_tables();
 #endif
     }
+
+    /*
+     * 13g. parse_expression() bounds expExpression to EXP_STR3_LEN, validates
+     *      MIB object OIDs, and cleans up partial entries without removing
+     *      preexisting orphan expObject rows (issue #1245).
+     */
+    {
+        char *over_body = calloc(1, EXP_STR3_LEN + 64);
+        char *exact_body = calloc(1, EXP_STR3_LEN + 64);
+        struct expExpression *ee;
+
+        init_expr_table_data();
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+        init_expObject_table_data();
+#endif
+
+        if (over_body && exact_body) {
+            memcpy(over_body, "over ", 5);
+            memset(over_body + 5, '.', EXP_STR3_LEN + 1);
+            over_body[5 + EXP_STR3_LEN + 1] = '\0';
+            parse_expression("expression", over_body);
+            OK(expExpression_getEntry("snmpd.conf", "over") == NULL,
+               "parse_expression rejects expression body > EXP_STR3_LEN");
+
+            memcpy(exact_body, "fit ", 4);
+            memset(exact_body + 4, '.', EXP_STR3_LEN);
+            exact_body[4 + EXP_STR3_LEN] = '\0';
+            parse_expression("expression", exact_body);
+            ee = expExpression_getEntry("snmpd.conf", "fit");
+            OK(ee != NULL && strlen(ee->expExpression) == EXP_STR3_LEN,
+               "parse_expression accepts exact EXP_STR3_LEN expression body");
+        } else {
+            OK(0, "allocate buffers for parse_expression #1245 body tests");
+        }
+
+#if !defined(NETSNMP_DISABLE_MIB_LOADING) && \
+    defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+        {
+            char *param_over = calloc(1, EXP_STR3_LEN + 64);
+            char *param_fit = calloc(1, EXP_STR3_LEN + 64);
+            char  bad_oid[] = "badoid iso.3.6.1.2.1.1.3.0 + BogusExprObj1245";
+            char  pcoll_line[] = "pcoll iso.3.6.1.2.1.1.3.0";
+            netsnmp_tdata_row *orphan_row;
+
+            if (param_over && param_fit) {
+                orphan_row = expObject_createRow("snmpd.conf", "pover", 99, 1);
+                memcpy(param_over, "pover iso.3.6.1.2.1.1.3.0 ", 26);
+                memset(param_over + 26, '.', EXP_STR3_LEN - 4);
+                strcpy(param_over + 26 + EXP_STR3_LEN - 4,
+                       " iso.3.6.1.2.1.1.3.0");
+                parse_expression("expression", param_over);
+                OK(orphan_row != NULL &&
+                   expExpression_getEntry("snmpd.conf", "pover") == NULL &&
+                   expObject_getFirst("snmpd.conf", "pover") == orphan_row &&
+                   expObject_getNext(orphan_row) == NULL,
+                   "parse_expression rejects $N overflow and preserves orphan objects");
+                if (orphan_row)
+                    expObject_removeEntry(orphan_row);
+
+                orphan_row = expObject_createRow("snmpd.conf", "pcoll", 1, 1);
+                parse_expression("expression", pcoll_line);
+                OK(orphan_row != NULL &&
+                   expExpression_getEntry("snmpd.conf", "pcoll") == NULL &&
+                   expObject_getFirst("snmpd.conf", "pcoll") == orphan_row,
+                   "parse_expression preserves existing expObject on collision");
+                if (orphan_row)
+                    expObject_removeEntry(orphan_row);
+
+                memcpy(param_fit, "pfit ", 5);
+                memset(param_fit + 5, '.', EXP_STR3_LEN - 2);
+                strcpy(param_fit + 5 + EXP_STR3_LEN - 2,
+                       "iso.3.6.1.2.1.1.3.0");
+                parse_expression("expression", param_fit);
+                ee = expExpression_getEntry("snmpd.conf", "pfit");
+                OK(ee != NULL && strlen(ee->expExpression) == EXP_STR3_LEN &&
+                   expObject_getFirst("snmpd.conf", "pfit") != NULL,
+                   "parse_expression accepts $1 fitting at EXP_STR3_LEN");
+            } else {
+                OK(0, "allocate buffers for parse_expression #1245 object tests");
+            }
+
+            parse_expression("expression", bad_oid);
+            OK(expExpression_getEntry("snmpd.conf", "badoid") == NULL &&
+               expObject_getFirst("snmpd.conf", "badoid") == NULL,
+               "parse_expression rejects invalid object token and cleans up");
+
+            free(param_over);
+            free(param_fit);
+        }
+#endif
+
+        free(over_body);
+        free(exact_body);
+        t126_cleanup_expr_tables();
+    }
 #endif
 
 #if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
