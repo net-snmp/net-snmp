@@ -1810,7 +1810,7 @@ unregister_mib_context_session(oid * name, size_t len, int priority,
                                const char *context,
                                netsnmp_session *session)
 {
-    netsnmp_subtree *list, *myptr = NULL, *deferred_ctx_sub = NULL;
+    netsnmp_subtree *list, *myptr, *deferred_ctx_sub = NULL;
     netsnmp_subtree *prev, *child, *next; /* loop through children */
     struct register_parameters reg_parms;
     int old_lookup_cache_val = netsnmp_get_lookup_cache_size();
@@ -1902,7 +1902,6 @@ unregister_mib_context_session(oid * name, size_t len, int priority,
         }
 
         _defer_or_free_ctx_subtree(myptr, context, ctx_ok, &deferred_ctx_sub);
-        myptr = NULL;
 
         /* Maybe we are in a range... */
         if (has_range) {
