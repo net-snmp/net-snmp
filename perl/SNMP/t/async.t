@@ -46,7 +46,7 @@ BEGIN {
 }
 
 use Test;
-BEGIN {plan tests => 41}
+BEGIN {plan tests => 42}
 use SNMP;
 
 require "t/startagent.pl";
@@ -160,6 +160,32 @@ if (eval { require IO::Socket::INET; 1 }) {
     ok(defined($ov_sent) && $ov_cb == 1 && $ov_to == 0);
 } else {
     skip("IO::Socket::INET unavailable", 1);
+}
+
+# Traditional-mode MainLoop($tcp_sess, ...) must exit promptly when
+# snmp_select_info() closes and frees the disconnected stream session.
+if ($has_tcp && eval { require IO::Socket::INET; 1 }) {
+    my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1',
+                                    Listen    => 1,
+                                    Proto     => 'tcp');
+    my $port = $srv ? $srv->sockport() : 0;
+    my ($trad_disc, $trad_to) = (0, 0);
+    my $tcp_trad = $port ? new SNMP::Session(
+        DestHost   => "tcp:127.0.0.1:$port",
+        Version    => 1,
+        Community  => $comm,
+        Timeout    => 500000,
+        Retries    => 0) : undef;
+    if ($tcp_trad && (my $peer = $srv->accept())) {
+        $tcp_trad->SNMP::_catch([sub { $trad_disc++; }]);
+        close($peer);
+        SNMP::MainLoop($tcp_trad, 1, sub { $trad_to = 1; SNMP::finish(); });
+    }
+    close($srv) if $srv;
+    ok($tcp_trad && $trad_disc >= 1 && !$trad_to);
+    undef $tcp_trad;
+} else {
+    skip("TCP transport or IO::Socket::INET unavailable", 1);
 }
 
 # #900: MainLoop() in SNMP_API_SINGLE mode must handle NULL and valid sessions

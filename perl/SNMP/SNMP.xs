@@ -5391,7 +5391,11 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,sess_sv=NULL)
                                              &numfds, &fdset, tvp, &block);
            else
               active = snmp_select_info(&numfds, &fdset, tvp, &block);
-           if (is_single && active == 0 && block == 1)
+           if (mainloop_finish)
+              goto done;
+           if (is_single ? (active == 0 && block == 1)
+                         : ((ss != NULL && snmp_sess_pointer(ss) == NULL) ||
+                            (active == 0 && block == 1 && !timerisset(itvp))))
               break;
            __recalc_timeout(tvp,ctvp,ltvp,itvp,&block);
 # printf("pre-select: numfds = %ld, block = %ld\n", numfds, block);
