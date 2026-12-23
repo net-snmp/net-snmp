@@ -2055,8 +2055,6 @@ next_subid:
 
     name_buf[var_subid - 1] = range_lbound;
     if (session != NULL && !unregistered) {
-        if (deferred_ctx_sub != NULL)
-            netsnmp_subtree_free(deferred_ctx_sub);
         free(context_copy);
         return MIB_NO_SUCH_REGISTRATION;
     }
