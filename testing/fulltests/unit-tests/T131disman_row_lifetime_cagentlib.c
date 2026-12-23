@@ -645,6 +645,131 @@ test_main(void)
             }
             shutdown_expExpressionTable();
         }
+
+        /*
+         * 1d_set. expExpressionTable MODE_SET_COMMIT defers sampling via a
+         *         0-second oneshot while netsnmp_processing_set is active and
+         *         expExpression_removeEntry() cancels both alarms cleanly.
+         */
+        {
+            extern int handle_pdu(netsnmp_agent_session *asp);
+            extern netsnmp_agent_session *netsnmp_processing_set;
+            static const oid set_status_oid[] = {
+                1, 3, 6, 1, 2, 1, 90, 1, 2, 1, 1, 9,
+                4, 'o', '1', '3', '1',
+                9, 's', 'e', 't', '_', 'd', 'e', 'f', 'e', 'r'
+            };
+            netsnmp_pdu *epdu;
+            netsnmp_agent_session *easp;
+            long val_active = RS_ACTIVE;
+
+            init_expExpressionTable();
+            cli_ss = _t131_open_cb_client(ag_srv);
+            erow = expExpression_createRow("o131", "set_defer", 0);
+            OK(erow != NULL && erow->data != NULL && cli_ss != NULL,
+               "created row for expExpressionTable deferred SET test");
+            if (erow && erow->data && cli_ss) {
+                expr = (struct expExpression *)erow->data;
+                strlcpy(expr->expExpression, "$1",
+                        sizeof(expr->expExpression));
+                memcpy(expr->expPrefix, prefix_oid, sizeof(prefix_oid));
+                expr->expPrefix_len = OID_LENGTH(prefix_oid);
+                expr->expDeltaInterval = 60;
+                expr->session = cli_ss;
+                expr->flags |= EXP_FLAG_VALID;
+
+                memset(&ctx, 0, sizeof(ctx));
+                _t131_srv_calls = 0;
+
+                epdu = snmp_pdu_create(SNMP_MSG_SET);
+                if (epdu) {
+#ifdef NETSNMP_DISABLE_SNMPV2C
+                    epdu->version = SNMP_VERSION_3;
+#else
+                    epdu->version = SNMP_VERSION_2c;
+#endif
+                    epdu->flags |= UCD_MSG_FLAG_ALWAYS_IN_VIEW;
+                    snmp_pdu_add_variable(epdu, set_status_oid,
+                                          OID_LENGTH(set_status_oid),
+                                          ASN_INTEGER, &val_active,
+                                          sizeof(val_active));
+                    easp = init_agent_snmp_session(NULL, epdu);
+                    snmp_free_pdu(epdu);
+                } else {
+                    easp = NULL;
+                }
+                if (easp) {
+                    netsnmp_agent_session fake_set;
+                    unsigned int saved_oneshot, saved_alarm;
+                    int rc, st;
+
+                    netsnmp_processing_set = easp;
+                    rc = handle_pdu(easp);
+                    st = easp->status;
+                    if (netsnmp_processing_set == easp)
+                        netsnmp_processing_set = NULL;
+                    saved_oneshot = expr->oneshot_reg;
+                    saved_alarm = expr->alarm;
+                    OK(rc == SNMP_ERR_NOERROR && st == SNMP_ERR_NOERROR &&
+                       _t131_srv_calls == 0 && saved_oneshot != 0 &&
+                       saved_alarm != 0,
+                       "expExpressionTable SET schedules deferred oneshot");
+                    free_agent_snmp_session(easp);
+
+                    _t131_wait_and_run_alarms();
+                    OK(_t131_srv_calls >= 1 && expr->oneshot_reg == 0 &&
+                       snmp_alarm_reset(saved_oneshot) != 0,
+                       "expExpressionTable deferred oneshot samples after SET");
+
+                    memset(&fake_set, 0, sizeof(fake_set));
+                    netsnmp_processing_set = &fake_set;
+                    _t131_srv_calls = 0;
+                    expExpression_getData(expr->alarm, expr);
+                    saved_oneshot = expr->oneshot_reg;
+                    OK(_t131_srv_calls == 0 && saved_oneshot != 0,
+                       "expExpression_getData defers sampling while SET is active");
+
+                    expExpression_getData(expr->alarm, expr);
+                    OK(_t131_srv_calls == 0 &&
+                       expr->oneshot_reg == saved_oneshot,
+                       "expExpression_getData preserves pending retry oneshot");
+
+                    expExpression_getData(saved_oneshot, expr);
+                    OK(_t131_srv_calls == 0 && expr->oneshot_reg != 0 &&
+                       expr->oneshot_reg != saved_oneshot,
+                       "expExpression_getData re-arms oneshot while SET stays active");
+
+                    netsnmp_processing_set = NULL;
+                    expExpression_getData(expr->oneshot_reg, expr);
+                    OK(_t131_srv_calls >= 1 && expr->oneshot_reg == 0,
+                       "expExpression_getData runs retry oneshot once SET clears");
+
+                    netsnmp_processing_set = &fake_set;
+                    _t131_srv_calls = 0;
+                    expExpression_enable(expr);
+                    netsnmp_processing_set = NULL;
+                    saved_oneshot = expr->oneshot_reg;
+                    saved_alarm = expr->alarm;
+                    expExpression_removeEntry(erow);
+                    erow = NULL;
+                    _t131_wait_and_run_alarms();
+                    OK(saved_oneshot != 0 && saved_alarm != 0 &&
+                       snmp_alarm_reset(saved_oneshot) != 0 &&
+                       snmp_alarm_reset(saved_alarm) != 0 &&
+                       _t131_srv_calls == 0,
+                       "expExpression_removeEntry cancels deferred oneshot");
+                } else {
+                    OK(0, "setup expExpressionTable deferred SET test");
+                    expExpression_removeEntry(erow);
+                }
+            } else {
+                if (erow)
+                    expExpression_removeEntry(erow);
+                if (cli_ss)
+                    snmp_close(cli_ss);
+            }
+            shutdown_expExpressionTable();
+        }
 #endif
 
         /*
@@ -688,23 +813,33 @@ test_main(void)
                 snmp_close(cli_ss);
         }
 
-#if defined(USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE) && \
-    !defined(NETSNMP_DISABLE_MIB_LOADING)
+#ifdef USING_DISMAN_EXPR_EXPEXPRESSIONCONF_MODULE
         /*
          * 1e. parse_expression() logs before expExpression_enable() so
-         *     synchronous deletion inside expExpression_getData() causes
-         *     no UAF read.
+         *     synchronous deletion causes no UAF read, and SET reloads
+         *     defer initial sampling to a 0-second oneshot alarm.
          */
         init_expr_table_data();
         init_expObject_table_data();
         init_expExpressionConf();
         cli_ss = _t131_open_cb_client(ag_srv);
-        OK(cli_ss != NULL, "created callback client for parse_expression UAF");
+        OK(cli_ss != NULL, "created callback client for parse_expression test");
         if (cli_ss) {
+            extern netsnmp_agent_session *netsnmp_processing_set;
+            netsnmp_agent_session fake_set;
+            unsigned int saved_oneshot, saved_alarm;
+#ifndef NETSNMP_DISABLE_MIB_LOADING
             char cfg_del[] = "cfg_del iso.3.6.1.2.1.1.3.0";
+            char cfg_set[] = "cfg_set iso.3.6.1.2.1.1.3.0";
+            char cfg_set_del[] = "cfg_set_del iso.3.6.1.2.1.1.3.0";
             int orig_dbg;
+#else
+            char cfg_set[] = "cfg_set 1+1";
+            char cfg_set_del[] = "cfg_set_del 1+1";
+#endif
 
             netsnmp_query_set_default_session(cli_ss);
+#ifndef NETSNMP_DISABLE_MIB_LOADING
             memset(&ctx, 0, sizeof(ctx));
             ctx.delete_cfg = 1;
             _t131_srv_calls = 0;
@@ -716,6 +851,48 @@ test_main(void)
             OK(_t131_srv_calls >= 1 &&
                expExpression_getEntry("snmpd.conf", "cfg_del") == NULL,
                "parse_expression survives synchronous delete with debug on");
+#endif
+
+            memset(&fake_set, 0, sizeof(fake_set));
+            memset(&ctx, 0, sizeof(ctx));
+            _t131_srv_calls = 0;
+            netsnmp_processing_set = &fake_set;
+            parse_expression("expression", cfg_set);
+            netsnmp_processing_set = NULL;
+            expr = expExpression_getEntry("snmpd.conf", "cfg_set");
+            saved_oneshot = expr ? expr->oneshot_reg : 0;
+            OK(_t131_srv_calls == 0 && expr != NULL && expr->alarm != 0 &&
+               saved_oneshot != 0,
+               "parse_expression defers sampling while SET is active");
+
+            _t131_wait_and_run_alarms();
+#ifndef NETSNMP_DISABLE_MIB_LOADING
+            OK(expr != NULL && expr->oneshot_reg == 0 &&
+               snmp_alarm_reset(saved_oneshot) != 0 && _t131_srv_calls >= 1,
+               "parse_expression deferred oneshot samples after SET");
+#else
+            OK(expr != NULL && expr->oneshot_reg == 0 &&
+               snmp_alarm_reset(saved_oneshot) != 0,
+               "parse_expression deferred oneshot runs after SET");
+#endif
+
+            memset(&fake_set, 0, sizeof(fake_set));
+            memset(&ctx, 0, sizeof(ctx));
+            _t131_srv_calls = 0;
+            netsnmp_processing_set = &fake_set;
+            parse_expression("expression", cfg_set_del);
+            netsnmp_processing_set = NULL;
+            expr = expExpression_getEntry("snmpd.conf", "cfg_set_del");
+            saved_oneshot = expr ? expr->oneshot_reg : 0;
+            saved_alarm = expr ? expr->alarm : 0;
+            free_config();
+            _t131_wait_and_run_alarms();
+            OK(saved_oneshot != 0 && saved_alarm != 0 &&
+               expExpression_getEntry("snmpd.conf", "cfg_set_del") == NULL &&
+               snmp_alarm_reset(saved_oneshot) != 0 &&
+               snmp_alarm_reset(saved_alarm) != 0 &&
+               _t131_srv_calls == 0,
+               "free_config cancels parse_expression deferred oneshot");
 
             while (expr_table_data &&
                    (erow = netsnmp_tdata_row_first(expr_table_data)) != NULL)

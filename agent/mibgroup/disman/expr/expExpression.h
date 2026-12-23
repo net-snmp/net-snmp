@@ -52,6 +52,7 @@ struct expExpression {
     oid             expErrorInstance[ MAX_OID_LEN ];
     size_t          expErrorInst_len;
 
+    unsigned int    oneshot_reg;
     unsigned int    alarm;
     int             in_use;
     int             deleted;

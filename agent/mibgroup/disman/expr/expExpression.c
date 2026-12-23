@@ -6,6 +6,7 @@
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-includes.h>
 #include <net-snmp/agent/net-snmp-agent-includes.h>
+#include "agent_global_vars.h"
 #include "disman/expr/expExpression.h"
 #include "disman/expr/expObject.h"
 
@@ -256,12 +257,21 @@ expExpression_getData( unsigned int reg, void *clientarg )
             snmp_alarm_unregister( reg );
         return;
     }
+    if (reg && reg == entry->oneshot_reg)
+        entry->oneshot_reg = 0;
 
     if (entry->deleted ||
         ( entry->expExpression[0] == '\0' ) ||
         !(entry->flags & EXP_FLAG_ACTIVE)   ||
         !(entry->flags & EXP_FLAG_VALID))
         return;
+
+    if (reg && netsnmp_processing_set) {
+        if (!entry->oneshot_reg && entry->expDeltaInterval)
+            entry->oneshot_reg =
+                snmp_alarm_register(1, 0, expExpression_getData, entry);
+        return;
+    }
 
     DEBUGMSGTL(("disman:expr:run", "Gathering expression data (%s, %s)\n",
                                     entry->expOwner, entry->expName));
@@ -393,6 +403,10 @@ expExpression_enable( struct expExpression *entry )
 
     DEBUGMSGTL(("disman:expr:run", "Enabling %s\n", entry->expName));
 
+    if (entry->oneshot_reg) {
+        snmp_alarm_unregister(entry->oneshot_reg);
+        entry->oneshot_reg = 0;
+    }
     if (entry->alarm) {
         /* or explicitly call expExpression_disable ?? */
         snmp_alarm_unregister( entry->alarm );
@@ -400,10 +414,14 @@ expExpression_enable( struct expExpression *entry )
     }
 
     if (entry->expDeltaInterval) {
+        if (netsnmp_processing_set)
+            entry->oneshot_reg =
+                snmp_alarm_register(0, 0, expExpression_getData, entry);
         entry->alarm = snmp_alarm_register(
                            entry->expDeltaInterval, SA_REPEAT,
                            expExpression_getData, entry );
-        expExpression_getData( entry->alarm, (void*)entry );
+        if (!netsnmp_processing_set)
+            expExpression_getData( entry->alarm, (void*)entry );
     }
 }
 
@@ -413,6 +431,10 @@ expExpression_disable( struct expExpression *entry )
     if (!entry)
         return;
 
+    if (entry->oneshot_reg) {
+        snmp_alarm_unregister(entry->oneshot_reg);
+        entry->oneshot_reg = 0;
+    }
     if (entry->alarm) {
         snmp_alarm_unregister( entry->alarm );
         entry->alarm = 0;
