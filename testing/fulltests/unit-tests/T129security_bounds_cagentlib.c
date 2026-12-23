@@ -195,6 +195,38 @@ test_main(void)
             OK(out_len == 0,
                "header_complex_generate_oid resets length on prefix_len > MAX_OID_LEN");
         }
+        {
+            struct variable hc_vp;
+            struct header_complex_index hc_over, hc_exact;
+            oid over_idx = 7;
+            oid search[MAX_OID_LEN];
+            size_t search_len = MAX_OID_LEN;
+            size_t var_len = 0;
+            int exact_val = 42, over_val = 99;
+            void *res;
+
+            memset(&hc_vp, 0, sizeof(hc_vp));
+            hc_vp.namelen = MAX_OID_LEN;
+            for (out_len = 0; out_len < MAX_OID_LEN; out_len++) {
+                hc_vp.name[out_len] = 1;
+                search[out_len] = 1;
+            }
+            memset(&hc_over, 0, sizeof(hc_over));
+            hc_over.name = &over_idx;
+            hc_over.namelen = 1;
+            hc_over.data = &over_val;
+            hc_over.next = &hc_exact;
+
+            memset(&hc_exact, 0, sizeof(hc_exact));
+            hc_exact.namelen = 0;
+            hc_exact.data = &exact_val;
+            hc_exact.prev = &hc_over;
+
+            res = header_complex(&hc_over, &hc_vp, search, &search_len, 1,
+                                 &var_len, NULL);
+            OK(res == &exact_val && search_len == MAX_OID_LEN,
+               "header_complex skips overflowing index and matches exact MAX_OID_LEN prefix");
+        }
 #ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
         {
             extern void send_traceRoute_trap(struct traceRouteCtlTable_data *,

@@ -322,6 +322,30 @@ header_complex_get_from_oid(struct header_complex_index *datalist,
 }
 
 
+static int
+_header_complex_copy_oid(oid *dst, size_t *dst_len,
+                         const struct variable *vp,
+                         const struct header_complex_index *node)
+{
+    size_t len = 0;
+
+    if (vp) {
+        if (vp->namelen > MAX_OID_LEN)
+            return -1;
+        if (vp->namelen > 0)
+            memcpy(dst, vp->name, vp->namelen * sizeof(oid));
+        len = vp->namelen;
+    }
+    if (node->namelen > 0) {
+        if (len >= MAX_OID_LEN || node->namelen > MAX_OID_LEN - len)
+            return -1;
+        memcpy(dst + len, node->name, node->namelen * sizeof(oid));
+        len += node->namelen;
+    }
+    *dst_len = len;
+    return 0;
+}
+
 void           *
 header_complex(struct header_complex_index *datalist,
                struct variable *vp,
@@ -344,20 +368,8 @@ header_complex(struct header_complex_index *datalist,
         *var_len = sizeof(long);
 
     for (nptr = datalist; nptr != NULL && found == NULL; nptr = nptr->next) {
-        if (vp) {
-            if (vp->namelen > MAX_OID_LEN ||
-                nptr->namelen > MAX_OID_LEN - vp->namelen)
-                continue;
-            memcpy(indexOid, vp->name, vp->namelen * sizeof(oid));
-            memcpy(indexOid + vp->namelen, nptr->name,
-                   nptr->namelen * sizeof(oid));
-            len = vp->namelen + nptr->namelen;
-        } else {
-            if (nptr->namelen > MAX_OID_LEN)
-                continue;
-            memcpy(indexOid, nptr->name, nptr->namelen * sizeof(oid));
-            len = nptr->namelen;
-        }
+        if (_header_complex_copy_oid(indexOid, &len, vp, nptr) < 0)
+            continue;
         result = snmp_oid_compare(name, *length, indexOid, len);
         DEBUGMSGTL(("header_complex", "Checking: "));
         DEBUGMSGOID(("header_complex", indexOid, len));
@@ -387,20 +399,8 @@ header_complex(struct header_complex_index *datalist,
         }
     }
     if (found) {
-        if (vp) {
-            if (vp->namelen > MAX_OID_LEN ||
-                found->namelen > MAX_OID_LEN - vp->namelen)
-                return NULL;
-            memcpy(name, vp->name, vp->namelen * sizeof(oid));
-            memcpy(name + vp->namelen, found->name,
-                   found->namelen * sizeof(oid));
-            *length = vp->namelen + found->namelen;
-        } else {
-            if (found->namelen > MAX_OID_LEN)
-                return NULL;
-            memcpy(name, found->name, found->namelen * sizeof(oid));
-            *length = found->namelen;
-        }
+        if (_header_complex_copy_oid(name, length, vp, found) < 0)
+            return NULL;
         return found->data;
     }
 
