@@ -138,45 +138,77 @@ parse_expression(const char *token, char *line)
     memset(ename, 0, sizeof(ename));
 
     for (cp = copy_nword(line, buf, SPRINT_MAX_LEN);
-         ;
-         cp = copy_nword(cp,   buf, SPRINT_MAX_LEN)) {
+         buf[0] == '-';
+         buf[0] = '\0', cp = copy_nword(cp, buf, SPRINT_MAX_LEN)) {
 
-        if (buf[0] == '-' ) {
-            switch (buf[1]) {
-            case 't':   /*  type */
-                switch (buf[2]) {
-                case 'c':   type = EXPVALTYPE_COUNTER;   break;
-                case 'u':   type = EXPVALTYPE_UNSIGNED;  break;
-                case 't':   type = EXPVALTYPE_TIMETICKS; break;
-                case 'i':   type = EXPVALTYPE_INTEGER;   break;
-                case 'a':   type = EXPVALTYPE_IPADDRESS; break;
-                case 's':   type = EXPVALTYPE_STRING;    break;
-                case 'o':   type = EXPVALTYPE_OID;       break;
-                case 'C':   type = EXPVALTYPE_COUNTER64; break;
-                }
-                break;
-            case 'u':   /*  user */
-                cp     = copy_nword(cp, buf, SPRINT_MAX_LEN);
-                sess   = netsnmp_iquery_user_session(buf);
-                break;
+        switch (buf[1]) {
+        case 't':   /*  type */
+            if (buf[3] != '\0') {
+                config_perror("unknown expression type");
+                goto err;
             }
-        } else {
+            switch (buf[2]) {
+            case 'c':   type = EXPVALTYPE_COUNTER;   break;
+            case 'u':   type = EXPVALTYPE_UNSIGNED;  break;
+            case 't':   type = EXPVALTYPE_TIMETICKS; break;
+            case 'i':   type = EXPVALTYPE_INTEGER;   break;
+            case 'a':   type = EXPVALTYPE_IPADDRESS; break;
+            case 's':   type = EXPVALTYPE_STRING;    break;
+            case 'o':   type = EXPVALTYPE_OID;       break;
+            case 'C':   type = EXPVALTYPE_COUNTER64; break;
+            default:
+                config_perror("unknown expression type");
+                goto err;
+            }
             break;
+        case 'u':   /*  user */
+            if (buf[2] != '\0') {
+                config_perror("unrecognised option");
+                goto err;
+            }
+            if (!cp) {
+                config_perror("missing user for expression");
+                goto err;
+            }
+            buf[0] = '\0';
+            cp = copy_nword(cp, buf, SPRINT_MAX_LEN);
+            if (buf[0] == '\0') {
+                config_perror("missing user for expression");
+                goto err;
+            }
+            if (sess)
+                snmp_close(sess);
+            sess = netsnmp_iquery_user_session(buf);
+            if (!sess) {
+                config_perror("unknown user for expression");
+                goto err;
+            }
+            break;
+        default:
+            config_perror("unrecognised option");
+            goto err;
         }
     }
 
+    if (buf[0] == '\0') {
+        config_perror("missing expression name");
+        goto err;
+    }
     if (strlcpy(ename, buf, sizeof(ename)) >= sizeof(ename)) {
         config_perror("expression name too long");
-        if (sess)
-            snmp_close(sess);
-        return;
+        goto err;
+    }
+    if (!expr_table_data)
+        init_expr_table_data();
+    if (!expr_table_data)
+        goto err;
+    if (expExpression_getEntry("snmpd.conf", ename)) {
+        config_perror("duplicate expression name");
+        goto err;
     }
     entry = expExpression_createEntry( "snmpd.conf", ename, 1 );
-    if (!entry) {
-        if (sess)
-            snmp_close(sess);
-        return;
-    }
+    if (!entry)
+        goto err;
 
     cp2 = entry->expExpression;
     while (cp && *cp) {
@@ -233,6 +265,11 @@ parse_expression(const char *token, char *line)
     expExpression_enable( entry );
     DEBUGMSG(("disman:expr:conf", "(%s, %s)\n", ename,
                                                 entry->expExpression));
+    return;
+
+err:
+    if (sess)
+        snmp_close(sess);
 }
 
 void

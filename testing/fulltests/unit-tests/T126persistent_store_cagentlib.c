@@ -9,6 +9,7 @@
 
 #include <ctype.h>
 #include <net-snmp/net-snmp-features.h>
+#include <net-snmp/library/large_fd_set.h>
 #include <net-snmp/agent/mib_module_config.h>
 #include <net-snmp/library/vacm.h>
 #include <net-snmp/library/cert_util.h>
@@ -432,6 +433,66 @@ t126_unreg_expr_conf(void)
                              SNMP_CALLBACK_STORE_DATA,
                              store_expETable, NULL, 1);
 }
+
+struct t126_expr_log_ctx {
+    const char *needle;
+    int         seen;
+};
+
+static int
+t126_expr_log_cb(int majorID, int minorID, void *serverarg, void *clientarg)
+{
+    const struct snmp_log_message *slm =
+        (const struct snmp_log_message *)serverarg;
+    struct t126_expr_log_ctx *ctx = (struct t126_expr_log_ctx *)clientarg;
+
+    (void)majorID;
+    (void)minorID;
+    if (slm && slm->msg && ctx && ctx->needle &&
+        strstr(slm->msg, ctx->needle) != NULL)
+        ctx->seen++;
+    return 0;
+}
+
+static int
+t126_parse_expr_logged(char *line, const char *needle)
+{
+    struct t126_expr_log_ctx ctx;
+    netsnmp_log_handler *logh;
+
+    ctx.needle = needle;
+    ctx.seen = 0;
+    logh = netsnmp_register_loghandler(NETSNMP_LOGHANDLER_CALLBACK, LOG_ERR);
+    if (!logh)
+        return -1;
+    logh->token = strdup("t126-expr-log");
+    snmp_register_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_LOGGING,
+                           t126_expr_log_cb, &ctx);
+    parse_expression("expression", line);
+    snmp_unregister_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_LOGGING,
+                             t126_expr_log_cb, &ctx, 1);
+    netsnmp_disable_this_loghandler(logh);
+    netsnmp_remove_loghandler(logh);
+    return ctx.seen;
+}
+
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    !defined(NETSNMP_DISABLE_SNMPV3)
+static int
+t126_count_active_sessions(void)
+{
+    netsnmp_large_fd_set fdset;
+    struct timeval       tv;
+    int                  numfds = 0, block = 1, count;
+
+    netsnmp_large_fd_set_init(&fdset, FD_SETSIZE);
+    NETSNMP_LARGE_FD_ZERO(&fdset);
+    timerclear(&tv);
+    count = snmp_select_info2(&numfds, &fdset, &tv, &block);
+    netsnmp_large_fd_set_cleanup(&fdset);
+    return count;
+}
+#endif
 #endif
 
 static int
@@ -2535,6 +2596,129 @@ run_t126(void)
 #endif
         t126_unreg_expr_conf();
         t126_cleanup_expr_tables();
+    }
+
+    /*
+     * 13f. parse_expression() rejects option-only lines without looping,
+     *      rejects invalid options and types, rejects duplicate expression
+     *      names, and allows reload after free_config().
+     */
+    {
+        char  dup_expr1[] = "dup1 1+1";
+        char  dup_expr2[] = "dup1 2+2";
+        char  opt_only[] = "-tc";
+        char  user_only[] = "-u";
+        char  unk_opt[] = "-x unk_opt 1+1";
+        char  bad_usfx[] = "-ux bad_usfx 1+1";
+        char  bad_type0[] = "-t bad_type0 1+1";
+        char  bad_typez[] = "-tz bad_typez 1+1";
+        char  bad_typex[] = "-tcx bad_typex 1+1";
+        char  str_ok[] = "-ts str_ok 1+1";
+        struct expExpression *ee;
+
+        init_expr_table_data();
+#if defined(USING_DISMAN_EXPR_EXPOBJECT_MODULE) && \
+    defined(USING_DISMAN_EXPR_EXPOBJECTCONF_MODULE)
+        init_expObject_table_data();
+#endif
+        init_expExpressionConf();
+
+        parse_expression("expression", opt_only);
+        parse_expression("expression", user_only);
+        OK(expExpression_getEntry("snmpd.conf", "") == NULL &&
+           expExpression_getEntry("snmpd.conf", "-tc") == NULL &&
+           expExpression_getEntry("snmpd.conf", "-u") == NULL,
+           "parse_expression rejects option-only lines without looping");
+
+        OK(t126_parse_expr_logged(unk_opt, "unrecognised option") == 1 &&
+           expExpression_getEntry("snmpd.conf", "unk_opt") == NULL &&
+           t126_parse_expr_logged(bad_usfx, "unrecognised option") == 1 &&
+           expExpression_getEntry("snmpd.conf", "bad_usfx") == NULL,
+           "parse_expression rejects unrecognised -x and -u* options");
+
+        OK(t126_parse_expr_logged(bad_type0, "unknown expression type") == 1 &&
+           expExpression_getEntry("snmpd.conf", "bad_type0") == NULL &&
+           t126_parse_expr_logged(bad_typez, "unknown expression type") == 1 &&
+           expExpression_getEntry("snmpd.conf", "bad_typez") == NULL &&
+           t126_parse_expr_logged(bad_typex, "unknown expression type") == 1 &&
+           expExpression_getEntry("snmpd.conf", "bad_typex") == NULL,
+           "parse_expression rejects invalid -t expression types");
+
+        parse_expression("expression", str_ok);
+        ee = expExpression_getEntry("snmpd.conf", "str_ok");
+        OK(ee != NULL && ee->expValueType == EXPVALTYPE_STRING,
+           "parse_expression accepts valid -ts expression type");
+
+        parse_expression("expression", dup_expr1);
+        ee = expExpression_getEntry("snmpd.conf", "dup1");
+        OK(ee != NULL && strcmp(ee->expExpression, "1+1") == 0,
+           "parse_expression stores initial expression entry");
+
+        OK(t126_parse_expr_logged(dup_expr2,
+                                  "duplicate expression name") == 1 &&
+           (ee = expExpression_getEntry("snmpd.conf", "dup1")) != NULL &&
+           strcmp(ee->expExpression, "1+1") == 0,
+           "parse_expression rejects duplicate expression name");
+
+        free_config();
+        OK(expExpression_getEntry("snmpd.conf", "dup1") == NULL,
+           "free_config clears parse_expression entry before reload");
+        parse_expression("expression", dup_expr2);
+        ee = expExpression_getEntry("snmpd.conf", "dup1");
+        OK(ee != NULL && strcmp(ee->expExpression, "2+2") == 0,
+           "parse_expression reloads expression name after free_config");
+
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && \
+    !defined(NETSNMP_DISABLE_SNMPV3)
+        {
+            char unk_usess[] = "-u t126user -x unk_usess 1+1";
+            char dup_usess[] = "-u t126user -u t126user2 dup_usess 1+1";
+            int  before_active = t126_count_active_sessions();
+
+            OK(t126_parse_expr_logged(unk_usess, "unrecognised option") == 1 &&
+               expExpression_getEntry("snmpd.conf", "unk_usess") == NULL &&
+               t126_count_active_sessions() == before_active,
+               "parse_expression closes -u session on option error");
+
+            parse_expression("expression", dup_usess);
+            ee = expExpression_getEntry("snmpd.conf", "dup_usess");
+            OK(ee != NULL && ee->session != NULL &&
+               ee->session->securityName != NULL &&
+               strcmp(ee->session->securityName, "t126user2") == 0 &&
+               t126_count_active_sessions() == before_active + 1,
+               "parse_expression closes prior -u session on repeated -u");
+
+            free_config();
+            OK(t126_count_active_sessions() == before_active,
+               "free_config closes remaining repeated -u session cleanly");
+        }
+#endif
+
+#ifndef NETSNMP_FEATURE_REMOVE_RUNTIME_DISABLE_VERSION
+        {
+            netsnmp_session dummy_def;
+            char            u_fail[] = "-u no_fallback u_fail 1+1";
+            int             prev_v3_dis =
+                netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_DISABLE_V3);
+
+            memset(&dummy_def, 0, sizeof(dummy_def));
+            netsnmp_query_set_default_session(&dummy_def);
+            netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_DISABLE_V3, 1);
+            parse_expression("expression", u_fail);
+            netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_DISABLE_V3, prev_v3_dis);
+            OK(expExpression_getEntry("snmpd.conf", "u_fail") == NULL,
+               "parse_expression rejects -u failure without default fallback");
+            t126_unreg_expr_conf();
+            t126_cleanup_expr_tables();
+            netsnmp_query_set_default_session(NULL);
+        }
+#else
+        t126_unreg_expr_conf();
+        t126_cleanup_expr_tables();
+#endif
     }
 #endif
 
