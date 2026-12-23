@@ -53,6 +53,8 @@ struct expExpression {
     size_t          expErrorInst_len;
 
     unsigned int    alarm;
+    int             in_use;
+    int             deleted;
     netsnmp_session *session;
     netsnmp_variable_list *pvars;  /* expPrefix values */
     long            sysUpTime;
@@ -83,6 +85,7 @@ struct expExpression *expExpression_getNextEntry(const char *, const char *);
 
 void                  expExpression_enable(  struct expExpression *);
 void                  expExpression_disable( struct expExpression *);
+void                  expExpression_release( struct expExpression *);
 
 void                  expExpression_getData(   unsigned int, void *);
 void                  expExpression_evaluate(struct expExpression *);

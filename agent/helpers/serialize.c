@@ -56,6 +56,33 @@ netsnmp_register_serialize(netsnmp_handler_registration *reginfo)
     return netsnmp_register_handler(reginfo);
 }
 
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+static void
+_serialize_mark_invalid_request(netsnmp_agent_request_info *reqinfo,
+                                netsnmp_request_info *request,
+                                int *first_err)
+{
+    int err = SNMP_ERR_NOERROR;
+
+    if (reqinfo->mode == MODE_SET_COMMIT)
+        err = SNMP_ERR_COMMITFAILED;
+    else if (reqinfo->mode == MODE_SET_UNDO)
+        err = SNMP_ERR_UNDOFAILED;
+    else if (reqinfo->mode == MODE_SET_FREE &&
+             request->status == SNMP_ERR_NOERROR)
+        err = SNMP_ERR_GENERR;
+
+    if (err != SNMP_ERR_NOERROR) {
+        netsnmp_set_request_error(reqinfo, request, err);
+        if (first_err &&
+            (*first_err == SNMP_ERR_NOERROR ||
+             err == SNMP_ERR_COMMITFAILED ||
+             err == SNMP_ERR_UNDOFAILED))
+            *first_err = err;
+    }
+}
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
+
 /** Implements the serial handler */
 int
 netsnmp_serialize_helper_handler(netsnmp_mib_handler *handler,
@@ -65,6 +92,10 @@ netsnmp_serialize_helper_handler(netsnmp_mib_handler *handler,
 {
 
     netsnmp_request_info *request, *requesttmp;
+    const int       had_subtree = (requests && requests->subtree != NULL);
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    int             first_err = SNMP_ERR_NOERROR;
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
 
     DEBUGMSGTL(("helper:serialize", "Got request\n"));
     /*
@@ -72,6 +103,13 @@ netsnmp_serialize_helper_handler(netsnmp_mib_handler *handler,
      */
     for (request = requests; request; request = request->next) {
         int             ret;
+
+        if (had_subtree && (!request->subtree || !request->subtree->reginfo)) {
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+            _serialize_mark_invalid_request(reqinfo, request, &first_err);
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
+            continue;
+        }
 
         /*
          * store next pointer and delete it 
@@ -90,11 +128,34 @@ netsnmp_serialize_helper_handler(netsnmp_mib_handler *handler,
          */
         request->next = requesttmp;
 
-        if (ret != SNMP_ERR_NOERROR)
+        if (ret != SNMP_ERR_NOERROR) {
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+            if (had_subtree &&
+                (reqinfo->mode == MODE_SET_COMMIT ||
+                 reqinfo->mode == MODE_SET_UNDO ||
+                 reqinfo->mode == MODE_SET_FREE)) {
+                netsnmp_request_info *r;
+
+                for (r = requesttmp; r; r = r->next) {
+                    if (!r->subtree || !r->subtree->reginfo)
+                        _serialize_mark_invalid_request(
+                            reqinfo, r,
+                            reqinfo->mode == MODE_SET_FREE ? NULL :
+                                                             &first_err);
+                }
+            }
+            if (first_err != SNMP_ERR_NOERROR)
+                return first_err;
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
             return ret;
+        }
     }
 
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    return first_err;
+#else
     return SNMP_ERR_NOERROR;
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
 }
 
 /** 

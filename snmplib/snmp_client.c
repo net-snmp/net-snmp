@@ -163,15 +163,25 @@ snmp_add_null_var(netsnmp_pdu *pdu, const oid * name, size_t name_length)
 
 
 #include <net-snmp/library/snmp_debug.h>
+struct synch_input_state {
+    struct synch_state state;
+    snmp_callback      orig_cb;
+    void              *orig_magic;
+    int                disconnected;
+    int                cb_restored;
+};
+
 static int
 snmp_synch_input(int op,
                  netsnmp_session * session,
                  int reqid, netsnmp_pdu *pdu, void *magic)
 {
-    struct synch_state *state = (struct synch_state *) magic;
+    struct synch_input_state *istate = magic;
+    struct synch_state *state = &istate->state;
     int             rpt_type;
 
-    if (reqid != state->reqid && pdu && pdu->command != SNMP_MSG_REPORT) {
+    if (op != NETSNMP_CALLBACK_OP_DISCONNECT &&
+        reqid != state->reqid && pdu && pdu->command != SNMP_MSG_REPORT) {
         DEBUGMSGTL(("snmp_synch", "Unexpected response (ReqID: %d,%d - Cmd %d)\n",
                                    reqid, state->reqid, pdu->command ));
         return 0;
@@ -227,15 +237,31 @@ snmp_synch_input(int op,
          * If we already have an error in status, then leave it alone.
          */
         if (state->status == STAT_SUCCESS) {
+            rpt_type = (pdu && pdu->command == SNMP_MSG_REPORT) ?
+                snmpv3_get_report_type(pdu) : SNMPERR_GENERR;
             state->status = STAT_ERROR;
-            session->s_snmp_errno = SNMPERR_GENERR;
-            SET_SNMP_ERROR(SNMPERR_GENERR);
+            session->s_snmp_errno = rpt_type;
+            SET_SNMP_ERROR(rpt_type);
         }
     } else if (op == NETSNMP_CALLBACK_OP_DISCONNECT) {
         state->pdu = NULL;
         state->status = STAT_ERROR;
         session->s_snmp_errno = SNMPERR_ABORT;
         SET_SNMP_ERROR(SNMPERR_ABORT);
+        istate->disconnected = 1;
+        if (istate->orig_cb &&
+            (istate->orig_cb != snmp_synch_input ||
+             istate->orig_magic != istate)) {
+            snmp_callback orig_cb = istate->orig_cb;
+            void *orig_magic = istate->orig_magic;
+
+            istate->cb_restored = 1;
+            istate->orig_cb = NULL;
+            istate->orig_magic = NULL;
+            session->callback = orig_cb;
+            session->callback_magic = orig_magic;
+            orig_cb(op, session, reqid, pdu, orig_magic);
+        }
     }
     DEBUGMSGTL(("snmp_synch", "status = %d errno = %d\n",
                                state->status, session->s_snmp_errno));
@@ -1044,7 +1070,8 @@ snmp_synch_response_cb(netsnmp_session * ss,
                        netsnmp_pdu *pdu,
                        netsnmp_pdu **response, snmp_callback pcb)
 {
-    struct synch_state    lstate, *state;
+    struct synch_input_state lstate;
+    struct synch_state   *state;
     snmp_callback         cbsav;
     void                 *cbmagsav;
     int                   numfds, count;
@@ -1053,11 +1080,14 @@ snmp_synch_response_cb(netsnmp_session * ss,
     int                   block;
 
     memset((void *) &lstate, 0, sizeof(lstate));
-    state = &lstate;
+    state = &lstate.state;
     cbsav = ss->callback;
     cbmagsav = ss->callback_magic;
+    lstate.orig_cb = cbsav;
+    lstate.orig_magic = cbmagsav;
+    _netsnmp_sess_pin_read_depth(NULL, ss);
     ss->callback = pcb;
-    ss->callback_magic = (void *) state;
+    ss->callback_magic = &lstate;
     netsnmp_large_fd_set_init(&fdset, FD_SETSIZE);
 
     if (snmp_send(ss, pdu) == 0) {
@@ -1071,7 +1101,8 @@ snmp_synch_response_cb(netsnmp_session * ss,
     while (state->waiting) {
         snmp_poll();
         if (!state->waiting) {
-            if (ss->flags & SNMP_FLAGS_RESP_CALLBACK) {
+            if (!lstate.disconnected &&
+                (ss->flags & SNMP_FLAGS_RESP_CALLBACK)) {
                 void (*cb)(void);
                 cb = (void (*)(void))(ss->myvoid);
                 cb();
@@ -1122,7 +1153,7 @@ snmp_synch_response_cb(netsnmp_session * ss,
             }
         }
 
-        if ( ss->flags & SNMP_FLAGS_RESP_CALLBACK ) {
+        if ( !lstate.disconnected && (ss->flags & SNMP_FLAGS_RESP_CALLBACK) ) {
             void (*cb)(void);
             cb = (void (*)(void))(ss->myvoid);
             cb();        /* Used to invoke 'netsnmp_check_outstanding_agent_requests();'
@@ -1130,8 +1161,11 @@ snmp_synch_response_cb(netsnmp_session * ss,
         }
     }
     *response = state->pdu;
-    ss->callback = cbsav;
-    ss->callback_magic = cbmagsav;
+    if (!lstate.cb_restored) {
+        ss->callback = cbsav;
+        ss->callback_magic = cbmagsav;
+    }
+    _netsnmp_sess_unpin_read_depth(NULL, ss);
     netsnmp_large_fd_set_cleanup(&fdset);
     return state->status;
 }
@@ -1148,7 +1182,8 @@ snmp_sess_synch_response(struct session_list *slp,
                          netsnmp_pdu *pdu, netsnmp_pdu **response)
 {
     netsnmp_session      *ss;
-    struct synch_state    lstate, *state;
+    struct synch_input_state lstate;
+    struct synch_state   *state;
     snmp_callback         cbsav;
     void                 *cbmagsav;
     int                   numfds, count;
@@ -1162,11 +1197,14 @@ snmp_sess_synch_response(struct session_list *slp,
     }
 
     memset((void *) &lstate, 0, sizeof(lstate));
-    state = &lstate;
+    state = &lstate.state;
     cbsav = ss->callback;
     cbmagsav = ss->callback_magic;
+    lstate.orig_cb = cbsav;
+    lstate.orig_magic = cbmagsav;
+    _netsnmp_sess_pin_read_depth(slp, ss);
     ss->callback = snmp_synch_input;
-    ss->callback_magic = (void *) state;
+    ss->callback_magic = &lstate;
     netsnmp_large_fd_set_init(&fdset, FD_SETSIZE);
 
     if (snmp_sess_send(slp, pdu) == 0) {
@@ -1225,8 +1263,11 @@ snmp_sess_synch_response(struct session_list *slp,
             }
     }
     *response = state->pdu;
-    ss->callback = cbsav;
-    ss->callback_magic = cbmagsav;
+    if (!lstate.cb_restored) {
+        ss->callback = cbsav;
+        ss->callback_magic = cbmagsav;
+    }
+    _netsnmp_sess_unpin_read_depth(slp, ss);
     netsnmp_large_fd_set_cleanup(&fdset);
     return state->status;
 }

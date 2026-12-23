@@ -242,7 +242,9 @@ collect_procs(netsnmp_session *ss, netsnmp_pdu *pdu,
 #endif
             exit(1);
         }
-        if (snmp_oid_compare(response->variables->name,
+        if (!response->variables)
+            running = 0;
+        else if (snmp_oid_compare(response->variables->name,
                              SNMP_MIN(base_length,
                                       response->variables->name_length),
                              base, base_length) != 0)
@@ -697,7 +699,11 @@ snmpps(int argc, char *argv[])
     count = collect_perf(ss, &procs);
     if (count == 0) {
         fprintf(stderr, "snmpps: no processes found\n");
-        exit(1);
+        free_perf(procs, 0);
+        snmp_close(ss);
+        netsnmp_cleanup_session(&session);
+        SOCK_CLEANUP;
+        return 1;
     }
 
     switch (topsort) {

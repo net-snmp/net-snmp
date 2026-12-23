@@ -159,6 +159,18 @@ usmDHUserKeyTable_release_data(usmDHUserKeyTable_data * data)
     usm_free_user(user);
 }                               /* usmDHUserKeyTable_release_data */
 
+struct usmUser *
+usmDHUserKeyTable_get_user(const usmDHUserKeyTable_rowreq_ctx * rowreq_ctx)
+{
+    if (!rowreq_ctx)
+        return NULL;
+
+    return usm_get_user2((const u_char *) rowreq_ctx->tbl_idx.usmUserEngineID,
+                         rowreq_ctx->tbl_idx.usmUserEngineID_len,
+                         rowreq_ctx->tbl_idx.usmUserName,
+                         rowreq_ctx->tbl_idx.usmUserName_len);
+}
+
 
 
 /**
@@ -327,6 +339,8 @@ usmDHUserAuthKeyChange_get(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx,
                            u_char **usmDHUserAuthKeyChange_val_ptr_ptr,
                            size_t *usmDHUserAuthKeyChange_val_ptr_len_ptr)
 {
+    struct usmUser *user;
+
    /** we should have a non-NULL pointer and enough storage */
     netsnmp_assert((NULL != usmDHUserAuthKeyChange_val_ptr_ptr)
                    && (NULL != *usmDHUserAuthKeyChange_val_ptr_ptr));
@@ -348,7 +362,11 @@ usmDHUserAuthKeyChange_get(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx,
         return MFD_ERROR;
     }
 
-    return usmDHGetUserKeyChange(rowreq_ctx->data, 1,
+    user = usmDHUserKeyTable_get_user(rowreq_ctx);
+    if (!user)
+        return MFD_SKIP;
+
+    return usmDHGetUserKeyChange(user, 1,
                                  usmDHUserAuthKeyChange_val_ptr_ptr,
                                  usmDHUserAuthKeyChange_val_ptr_len_ptr);
 }                               /* usmDHUserAuthKeyChange_get */
@@ -432,9 +450,9 @@ usmDHUserOwnAuthKeyChange_get(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx,
         return MFD_ERROR;
     }
 
-    return usmDHGetUserKeyChange(rowreq_ctx->data, 1,
-                                 usmDHUserOwnAuthKeyChange_val_ptr_ptr,
-                                 usmDHUserOwnAuthKeyChange_val_ptr_len_ptr);
+    return usmDHUserAuthKeyChange_get(
+        rowreq_ctx, usmDHUserOwnAuthKeyChange_val_ptr_ptr,
+        usmDHUserOwnAuthKeyChange_val_ptr_len_ptr);
 }                               /* usmDHUserOwnAuthKeyChange_get */
 
 /*---------------------------------------------------------------------
@@ -515,9 +533,15 @@ usmDHUserPrivKeyChange_get(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx,
         return MFD_ERROR;
     }
 
-    return usmDHGetUserKeyChange(rowreq_ctx->data, 0,
-                                 usmDHUserPrivKeyChange_val_ptr_ptr,
-                                 usmDHUserPrivKeyChange_val_ptr_len_ptr);
+    {
+        struct usmUser *user = usmDHUserKeyTable_get_user(rowreq_ctx);
+
+        if (!user)
+            return MFD_SKIP;
+        return usmDHGetUserKeyChange(user, 0,
+                                     usmDHUserPrivKeyChange_val_ptr_ptr,
+                                     usmDHUserPrivKeyChange_val_ptr_len_ptr);
+    }
 }                               /* usmDHUserPrivKeyChange_get */
 
 /*---------------------------------------------------------------------
@@ -599,9 +623,9 @@ usmDHUserOwnPrivKeyChange_get(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx,
         return MFD_ERROR;
     }
   
-    return usmDHGetUserKeyChange(rowreq_ctx->data, 0,
-                                 usmDHUserOwnPrivKeyChange_val_ptr_ptr,
-                                 usmDHUserOwnPrivKeyChange_val_ptr_len_ptr);
+    return usmDHUserPrivKeyChange_get(
+        rowreq_ctx, usmDHUserOwnPrivKeyChange_val_ptr_ptr,
+        usmDHUserOwnPrivKeyChange_val_ptr_len_ptr);
 }                               /* usmDHUserOwnPrivKeyChange_get */
 
 

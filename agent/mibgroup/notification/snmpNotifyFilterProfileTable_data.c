@@ -120,6 +120,21 @@ snmpNotifyFilterProfileTable_free(struct snmpNotifyFilterProfileTable_data
     --_active;
 }
 
+struct snmpNotifyFilterProfileTable_data *
+snmpNotifyFilterProfileTable_alloc(void)
+{
+    struct snmpNotifyFilterProfileTable_data *entry;
+
+    entry = SNMP_MALLOC_STRUCT(snmpNotifyFilterProfileTable_data);
+    if (NULL == entry) {
+        snmp_log(LOG_ERR,
+                 "could not allocate snmpNotifyFilterProfileTable_data\n");
+        return NULL;
+    }
+    ++_active;
+    return entry;
+}
+
 /*
  *
  */
@@ -138,13 +153,9 @@ snmpNotifyFilterProfileTable_create(const char *paramsName,
         return NULL;
     }
 
-    profile = SNMP_MALLOC_STRUCT(snmpNotifyFilterProfileTable_data);
-    if (NULL == profile) {
-        snmp_log(LOG_ERR,
-                 "could not allocate snmpNotifyFilterProfileTable_data\n");
+    profile = snmpNotifyFilterProfileTable_alloc();
+    if (NULL == profile)
         return NULL;
-    }
-    ++_active;
 
     profile->snmpTargetParamsName = malloc(paramsName_len+1);
     profile->snmpNotifyFilterProfileName = malloc(profileName_len+1);
@@ -301,9 +312,8 @@ get_FilterProfileName(const char *paramName, size_t paramName_len,
 void
 parse_snmpNotifyFilterProfileTable(const char *token, char *line)
 {
-    size_t          tmpint;
     struct snmpNotifyFilterProfileTable_data *StorageTmp =
-        SNMP_MALLOC_STRUCT(snmpNotifyFilterProfileTable_data);
+        snmpNotifyFilterProfileTable_alloc();
 
     DEBUGMSGTL(("snmpNotifyFilterProfileTable", "parsing config...  "));
 
@@ -318,7 +328,7 @@ parse_snmpNotifyFilterProfileTable(const char *token, char *line)
                               &StorageTmp->snmpTargetParamsNameLen);
     if (StorageTmp->snmpTargetParamsName == NULL) {
         config_perror("invalid specification for snmpTargetParamsName");
-        free(StorageTmp);
+        snmpNotifyFilterProfileTable_free(StorageTmp);
         return;
     }
 
@@ -333,14 +343,14 @@ parse_snmpNotifyFilterProfileTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->snmpNotifyFilterProfileStorType,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->
+                                   snmpNotifyFilterProfileStorType);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->
-                              snmpNotifyFilterProfileRowStatus, &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->
+                                   snmpNotifyFilterProfileRowStatus);
 
     if (snmpNotifyFilterProfileTable_add(StorageTmp) != SNMPERR_SUCCESS){
         snmpNotifyFilterProfileTable_free(StorageTmp);
@@ -362,6 +372,7 @@ store_snmpNotifyFilterProfileTable(int majorID, int minorID,
                                    void *serverarg, void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
     struct snmpNotifyFilterProfileTable_data *StorageTmp;
     struct header_complex_index *hcindex;
@@ -382,28 +393,31 @@ store_snmpNotifyFilterProfileTable(int majorID, int minorID,
             cptr = line + strlen(line);
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->snmpTargetParamsName,
-                                       &StorageTmp->
-                                       snmpTargetParamsNameLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                        &StorageTmp->snmpTargetParamsName,
+                                        &StorageTmp->
+                                        snmpTargetParamsNameLen);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       snmpNotifyFilterProfileName,
-                                       &StorageTmp->
-                                       snmpNotifyFilterProfileNameLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->
+                                        snmpNotifyFilterProfileName,
+                                        &StorageTmp->
+                                        snmpNotifyFilterProfileNameLen);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       snmpNotifyFilterProfileStorType,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             snmpNotifyFilterProfileStorType);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       snmpNotifyFilterProfileRowStatus,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             snmpNotifyFilterProfileRowStatus);
 
-            snmpd_store_config(line);
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR,
+                         "store_snmpNotifyFilterProfileTable: line buffer too small\n");
         }
     }
     DEBUGMSGTL(("snmpNotifyFilterProfileTable", "done.\n"));

@@ -78,7 +78,10 @@ netsnmp_tcp_accept(netsnmp_transport *t)
         /*
          * Indicate that the acceptance of this socket failed.  
          */
+        int err = errno;
+
         DEBUGMSGTL(("netsnmp_tcp", "accept: malloc failed\n"));
+        errno = err;
         return NETSNMP_INVALID_SOCKET;
     }
     memset(addr_pair, 0, sizeof *addr_pair);
@@ -89,9 +92,20 @@ netsnmp_tcp_accept(netsnmp_transport *t)
         newsock = accept(t->sock, farend, &farendlen);
 
         if (!NETSNMP_IS_VALID_SOCKET(newsock)) {
-            DEBUGMSGTL(("netsnmp_tcp", "accept failed with errno %d \"%s\"\n",
-			errno, strerror(errno)));
+#if defined(WIN32) && !defined(cygwin)
+            int err = WSAGetLastError();
+
+            DEBUGMSGTL(("netsnmp_tcp", "accept failed with error %d\n", err));
             free(addr_pair);
+            WSASetLastError(err);
+#else
+            int err = errno;
+
+            DEBUGMSGTL(("netsnmp_tcp", "accept failed with errno %d \"%s\"\n",
+                        err, strerror(err)));
+            free(addr_pair);
+            errno = err;
+#endif
             return newsock;
         }
 

@@ -163,6 +163,11 @@ int             register_sec_mod(int, const char *,
 NETSNMP_IMPORT
 struct snmp_secmod_def *find_sec_mod(int);
 /*
+ * return the configured default security model (or USM if unset/unknown)
+ */
+NETSNMP_IMPORT
+int             netsnmp_default_secmodel(void);
+/*
  * register a security service 
  */
 int             unregister_sec_mod(int);        /* register a security service */

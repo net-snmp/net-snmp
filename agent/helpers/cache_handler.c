@@ -209,7 +209,15 @@ netsnmp_cache_create(int timeout, NetsnmpCacheLoad * load_hook,
      *    table_iterator rules again!
      */
     if (rootoid) {
+        if (rootoid_len <= 0) {
+            free(cache);
+            return NULL;
+        }
         cache->rootoid = snmp_duplicate_objid(rootoid, rootoid_len);
+        if (NULL == cache->rootoid) {
+            free(cache);
+            return NULL;
+        }
         cache->rootoid_len = rootoid_len;
         cache->next = cache_head;
         if (cache_head)
@@ -414,7 +422,9 @@ netsnmp_cache_handler_get(netsnmp_cache* cache)
  */
 void netsnmp_cache_handler_owns_cache(netsnmp_mib_handler *handler)
 {
-    netsnmp_assert(handler->myvoid);
+    netsnmp_assert(handler && handler->myvoid);
+    if (!handler || !handler->myvoid)
+        return;
     ((netsnmp_cache *)handler->myvoid)->refcnt++;
     handler->data_clone = netsnmp_cache_ref;
     handler->data_free = netsnmp_cache_deref;
@@ -434,6 +444,10 @@ netsnmp_get_cache_handler(int timeout, NetsnmpCacheLoad * load_hook,
     if (ret) {
         cache = netsnmp_cache_create(timeout, load_hook, free_hook,
                                      rootoid, rootoid_len);
+        if (NULL == cache) {
+            netsnmp_handler_free(ret);
+            return NULL;
+        }
         ret->myvoid = (void *) cache;
         netsnmp_cache_handler_owns_cache(ret);
     }

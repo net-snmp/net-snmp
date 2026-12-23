@@ -72,6 +72,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/types.h>
+#ifdef HAVE_SYS_WAIT_H
+#include <sys/wait.h>
+#endif
 #include <sys/openpromio.h>
 #endif
 
@@ -105,9 +108,8 @@ static void op_free(struct openpromio *op);
 
 #ifndef NETSNMP_NO_WRITE_SUPPORT
 static int set_solaris_bootcommand_parameter(int action, u_char * var_val, u_char var_val_type, size_t var_val_len, u_char * statP, oid * name, size_t name_len);
-#endif /* !NETSNMP_NO_WRITE_SUPPORT */
-
 static int set_solaris_eeprom_parameter(const char *key, const char *value, size_t value_len);
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
 static int get_solaris_eeprom_parameter(const char *parameter, char *output);
 static long     get_max_solaris_processes(void);
 #endif
@@ -475,19 +477,40 @@ set_solaris_bootcommand_parameter(int action,
     }
     return SNMP_ERR_NOERROR;
 }
-#endif /* !NETSNMP_NO_WRITE_SUPPORT */
+static int
+set_solaris_eeprom_parameter(const char *key, const char *value,
+                             size_t var_val_len)
+{
+#if defined(HAVE_SYS_WAIT_H) && defined(HAVE_WAITPID)
+    char *arg = NULL;
+    pid_t pid;
+    int status = 1;
 
-static int set_solaris_eeprom_parameter(const char *key, const char *value,
-                                        size_t var_val_len) {
-
-    int status;
-    
-    if (asprintf(&pbuffer, "eeprom %s=\"%.*s\"\n", key, var_val_len, value) < 0)
+    if (memchr(value, '\0', var_val_len) != NULL)
         return 1;
-    status = system(pbuffer);
-    free(pbuffer);
+    if (asprintf(&arg, "%s=%.*s", key, (int)var_val_len, value) < 0)
+        return 1;
+    pid = fork();
+    if (pid == 0) {
+        execl("/usr/sbin/eeprom", "eeprom", arg, (char *)NULL);
+        _exit(127);
+    }
+    free(arg);
+    if (pid < 0)
+        return 1;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return 1;
+    }
     return status;
+#else
+    (void)key;
+    (void)value;
+    (void)var_val_len;
+    return 1;
+#endif
 }
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
 
 static int get_solaris_eeprom_parameter(const char *parameter, char *outbuffer) {
 

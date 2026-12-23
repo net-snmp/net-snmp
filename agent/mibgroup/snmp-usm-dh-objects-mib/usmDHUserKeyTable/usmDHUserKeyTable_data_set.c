@@ -442,7 +442,9 @@ usmDHUserKeyTable_irreversible_commit(usmDHUserKeyTable_rowreq_ctx *
     /*
      * TODO:495:o: Irreversible usmDHUserKeyTable commit.
      */
-    user = rowreq_ctx->data;
+    user = usmDHUserKeyTable_get_user(rowreq_ctx);
+    if (!user)
+        return MFD_SUCCESS;
     flags = rowreq_ctx->column_set_flags;
 
     if (flags & COLUMN_USMDHUSERAUTHKEYCHANGE_FLAG ||
@@ -545,6 +547,8 @@ usmDHUserAuthKeyChange_check_value(usmDHUserKeyTable_rowreq_ctx *
                                    size_t
                                    usmDHUserAuthKeyChange_val_ptr_len)
 {
+    struct usmUser *user;
+
     DEBUGMSGTL(("verbose:usmDHUserKeyTable:usmDHUserAuthKeyChange_check_value", "called\n"));
 
     /** should never get a NULL pointer */
@@ -554,7 +558,11 @@ usmDHUserAuthKeyChange_check_value(usmDHUserKeyTable_rowreq_ctx *
     /*
      * TODO:441:o: |-> Check for valid usmDHUserAuthKeyChange value.
      */
-    return usmDHUserCheckValue(rowreq_ctx->data, 1,
+    user = usmDHUserKeyTable_get_user(rowreq_ctx);
+    if (!user)
+        return MFD_NOT_VALID_NOW;
+
+    return usmDHUserCheckValue(user, 1,
                                usmDHUserAuthKeyChange_val_ptr,
                                usmDHUserAuthKeyChange_val_ptr_len);
 }                               /* usmDHUserAuthKeyChange_check_value */
@@ -578,11 +586,62 @@ usmDHUserAuthKeyChange_check_value(usmDHUserKeyTable_rowreq_ctx *
  * memory for a string), you should do that setup in this function, so it
  * won't be done unless it is necessary.
  */
+#define USMDH_UNDO_AUTH_SAVED 0x1
+#define USMDH_UNDO_PRIV_SAVED 0x2
+
+static int
+_usmDHUserKeyTable_save_key(struct usmUser *user, struct usmUser *undouser,
+                            int for_auth)
+{
+    int             flag = for_auth ? USMDH_UNDO_AUTH_SAVED
+                                    : USMDH_UNDO_PRIV_SAVED;
+    u_char         *src = for_auth ? user->authKey : user->privKey;
+    size_t          src_len = for_auth ? user->authKeyLen : user->privKeyLen;
+    u_char        **dst = for_auth ? &undouser->authKey : &undouser->privKey;
+    size_t         *dst_len = for_auth ? &undouser->authKeyLen
+                                       : &undouser->privKeyLen;
+
+    if (!undouser || (undouser->userStatus & flag))
+        return MFD_SUCCESS;
+
+    *dst_len = src_len;
+    *dst = src_len > 0 ? netsnmp_memdup(src, src_len) : NULL;
+    if (src_len > 0 && !*dst)
+        return MFD_RESOURCE_UNAVAILABLE;
+
+    undouser->userStatus |= flag;
+    return MFD_SUCCESS;
+}
+
+static void
+_usmDHUserKeyTable_restore_key(struct usmUser *user, struct usmUser *undouser,
+                               int for_auth)
+{
+    int             flag = for_auth ? USMDH_UNDO_AUTH_SAVED
+                                    : USMDH_UNDO_PRIV_SAVED;
+    u_char        **src = for_auth ? &undouser->authKey : &undouser->privKey;
+    size_t         *src_len = for_auth ? &undouser->authKeyLen
+                                       : &undouser->privKeyLen;
+    u_char        **dst = for_auth ? &user->authKey : &user->privKey;
+    size_t         *dst_len = for_auth ? &user->authKeyLen
+                                       : &user->privKeyLen;
+
+    if (!undouser || !(undouser->userStatus & flag))
+        return;
+
+    SNMP_FREE(*dst);
+    *dst = *src;
+    *dst_len = *src_len;
+    *src = NULL;
+    *src_len = 0;
+    undouser->userStatus &= ~flag;
+}
+
 int
 usmDHUserAuthKeyChange_undo_setup(usmDHUserKeyTable_rowreq_ctx *
                                   rowreq_ctx)
 {
-    struct usmUser *undouser;
+    struct usmUser *user;
 
     DEBUGMSGTL(("verbose:usmDHUserKeyTable:usmDHUserAuthKeyChange_undo_setup", "called\n"));
 
@@ -596,13 +655,11 @@ usmDHUserAuthKeyChange_undo_setup(usmDHUserKeyTable_rowreq_ctx *
      * copy usmDHUserAuthKeyChange and usmDHUserAuthKeyChange_len data
      * set rowreq_ctx->undo->usmDHUserAuthKeyChange from rowreq_ctx->data->usmDHUserAuthKeyChange
      */
-    undouser = rowreq_ctx->undo;
+    user = usmDHUserKeyTable_get_user(rowreq_ctx);
+    if (!user)
+        return MFD_ERROR;
 
-    undouser->authKeyLen = rowreq_ctx->data->authKeyLen;
-    undouser->authKey = netsnmp_memdup(rowreq_ctx->data->authKey,
-                                       rowreq_ctx->data->authKeyLen);
-
-    return MFD_SUCCESS;
+    return _usmDHUserKeyTable_save_key(user, rowreq_ctx->undo, 1);
 }                               /* usmDHUserAuthKeyChange_undo_setup */
 
 /**
@@ -621,6 +678,7 @@ usmDHUserAuthKeyChange_set(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx,
                            u_char *usmDHUserAuthKeyChange_val_ptr,
                            size_t usmDHUserAuthKeyChange_val_ptr_len)
 {
+    struct usmUser *user;
 
     DEBUGMSGTL(("verbose:usmDHUserKeyTable:usmDHUserAuthKeyChange_set",
                 "called\n"));
@@ -633,11 +691,13 @@ usmDHUserAuthKeyChange_set(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx,
      * TODO:461:M: |-> Set usmDHUserAuthKeyChange value.
      * set usmDHUserAuthKeyChange value in rowreq_ctx->data
      */
-    usmDHSetKey(rowreq_ctx->data, 1,
-                usmDHUserAuthKeyChange_val_ptr,
-                usmDHUserAuthKeyChange_val_ptr_len);
+    user = usmDHUserKeyTable_get_user(rowreq_ctx);
+    if (!user)
+        return MFD_ERROR;
 
-    return MFD_SUCCESS;
+    return usmDHSetKey(user, 1,
+                       usmDHUserAuthKeyChange_val_ptr,
+                       usmDHUserAuthKeyChange_val_ptr_len);
 }                               /* usmDHUserAuthKeyChange_set */
 
 /**
@@ -649,7 +709,7 @@ usmDHUserAuthKeyChange_set(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx,
 int
 usmDHUserAuthKeyChange_undo(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx)
 {
-    struct usmUser *undouser;
+    struct usmUser *user;
 
     DEBUGMSGTL(("verbose:usmDHUserKeyTable:usmDHUserAuthKeyChange_undo",
                 "called\n"));
@@ -663,12 +723,11 @@ usmDHUserAuthKeyChange_undo(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx)
      * copy usmDHUserAuthKeyChange and usmDHUserAuthKeyChange_len data
      * set rowreq_ctx->data->usmDHUserAuthKeyChange from rowreq_ctx->undo->usmDHUserAuthKeyChange
      */
-    undouser = rowreq_ctx->undo;
+    user = usmDHUserKeyTable_get_user(rowreq_ctx);
+    if (!user)
+        return MFD_SUCCESS;
 
-    undouser->authKeyLen = rowreq_ctx->data->authKeyLen;
-    SNMP_FREE(rowreq_ctx->data->authKey);
-    rowreq_ctx->data->authKey = undouser->authKey;
-    undouser->authKey = NULL;
+    _usmDHUserKeyTable_restore_key(user, rowreq_ctx->undo, 1);
 
     return MFD_SUCCESS;
 }                               /* usmDHUserAuthKeyChange_undo */
@@ -930,6 +989,8 @@ usmDHUserPrivKeyChange_check_value(usmDHUserKeyTable_rowreq_ctx *
                                    size_t
                                    usmDHUserPrivKeyChange_val_ptr_len)
 {
+    struct usmUser *user;
+
     DEBUGMSGTL(("verbose:usmDHUserKeyTable:usmDHUserPrivKeyChange_check_value", "called\n"));
 
     /** should never get a NULL pointer */
@@ -939,7 +1000,11 @@ usmDHUserPrivKeyChange_check_value(usmDHUserKeyTable_rowreq_ctx *
     /*
      * TODO:441:o: |-> Check for valid usmDHUserPrivKeyChange value.
      */
-    return usmDHUserCheckValue(rowreq_ctx->data, 0,
+    user = usmDHUserKeyTable_get_user(rowreq_ctx);
+    if (!user)
+        return MFD_NOT_VALID_NOW;
+
+    return usmDHUserCheckValue(user, 0,
                                usmDHUserPrivKeyChange_val_ptr,
                                usmDHUserPrivKeyChange_val_ptr_len);
 }                               /* usmDHUserPrivKeyChange_check_value */
@@ -967,7 +1032,7 @@ int
 usmDHUserPrivKeyChange_undo_setup(usmDHUserKeyTable_rowreq_ctx *
                                   rowreq_ctx)
 {
-    struct usmUser *undouser;
+    struct usmUser *user;
 
     DEBUGMSGTL(("verbose:usmDHUserKeyTable:usmDHUserPrivKeyChange_undo_setup", "called\n"));
 
@@ -981,13 +1046,11 @@ usmDHUserPrivKeyChange_undo_setup(usmDHUserKeyTable_rowreq_ctx *
      * copy usmDHUserPrivKeyChange and usmDHUserPrivKeyChange_len data
      * set rowreq_ctx->undo->usmDHUserPrivKeyChange from rowreq_ctx->data->usmDHUserPrivKeyChange
      */
-    undouser = rowreq_ctx->undo;
+    user = usmDHUserKeyTable_get_user(rowreq_ctx);
+    if (!user)
+        return MFD_ERROR;
 
-    undouser->privKeyLen = rowreq_ctx->data->privKeyLen;
-    undouser->privKey = netsnmp_memdup(rowreq_ctx->data->privKey,
-                                       rowreq_ctx->data->privKeyLen);
-
-    return MFD_SUCCESS;
+    return _usmDHUserKeyTable_save_key(user, rowreq_ctx->undo, 0);
 }                               /* usmDHUserPrivKeyChange_undo_setup */
 
 /**
@@ -1006,6 +1069,7 @@ usmDHUserPrivKeyChange_set(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx,
                            u_char *usmDHUserPrivKeyChange_val_ptr,
                            size_t usmDHUserPrivKeyChange_val_ptr_len)
 {
+    struct usmUser *user;
 
     DEBUGMSGTL(("verbose:usmDHUserKeyTable:usmDHUserPrivKeyChange_set",
                 "called\n"));
@@ -1018,11 +1082,13 @@ usmDHUserPrivKeyChange_set(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx,
      * TODO:461:M: |-> Set usmDHUserPrivKeyChange value.
      * set usmDHUserPrivKeyChange value in rowreq_ctx->data
      */
-    usmDHSetKey(rowreq_ctx->data, 0,
-                usmDHUserPrivKeyChange_val_ptr,
-                usmDHUserPrivKeyChange_val_ptr_len);
+    user = usmDHUserKeyTable_get_user(rowreq_ctx);
+    if (!user)
+        return MFD_ERROR;
 
-    return MFD_SUCCESS;
+    return usmDHSetKey(user, 0,
+                       usmDHUserPrivKeyChange_val_ptr,
+                       usmDHUserPrivKeyChange_val_ptr_len);
 }                               /* usmDHUserPrivKeyChange_set */
 
 /**
@@ -1034,7 +1100,7 @@ usmDHUserPrivKeyChange_set(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx,
 int
 usmDHUserPrivKeyChange_undo(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx)
 {
-    struct usmUser *undouser;
+    struct usmUser *user;
 
     DEBUGMSGTL(("verbose:usmDHUserKeyTable:usmDHUserPrivKeyChange_undo",
                 "called\n"));
@@ -1048,13 +1114,11 @@ usmDHUserPrivKeyChange_undo(usmDHUserKeyTable_rowreq_ctx * rowreq_ctx)
      * copy usmDHUserPrivKeyChange and usmDHUserPrivKeyChange_len data
      * set rowreq_ctx->data->usmDHUserPrivKeyChange from rowreq_ctx->undo->usmDHUserPrivKeyChange
      */
-    undouser = rowreq_ctx->undo;
+    user = usmDHUserKeyTable_get_user(rowreq_ctx);
+    if (!user)
+        return MFD_SUCCESS;
 
-    /** uncopy priv key */
-    undouser->privKeyLen = rowreq_ctx->data->privKeyLen;
-    SNMP_FREE(rowreq_ctx->data->privKey);
-    rowreq_ctx->data->privKey = undouser->privKey;
-    undouser->privKey = NULL;
+    _usmDHUserKeyTable_restore_key(user, rowreq_ctx->undo, 0);
 
     return MFD_SUCCESS;
 }                               /* usmDHUserPrivKeyChange_undo */

@@ -1,0 +1,70 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER "HOST-RESOURCES-MIB hrSWRunTable with newline in process comm"
+
+[ "$(uname -s)" = "Linux" ] || SKIP "Linux /proc/<pid>/stat only"
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIFNOT USING_HOST_DATA_ACCESS_SWRUN_MODULE
+SKIPIFNOT USING_HOST_HRSWRUNTABLE_MODULE
+command -v python3 >/dev/null 2>&1 || SKIP "python3 is not available"
+
+SNMPGET="${SNMP_UPDIR}/apps/snmpget"
+[ -x "$SNMPGET" ] || SKIP "snmpget is not compiled"
+
+TESTCOMMUNITY=testcommunity
+. ./Sv2cconfig
+
+cleanup_nl_proc() {
+    if [ -n "$helper_bg" ]; then
+        kill "$helper_bg" 2>/dev/null
+        wait "$helper_bg" 2>/dev/null
+        helper_bg=
+    fi
+}
+
+# Spawn a short-lived process whose /proc/<pid>/stat comm contains a newline.
+PIDFILE="$SNMP_TMPDIR/nl_proc.pid"
+helper_bg=
+SNMP_TEST_EXIT_HOOK=cleanup_nl_proc
+python3 -c '
+import ctypes, os, sys, time
+PR_SET_NAME = 15
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(PR_SET_NAME, b"A\nB", 0, 0, 0) != 0:
+    sys.exit(1)
+with open(sys.argv[1], "w") as f:
+    f.write(str(os.getpid()))
+time.sleep(15)
+' "$PIDFILE" &
+helper_bg=$!
+
+i=0
+while [ ! -s "$PIDFILE" ] && [ "$i" -lt 50 ]; do
+    SLEEP
+    i=`expr $i + 1`
+done
+if [ ! -s "$PIDFILE" ]; then
+    cleanup_nl_proc
+    SNMP_TEST_EXIT_HOOK=
+    SKIP "Could not spawn helper process with newline comm"
+fi
+child_pid=`cat "$PIDFILE"`
+
+STARTAGENT
+
+CAPTURE "$SNMPGET -On $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT .1.3.6.1.2.1.25.4.2.1.7.$child_pid"
+CHECK "^\\.1\\.3\\.6\\.1\\.2\\.1\\.25\\.4\\.2\\.1\\.7\\.$child_pid = INTEGER:"
+CHECKCOUNT 0 "Sanitizer"
+CHECKCOUNT 0 "runtime error"
+
+STOPAGENT
+
+cleanup_nl_proc
+SNMP_TEST_EXIT_HOOK=
+
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "Sanitizer"
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "runtime error"
+
+FINISHED

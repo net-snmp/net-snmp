@@ -111,48 +111,60 @@ typedef struct context_tree_ptr_s {
     subtree_context_cache *context_ptr;
 } context_tree_ptr;
 
-netsnmp_variable_list *
-nsModuleTable_get_first_data_point(void **my_loop_context,
-                                   void **my_data_context,
-                                   netsnmp_variable_list * put_index_data,
-                                   netsnmp_iterator_info *otherstuff)
+static subtree_context_cache *
+_skip_empty_contexts(subtree_context_cache *context_ptr)
 {
+    while (context_ptr && !context_ptr->first_subtree)
+        context_ptr = context_ptr->next;
+    return context_ptr;
+}
 
+static netsnmp_variable_list *
+_set_nsmodule_indexes(netsnmp_variable_list *put_index_data,
+                      const context_tree_ptr *ctree)
+{
     struct variable_list *vptr;
     u_long          ultmp;
-    context_tree_ptr *ctree;
-
-    ctree = SNMP_MALLOC_TYPEDEF(context_tree_ptr);
-
-    ctree->context_ptr = get_top_context_cache();
-    /* Skip empty context registrations */
-    while (!ctree->context_ptr->first_subtree) {
-        ctree->context_ptr = ctree->context_ptr->next;
-        if (!ctree->context_ptr) {
-            SNMP_FREE(ctree);
-            return NULL;
-        }
-    }
-    ctree->tree = ctree->context_ptr->first_subtree;
-
-    *my_loop_context = ctree;
-    *my_data_context = ctree->tree;
 
     vptr = put_index_data;
     snmp_set_var_value(vptr, ctree->context_ptr->context_name,
                        strlen(ctree->context_ptr->context_name));
 
     vptr = vptr->next_variable;
-    snmp_set_var_value(vptr,
-                       ctree->context_ptr->first_subtree->name_a,
-                       ctree->context_ptr->first_subtree->namelen *
-                       sizeof(oid));
+    snmp_set_var_value(vptr, ctree->tree->name_a,
+                       ctree->tree->namelen * sizeof(oid));
 
-    ultmp = ctree->context_ptr->first_subtree->priority;
+    ultmp = ctree->tree->priority;
     vptr = vptr->next_variable;
-    snmp_set_var_value(vptr, & ultmp, sizeof(ultmp));
+    snmp_set_var_value(vptr, &ultmp, sizeof(ultmp));
 
     return put_index_data;
+}
+
+netsnmp_variable_list *
+nsModuleTable_get_first_data_point(void **my_loop_context,
+                                   void **my_data_context,
+                                   netsnmp_variable_list * put_index_data,
+                                   netsnmp_iterator_info *otherstuff)
+{
+    context_tree_ptr *ctree;
+
+    ctree = SNMP_MALLOC_TYPEDEF(context_tree_ptr);
+    if (!ctree)
+        return NULL;
+
+    /* Skip empty context registrations */
+    ctree->context_ptr = _skip_empty_contexts(get_top_context_cache());
+    if (!ctree->context_ptr) {
+        SNMP_FREE(ctree);
+        return NULL;
+    }
+    ctree->tree = ctree->context_ptr->first_subtree;
+
+    *my_loop_context = ctree;
+    *my_data_context = ctree->tree;
+
+    return _set_nsmodule_indexes(put_index_data, ctree);
 }
 
 /** functionally the same as nsModuleTable_get_first_data_point, but
@@ -169,15 +181,16 @@ nsModuleTable_get_next_data_point(void **my_loop_context,
                                   struct variable_list *put_index_data,
                                   netsnmp_iterator_info *otherstuff)
 {
+    context_tree_ptr *ctree =
+        my_loop_context ? (context_tree_ptr *) *my_loop_context : NULL;
 
-    struct variable_list *vptr;
-    context_tree_ptr *ctree = (context_tree_ptr *) * my_loop_context;
-    u_long          ultmp;
+    if (!ctree || !ctree->context_ptr || !ctree->tree)
+        return NULL;
 
     if (ctree->tree->next)
         ctree->tree = ctree->tree->next;
     else {
-        ctree->context_ptr = ctree->context_ptr->next;
+        ctree->context_ptr = _skip_empty_contexts(ctree->context_ptr->next);
         if (!ctree->context_ptr) {
             return NULL;
         }
@@ -186,19 +199,7 @@ nsModuleTable_get_next_data_point(void **my_loop_context,
 
     *my_data_context = ctree->tree;
 
-    vptr = put_index_data;
-    snmp_set_var_value(vptr, ctree->context_ptr->context_name,
-                       strlen(ctree->context_ptr->context_name));
-
-    vptr = vptr->next_variable;
-    snmp_set_var_value(vptr, ctree->tree->name_a,
-                       ctree->tree->namelen * sizeof(oid));
-
-    ultmp = ctree->tree->priority;
-    vptr = vptr->next_variable;
-    snmp_set_var_value(vptr, & ultmp, sizeof(ultmp));
-
-    return put_index_data;
+    return _set_nsmodule_indexes(put_index_data, ctree);
 }
 
 /** handles requests for the nsModuleTable table, if anything else needs to be done */

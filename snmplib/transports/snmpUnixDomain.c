@@ -170,18 +170,35 @@ netsnmp_unix_recv(netsnmp_transport *t, void *buf, int size,
 
 
 
+static void
+_netsnmp_unix_disable_sigpipe(NETSNMP_SOCKET sock)
+{
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    int opt = 1;
+
+    setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
+#else
+    (void)sock;
+#endif
+}
+
 static int
 netsnmp_unix_send(netsnmp_transport *t, const void *buf, int size,
                   void **opaque, int *olength)
 {
     int rc = -1;
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
 
     if (t && NETSNMP_IS_VALID_SOCKET(t->sock)) {
         DEBUGMSGTL(("netsnmp_unix",
                     "send %d bytes to %p on fd %" NETSNMP_FMT_SKT "\n",
                     size, buf, t->sock));
         while (rc < 0) {
-            rc = sendto(t->sock, buf, size, 0, NULL, 0);
+            rc = sendto(t->sock, buf, size, flags, NULL, 0);
             if (rc < 0 && errno != EINTR) {
                 break;
             }
@@ -234,10 +251,13 @@ netsnmp_unix_accept(netsnmp_transport *t)
     sup = (sockaddr_un_pair *) malloc(sizeof(*sup));
 
     if (sup == NULL) {
+        int err = errno;
+
         /*
          * Indicate that the acceptance of this socket failed.
          */
         DEBUGMSGTL(("netsnmp_unix", "accept: malloc failed\n"));
+        errno = err;
         return NETSNMP_INVALID_SOCKET;
     }
     memset(sup, 0, sizeof(*sup));
@@ -247,12 +267,16 @@ netsnmp_unix_accept(netsnmp_transport *t)
         newsock = accept(t->sock, (struct sockaddr *) &farend, &farendlen);
 
         if (!NETSNMP_IS_VALID_SOCKET(newsock)) {
+            int err = errno;
+
             DEBUGMSGTL(("netsnmp_unix",
                         "accept failed errno %d \"%s\"\n",
-                        errno, strerror(errno)));
+                        err, strerror(err)));
             free(sup);
+            errno = err;
             return newsock;
         }
+        _netsnmp_unix_disable_sigpipe(newsock);
 
         if (t->data != NULL) {
             free(t->data);
@@ -370,6 +394,7 @@ netsnmp_unix_transport(const struct sockaddr_un *addr, int local)
         netsnmp_transport_free(t);
         return NULL;
     }
+    _netsnmp_unix_disable_sigpipe(t->sock);
 
     t->flags = NETSNMP_TRANSPORT_FLAG_STREAM;
 

@@ -1,0 +1,347 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER "Agent security regressions"
+
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIF NETSNMP_DISABLE_SET_SUPPORT
+SKIPIF NETSNMP_NO_WRITE_SUPPORT
+SKIPIF NETSNMP_DISABLE_MIB_LOADING
+
+SNMPGET="${SNMP_UPDIR}/apps/snmpget"
+SNMPSET="${SNMP_UPDIR}/apps/snmpset"
+SNMPWALK="${SNMP_UPDIR}/apps/snmpwalk"
+[ -x "$SNMPGET" ] && [ -x "$SNMPSET" ] && [ -x "$SNMPWALK" ] || SKIP "snmpget/snmpset/snmpwalk not compiled"
+
+snmp_write_access='all'
+TESTCOMMUNITY=testcommunity
+. ./Sv2cconfig
+
+if ISDEFINED USING_SNMPV3_USMUSER_MODULE; then
+    CONFIGAGENT "exactEngineID 0x80001f88017f000001"
+    CONFIGAGENT "usmUser 1 3 0x80001f88017f000001 \"u1165a\" \"u1165a\" .0.0 .1.3.6.1.6.3.10.1.1.3 0x0102030405060708090a0b0c0d0e0f1011121314 .1.3.6.1.6.3.10.1.2.4 0x0102030405060708090a0b0c0d0e0f10 \"\""
+    CONFIGAGENT "usmUser 1 3 0x80001f88017f000001 \"u1165b\" \"u1165b\" .0.0 .1.3.6.1.6.3.10.1.1.3 0x0102030405060708090a0b0c0d0e0f1011121314 .1.3.6.1.6.3.10.1.2.4 0x0102030405060708090a0b0c0d0e0f10 \"\""
+    CONFIGAGENT "usmUser 1 3 0x80001f88017f000001 \"u1169a\" \"u1169a\" .0.0 .1.3.6.1.6.3.10.1.1.3 0x0102030405060708090a0b0c0d0e0f1011121314 .1.3.6.1.6.3.10.1.2.1 \"\" \"\""
+    CONFIGAGENT "usmUser 1 3 0x80001f88017f000001 \"u1169b\" \"u1169b\" .0.0 .1.3.6.1.6.3.10.1.1.3 0x0102030405060708090a0b0c0d0e0f1011121314 .1.3.6.1.6.3.10.1.2.1 \"\" \"\""
+    CONFIGAGENT "usmUser 3 3 0x80001f88017f000001 \"u_notready\" \"u_notready\" .0.0 .1.3.6.1.6.3.10.1.1.1 \"\" .1.3.6.1.6.3.10.1.2.1 \"\" \"\""
+    if ISDEFINED HAVE_AES; then
+        CONFIGAGENT "usmUser 1 3 0x80001f88017f000001 \"u1155dh\" \"u1155dh\" .0.0 .1.3.6.1.6.3.10.1.1.3 0x0102030405060708090a0b0c0d0e0f1011121314 .1.3.6.1.6.3.10.1.2.4 0x0102030405060708090a0b0c0d0e0f10 \"\""
+    fi
+    # #1242 / #1214: oversized 114-byte engineID in usmUser must be ignored
+    BAD_EID="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    CONFIGAGENT "usmUser 1 3 \"$BAD_EID\" \"u1242\" \"u1242\" 0.0 0.0 \"aa\" 0.0 \"aa\" \"p\""
+    # #411: special characters in rouser/rwuser names and group name collisions
+    CONFIGAGENT 'createUser "m#a\"z'\''u m$a\"z'\''u"'
+    CONFIGAGENT 'rouser "m#a\"z'\''u m$a\"z'\''u" noauth'
+    CONFIGAGENT 'createUser u411@a'
+    CONFIGAGENT 'rouser u411@a noauth'
+    CONFIGAGENT 'createUser u411#a'
+    CONFIGAGENT 'rwuser u411#a noauth'
+    CONFIGAGENT 'createUser u411_long_prefix_1234567890_ro'
+    CONFIGAGENT 'rouser u411_long_prefix_1234567890_ro noauth'
+    CONFIGAGENT 'createUser u411_long_prefix_1234567890_rw'
+    CONFIGAGENT 'rwuser u411_long_prefix_1234567890_rw noauth'
+    printf '%s\n' 'createUser "u411\\bs"' 'rouser "u411\\bs" noauth' >> "$SNMP_CONFIG_FILE"
+    CONFIGAGENT 'createUser comm8'
+    CONFIGAGENT 'rouser comm8 auth'
+    if ISDEFINED USING_MIBII_VACM_CONF_MODULE; then
+        case "$SNMP_TRANSPORT_SPEC" in
+            udp6|tcp6) CONFIGAGENT "rwcommunity6 test411comm2" ;;
+            udp|tcp)   CONFIGAGENT "rwcommunity test411comm2" ;;
+        esac
+    fi
+fi
+
+if ISDEFINED USING_UTILITIES_OVERRIDE_MODULE; then
+    CONFIGAGENT "override -rw .1.3.6.1.4.1.8072.9999.1.0 integer 42"
+fi
+
+STARTAGENT
+
+AGENT="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+ARGS="$SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $AGENT"
+
+# #1242 / #1214: walking usmUserTable must not expose oversized engineID user
+if ISDEFINED USING_SNMPV3_USMUSER_MODULE; then
+    CAPTURE "$SNMPWALK $ARGS SNMP-USER-BASED-SM-MIB::usmUserSecurityName"
+    CHECKCOUNT 0 "u1242"
+fi
+
+# #1165 & #1169: enter write_usmUserPrivProtocol/AuthProtocol twice per PDU
+if ISDEFINED USING_SNMPV3_USMUSER_MODULE; then
+    EID="9.128.0.31.136.1.127.0.0.1"
+    # #1165: two usmUserPrivProtocol varbinds failing in RESERVE2 (FREE) and ACTION (UNDO)
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserPrivProtocol.$EID.\"u1165a\" o .1.3.6.1.6.3.10.1.2.1 SNMP-USER-BASED-SM-MIB::usmUserPrivProtocol.$EID.\"u1165b\" o .1.3.6.1.6.3.10.1.2.1 SNMP-USER-BASED-SM-MIB::usmUserPrivProtocol.$EID.\"u_notready\" o .1.3.6.1.6.3.10.1.2.4"
+    CHECK "inconsistentValue"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserPrivProtocol.$EID.\"u1165a\" o .1.3.6.1.6.3.10.1.2.1 SNMP-USER-BASED-SM-MIB::usmUserPrivProtocol.$EID.\"u1165b\" o .1.3.6.1.6.3.10.1.2.1 SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u_notready\" i 2"
+    CHECK "inconsistentValue"
+    # #1169: two usmUserAuthProtocol (noPriv) varbinds failing in RESERVE2 (FREE) and ACTION (UNDO)
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserAuthProtocol.$EID.\"u1169a\" o .1.3.6.1.6.3.10.1.1.1 SNMP-USER-BASED-SM-MIB::usmUserAuthProtocol.$EID.\"u1169b\" o .1.3.6.1.6.3.10.1.1.1 SNMP-USER-BASED-SM-MIB::usmUserAuthProtocol.$EID.\"u_notready\" o .1.3.6.1.6.3.10.1.1.3"
+    CHECK "inconsistentValue"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserAuthProtocol.$EID.\"u1169a\" o .1.3.6.1.6.3.10.1.1.1 SNMP-USER-BASED-SM-MIB::usmUserAuthProtocol.$EID.\"u1169b\" o .1.3.6.1.6.3.10.1.1.1 SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u_notready\" i 2"
+    CHECK "inconsistentValue"
+    # Verify agent is still responsive and did not double-free or alter protocols on FREE/UNDO
+    CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u1165a\""
+    CHECK "active"
+    CAPTURE "$SNMPGET -On $ARGS SNMP-USER-BASED-SM-MIB::usmUserPrivProtocol.$EID.\"u1165a\""
+    CHECK "= OID: \\.1\\.3\\.6\\.1\\.6\\.3\\.10\\.1\\.2\\.4$"
+    CAPTURE "$SNMPGET -On $ARGS SNMP-USER-BASED-SM-MIB::usmUserPrivProtocol.$EID.\"u1165b\""
+    CHECK "= OID: \\.1\\.3\\.6\\.1\\.6\\.3\\.10\\.1\\.2\\.4$"
+    CAPTURE "$SNMPGET -On $ARGS SNMP-USER-BASED-SM-MIB::usmUserAuthProtocol.$EID.\"u1169a\""
+    CHECK "= OID: \\.1\\.3\\.6\\.1\\.6\\.3\\.10\\.1\\.1\\.3$"
+    CAPTURE "$SNMPGET -On $ARGS SNMP-USER-BASED-SM-MIB::usmUserAuthProtocol.$EID.\"u1169b\""
+    CHECK "= OID: \\.1\\.3\\.6\\.1\\.6\\.3\\.10\\.1\\.1\\.3$"
+
+    # #291: empty UserName and multi-varbind usmUserStatus SET FREE/UNDO safety
+    EMPTY_STATUS=".1.3.6.1.6.3.15.1.2.2.1.13.$EID.0"
+    CAPTURE "$SNMPSET $ARGS $EMPTY_STATUS i 4"
+    CHECK "noCreation"
+    CAPTURE "$SNMPSET $ARGS $EMPTY_STATUS i 5"
+    CHECK "noCreation"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u1165a\" i 1 SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u291new\" i 4 $EMPTY_STATUS i 4"
+    CHECK "noCreation"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u291new\" i 4 SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u291new\" i 4"
+    CHECK "inconsistentValue"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u291new\" i 5 SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u_notready\" i 2"
+    CHECK "inconsistentValue"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u1165a\" i 2 SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u_notready\" i 2"
+    CHECK "inconsistentValue"
+    CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u1165a\""
+    CHECK "active"
+    CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u291new\""
+    CHECK "No Such Instance"
+
+    # Reject wrong-type, short, or NULL usmUserStorageType SET values
+    CAPTURE "$SNMPSET -Ir $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" s x"
+    CHECK "wrongType"
+    CAPTURE "$SNMPSET -Ir $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" n x"
+    CHECK "wrongType"
+
+    # Multi-varbind usmUserStorageType FREE/UNDO isolation
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" i 2"
+    CHECK "volatile"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" i 3 SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165b\" i 2 SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u_notready\" i 5"
+    CHECK "wrongValue"
+    CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\""
+    CHECK "volatile"
+    CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165b\""
+    CHECK "nonVolatile"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" i 3 SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165b\" i 2 SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u_notready\" i 2"
+    CHECK "inconsistentValue"
+    CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\""
+    CHECK "volatile"
+    CAPTURE "$SNMPGET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165b\""
+    CHECK "nonVolatile"
+    CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStorageType.$EID.\"u1165a\" i 3"
+    CHECK "nonVolatile"
+fi
+
+
+# #1211: removed override -rw must not persist across SIGHUP
+if ISDEFINED USING_UTILITIES_OVERRIDE_MODULE; then
+    if ISDEFINED HAVE_SIGHUP; then
+        CAPTURE "$SNMPGET $ARGS .1.3.6.1.4.1.8072.9999.1.0"
+        CHECK "INTEGER: 42"
+        grep -v "override -rw .1.3.6.1.4.1.8072.9999.1.0" "$SNMP_CONFIG_FILE" > "$SNMP_TMPDIR/snmpd.conf.new"
+        mv "$SNMP_TMPDIR/snmpd.conf.new" "$SNMP_CONFIG_FILE"
+        HUPAGENT
+        CAPTURE "$SNMPGET $ARGS .1.3.6.1.4.1.8072.9999.1.0"
+        CHECK "No Such"
+    fi
+fi
+
+# #1155: pingCtlRowStatus destroy+UNDO must preserve pingResults
+if ISDEFINED USING_DISMAN_PING_PINGCTLTABLE_MODULE; then
+    CAPTURE "$SNMPSET $ARGS DISMAN-PING-MIB::pingCtlRowStatus.\"o\".\"p\" i 5"
+    CHECK "^DISMAN-PING-MIB::pingCtlRowStatus.*createAndWait"
+    CAPTURE "$SNMPSET $ARGS DISMAN-PING-MIB::pingCtlTargetAddressType.\"o\".\"p\" i 1 DISMAN-PING-MIB::pingCtlTargetAddress.\"o\".\"p\" s 127.0.0.1 DISMAN-PING-MIB::pingCtlFrequency.\"o\".\"p\" u 3600 DISMAN-PING-MIB::pingCtlAdminStatus.\"o\".\"p\" i 1"
+    CHECK "^DISMAN-PING-MIB::pingCtlAdminStatus.*enabled"
+    CAPTURE "$SNMPSET $ARGS DISMAN-PING-MIB::pingCtlRowStatus.\"o\".\"p\" i 1"
+    CHECK "^DISMAN-PING-MIB::pingCtlRowStatus.*active"
+    if ISDEFINED USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE; then
+        CAPTURE "$SNMPSET $ARGS DISMAN-PING-MIB::pingCtlRowStatus.\"o\".\"p\" i 6 .1.3.6.1.2.1.88.1.2.5.1.1.1.111.110.111 i 1"
+        CHECK "Error in packet"
+        CAPTURE "$SNMPGET $ARGS DISMAN-PING-MIB::pingResultsIpTargetAddress.\"o\".\"p\""
+        CHECK "^DISMAN-PING-MIB::pingResultsIpTargetAddress.*127\\.0\\.0\\.1"
+    fi
+    CAPTURE "$SNMPSET $ARGS DISMAN-PING-MIB::pingCtlRowStatus.\"o\".\"p\" i 6"
+    CHECK "^DISMAN-PING-MIB::pingCtlRowStatus.*destroy"
+fi
+
+# #1221: traceRouteCtlInitialTtl = 0 must be rejected
+if ISDEFINED USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE; then
+    CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.\"o\".\"t\" i 5"
+    CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.*createAndWait"
+    CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlInitialTtl.\"o\".\"t\" u 0"
+    CHECK "wrongValue"
+    # #1155: traceRouteCtlRowStatus destroy+UNDO must preserve traceRouteResults
+    CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlTargetAddressType.\"o\".\"t\" i 1 DISMAN-TRACEROUTE-MIB::traceRouteCtlTargetAddress.\"o\".\"t\" s 127.0.0.1 DISMAN-TRACEROUTE-MIB::traceRouteCtlFrequency.\"o\".\"t\" u 3600 DISMAN-TRACEROUTE-MIB::traceRouteCtlAdminStatus.\"o\".\"t\" i 1"
+    CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteCtlAdminStatus.*enabled"
+    CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.\"o\".\"t\" i 1"
+    CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.*active"
+    if ISDEFINED USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE; then
+        CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.\"o\".\"t\" i 6 .1.3.6.1.2.1.88.1.2.5.1.1.1.111.110.111 i 1"
+        CHECK "Error in packet"
+        CAPTURE "$SNMPGET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteResultsIpTgtAddr.\"o\".\"t\""
+        CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteResultsIpTgtAddr.*127\\.0\\.0\\.1"
+    fi
+    CAPTURE "$SNMPSET $ARGS DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.\"o\".\"t\" i 6"
+    CHECK "^DISMAN-TRACEROUTE-MIB::traceRouteCtlRowStatus.*destroy"
+fi
+
+# #1155: nsVacmAccessTable create/UNDO rollback, authType validation, and vacmAccessStatus destroy UAF
+if ISDEFINED USING_AGENT_NSVACMACCESSTABLE_MODULE &&
+   ISDEFINED USING_MIBII_VACM_VARS_MODULE; then
+    CAPTURE "$SNMPSET $ARGS NET-SNMP-VACM-MIB::nsVacmStatus.\"g1155\".\"c\".3.1.\"read\" i 4 NET-SNMP-VACM-MIB::nsVacmViewName.\"g1155\".\"c\".3.1.\"read\" s v1"
+    CHECK "^NET-SNMP-VACM-MIB::nsVacmViewName.*= STRING: v1$"
+    CAPTURE "$SNMPGET $ARGS NET-SNMP-VACM-MIB::nsVacmViewName.\"g1155\".\"c\".3.1.\"read\""
+    CHECK "= STRING: v1$"
+    # Reject invalid authType tokens (>= 20 bytes / unknown) on all columns without orphan RS_NOTREADY
+    CAPTURE "$SNMPSET $ARGS NET-SNMP-VACM-MIB::nsVacmStatus.\"gbad\".\"c\".3.1.\"twentybyteslongtoken0\" i 4"
+    CHECK "Error in packet"
+    CAPTURE "$SNMPGET $ARGS SNMP-VIEW-BASED-ACM-MIB::vacmAccessStatus.\"gbad\".\"c\".3.1"
+    CHECK "No Such"
+    CAPTURE "$SNMPSET $ARGS NET-SNMP-VACM-MIB::nsVacmViewName.\"g1155\".\"c\".3.1.\"bogus\" s v1"
+    CHECK "Error in packet"
+    CAPTURE "$SNMPSET $ARGS .1.3.6.1.4.1.8072.1.9.1.1.5.0.1.99.3.1.4.114.101.97.100 i 4"
+    CHECK "Error in packet"
+    CAPTURE "$SNMPSET $ARGS NET-SNMP-VACM-MIB::nsVacmStatus.\"g1155\".\"c\".3.4.\"read\" i 4"
+    CHECK "Error in packet"
+    CAPTURE "$SNMPSET $ARGS SNMP-VIEW-BASED-ACM-MIB::vacmAccessStatus.\"g1155\".\"c\".3.1 i 6 NET-SNMP-VACM-MIB::nsVacmViewName.\"g1155\".\"c\".3.1.\"read\" s v2 NET-SNMP-VACM-MIB::nsVacmContextMatch.\"g1155\".\"c\".3.1.\"read\" i 2"
+    CHECK "^SNMP-VIEW-BASED-ACM-MIB::vacmAccessStatus.*= INTEGER: destroy"
+    CAPTURE "$SNMPGET $ARGS SNMP-VIEW-BASED-ACM-MIB::vacmAccessStatus.\"g1155\".\"c\".3.1"
+    CHECK "No Such"
+    if ISDEFINED USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE; then
+        CAPTURE "$SNMPSET $ARGS NET-SNMP-VACM-MIB::nsVacmStatus.\"g1155f\".\"c\".3.1.\"read\" i 4 .1.3.6.1.2.1.88.1.2.5.1.1.1.111.110.111 i 1"
+        CHECK "Error in packet"
+        CAPTURE "$SNMPGET $ARGS SNMP-VIEW-BASED-ACM-MIB::vacmAccessStatus.\"g1155f\".\"c\".3.1"
+        CHECK "No Such"
+    fi
+fi
+
+# #1202: two SET varbinds for snmpNotifyFilterProfileName (long then short)
+if ISDEFINED USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_MODULE; then
+    CAPTURE "$SNMPSET $ARGS SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileRowStatus.116.49.50.48.50 i 5 SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileName.116.49.50.48.50 s aaaaaaaaaaaaaaaaaaaa SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileName.116.49.50.48.50 s b"
+    CHECK "^SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileName.*STRING: b$"
+    CAPTURE "$SNMPSET $ARGS SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileRowStatus.116.49.50.48.50 i 6 SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileName.116.49.50.48.50 s c"
+    CHECK "^SNMP-NOTIFICATION-MIB::snmpNotifyFilterProfileRowStatus.*INTEGER: destroy"
+fi
+
+# #1178, #1162 & #1243: TLSTM active-row check, storageType tweak, and destroy+column COMMIT
+if ISDEFINED USING_TLSTM_MIB_SNMPTLSTMCERTTOTSNTABLE_SNMPTLSTMCERTTOTSNTABLE_MODULE; then
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.1 i 4 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNFingerprint.1 x 02000102030405060708090a0b0c0d0e0f10111213 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNMapType.1 o .1.3.6.1.2.1.198.1.1.1 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNData.1 s alice"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.1 = INTEGER: createAndGo"
+    # Tweaking storageType on an active row must not pass NULL fingerprint to _map_compare() (#1243)
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNStorageType.1 i 3"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNStorageType\\.1 = INTEGER: nonVolatile"
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNStorageType.1 i 2"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNStorageType\\.1 = INTEGER: volatile"
+    # Active-row modification of mapType must fail (#1178)
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNMapType.1 o .1.3.6.1.2.1.198.1.1.2"
+    CHECK "notWritable"
+    # Destroy row + touch storageType in same SET must not NULL-deref (#1162)
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.1 i 2"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.1 = INTEGER: notInService"
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.1 i 6 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNStorageType.1 i 3"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.1 = INTEGER: destroy"
+    # Active -> notInService + empty Data must transition to notReady (#1162)
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.2 i 4 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNMapType.2 o .1.3.6.1.2.1.198.1.1.1 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNData.2 s bob SNMP-TLS-TM-MIB::snmpTlstmCertToTSNFingerprint.2 x 02000102030405060708090a0b0c0d0e0f10111214"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.2 = INTEGER: createAndGo"
+    NEWOUTPUTFILE
+    $DYNAMIC_ANALYZER "$SNMPSET" $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.2 i 2 SNMP-TLS-TM-MIB::snmpTlstmCertToTSNData.2 s "" > "$junkoutputfile" 2>&1
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.2 = INTEGER: notInService"
+    CHECKCOUNT 0 "Sanitizer"
+    CHECKCOUNT 0 "runtime error"
+    CAPTURE "$SNMPGET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.2"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.2 = INTEGER: notReady"
+    CAPTURE "$SNMPSET $ARGS SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus.2 i 6"
+    CHECK "^SNMP-TLS-TM-MIB::snmpTlstmCertToTSNRowStatus\\.2 = INTEGER: destroy"
+fi
+
+# #1155: usmUserStatus destroy alongside usmDHUserKeyTable COMMIT must not UAF
+if ISDEFINED USING_SNMPV3_USMUSER_MODULE; then
+    if ISDEFINED HAVE_AES; then
+        if ISDEFINED USING_SNMP_USM_DH_OBJECTS_MIB_USMDHUSERKEYTABLE_MODULE; then
+            EID="9.128.0.31.136.1.127.0.0.1"
+            DH_AUTH_HEX=`"$SNMPGET" -Ox -Ov -Oq -$snmp_version -c "$TESTCOMMUNITY" "$AGENT" "SNMP-USM-DH-OBJECTS-MIB::usmDHUserAuthKeyChange.$EID.\"u1155dh\"" | sed 's/^Hex-STRING://' | tr -d ' \r\n"'`
+            DH_PRIV_HEX=`"$SNMPGET" -Ox -Ov -Oq -$snmp_version -c "$TESTCOMMUNITY" "$AGENT" "SNMP-USM-DH-OBJECTS-MIB::usmDHUserPrivKeyChange.$EID.\"u1155dh\"" | sed 's/^Hex-STRING://' | tr -d ' \r\n"'`
+            CAPTURE "$SNMPSET $ARGS SNMP-USER-BASED-SM-MIB::usmUserStatus.$EID.\"u1155dh\" i 6 SNMP-USM-DH-OBJECTS-MIB::usmDHUserAuthKeyChange.$EID.\"u1155dh\" x $DH_AUTH_HEX$DH_AUTH_HEX SNMP-USM-DH-OBJECTS-MIB::usmDHUserPrivKeyChange.$EID.\"u1155dh\" x $DH_PRIV_HEX$DH_PRIV_HEX"
+            CHECK "^SNMP-USER-BASED-SM-MIB::usmUserStatus.*= INTEGER: destroy"
+            CAPTURE "$SNMPGET $ARGS SNMP-USM-DH-OBJECTS-MIB::usmDHUserAuthKeyChange.$EID.\"u1155dh\""
+            CHECK "No Such"
+        fi
+    fi
+fi
+
+# #411: quoted/special USM user access and non-colliding rouser/rwuser groups
+if ISDEFINED USING_SNMPV3_USMUSER_MODULE; then
+    if ISDEFINED USING_MIBII_SYSTEM_MIB_MODULE; then
+        U411_RO_OID="SNMPv2-MIB::sysUpTime.0"
+        U411_RO_EXPECT="Timeticks:"
+    else
+        U411_RO_OID="SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0"
+        U411_RO_EXPECT="INTEGER:"
+    fi
+
+    U411_QUOTED='m#a"z'\''u m$a"z'\''u'
+    NEWOUTPUTFILE
+    $DYNAMIC_ANALYZER "$SNMPGET" $SNMP_FLAGS -v3 -l noAuthNoPriv -u "$U411_QUOTED" "$AGENT" "$U411_RO_OID" > "$junkoutputfile" 2>&1
+    CHECK "$U411_RO_EXPECT"
+    NEWOUTPUTFILE
+    $DYNAMIC_ANALYZER "$SNMPSET" $SNMP_FLAGS -v3 -l noAuthNoPriv -u "$U411_QUOTED" "$AGENT" SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0 i 0 > "$junkoutputfile" 2>&1
+    CHECK "Error in packet"
+    CHECK "noAccess"
+
+    CAPTURE "$SNMPGET $SNMP_FLAGS -v3 -l noAuthNoPriv -u u411@a $AGENT $U411_RO_OID"
+    CHECK "$U411_RO_EXPECT"
+    CAPTURE "$SNMPSET $SNMP_FLAGS -v3 -l noAuthNoPriv -u u411@a $AGENT SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0 i 0"
+    CHECK "Error in packet"
+    CHECK "noAccess"
+
+    SPIN=`"$SNMPGET" -Ov -Oq $SNMP_FLAGS -v3 -l noAuthNoPriv -u u411#a "$AGENT" SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0`
+    CAPTURE "$SNMPSET $SNMP_FLAGS -v3 -l noAuthNoPriv -u u411#a $AGENT SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0 i $SPIN"
+    CHECK "^SNMP-USER-BASED-SM-MIB::usmUserSpinLock\\.0 = INTEGER: $SPIN$"
+
+    CAPTURE "$SNMPGET $SNMP_FLAGS -v3 -l noAuthNoPriv -u u411_long_prefix_1234567890_ro $AGENT $U411_RO_OID"
+    CHECK "$U411_RO_EXPECT"
+    CAPTURE "$SNMPSET $SNMP_FLAGS -v3 -l noAuthNoPriv -u u411_long_prefix_1234567890_ro $AGENT SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0 i 0"
+    CHECK "Error in packet"
+    CHECK "noAccess"
+
+    SPIN=`"$SNMPGET" -Ov -Oq $SNMP_FLAGS -v3 -l noAuthNoPriv -u u411_long_prefix_1234567890_rw $AGENT SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0`
+    CAPTURE "$SNMPSET $SNMP_FLAGS -v3 -l noAuthNoPriv -u u411_long_prefix_1234567890_rw $AGENT SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0 i $SPIN"
+    CHECK "^SNMP-USER-BASED-SM-MIB::usmUserSpinLock\\.0 = INTEGER: $SPIN$"
+
+    U411_BS=`printf '%s' 'u411\bs'`
+    NEWOUTPUTFILE
+    $DYNAMIC_ANALYZER "$SNMPGET" $SNMP_FLAGS -v3 -l noAuthNoPriv -u "$U411_BS" "$AGENT" "$U411_RO_OID" > "$junkoutputfile" 2>&1
+    CHECK "$U411_RO_EXPECT"
+    NEWOUTPUTFILE
+    $DYNAMIC_ANALYZER "$SNMPSET" $SNMP_FLAGS -v3 -l noAuthNoPriv -u "$U411_BS" "$AGENT" SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0 i 0 > "$junkoutputfile" 2>&1
+    CHECK "Error in packet"
+    CHECK "noAccess"
+
+    CAPTURE "$SNMPGET $SNMP_FLAGS -v3 -l noAuthNoPriv -u comm8 $AGENT $U411_RO_OID"
+    CHECK "Error in packet"
+    CHECK "authorizationError"
+    CAPTURE "$SNMPSET $SNMP_FLAGS -v3 -l noAuthNoPriv -u comm8 $AGENT SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0 i 0"
+    CHECK "Error in packet"
+    CHECK "authorizationError"
+    if ISDEFINED USING_MIBII_VACM_CONF_MODULE; then
+        case "$SNMP_TRANSPORT_SPEC" in
+            udp|tcp|udp6|tcp6)
+                SPIN=`"$SNMPGET" -Ov -Oq $SNMP_FLAGS -v2c -c test411comm2 $AGENT SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0`
+                CAPTURE "$SNMPSET $SNMP_FLAGS -v2c -c test411comm2 $AGENT SNMP-USER-BASED-SM-MIB::usmUserSpinLock.0 i $SPIN"
+                CHECK "^SNMP-USER-BASED-SM-MIB::usmUserSpinLock\\.0 = INTEGER: $SPIN$"
+                ;;
+        esac
+    fi
+fi
+
+STOPAGENT
+
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "Sanitizer"
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "runtime error"
+
+FINISHED

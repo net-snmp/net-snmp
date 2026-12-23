@@ -64,22 +64,38 @@ netsnmp_feature_require(free_agent_snmp_session_by_session);
 struct agentx_master_session_el {
     netsnmp_session *session;
     struct agentx_master_session_el *next;
+    unsigned int alarm_id;
 };
 static struct agentx_master_session_el *master_sessions = NULL;
+static netsnmp_session *active_send_session = NULL;
+
+static struct agentx_master_session_el *
+_agentx_find_master_session(const netsnmp_session *session)
+{
+    struct agentx_master_session_el *el = master_sessions;
+
+    while (el) {
+        if (el->session == session)
+            return el;
+        el = el->next;
+    }
+    return NULL;
+}
 
 void agentx_register_session(netsnmp_session *session)
 {
-    struct agentx_master_session_el *el = master_sessions;
-    while (el) {
-        if (el->session == session)
-            return;
-        el = el->next;
-    }
-    el = malloc(sizeof(*el));
+    struct agentx_master_session_el *el;
+
+    if (_agentx_find_master_session(session))
+        return;
+    el = calloc(1, sizeof(*el));
     if (el) {
         el->session = session;
         el->next = master_sessions;
         master_sessions = el;
+    } else {
+        snmp_log(LOG_ERR, "agentx/master: failed to register session\n");
+        snmp_close(session);
     }
 }
 
@@ -92,6 +108,8 @@ void agentx_unregister_session(netsnmp_session *session)
                 prev->next = el->next;
             else
                 master_sessions = el->next;
+            if (el->alarm_id != 0)
+                snmp_alarm_unregister(el->alarm_id);
             free(el);
             return;
         }
@@ -103,16 +121,49 @@ void agentx_unregister_session(netsnmp_session *session)
 static int
 shutdown_master_callback(int majorID, int minorID, void *serve, void *client)
 {
-    struct agentx_master_session_el *el = master_sessions, *next;
-    while (el) {
-        next = el->next;
-        close_agentx_session(el->session, -1);
-        snmp_close(el->session);
+    struct agentx_master_session_el *el;
+
+    while ((el = master_sessions) != NULL) {
+        netsnmp_session *session = el->session;
+
+        master_sessions = el->next;
+        if (el->alarm_id != 0)
+            snmp_alarm_unregister(el->alarm_id);
         free(el);
-        el = next;
+        close_agentx_session(session, -1);
+        snmp_close(session);
     }
-    master_sessions = NULL;
     return SNMPERR_SUCCESS;
+}
+
+static void
+_agentx_deferred_close_cb(unsigned int clientreg, void *clientarg)
+{
+    netsnmp_session *session = clientarg;
+    struct agentx_master_session_el *el;
+
+    (void)clientreg;
+    el = _agentx_find_master_session(session);
+    if (!el)
+        return;
+    el->alarm_id = 0;
+    agentx_unregister_session(session);
+    close_agentx_session(session, -1);
+    snmp_close(session);
+}
+
+static void
+_agentx_schedule_close_master_session(netsnmp_session *session)
+{
+    struct agentx_master_session_el *el =
+        _agentx_find_master_session(session);
+
+    if (!el || el->alarm_id != 0)
+        return;
+    el->alarm_id = snmp_alarm_register(0, 0, _agentx_deferred_close_cb,
+                                       session);
+    if (el->alarm_id == 0)
+        snmp_log(LOG_ERR, "agentx/master: failed to schedule session close\n");
 }
 
 static void
@@ -182,6 +233,8 @@ real_init_master(void)
     DEBUGMSGTL(("agentx/master", "initializing...\n"));
     snmp_sess_init(&sess);
     sess.version = AGENTX_VERSION_1;
+    sess.rcvMsgMaxSize = SNMP_MAX_PACKET_LEN;
+    sess.sndMsgMaxSize = SNMP_MAX_PACKET_LEN;
     sess.flags |= SNMP_FLAGS_STREAM_SOCKET;
     sess.timeout = netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
                                       NETSNMP_DS_AGENT_AGENTX_TIMEOUT);
@@ -317,16 +370,184 @@ netsnmp_create_delegated_box(void *val_ptr)
 }
 
 static void
-netsnmp_delete_delegated_box(netsnmp_refcnt_void * box)
+netsnmp_release_delegated_box(netsnmp_refcnt_void *box)
 {
     if (box) {
         box->refcnt--;
-        box->val = 0;
         if (box->refcnt <= 0)
-	    SNMP_FREE(box);
+            SNMP_FREE(box);
     }
 }
 
+static void
+netsnmp_delete_delegated_box(netsnmp_refcnt_void * box)
+{
+    if (box) {
+        box->val = 0;
+        netsnmp_release_delegated_box(box);
+    }
+}
+
+static int
+_agentx_error_for_mode(int mode)
+{
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    if (mode == MODE_SET_UNDO)
+        return SNMP_ERR_UNDOFAILED;
+    if (mode == MODE_SET_COMMIT)
+        return SNMP_ERR_COMMITFAILED;
+#else
+    (void)mode;
+#endif
+    return SNMP_ERR_GENERR;
+}
+
+static void
+_agentx_set_sent_error_all(netsnmp_agent_request_info *reqinfo,
+                           netsnmp_request_info *requests, int err);
+
+static void
+_agentx_set_mode_error(netsnmp_agent_request_info *reqinfo,
+                       netsnmp_request_info *requests, int all)
+{
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    /*
+     * MODE_SET_FREE only cleans up after an earlier RESERVE1/RESERVE2 error;
+     * do not overwrite request->status with SNMP_ERR_GENERR.
+     */
+    if (reqinfo->mode == MODE_SET_FREE)
+        return;
+#endif
+    if (all)
+        _agentx_set_sent_error_all(reqinfo, requests,
+                                   _agentx_error_for_mode(reqinfo->mode));
+    else
+        netsnmp_set_request_error(reqinfo, requests,
+                                  _agentx_error_for_mode(reqinfo->mode));
+}
+
+
+static int
+_agentx_is_inclusive_pass1(const netsnmp_agent_request_info *reqinfo)
+{
+    return reqinfo && reqinfo->mode == MODE_GET && reqinfo->asp &&
+        (reqinfo->asp->oldmode == SNMP_MSG_GETNEXT ||
+         reqinfo->asp->oldmode == SNMP_MSG_GETBULK);
+}
+
+static netsnmp_request_info *
+_agentx_next_sent_request(const netsnmp_agent_request_info *reqinfo,
+                          netsnmp_request_info *request)
+{
+    if (!_agentx_is_inclusive_pass1(reqinfo))
+        return request;
+
+    while (request && request->requestvb &&
+           request->requestvb->type == SNMP_NOSUCHOBJECT)
+        request = request->next;
+    return request;
+}
+
+static void
+_agentx_clear_inclusive(const netsnmp_agent_request_info *reqinfo,
+                        netsnmp_request_info *requests)
+{
+    netsnmp_request_info *request;
+
+    if (_agentx_is_inclusive_pass1(reqinfo))
+        return;
+
+    for (request = requests; request; request = request->next)
+        request->inclusive = 0;
+}
+
+static void
+_agentx_set_sent_error_all(netsnmp_agent_request_info *reqinfo,
+                           netsnmp_request_info *requests, int err)
+{
+    netsnmp_request_info *request;
+    int marked = 0;
+
+    if (!reqinfo || !_agentx_is_inclusive_pass1(reqinfo)) {
+        netsnmp_request_set_error_all(requests, err);
+        return;
+    }
+    for (request = _agentx_next_sent_request(reqinfo, requests); request;
+         request = _agentx_next_sent_request(reqinfo, request->next)) {
+        netsnmp_set_request_error(reqinfo, request, err);
+        marked = 1;
+    }
+    if (!marked)
+        netsnmp_request_set_error_all(requests, err);
+}
+
+static int
+_agentx_fail_response(netsnmp_delegated_cache *cache,
+                      netsnmp_refcnt_void *cache_box,
+                      netsnmp_request_info *requests)
+{
+    _agentx_clear_inclusive(cache ? cache->reqinfo : NULL, requests);
+    netsnmp_handler_mark_requests_as_delegated(requests,
+                                               REQUEST_IS_NOT_DELEGATED);
+    _agentx_set_sent_error_all(cache ? cache->reqinfo : NULL, requests,
+                               SNMP_ERR_GENERR);
+    netsnmp_free_delegated_cache(cache);
+    netsnmp_delete_delegated_box(cache_box);
+    return 1;
+}
+
+static int
+_agentx_valid_response_varbind(int mode, const netsnmp_variable_list *var)
+{
+    switch (var->type) {
+    case ASN_NULL:
+#ifdef NETSNMP_WITH_OPAQUE_SPECIAL_TYPES
+    case ASN_APP_UNION:
+#endif
+    case ASN_PRIV_INCL_RANGE:
+    case ASN_PRIV_EXCL_RANGE:
+    case ASN_PRIV_DELEGATED:
+    case ASN_PRIV_IMPLIED_OCTET_STR:
+    case ASN_PRIV_IMPLIED_OBJECT_ID:
+    case ASN_PRIV_RETRY:
+    case ASN_PRIV_STOP:
+        return 0;
+    case ASN_IPADDRESS:
+        return var->val_len == 4;
+    case SNMP_NOSUCHOBJECT:
+    case SNMP_NOSUCHINSTANCE:
+        return mode == MODE_GET;
+    case SNMP_ENDOFMIBVIEW:
+        return mode != MODE_GET;
+    default:
+        return 1;
+    }
+}
+
+static void
+_agentx_close_master_session(netsnmp_session *session, int close_transport,
+                             int close_on_null_sess)
+{
+    struct session_list *s = close_transport ? snmp_sess_pointer(session) :
+        NULL;
+
+    agentx_unregister_session(session);
+    if (s != NULL) {
+        netsnmp_transport *t = snmp_sess_transport(s);
+
+        close_agentx_session(session, -1);
+        if (t != NULL) {
+            DEBUGMSGTL(("agentx/master", "close transport\n"));
+            t->f_close(t);
+        } else {
+            DEBUGMSGTL(("agentx/master", "NULL transport??\n"));
+        }
+    } else if (close_on_null_sess) {
+        close_agentx_session(session, -1);
+    } else {
+        DEBUGMSGTL(("agentx/master", "NULL sess_pointer??\n"));
+    }
+}
 
         /*
          * Handle the response from an AgentX subagent,
@@ -338,63 +559,65 @@ agentx_got_response(int operation,
                     int reqid, netsnmp_pdu *pdu, void *magic)
 {
     netsnmp_refcnt_void *cache_box = magic;
-    netsnmp_delegated_cache *cache = cache_box ? cache_box->val : NULL;
+    netsnmp_delegated_cache *raw_cache = cache_box ? cache_box->val : NULL;
+    netsnmp_delegated_cache *cache;
     int             i, ret;
     netsnmp_request_info *requests, *request;
     netsnmp_variable_list *var;
 
-    cache = netsnmp_handler_check_cache(cache);
+    if (operation == NETSNMP_CALLBACK_OP_RESEND) {
+        DEBUGMSGTL(("agentx/master", "resend on session %8p req=0x%x\n",
+                    session, (unsigned)reqid));
+        return 0;
+    }
+
+    cache = netsnmp_handler_check_cache(raw_cache);
     if (!cache) {
         DEBUGMSGTL(("agentx/master", "response too late on session %8p\n",
                     session));
         /* response is too late, free the cache */
-        if (magic) {
-            netsnmp_free_delegated_cache(cache);
+        if (raw_cache)
+            netsnmp_free_delegated_cache(raw_cache);
+        if (magic)
             netsnmp_delete_delegated_box(cache_box);
-	}
         return 1;
     }
     requests = cache->requests;
 
     switch (operation) {
-    case NETSNMP_CALLBACK_OP_TIMED_OUT:{
-            struct session_list *s = snmp_sess_pointer(session);
-            DEBUGMSGTL(("agentx/master", "timeout on session %8p req=0x%x\n",
-                        session, (unsigned)reqid));
+    case NETSNMP_CALLBACK_OP_TIMED_OUT: {
+        netsnmp_request_info *first_sent;
 
-            netsnmp_handler_mark_requests_as_delegated(requests,
-                                       REQUEST_IS_NOT_DELEGATED);
-            netsnmp_set_request_error(cache->reqinfo, requests,
-                                      /* XXXWWW: should be index=0 */
-                                      SNMP_ERR_GENERR);
+        DEBUGMSGTL(("agentx/master", "timeout on session %8p req=0x%x\n",
+                    session, (unsigned)reqid));
 
-            /*
-             * This is a bit sledgehammer because the other sessions on this
-             * transport may be okay (e.g. some thread in the subagent has
-             * wedged, but the others are alright).  OTOH the overwhelming
-             * probability is that the whole agent has died somehow.  
-             */
+        _agentx_clear_inclusive(cache->reqinfo, requests);
+        netsnmp_handler_mark_requests_as_delegated(requests,
+                                                   REQUEST_IS_NOT_DELEGATED);
+        first_sent = _agentx_next_sent_request(cache->reqinfo, requests);
+        netsnmp_set_request_error(cache->reqinfo,
+                                  first_sent ? first_sent : requests,
+                                  /* XXXWWW: should be index=0 */
+                                  _agentx_error_for_mode(
+                                      cache->reqinfo->mode));
 
-            if (s != NULL) {
-                netsnmp_transport *t = snmp_sess_transport(s);
-                close_agentx_session(session, -1);
-
-                if (t != NULL) {
-                    DEBUGMSGTL(("agentx/master", "close transport\n"));
-                    t->f_close(t);
-                } else {
-                    DEBUGMSGTL(("agentx/master", "NULL transport??\n"));
-                }
-            } else {
-                DEBUGMSGTL(("agentx/master", "NULL sess_pointer??\n"));
-            }
-            netsnmp_free_delegated_cache(cache);
-            netsnmp_delete_delegated_box(cache_box);
-            return 0;
-        }
+        /*
+         * This is a bit sledgehammer because the other sessions on this
+         * transport may be okay (e.g. some thread in the subagent has
+         * wedged, but the others are alright).  OTOH the overwhelming
+         * probability is that the whole agent has died somehow.
+         */
+        if (session != active_send_session)
+            _agentx_close_master_session(session, 1, 0);
+        netsnmp_free_delegated_cache(cache);
+        netsnmp_delete_delegated_box(cache_box);
+        return 0;
+    }
 
     case NETSNMP_CALLBACK_OP_DISCONNECT:
-    case NETSNMP_CALLBACK_OP_SEND_FAILED:
+    case NETSNMP_CALLBACK_OP_SEND_FAILED: {
+        netsnmp_request_info *first_sent;
+
         if (operation == NETSNMP_CALLBACK_OP_DISCONNECT) {
             DEBUGMSGTL(("agentx/master", "disconnect on session %8p\n",
                         session));
@@ -402,19 +625,22 @@ agentx_got_response(int operation,
             DEBUGMSGTL(("agentx/master", "send failed on session %8p\n",
                         session));
         }
+        _agentx_clear_inclusive(cache->reqinfo, requests);
         netsnmp_handler_mark_requests_as_delegated(requests,
                                                    REQUEST_IS_NOT_DELEGATED);
-        netsnmp_set_request_error(cache->reqinfo, requests,     /* XXXWWW: should be index=0 */
-                                  SNMP_ERR_GENERR);
-        close_agentx_session(session, -1);
+        first_sent = _agentx_next_sent_request(cache->reqinfo, requests);
+        netsnmp_set_request_error(cache->reqinfo,
+                                  first_sent ? first_sent : requests,
+                                  /* XXXWWW: should be index=0 */
+                                  _agentx_error_for_mode(
+                                      cache->reqinfo->mode));
+        if (session != active_send_session)
+            _agentx_close_master_session(
+                session, operation == NETSNMP_CALLBACK_OP_SEND_FAILED, 1);
         netsnmp_free_delegated_cache(cache);
         netsnmp_delete_delegated_box(cache_box);
         return 0;
-
-    case NETSNMP_CALLBACK_OP_RESEND:
-        DEBUGMSGTL(("agentx/master", "resend on session %8p req=0x%x\n",
-                    session, (unsigned)reqid));
-        return 0;
+    }
 
     case NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE:
         /*
@@ -425,6 +651,12 @@ agentx_got_response(int operation,
     default:
         snmp_log(LOG_ERR, "Unknown operation %d in agentx_got_response\n",
                  operation);
+        _agentx_clear_inclusive(cache->reqinfo, requests);
+        netsnmp_handler_mark_requests_as_delegated(requests,
+                                                   REQUEST_IS_NOT_DELEGATED);
+        _agentx_set_sent_error_all(cache->reqinfo, requests,
+                                   _agentx_error_for_mode(
+                                       cache->reqinfo->mode));
         netsnmp_free_delegated_cache(cache);
         netsnmp_delete_delegated_box(cache_box);
         return 0;
@@ -457,20 +689,26 @@ agentx_got_response(int operation,
         DEBUGMSGTL(("agentx/master",
                     "agentx_got_response() error branch\n"));
 
-        switch (pdu->errstat) {
-        case AGENTX_ERR_PARSE_FAILED:
-        case AGENTX_ERR_REQUEST_DENIED:
-        case AGENTX_ERR_PROCESSING_ERROR:
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+        if (cache->reqinfo->mode == MODE_SET_UNDO)
+            err = SNMP_ERR_UNDOFAILED;
+        else if (cache->reqinfo->mode == MODE_SET_COMMIT)
+            err = SNMP_ERR_COMMITFAILED;
+        else
+#endif
+        if (pdu->errstat < 0 || pdu->errstat > MAX_SNMP_ERR)
             err = SNMP_ERR_GENERR;
-            break;
-        default:
+        else
             err = pdu->errstat;
-        }
 
         ret = 0;
-        for (request = requests, i = 1; request;
-             request = request->next, i++) {
-            if (i == pdu->errindex) {
+        i = 0;
+        for (request = requests; request; request = request->next) {
+            int sent = !(_agentx_is_inclusive_pass1(cache->reqinfo) &&
+                         request->requestvb &&
+                         request->requestvb->type == SNMP_NOSUCHOBJECT);
+
+            if (sent && ++i == pdu->errindex) {
                 /*
                  * Mark this varbind as the one generating the error.
                  * Note that the AgentX errindex may not match the
@@ -480,14 +718,19 @@ agentx_got_response(int operation,
                                           err);
                 ret = 1;
             }
+            if (!_agentx_is_inclusive_pass1(cache->reqinfo))
+                request->inclusive = 0;
             request->delegated = REQUEST_IS_NOT_DELEGATED;
         }
         if (!ret) {
+            netsnmp_request_info *first_sent =
+                _agentx_next_sent_request(cache->reqinfo, requests);
             /*
-             * ack, unknown, mark the first one
+             * ack, unknown, mark the first sent request
              */
-            netsnmp_set_request_error(cache->reqinfo, requests,
-                                      SNMP_ERR_GENERR);
+            netsnmp_set_request_error(cache->reqinfo,
+                                      first_sent ? first_sent : requests,
+                                      err);
         }
         netsnmp_free_delegated_cache(cache);
         netsnmp_delete_delegated_box(cache_box);
@@ -501,8 +744,12 @@ agentx_got_response(int operation,
          */
         DEBUGMSGTL(("agentx/master",
                     "agentx_got_response() beginning...\n"));
-        for (var = pdu->variables, request = requests; request && var;
-             request = request->next, var = var->next_variable) {
+        for (var = pdu->variables,
+             request = _agentx_next_sent_request(cache->reqinfo, requests);
+             request && var;
+             request = _agentx_next_sent_request(cache->reqinfo,
+                                                 request->next),
+             var = var->next_variable) {
             /*
              * Otherwise, process successful requests
              */
@@ -517,14 +764,61 @@ agentx_got_response(int operation,
             }
 
             /*
-             * update the oid in the original request 
+             * Validate type, length, and OID before updating the request.
              */
-            if (var->type != SNMP_ENDOFMIBVIEW) {
-                snmp_set_var_typed_value(request->requestvb, var->type,
-                                         var->val.string, var->val_len);
-                snmp_set_var_objid(request->requestvb, var->name,
-                                   var->name_length);
+            if (!_agentx_valid_response_varbind(cache->reqinfo->mode, var)) {
+                DEBUGMSGTL(("agentx/master",
+                            "invalid response varbind type 0x%02x (len=%d)\n",
+                            var->type, (int)var->val_len));
+                return _agentx_fail_response(cache, cache_box, requests);
             }
+            if (cache->reqinfo->mode == MODE_GET &&
+                (snmp_oid_compare(var->name, var->name_length,
+                                  request->requestvb->name,
+                                  request->requestvb->name_length) != 0 ||
+                 (request->subtree && request->subtree->start_a &&
+                  snmp_oid_compare(var->name, var->name_length,
+                                   request->subtree->start_a,
+                                   request->subtree->start_len) < 0))) {
+                DEBUGMSGTL(("agentx/master",
+                            "MODE_GET response OID mismatch\n"));
+                return _agentx_fail_response(cache, cache_box, requests);
+            }
+            if ((cache->reqinfo->mode == MODE_GETNEXT ||
+                 cache->reqinfo->mode == MODE_GETBULK) &&
+                var->type != SNMP_ENDOFMIBVIEW) {
+                int cmp = snmp_oid_compare(var->name, var->name_length,
+                                           request->requestvb->name,
+                                           request->requestvb->name_length);
+
+                if (cmp < 0 || (cmp == 0 && !request->inclusive) ||
+                    (request->subtree && request->subtree->start_a &&
+                     snmp_oid_compare(var->name, var->name_length,
+                                      request->subtree->start_a,
+                                      request->subtree->start_len) < 0)) {
+                    DEBUGMSGTL(("agentx/master",
+                                "GETNEXT/GETBULK response OID invalid\n"));
+                    return _agentx_fail_response(cache, cache_box, requests);
+                }
+            }
+            if (var->type != SNMP_ENDOFMIBVIEW) {
+                if (snmp_set_var_typed_value(request->requestvb, var->type,
+                                             var->val.string,
+                                             var->val_len) ||
+                    (cache->reqinfo->mode != MODE_GET &&
+                     snmp_set_var_objid(request->requestvb, var->name,
+                                        var->name_length))) {
+                    if (NULL == request->requestvb->name) {
+                        request->requestvb->name = request->requestvb->name_loc;
+                        request->requestvb->name_length = 0;
+                    }
+                    snmp_set_var_typed_value(request->requestvb, ASN_NULL,
+                                             NULL, 0);
+                    return _agentx_fail_response(cache, cache_box, requests);
+                }
+            }
+            if (!_agentx_is_inclusive_pass1(cache->reqinfo))
+                request->inclusive = 0;
             request->delegated = REQUEST_IS_NOT_DELEGATED;
         }
 
@@ -535,12 +829,14 @@ agentx_got_response(int operation,
              */
             snmp_log(LOG_ERR,
                      "response to agentx request illegal.  bailing out.\n");
-            netsnmp_set_request_error(cache->reqinfo, requests,
-                                      SNMP_ERR_GENERR);
-        }
-
-        if (cache->reqinfo->mode == MODE_GETBULK)
+            _agentx_clear_inclusive(cache->reqinfo, requests);
+            netsnmp_handler_mark_requests_as_delegated(
+                requests, REQUEST_IS_NOT_DELEGATED);
+            _agentx_set_sent_error_all(cache->reqinfo, requests,
+                                       SNMP_ERR_GENERR);
+        } else if (cache->reqinfo->mode == MODE_GETBULK) {
             netsnmp_bulk_to_next_fix_requests(requests);
+        }
     } else {
         /*
          * mark set requests as handled 
@@ -556,6 +852,27 @@ agentx_got_response(int operation,
     return 1;
 }
 
+
+static int
+_agentx_is_empty_set_pdu(int command)
+{
+    return command == AGENTX_MSG_COMMITSET ||
+        command == AGENTX_MSG_UNDOSET ||
+        command == AGENTX_MSG_CLEANUPSET;
+}
+
+static int
+_agentx_abort_handler(netsnmp_agent_request_info *reqinfo,
+                      netsnmp_request_info *requests, netsnmp_pdu *pdu)
+{
+    if (pdu)
+        snmp_free_pdu(pdu);
+    _agentx_clear_inclusive(reqinfo, requests);
+    netsnmp_handler_mark_requests_as_delegated(requests,
+                                               REQUEST_IS_NOT_DELEGATED);
+    _agentx_set_mode_error(reqinfo, requests, 1);
+    return SNMP_ERR_NOERROR;
+}
 
 /*
  *
@@ -577,19 +894,20 @@ agentx_master_handler(netsnmp_mib_handler *handler,
                       netsnmp_request_info *requests)
 {
     netsnmp_session *ax_session = (netsnmp_session *) handler->myvoid;
+    netsnmp_session *prev_send_session;
     netsnmp_request_info *request = requests;
     netsnmp_pdu    *pdu;
     void           *cb_data;
-    void           *cb_data_box;
-    snmp_callback  callback;
-    int            result;
+    netsnmp_refcnt_void *cb_data_box;
+    snmp_callback   callback;
+    int            result, sent_count = 0;
 
     DEBUGMSGTL(("agentx/master",
                 "agentx master handler starting, mode = 0x%02x\n",
                 reqinfo->mode));
 
     if (!ax_session) {
-        netsnmp_set_request_error(reqinfo, requests, SNMP_ERR_GENERR);
+        _agentx_set_mode_error(reqinfo, requests, 0);
         return SNMP_ERR_NOERROR;
     }        
 
@@ -642,7 +960,7 @@ agentx_master_handler(netsnmp_mib_handler *handler,
     }
 
     if (!pdu) {
-        netsnmp_set_request_error(reqinfo, requests, SNMP_ERR_GENERR);
+        _agentx_set_mode_error(reqinfo, requests, 0);
         return SNMP_ERR_NOERROR;
     }
 
@@ -650,8 +968,10 @@ agentx_master_handler(netsnmp_mib_handler *handler,
     pdu->reqid = snmp_get_next_transid();
     pdu->transid = reqinfo->asp->pdu->transid;
     pdu->sessid = ax_session->subsession->sessid;
-    if (reginfo->contextName) {
+    if (!_agentx_is_empty_set_pdu(pdu->command) && reginfo->contextName) {
         pdu->community = (u_char *) strdup(reginfo->contextName);
+        if (!pdu->community)
+            return _agentx_abort_handler(reqinfo, requests, pdu);
         pdu->community_len = strlen(reginfo->contextName);
         pdu->flags |= AGENTX_MSG_FLAG_NON_DEFAULT_CONTEXT;
     }
@@ -671,9 +991,24 @@ agentx_master_handler(netsnmp_mib_handler *handler,
          * loop through all the requests and create agentx ones out of them 
          */
 
-        if (reqinfo->mode == MODE_GETNEXT || reqinfo->mode == MODE_GETBULK) {
+        if (_agentx_is_inclusive_pass1(reqinfo) &&
+            request->subtree && request->subtree->start_a &&
+            snmp_oid_compare(nptr, nlen, request->subtree->start_a,
+                             request->subtree->start_len) < 0) {
+            DEBUGMSGTL(("agentx/master",
+                        "Pass-1 inclusive GET below registered range\n"));
+            request->delegated = REQUEST_IS_NOT_DELEGATED;
+            snmp_set_var_typed_value(request->requestvb, SNMP_NOSUCHOBJECT,
+                                     NULL, 0);
+            request = request->next;
+            continue;
+        }
 
-            if (snmp_oid_compare(nptr, nlen, request->subtree->start_a,
+        if (reqinfo->mode == MODE_GETNEXT || reqinfo->mode == MODE_GETBULK) {
+            int is_inclusive = request->inclusive;
+
+            if (request->subtree && request->subtree->start_a &&
+                snmp_oid_compare(nptr, nlen, request->subtree->start_a,
                                  request->subtree->start_len) < 0) {
                 DEBUGMSGTL(("agentx/master","inexact request preceding region ("));
                 DEBUGMSGOID(("agentx/master", request->subtree->start_a,
@@ -681,21 +1016,21 @@ agentx_master_handler(netsnmp_mib_handler *handler,
                 DEBUGMSG(("agentx/master", ")\n"));
                 nptr = request->subtree->start_a;
                 nlen = request->subtree->start_len;
-                request->inclusive = 1;
+                is_inclusive = 1;
             }
 
-            if (request->inclusive) {
+            if (is_inclusive) {
                 DEBUGMSGTL(("agentx/master", "INCLUSIVE varbind "));
                 DEBUGMSGOID(("agentx/master", nptr, nlen));
                 DEBUGMSG(("agentx/master", " scoped to "));
                 DEBUGMSGOID(("agentx/master", request->range_end,
                              request->range_end_len));
                 DEBUGMSG(("agentx/master", "\n"));
-                snmp_pdu_add_variable(pdu, nptr, nlen, ASN_PRIV_INCL_RANGE,
-                                      (u_char *) request->range_end,
-                                      request->range_end_len *
-                                      sizeof(oid));
-                request->inclusive = 0;
+                if (!snmp_pdu_add_variable(pdu, nptr, nlen, ASN_PRIV_INCL_RANGE,
+                                           (u_char *) request->range_end,
+                                           request->range_end_len *
+                                           sizeof(oid)))
+                    return _agentx_abort_handler(reqinfo, requests, pdu);
             } else {
                 DEBUGMSGTL(("agentx/master", "EXCLUSIVE varbind "));
                 DEBUGMSGOID(("agentx/master", nptr, nlen));
@@ -703,17 +1038,19 @@ agentx_master_handler(netsnmp_mib_handler *handler,
                 DEBUGMSGOID(("agentx/master", request->range_end,
                              request->range_end_len));
                 DEBUGMSG(("agentx/master", "\n"));
-                snmp_pdu_add_variable(pdu, nptr, nlen, ASN_PRIV_EXCL_RANGE,
-                                      (u_char *) request->range_end,
-                                      request->range_end_len *
-                                      sizeof(oid));
+                if (!snmp_pdu_add_variable(pdu, nptr, nlen, ASN_PRIV_EXCL_RANGE,
+                                           (u_char *) request->range_end,
+                                           request->range_end_len *
+                                           sizeof(oid)))
+                    return _agentx_abort_handler(reqinfo, requests, pdu);
             }
-        } else {
-            snmp_pdu_add_variable(pdu, request->requestvb->name,
-                                  request->requestvb->name_length,
-                                  request->requestvb->type,
-                                  request->requestvb->val.string,
-                                  request->requestvb->val_len);
+        } else if (!_agentx_is_empty_set_pdu(pdu->command)) {
+            if (!snmp_pdu_add_variable(pdu, request->requestvb->name,
+                                       request->requestvb->name_length,
+                                       request->requestvb->type,
+                                       request->requestvb->val.string,
+                                       request->requestvb->val_len))
+                return _agentx_abort_handler(reqinfo, requests, pdu);
         }
 
         /*
@@ -724,10 +1061,17 @@ agentx_master_handler(netsnmp_mib_handler *handler,
         else
             request->delegated = REQUEST_IS_NOT_DELEGATED;
 
+        sent_count++;
+
         /*
          * next... 
          */
         request = request->next;
+    }
+
+    if (sent_count == 0) {
+        snmp_free_pdu(pdu);
+        return SNMP_ERR_NOERROR;
     }
 
     /*
@@ -740,8 +1084,16 @@ agentx_master_handler(netsnmp_mib_handler *handler,
                                                  reqinfo, requests,
                                                  (void *) ax_session);
         cb_data_box = netsnmp_create_delegated_box(cb_data);
+        if (!cb_data || !cb_data_box) {
+            netsnmp_free_delegated_cache(cb_data);
+            netsnmp_release_delegated_box(cb_data_box);
+            return _agentx_abort_handler(reqinfo, requests, pdu);
+        }
+        /* Hold one reference across snmp_async_send_cp() for send errors. */
+        cb_data_box->refcnt++;
         callback = agentx_got_response;
     } else {
+        cb_data = NULL;
         cb_data_box = NULL;
         callback = NULL;
     }
@@ -751,9 +1103,42 @@ agentx_master_handler(netsnmp_mib_handler *handler,
      */
     DEBUGMSGTL(("agentx/master", "sending pdu (req=0x%x,trans=0x%x,sess=0x%x)\n",
                 (unsigned)pdu->reqid, (unsigned)pdu->transid, (unsigned)pdu->sessid));
-    result = snmp_async_send_cp(ax_session, pdu, callback, cb_data_box, 1);
+    prev_send_session = active_send_session;
+    active_send_session = ax_session;
+    ax_session->s_snmp_errno = 0;
+    result = snmp_async_send_cp(ax_session, pdu, callback, cb_data_box,
+                                cb_data_box ? 1 : 0);
+    active_send_session = prev_send_session;
     if (result == 0) {
+        int send_err = ax_session->s_snmp_errno;
+
         snmp_free_pdu(pdu);
+        if (cb_data_box) {
+            _agentx_clear_inclusive(reqinfo, requests);
+            netsnmp_handler_mark_requests_as_delegated(
+                requests, REQUEST_IS_NOT_DELEGATED);
+            _agentx_set_mode_error(reqinfo, requests, 1);
+            if (cb_data_box->val != NULL) {
+                netsnmp_free_delegated_cache(cb_data);
+                cb_data_box->val = NULL;
+                netsnmp_release_delegated_box(cb_data_box);
+            }
+            netsnmp_release_delegated_box(cb_data_box);
+        } else {
+            _agentx_set_mode_error(reqinfo, requests, 1);
+        }
+        /*
+         * Only close the AgentX master session when the transport or session
+         * itself failed, not on per-PDU build failures (such as unsupported
+         * ASN_BIT_STR/ASN_NSAP SET varbinds, SNMPERR_TOO_LONG, or local OOM).
+         */
+        if (send_err == SNMPERR_BAD_SENDTO ||
+            send_err == SNMPERR_BAD_SESSION ||
+            send_err == 0 ||
+            snmp_sess_pointer(ax_session) == NULL)
+            _agentx_schedule_close_master_session(ax_session);
+    } else if (cb_data_box) {
+        netsnmp_release_delegated_box(cb_data_box);
     }
 
     return SNMP_ERR_NOERROR;

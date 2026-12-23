@@ -251,3 +251,26 @@ OK(netsnmp_register_default_target("c", "alfa", "alfa-domain:c") == 0,
   t = netsnmp_lookup_default_target("e2", "omega");
   OK_STR_IS_NULL(e2:omega, t);
 }
+
+/* #1244: NULL arguments and nonexistent target/domain removal must not crash */
+{
+    const char *t;
+
+    OK(netsnmp_register_default_domain(NULL, "udp") == 0,
+       "netsnmp_register_default_domain rejects NULL application");
+    OK(netsnmp_register_default_domain("missing_app", NULL) == 0,
+       "netsnmp_register_default_domain handles clearing nonexistent app");
+    OK(netsnmp_register_default_target(NULL, "udp", "127.0.0.1") == 0,
+       "netsnmp_register_default_target rejects NULL application");
+    OK(netsnmp_register_default_target("missing_app", NULL, "127.0.0.1") == 0,
+       "netsnmp_register_default_target rejects NULL domain");
+    OK(netsnmp_register_default_target("missing_app", "udp", NULL) == 0,
+       "netsnmp_register_default_target handles clearing nonexistent target");
+    netsnmp_register_default_target("tmp_app", "udp", "127.0.0.1");
+    OK(netsnmp_register_default_target("tmp_app", "udp", NULL) == 1,
+       "netsnmp_register_default_target clears existing target cleanly");
+    t = netsnmp_lookup_default_target("tmp_app", "udp");
+    OK_STR_IS_NULL(tmp_app:udp, t);
+    netsnmp_clear_default_domain();
+    netsnmp_clear_default_target();
+}

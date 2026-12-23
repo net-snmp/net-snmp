@@ -289,6 +289,13 @@ extern          "C" {
 
     int netsnmp_remove_delegated_requests_for_session(netsnmp_session *sess);
     int netsnmp_agent_session_closed(netsnmp_session *sess);
+    void netsnmp_agent_update_subtree_end(struct netsnmp_subtree_s *tp,
+                                          const oid *old_end,
+                                          struct netsnmp_subtree_s *new_tp);
+    void netsnmp_agent_replace_subtree(struct netsnmp_subtree_s *old_tp,
+                                       const oid *old_end,
+                                       struct netsnmp_subtree_s *new_tp);
+    void netsnmp_agent_invalidate_subtree(struct netsnmp_subtree_s *tp);
 
     /*
      * Register and de-register agent NSAPs.  

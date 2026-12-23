@@ -1,5 +1,17 @@
 /* HEADER Testing MIB SET handlers (Target, VACM, Notify, Extend, DisMan, UCD) */
 
+#ifdef NETSNMP_NO_WRITE_SUPPORT
+    printf("1..0 # skip write support disabled\n");
+    __did_plan = 1;
+    return 0;
+#else
+    int test_main(void);
+    return test_main();
+}
+
+#ifdef HAVE_LIMITS_H
+#include <limits.h>
+#endif
 #include <net-snmp/net-snmp-features.h>
 #include <net-snmp/agent/mib_module_config.h>
 #include <net-snmp/agent/agent_module_config.h>
@@ -7,13 +19,29 @@
 #include <net-snmp/library/vacm.h>
 #include "target/snmpTargetAddrEntry_data.h"
 #include "target/snmpTargetParamsEntry_data.h"
+#ifdef USING_TARGET_TARGET_MODULE
+#include "target/target.h"
+#endif
+#ifdef USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_DATA_MODULE
+#include "notification/snmpNotifyFilterProfileTable_data.h"
+#endif
 #include "agent/extend.h"
 #include "utilities/execute.h"
 #include "ucd-snmp/pass_common.h"
 
-#ifdef NETSNMP_NO_WRITE_SUPPORT
-OK(1, "skipped: write support disabled");
-#else
+#ifdef USING_IP_FORWARD_MIB_INETCIDRROUTETABLE_MODULE
+#include "ip-forward-mib/inetCidrRouteTable/inetCidrRouteTable.h"
+#include "ip-forward-mib/inetCidrRouteTable/inetCidrRouteTable_interface.h"
+#endif
+
+#ifdef USING_IP_MIB_INETNETTOMEDIATABLE_MODULE
+#include "ip-mib/inetNetToMediaTable/inetNetToMediaTable.h"
+#include "ip-mib/inetNetToMediaTable/inetNetToMediaTable_interface.h"
+#endif
+#ifdef USING_IP_MIB_IPADDRESSTABLE_MODULE
+#include "ip-mib/ipAddressTable/ipAddressTable.h"
+#include "ip-mib/ipAddressTable/ipAddressTable_interface.h"
+#endif
 
 /* Target MIB WriteMethods */
 extern WriteMethod write_snmpTargetAddrTDomain;
@@ -36,7 +64,9 @@ extern WriteMethod write_vacmViewStatus;
 extern WriteMethod write_snmpNotifyTag;
 extern WriteMethod write_snmpNotifyRowStatus;
 extern WriteMethod write_snmpNotifyFilterProfileName;
+extern WriteMethod write_snmpNotifyFilterProfileStorType;
 extern WriteMethod write_snmpNotifyFilterProfileRowStatus;
+extern void        set_current_agent_session(netsnmp_agent_session *asp);
 
 /* Extend and Logging handlers */
 extern Netsnmp_Node_Handler handle_nsExtendConfigTable;
@@ -49,6 +79,36 @@ extern Netsnmp_Node_Handler mteTriggerTable_handler;
 extern Netsnmp_Node_Handler expObjectTable_handler;
 extern Netsnmp_Node_Handler schedTable_handler;
 extern WriteMethod write_pingCtlRowStatus;
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPCTLTABLE_MODULE
+#include "header_complex.h"
+#include "disman/nslookup/lookupCtlTable.h"
+#include "disman/nslookup/lookupResultsTable.h"
+extern int      lookupResultsTable_add(struct lookupTable_data *thedata);
+#endif
+#ifdef USING_DISMAN_PING_PINGCTLTABLE_MODULE
+#include "header_complex.h"
+#include "disman/ping/pingCtlTable.h"
+extern void     init_resultsTable(struct pingCtlTable_data *item);
+extern int      pingProbeHistoryTable_add(
+    struct pingProbeHistoryTable_data *thedata);
+#endif
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+#include "header_complex.h"
+#include "disman/traceroute/traceRouteCtlTable.h"
+#include "disman/traceroute/traceRouteResultsTable.h"
+extern int      traceRouteResultsTable_add(
+    struct traceRouteCtlTable_data *thedata);
+extern int      traceRouteProbeHistoryTable_add(
+    struct traceRouteProbeHistoryTable_data *thedata);
+extern int      traceRouteHopsTable_add(
+    struct traceRouteHopsTable_data *thedata);
+#endif
+
+#if defined(USING_SNMP_USM_DH_OBJECTS_MIB_USMDHUSERKEYTABLE_MODULE) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+#include "snmp-usm-dh-objects-mib/usmDHUserKeyTable/usmDHUserKeyTable.h"
+#endif
+
 
 /* UCD-SNMP config parsers */
 extern void execfix_parse_config(const char *token, char *cptr);
@@ -58,6 +118,9 @@ extern void shutdown_expExpressionTable(void);
 extern void init_dlmod(void);
 extern void shutdown_dlmod(void);
 
+int
+test_main(void)
+{
 SOCK_STARTUP;
 
 setenv("SNMPDLMODPATH", "/nonexistent_dir1:/nonexistent_dir2", 1);
@@ -91,8 +154,12 @@ init_snmp("snmpd");
     struct targetAddrTable_struct *addr_entry;
     struct targetParamTable_struct *param_entry;
 
-    /* 1a. write_snmpTargetAddrTDomain unaligned length & TAddress NULL -> WRONGLENGTH */
+    /* 1a. write_snmpTargetAddrTDomain zero/unaligned length & TAddress NULL -> WRONGLENGTH */
     addr_oid[10] = 2; /* snmpTargetAddrTDomain */
+    rc = write_snmpTargetAddrTDomain(RESERVE1, NULL, ASN_OBJECT_ID, 0,
+                                     NULL, addr_oid, addr_oid_len);
+    OK(rc == SNMP_ERR_WRONGLENGTH,
+       "write_snmpTargetAddrTDomain rejects zero var_val_len with WRONGLENGTH");
     rc = write_snmpTargetAddrTDomain(RESERVE1, NULL, ASN_OBJECT_ID, 3,
                                      NULL, addr_oid, addr_oid_len);
     OK(rc == SNMP_ERR_WRONGLENGTH,
@@ -211,6 +278,77 @@ init_snmp("snmpd");
                                           sizeof(val), NULL, params_oid, params_oid_len);
     OK(rc == SNMP_ERR_NOERROR && get_paramEntry2("p1", 2) == NULL,
        "write_snmpTargetParamsRowStatus RS_DESTROY deletes row p1");
+
+#if defined(USING_TARGET_TARGET_MODULE) && !defined(NETSNMP_DISABLE_SNMPV2C) && \
+    defined(NETSNMP_TRANSPORT_UDP_DOMAIN)
+    /* #884: get_target_sessions() must not overflow timeout * 10000 */
+    {
+        struct targetAddrTable_struct *t884;
+        struct targetParamTable_struct *p884;
+        netsnmp_session *sess;
+        u_char taddr[6] = { 127, 0, 0, 1, 0, 162 };
+
+        t884 = snmpTargetAddrTable_create();
+        p884 = snmpTargetParamTable_create();
+        OK(t884 != NULL && p884 != NULL,
+           "allocated target entries for timeout overflow test (#884)");
+        if (t884 && p884) {
+            SNMP_FREE(t884->nameData);
+            t884->nameData = strdup("t884");
+            t884->nameLen = 4;
+            memcpy(t884->tDomain, netsnmpUDPDomain,
+                   netsnmpUDPDomain_len * sizeof(oid));
+            t884->tDomainLen = netsnmpUDPDomain_len;
+            SNMP_FREE(t884->tAddress);
+            t884->tAddress = malloc(sizeof(taddr));
+            memcpy(t884->tAddress, taddr, sizeof(taddr));
+            t884->tAddressLen = sizeof(taddr);
+            t884->timeout = 2147483647;
+            t884->retryCount = 1;
+            SNMP_FREE(t884->tagListData);
+            t884->tagListData = strdup("tag884");
+            t884->tagListLen = 6;
+            SNMP_FREE(t884->paramsData);
+            t884->paramsData = strdup("p884");
+            t884->paramsLen = 4;
+            t884->storageType = ST_VOLATILE;
+            t884->rowStatus = RS_ACTIVE;
+            snmpTargetAddrTable_add(t884);
+
+            SNMP_FREE(p884->paramNameData);
+            p884->paramNameData = strdup("p884");
+            p884->paramNameLen = 4;
+            p884->mpModel = SNMP_VERSION_2c;
+            p884->secModel = SNMP_SEC_MODEL_SNMPv2c;
+            SNMP_FREE(p884->secNameData);
+            p884->secNameData = strdup("pub");
+            p884->secNameLen = 3;
+            p884->secLevel = SNMP_SEC_LEVEL_NOAUTH;
+            p884->storageType = ST_VOLATILE;
+            p884->rowStatus = RS_ACTIVE;
+            snmpTargetParamTable_add(p884);
+
+            sess = get_target_sessions(t884->tagListData, NULL, NULL);
+            {
+#if LONG_MAX / 10000L >= 2147483647L
+                long expected_timeout = 2147483647L * 10000L;
+#else
+                long expected_timeout = LONG_MAX;
+#endif
+                OK(sess != NULL && sess->timeout == expected_timeout,
+                   "get_target_sessions scales or clamps max int timeout without overflow");
+            }
+            t884->close_sess = 1;
+            snmpTargetAddrTable_remove(t884);
+            snmpTargetParamTable_remove(p884);
+        } else {
+            if (t884)
+                snmpTargetAddrTable_dispose(t884);
+            if (p884)
+                snmpTargetParamTable_dispose(p884);
+        }
+    }
+#endif
 }
 #endif
 
@@ -379,6 +517,287 @@ init_snmp("snmpd");
                                                  prof_oid, prof_len);
     OK(rc == SNMP_ERR_NOERROR,
        "write_snmpNotifyFilterProfileRowStatus and Name FREE clean up StorageNew without leak");
+    /* 3d. snmpNotifyFilterProfileTable RS_DESTROY+sibling & multi-row SET */
+    {
+        extern struct snmpNotifyFilterProfileTable_data *
+        snmpNotifyFilterProfileTable_find(const char *name, size_t len);
+        struct snmpNotifyFilterProfileTable_data *fp1, *fp2;
+        oid prof_name[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 1, 'f', '1' };
+        oid prof_st[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 2, 'f', '1' };
+        oid prof_rs2[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 3, 'f', '2' };
+        oid prof_nm2[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 1, 'f', '2' };
+        oid prof_st2[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 2, 'f', '2' };
+        oid prof_rs3[] = { 1, 3, 6, 1, 6, 3, 13, 1, 2, 1, 3, 'f', '3' };
+        netsnmp_agent_session asp;
+        netsnmp_agent_request_info ainfo;
+        long val_cw = RS_CREATEANDWAIT;
+        long val_del = RS_DESTROY;
+        long st_other = SNMP_STORAGE_OTHER;
+        long st_vol = SNMP_STORAGE_VOLATILE;
+        size_t pname_len = sizeof(prof_name) / sizeof(oid);
+        size_t pst_len = sizeof(prof_st) / sizeof(oid);
+        size_t prs2_len = sizeof(prof_rs2) / sizeof(oid);
+        size_t pnm2_len = sizeof(prof_nm2) / sizeof(oid);
+        size_t pst2_len = sizeof(prof_st2) / sizeof(oid);
+        size_t prs3_len = sizeof(prof_rs3) / sizeof(oid);
+
+        memset(&asp, 0, sizeof(asp));
+        memset(&ainfo, 0, sizeof(ainfo));
+        asp.reqinfo = &ainfo;
+        set_current_agent_session(&asp);
+
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE1, (u_char *)"prof1", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE2, (u_char *)"prof1", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            ACTION, (u_char *)"prof1", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            COMMIT, (u_char *)"prof1", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+        OK(rc == SNMP_ERR_NOERROR,
+           "created snmpNotifyFilterProfileTable row f1");
+
+        /* Multi-row RS_CREATEANDWAIT(f2)+RS_DESTROY(f1) -> UNDO keeps f1 */
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE1, (u_char *)"prof2m", ASN_OCTET_STR, 6,
+            NULL, prof_nm2, pnm2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE2, (u_char *)"prof2m", ASN_OCTET_STR, 6,
+            NULL, prof_nm2, pnm2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            ACTION, (u_char *)"prof2m", ASN_OCTET_STR, 6,
+            NULL, prof_nm2, pnm2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            UNDO, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            UNDO, (u_char *)"prof2m", ASN_OCTET_STR, 6,
+            NULL, prof_nm2, pnm2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+        OK(rc == SNMP_ERR_NOERROR &&
+           snmpNotifyFilterProfileTable_find("f1", 2) != NULL &&
+           snmpNotifyFilterProfileTable_find("f2", 2) == NULL,
+           "snmpNotifyFilterProfileTable CREATE+DESTROY multi-row UNDO succeeds");
+
+        /* Multi-row CREATEANDWAIT(f2)+CREATEANDWAIT(f3) COMMIT + cleanup */
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, prof_rs3, prs3_len);
+        OK(rc == SNMP_ERR_NOERROR &&
+           snmpNotifyFilterProfileTable_find("f2", 2) != NULL &&
+           snmpNotifyFilterProfileTable_find("f3", 2) != NULL,
+           "snmpNotifyFilterProfileTable multi-row CREATEANDWAIT COMMIT creates both rows");
+
+        /* Multi-row StorType ACTION + UNDO preserves distinct rows */
+        rc = write_snmpNotifyFilterProfileStorType(
+            RESERVE1, (u_char *)&st_other, ASN_INTEGER, sizeof(st_other),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE2, (u_char *)&st_other, ASN_INTEGER, sizeof(st_other),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            ACTION, (u_char *)&st_other, ASN_INTEGER, sizeof(st_other),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            COMMIT, (u_char *)&st_other, ASN_INTEGER, sizeof(st_other),
+            NULL, prof_st, pst_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE1, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE1, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st2, pst2_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE2, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE2, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st2, pst2_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            ACTION, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            ACTION, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st2, pst2_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            UNDO, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            UNDO, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st2, pst2_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+        fp1 = snmpNotifyFilterProfileTable_find("f1", 2);
+        fp2 = snmpNotifyFilterProfileTable_find("f2", 2);
+        OK(rc == SNMP_ERR_NOERROR && fp1 != NULL && fp2 != NULL &&
+           fp1->snmpNotifyFilterProfileStorType == ST_OTHER &&
+           fp2->snmpNotifyFilterProfileStorType == ST_NONVOLATILE,
+           "write_snmpNotifyFilterProfileStorType multi-row UNDO preserves values");
+
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs3, prs3_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs2, prs2_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_rs3, prs3_len);
+        OK(rc == SNMP_ERR_NOERROR,
+           "cleaned up multi-row created snmpNotifyFilterProfileTable rows");
+
+        /* RS_DESTROY (VB0) + Name (VB1) -> UNDO must preserve row and Name */
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE1, (u_char *)"prof2", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE2, (u_char *)"prof2", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            ACTION, (u_char *)"prof2", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            UNDO, (u_char *)"prof2", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+        OK(rc == SNMP_ERR_NOERROR,
+           "snmpNotifyFilterProfileTable RS_DESTROY+Name UNDO preserves row");
+
+        /* RS_DESTROY (VB0) + Name (VB1) + StorType (VB2) -> COMMIT succeeds */
+        rc = write_snmpNotifyFilterProfileRowStatus(
+            RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE1, (u_char *)"prof3", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE1, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            RESERVE2, (u_char *)"prof3", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            RESERVE2, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            ACTION, (u_char *)"prof3", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            ACTION, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        rc |= write_snmpNotifyFilterProfileRowStatus(
+            COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+            NULL, prof_oid, prof_len);
+        rc |= write_snmpNotifyFilterProfileName(
+            COMMIT, (u_char *)"prof3", ASN_OCTET_STR, 5,
+            NULL, prof_name, pname_len);
+        rc |= write_snmpNotifyFilterProfileStorType(
+            COMMIT, (u_char *)&st_vol, ASN_INTEGER, sizeof(st_vol),
+            NULL, prof_st, pst_len);
+        netsnmp_free_all_list_data(ainfo.agent_data);
+        ainfo.agent_data = NULL;
+        set_current_agent_session(NULL);
+        OK(rc == SNMP_ERR_NOERROR,
+           "snmpNotifyFilterProfileTable RS_DESTROY+Name+StorType COMMIT cleans up");
+    }
 }
 #endif
 
@@ -664,6 +1083,801 @@ init_snmp("snmpd");
         OK(rc == SNMP_ERR_NOERROR,
            "write_pingCtlRowStatus FREE cleans up uncommitted StorageNew without leak");
     }
+    /*
+     * 5d. lookupCtlRowStatus RS_DESTROY+UNDO, sibling ACTION, multi-row
+     */
+#ifdef USING_DISMAN_NSLOOKUP_LOOKUPCTLTABLE_MODULE
+    {
+        oid lu_rs1[] = {
+            1, 3, 6, 1, 2, 1, 82, 1, 3, 1, 8, 2, 'o', '1', 2, 'l', '1'
+        };
+        oid lu_at1[] = {
+            1, 3, 6, 1, 2, 1, 82, 1, 3, 1, 3, 2, 'o', '1', 2, 'l', '1'
+        };
+        oid lu_rs2[] = {
+            1, 3, 6, 1, 2, 1, 82, 1, 3, 1, 8, 2, 'o', '1', 2, 'l', '2'
+        };
+        size_t lrs1_len = OID_LENGTH(lu_rs1);
+        size_t lat1_len = OID_LENGTH(lu_at1);
+        size_t lrs2_len = OID_LENGTH(lu_rs2);
+        struct lookupTable_data *lctl;
+        struct lookupResultsTable_data *lres;
+        long val_cw = RS_CREATEANDWAIT;
+        long val_del = RS_DESTROY;
+        long val_at = 2; /* ipv6 */
+        int rc;
+
+        rc = write_lookupCtlRowStatus(
+            RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, lu_rs1, lrs1_len);
+        rc |= write_lookupCtlRowStatus(
+            RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, lu_rs1, lrs1_len);
+        rc |= write_lookupCtlRowStatus(
+            ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, lu_rs1, lrs1_len);
+        rc |= write_lookupCtlRowStatus(
+            COMMIT, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+            NULL, lu_rs1, lrs1_len);
+        OK(rc == SNMP_ERR_NOERROR && lookupCtlTableStorage != NULL,
+           "created lookupCtlTable row for RS_DESTROY and multi-varbind tests");
+
+        lctl = lookupCtlTableStorage ?
+            (struct lookupTable_data *)lookupCtlTableStorage->data : NULL;
+        if (lctl) {
+            lres = SNMP_MALLOC_STRUCT(lookupResultsTable_data);
+            if (lres) {
+                lres->lookupCtlOwnerIndex = strdup("o1");
+                lres->lookupCtlOwnerIndexLen = 2;
+                lres->lookupCtlOperationName = strdup("l1");
+                lres->lookupCtlOperationNameLen = 2;
+                lres->lookupResultsIndex = 1;
+                lres->lookupResultsAddressType = 1;
+                lres->lookupResultsAddress = strdup("127.0.0.1");
+                lres->lookupResultsAddressLen = 9;
+                lctl->ResultsTable = lres;
+                lookupResultsTable_add(lctl);
+            }
+
+            rc = write_lookupCtlRowStatus(
+                RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlTargetAddressType(
+                RESERVE1, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                NULL, lu_at1, lat1_len);
+            rc |= write_lookupCtlRowStatus(
+                RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlTargetAddressType(
+                RESERVE2, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                NULL, lu_at1, lat1_len);
+            rc |= write_lookupCtlRowStatus(
+                ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlTargetAddressType(
+                ACTION, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                NULL, lu_at1, lat1_len);
+            OK(rc == SNMP_ERR_NOERROR && lookupCtlTableStorage != NULL &&
+               lookupResultsTableStorage != NULL,
+               "write_lookupCtlRowStatus RS_DESTROY keeps row visible to sibling ACTION");
+            rc |= write_lookupCtlRowStatus(
+                UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlTargetAddressType(
+                UNDO, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                NULL, lu_at1, lat1_len);
+            OK(rc == SNMP_ERR_NOERROR && lookupCtlTableStorage != NULL &&
+               lookupResultsTableStorage != NULL &&
+               lctl->lookupCtlTargetAddressType == 1,
+               "lookupCtlTable RS_DESTROY+sibling UNDO restores field and results");
+
+            /* Two RowStatus varbinds in one transaction */
+            rc = write_lookupCtlRowStatus(
+                RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlRowStatus(
+                RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, lu_rs2, lrs2_len);
+            rc |= write_lookupCtlRowStatus(
+                RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlRowStatus(
+                RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, lu_rs2, lrs2_len);
+            rc |= write_lookupCtlRowStatus(
+                ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlRowStatus(
+                ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, lu_rs2, lrs2_len);
+            rc |= write_lookupCtlRowStatus(
+                UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, lu_rs1, lrs1_len);
+            rc |= write_lookupCtlRowStatus(
+                UNDO, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, lu_rs2, lrs2_len);
+            OK(rc == SNMP_ERR_NOERROR && lookupCtlTableStorage != NULL &&
+               lookupCtlTableStorage->next == NULL,
+               "lookupCtlTable multi-row DESTROY+CREATEANDWAIT UNDO preserves existing row");
+
+            /* RS_DESTROY (VB0) + TargetAddr (VB1) + AddrType (VB2) COMMIT */
+            {
+                oid lu_ta1[] = {
+                    1, 3, 6, 1, 2, 1, 82, 1, 3, 1, 4, 2, 'o', '1', 2, 'l', '1'
+                };
+                size_t lta1_len = OID_LENGTH(lu_ta1);
+
+                rc = write_lookupCtlRowStatus(
+                    RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, lu_rs1, lrs1_len);
+                rc |= write_lookupCtlTargetAddress(
+                    RESERVE1, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    lu_ta1, lta1_len);
+                rc |= write_lookupCtlTargetAddressType(
+                    RESERVE1, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                    NULL, lu_at1, lat1_len);
+                rc |= write_lookupCtlRowStatus(
+                    RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, lu_rs1, lrs1_len);
+                rc |= write_lookupCtlTargetAddress(
+                    RESERVE2, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    lu_ta1, lta1_len);
+                rc |= write_lookupCtlTargetAddressType(
+                    RESERVE2, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                    NULL, lu_at1, lat1_len);
+                rc |= write_lookupCtlRowStatus(
+                    ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, lu_rs1, lrs1_len);
+                rc |= write_lookupCtlTargetAddress(
+                    ACTION, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    lu_ta1, lta1_len);
+                rc |= write_lookupCtlTargetAddressType(
+                    ACTION, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                    NULL, lu_at1, lat1_len);
+                rc |= write_lookupCtlRowStatus(
+                    COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, lu_rs1, lrs1_len);
+                rc |= write_lookupCtlTargetAddress(
+                    COMMIT, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    lu_ta1, lta1_len);
+                rc |= write_lookupCtlTargetAddressType(
+                    COMMIT, (u_char *)&val_at, ASN_INTEGER, sizeof(val_at),
+                    NULL, lu_at1, lat1_len);
+                OK(rc == SNMP_ERR_NOERROR && lookupCtlTableStorage == NULL &&
+                   lookupResultsTableStorage == NULL,
+                   "lookupCtlTable RS_DESTROY+TargetAddress+AddrType COMMIT frees row without leak");
+            }
+        }
+    }
+#endif
+
+    /*
+     * 5e. Issue 1155: RS_DESTROY followed by UNDO must not free/re-add
+     *     pingResults / pingProbeHistory prematurely.
+     */
+    {
+        oid ping_oid2[] = {
+            1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 23, 2, 'o', '1', 2, 'p', '2'
+        };
+        struct pingCtlTable_data *ctl;
+        struct pingProbeHistoryTable_data *hist;
+        long val_create = RS_CREATEANDWAIT;
+        long val_destroy = RS_DESTROY;
+        int rc;
+
+        rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_create, ASN_INTEGER,
+                                    sizeof(val_create), NULL,
+                                    ping_oid2, OID_LENGTH(ping_oid2));
+        rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_create, ASN_INTEGER,
+                                     sizeof(val_create), NULL,
+                                     ping_oid2, OID_LENGTH(ping_oid2));
+        rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_create, ASN_INTEGER,
+                                     sizeof(val_create), NULL,
+                                     ping_oid2, OID_LENGTH(ping_oid2));
+        rc |= write_pingCtlRowStatus(COMMIT, (u_char *)&val_create, ASN_INTEGER,
+                                     sizeof(val_create), NULL,
+                                     ping_oid2, OID_LENGTH(ping_oid2));
+        OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL,
+           "created pingCtlTable row for RS_DESTROY undo test");
+
+        ctl = pingCtlTableStorage ?
+            (struct pingCtlTable_data *)pingCtlTableStorage->data : NULL;
+        if (ctl) {
+            SNMP_FREE(ctl->pingCtlTargetAddress);
+            ctl->pingCtlTargetAddress = strdup("127.0.0.1");
+            ctl->pingCtlTargetAddressLen = ctl->pingCtlTargetAddress ? 9 : 0;
+            init_resultsTable(ctl);
+
+            hist = SNMP_MALLOC_STRUCT(pingProbeHistoryTable_data);
+            if (hist) {
+                hist->pingCtlOwnerIndex = strdup("o1");
+                hist->pingCtlOwnerIndexLen = 2;
+                hist->pingCtlTestName = strdup("p2");
+                hist->pingCtlTestNameLen = 2;
+                hist->pingProbeHistoryIndex = 1;
+                hist->pingProbeHistoryTime = (u_char *)strdup("");
+                hist->pingProbeHistoryTimeLen = 0;
+                ctl->pingProbeHis = hist;
+                pingProbeHistoryTable_add(hist);
+            }
+
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_destroy,
+                                        ASN_INTEGER, sizeof(val_destroy), NULL,
+                                        ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(UNDO, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL &&
+               pingResultsTableStorage != NULL &&
+               pingProbeHistoryTableStorage != NULL,
+               "write_pingCtlRowStatus RS_DESTROY+UNDO preserves child tables");
+
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_destroy,
+                                        ASN_INTEGER, sizeof(val_destroy), NULL,
+                                        ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            rc |= write_pingCtlRowStatus(COMMIT, (u_char *)&val_destroy,
+                                         ASN_INTEGER, sizeof(val_destroy), NULL,
+                                         ping_oid2, OID_LENGTH(ping_oid2));
+            OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage == NULL &&
+               pingResultsTableStorage == NULL &&
+               pingProbeHistoryTableStorage == NULL,
+               "write_pingCtlRowStatus RS_DESTROY+COMMIT frees row and child tables");
+        }
+
+        /*
+         * Multi-varbind SET: RS_DESTROY + sibling column ACTION/UNDO keeps
+         * row intact in ACTION; simultaneous RS_DESTROY + CREATEANDWAIT rolls
+         * back without clobbering static StorageNew/StorageDel state.
+         */
+        {
+            oid p_rs1[] = {
+                1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 23, 2, 'o', '1', 2, 'm', '1'
+            };
+            oid p_ds1[] = {
+                1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 22, 2, 'o', '1', 2, 'm', '1'
+            };
+            oid p_rs2[] = {
+                1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 23, 2, 'o', '1', 2, 'm', '2'
+            };
+            size_t prs1_len = OID_LENGTH(p_rs1);
+            size_t pds1_len = OID_LENGTH(p_ds1);
+            size_t prs2_len = OID_LENGTH(p_rs2);
+            long val_cw = RS_CREATEANDWAIT;
+            long val_del = RS_DESTROY;
+            long val_ds = 7;
+
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_cw,
+                                        ASN_INTEGER, sizeof(val_cw), NULL,
+                                        p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(COMMIT, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs1, prs1_len);
+            OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL,
+               "created pingCtlTable row m1 for multi-varbind SET tests");
+
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_del,
+                                        ASN_INTEGER, sizeof(val_del), NULL,
+                                        p_rs1, prs1_len);
+            rc |= write_pingCtlDSField(RESERVE1, (u_char *)&val_ds,
+                                       ASN_UNSIGNED, sizeof(val_ds), NULL,
+                                       p_ds1, pds1_len);
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlDSField(RESERVE2, (u_char *)&val_ds,
+                                       ASN_UNSIGNED, sizeof(val_ds), NULL,
+                                       p_ds1, pds1_len);
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlDSField(ACTION, (u_char *)&val_ds,
+                                       ASN_UNSIGNED, sizeof(val_ds), NULL,
+                                       p_ds1, pds1_len);
+            OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL,
+               "write_pingCtlRowStatus RS_DESTROY keeps row visible to sibling ACTION");
+            rc |= write_pingCtlRowStatus(UNDO, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlDSField(UNDO, (u_char *)&val_ds,
+                                       ASN_UNSIGNED, sizeof(val_ds), NULL,
+                                       p_ds1, pds1_len);
+            ctl = pingCtlTableStorage ?
+                (struct pingCtlTable_data *)pingCtlTableStorage->data : NULL;
+            OK(rc == SNMP_ERR_NOERROR && ctl != NULL &&
+               ctl->pingCtlDSField == 0,
+               "pingCtlTable RS_DESTROY+sibling UNDO restores field and row");
+
+            /* Two RowStatus varbinds in one SET: DESTROY m1 + CREATE m2 */
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_del,
+                                        ASN_INTEGER, sizeof(val_del), NULL,
+                                        p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(RESERVE1, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs2, prs2_len);
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(RESERVE2, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs2, prs2_len);
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(ACTION, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs2, prs2_len);
+            rc |= write_pingCtlRowStatus(UNDO, (u_char *)&val_del,
+                                         ASN_INTEGER, sizeof(val_del), NULL,
+                                         p_rs1, prs1_len);
+            rc |= write_pingCtlRowStatus(UNDO, (u_char *)&val_cw,
+                                         ASN_INTEGER, sizeof(val_cw), NULL,
+                                         p_rs2, prs2_len);
+            OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL &&
+               pingCtlTableStorage->next == NULL,
+               "pingCtlTable multi-row DESTROY+CREATEANDWAIT UNDO preserves existing row");
+
+            /* Duplicate same-OID RESERVE2 rejection + FREE cleanup */
+            rc = write_pingCtlRowStatus(RESERVE1, (u_char *)&val_cw,
+                                        ASN_INTEGER, sizeof(val_cw), NULL,
+                                        p_rs2, prs2_len);
+            OK(rc == SNMP_ERR_NOERROR,
+               "pingCtlRowStatus duplicate prep RESERVE1 succeeds");
+            rc = write_pingCtlRowStatus(RESERVE2, (u_char *)&val_cw,
+                                        ASN_INTEGER, sizeof(val_cw), NULL,
+                                        p_rs2, prs2_len);
+            OK(rc == SNMP_ERR_NOERROR,
+               "pingCtlRowStatus first RESERVE2 succeeds");
+            rc = write_pingCtlRowStatus(RESERVE2, (u_char *)&val_del,
+                                        ASN_INTEGER, sizeof(val_del), NULL,
+                                        p_rs2, prs2_len);
+            OK(rc == SNMP_ERR_INCONSISTENTVALUE,
+               "pingCtlRowStatus rejects duplicate OID in RESERVE2");
+            write_pingCtlRowStatus(FREE, (u_char *)&val_cw, ASN_INTEGER,
+                                   sizeof(val_cw), NULL, p_rs2, prs2_len);
+            write_pingCtlRowStatus(FREE, (u_char *)&val_del, ASN_INTEGER,
+                                   sizeof(val_del), NULL, p_rs2, prs2_len);
+
+            /* RS_DESTROY (VB0) + TargetAddress (VB1) + DSField (VB2) COMMIT */
+            {
+                oid p_ta1[] = {
+                    1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 4, 2, 'o', '1', 2, 'm', '1'
+                };
+                size_t pta1_len = OID_LENGTH(p_ta1);
+
+                rc = write_pingCtlRowStatus(
+                    RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlTargetAddress(
+                    RESERVE1, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    p_ta1, pta1_len);
+                rc |= write_pingCtlDSField(
+                    RESERVE1, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, p_ds1, pds1_len);
+                rc |= write_pingCtlRowStatus(
+                    RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlTargetAddress(
+                    RESERVE2, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    p_ta1, pta1_len);
+                rc |= write_pingCtlDSField(
+                    RESERVE2, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, p_ds1, pds1_len);
+                rc |= write_pingCtlRowStatus(
+                    ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlTargetAddress(
+                    ACTION, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    p_ta1, pta1_len);
+                rc |= write_pingCtlDSField(
+                    ACTION, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, p_ds1, pds1_len);
+                rc |= write_pingCtlRowStatus(
+                    COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlTargetAddress(
+                    COMMIT, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    p_ta1, pta1_len);
+                rc |= write_pingCtlDSField(
+                    COMMIT, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, p_ds1, pds1_len);
+                OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage == NULL,
+                   "pingCtlTable RS_DESTROY+TargetAddress+DSField COMMIT frees row without leak");
+            }
+
+            /* RS_ACTIVE AdminStatus=1 (VB0) + RS_DESTROY (VB1) COMMIT */
+            {
+                oid p_as1[] = {
+                    1, 3, 6, 1, 2, 1, 80, 1, 2, 1, 8, 2, 'o', '1', 2, 'm', '1'
+                };
+                size_t pas1_len = OID_LENGTH(p_as1);
+                long val_go = RS_CREATEANDGO;
+                long val_en = 1;
+
+                rc = write_pingCtlRowStatus(
+                    RESERVE1, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlRowStatus(
+                    RESERVE2, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlRowStatus(
+                    ACTION, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlRowStatus(
+                    COMMIT, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, p_rs1, prs1_len);
+                OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage != NULL,
+                   "created RS_ACTIVE pingCtlTable row m1 for AdminStatus+DESTROY test");
+
+                rc = write_pingCtlAdminStatus(
+                    RESERVE1, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, p_as1, pas1_len);
+                rc |= write_pingCtlRowStatus(
+                    RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlAdminStatus(
+                    RESERVE2, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, p_as1, pas1_len);
+                rc |= write_pingCtlRowStatus(
+                    RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlAdminStatus(
+                    ACTION, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, p_as1, pas1_len);
+                rc |= write_pingCtlRowStatus(
+                    ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                rc |= write_pingCtlAdminStatus(
+                    COMMIT, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, p_as1, pas1_len);
+                rc |= write_pingCtlRowStatus(
+                    COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, p_rs1, prs1_len);
+                OK(rc == SNMP_ERR_NOERROR && pingCtlTableStorage == NULL &&
+                   pingResultsTableStorage == NULL,
+                   "pingCtlTable AdminStatus+RS_DESTROY COMMIT skips arming timer before destroy");
+            }
+        }
+    }
+
+    /*
+     * 5f. Issue 1155: traceRouteCtlRowStatus RS_DESTROY followed by UNDO
+     *     must not free or re-add child tables prematurely.
+     */
+#ifdef USING_DISMAN_TRACEROUTE_TRACEROUTECTLTABLE_MODULE
+    {
+        oid tr_oid[] = {
+            1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 27, 2, 'o', '1', 2, 't', 'r'
+        };
+        size_t tr_len = OID_LENGTH(tr_oid);
+        struct traceRouteCtlTable_data *ctl;
+        struct traceRouteResultsTable_data *res;
+        struct traceRouteProbeHistoryTable_data *hist;
+        struct traceRouteHopsTable_data *hop;
+        long val_create = RS_CREATEANDWAIT;
+        long val_destroy = RS_DESTROY;
+        int rc;
+
+        rc = write_traceRouteCtlRowStatus(RESERVE1, (u_char *)&val_create,
+                                          ASN_INTEGER, sizeof(val_create),
+                                          NULL, tr_oid, tr_len);
+        rc |= write_traceRouteCtlRowStatus(RESERVE2, (u_char *)&val_create,
+                                           ASN_INTEGER, sizeof(val_create),
+                                           NULL, tr_oid, tr_len);
+        rc |= write_traceRouteCtlRowStatus(ACTION, (u_char *)&val_create,
+                                           ASN_INTEGER, sizeof(val_create),
+                                           NULL, tr_oid, tr_len);
+        rc |= write_traceRouteCtlRowStatus(COMMIT, (u_char *)&val_create,
+                                           ASN_INTEGER, sizeof(val_create),
+                                           NULL, tr_oid, tr_len);
+        OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL,
+           "created traceRouteCtlTable row for RS_DESTROY undo test");
+
+        ctl = traceRouteCtlTableStorage ?
+            (struct traceRouteCtlTable_data *)traceRouteCtlTableStorage->data :
+            NULL;
+        if (ctl) {
+            res = SNMP_MALLOC_STRUCT(traceRouteResultsTable_data);
+            if (res) {
+                res->traceRouteCtlOwnerIndex = strdup("o1");
+                res->traceRouteCtlOwnerIndexLen = 2;
+                res->traceRouteCtlTestName = strdup("tr");
+                res->traceRouteCtlTestNameLen = 2;
+                res->traceRouteResultsIpTgtAddrType = 1;
+                res->traceRouteResultsIpTgtAddr = strdup("127.0.0.1");
+                res->traceRouteResultsIpTgtAddrLen = 9;
+                res->traceRouteResultsLastGoodPath = (u_char *)strdup("");
+                res->traceRouteResultsLastGoodPathLen = 0;
+                ctl->traceRouteResults = res;
+                traceRouteResultsTable_add(ctl);
+            }
+
+            hist = SNMP_MALLOC_STRUCT(traceRouteProbeHistoryTable_data);
+            if (hist) {
+                hist->traceRouteCtlOwnerIndex = strdup("o1");
+                hist->traceRouteCtlOwnerIndexLen = 2;
+                hist->traceRouteCtlTestName = strdup("tr");
+                hist->traceRouteCtlTestNameLen = 2;
+                hist->traceRouteProbeHistoryIndex = 1;
+                hist->traceRouteProbeHistoryHopIndex = 1;
+                hist->traceRouteProbeHistoryProbeIndex = 1;
+                hist->traceRouteProbeHistoryHAddr = strdup("127.0.0.1");
+                hist->traceRouteProbeHistoryHAddrLen = 9;
+                hist->traceRouteProbeHistoryTime = (u_char *)strdup("");
+                hist->traceRouteProbeHistoryTimeLen = 0;
+                ctl->traceRouteProbeHis = hist;
+                traceRouteProbeHistoryTable_add(hist);
+            }
+
+            hop = SNMP_MALLOC_STRUCT(traceRouteHopsTable_data);
+            if (hop) {
+                hop->traceRouteCtlOwnerIndex = strdup("o1");
+                hop->traceRouteCtlOwnerIndexLen = 2;
+                hop->traceRouteCtlTestName = strdup("tr");
+                hop->traceRouteCtlTestNameLen = 2;
+                hop->traceRouteHopsHopIndex = 1;
+                hop->traceRouteHopsIpTgtAddress = strdup("127.0.0.1");
+                hop->traceRouteHopsIpTgtAddressLen = 9;
+                hop->traceRouteHopsLastGoodProbe = (u_char *)strdup("");
+                hop->traceRouteHopsLastGoodProbeLen = 0;
+                ctl->traceRouteHops = hop;
+                traceRouteHopsTable_add(hop);
+            }
+
+            rc = write_traceRouteCtlRowStatus(RESERVE1, (u_char *)&val_destroy,
+                                              ASN_INTEGER, sizeof(val_destroy),
+                                              NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(RESERVE2, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(ACTION, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(UNDO, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL &&
+               traceRouteResultsTableStorage != NULL &&
+               traceRouteProbeHistoryTableStorage != NULL &&
+               traceRouteHopsTableStorage != NULL,
+               "write_traceRouteCtlRowStatus RS_DESTROY+UNDO preserves child tables");
+
+            rc = write_traceRouteCtlRowStatus(RESERVE1, (u_char *)&val_destroy,
+                                              ASN_INTEGER, sizeof(val_destroy),
+                                              NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(RESERVE2, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(ACTION, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            rc |= write_traceRouteCtlRowStatus(COMMIT, (u_char *)&val_destroy,
+                                               ASN_INTEGER, sizeof(val_destroy),
+                                               NULL, tr_oid, tr_len);
+            OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage == NULL &&
+               traceRouteResultsTableStorage == NULL &&
+               traceRouteProbeHistoryTableStorage == NULL &&
+               traceRouteHopsTableStorage == NULL,
+               "write_traceRouteCtlRowStatus RS_DESTROY+COMMIT frees row and child tables");
+        }
+
+        /*
+         * Multi-varbind SET: RS_DESTROY + sibling DSField ACTION/UNDO and
+         * simultaneous two-row DESTROY + CREATEANDWAIT rollback.
+         */
+        {
+            oid tr_rs1[] = {
+                1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 27, 2, 'o', '1', 2, 't', '1'
+            };
+            oid tr_ds1[] = {
+                1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 11, 2, 'o', '1', 2, 't', '1'
+            };
+            oid tr_rs2[] = {
+                1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 27, 2, 'o', '1', 2, 't', '2'
+            };
+            size_t rs1_len = OID_LENGTH(tr_rs1);
+            size_t ds1_len = OID_LENGTH(tr_ds1);
+            size_t rs2_len = OID_LENGTH(tr_rs2);
+            long val_cw = RS_CREATEANDWAIT;
+            long val_del = RS_DESTROY;
+            long val_ds = 9;
+
+            rc = write_traceRouteCtlRowStatus(
+                RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                COMMIT, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs1, rs1_len);
+            OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL,
+               "created traceRouteCtlTable row t1 for multi-varbind SET tests");
+
+            rc = write_traceRouteCtlRowStatus(
+                RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlDSField(
+                RESERVE1, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                NULL, tr_ds1, ds1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlDSField(
+                RESERVE2, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                NULL, tr_ds1, ds1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlDSField(
+                ACTION, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                NULL, tr_ds1, ds1_len);
+            OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL,
+               "write_traceRouteCtlRowStatus RS_DESTROY keeps row visible to sibling ACTION");
+            rc |= write_traceRouteCtlRowStatus(
+                UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlDSField(
+                UNDO, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                NULL, tr_ds1, ds1_len);
+            ctl = traceRouteCtlTableStorage ?
+                (struct traceRouteCtlTable_data *)
+                traceRouteCtlTableStorage->data : NULL;
+            OK(rc == SNMP_ERR_NOERROR && ctl != NULL &&
+               ctl->traceRouteCtlDSField == 0,
+               "traceRouteCtlTable RS_DESTROY+sibling UNDO restores field and row");
+
+            rc = write_traceRouteCtlRowStatus(
+                RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                RESERVE1, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs2, rs2_len);
+            rc |= write_traceRouteCtlRowStatus(
+                RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                RESERVE2, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs2, rs2_len);
+            rc |= write_traceRouteCtlRowStatus(
+                ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                ACTION, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs2, rs2_len);
+            rc |= write_traceRouteCtlRowStatus(
+                UNDO, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                NULL, tr_rs1, rs1_len);
+            rc |= write_traceRouteCtlRowStatus(
+                UNDO, (u_char *)&val_cw, ASN_INTEGER, sizeof(val_cw),
+                NULL, tr_rs2, rs2_len);
+            OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL &&
+               traceRouteCtlTableStorage->next == NULL,
+               "traceRouteCtlTable multi-row DESTROY+CREATEANDWAIT UNDO preserves existing row");
+
+            /* RS_DESTROY (VB0) + TargetAddress (VB1) + DSField (VB2) COMMIT */
+            {
+                oid tr_ta1[] = {
+                    1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 4, 2, 'o', '1', 2, 't', '1'
+                };
+                size_t ta1_len = OID_LENGTH(tr_ta1);
+
+                rc = write_traceRouteCtlRowStatus(
+                    RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlTargetAddress(
+                    RESERVE1, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    tr_ta1, ta1_len);
+                rc |= write_traceRouteCtlDSField(
+                    RESERVE1, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, tr_ds1, ds1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlTargetAddress(
+                    RESERVE2, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    tr_ta1, ta1_len);
+                rc |= write_traceRouteCtlDSField(
+                    RESERVE2, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, tr_ds1, ds1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlTargetAddress(
+                    ACTION, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    tr_ta1, ta1_len);
+                rc |= write_traceRouteCtlDSField(
+                    ACTION, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, tr_ds1, ds1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlTargetAddress(
+                    COMMIT, (u_char *)"127.0.0.1", ASN_OCTET_STR, 9, NULL,
+                    tr_ta1, ta1_len);
+                rc |= write_traceRouteCtlDSField(
+                    COMMIT, (u_char *)&val_ds, ASN_UNSIGNED, sizeof(val_ds),
+                    NULL, tr_ds1, ds1_len);
+                OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage == NULL,
+                   "traceRouteCtlTable RS_DESTROY+TargetAddress+DSField COMMIT frees row without leak");
+            }
+
+            /* RS_ACTIVE AdminStatus=1 (VB0) + RS_DESTROY (VB1) COMMIT */
+            {
+                oid tr_as1[] = {
+                    1, 3, 6, 1, 2, 1, 81, 1, 2, 1, 19, 2, 'o', '1', 2, 't', '1'
+                };
+                size_t as1_len = OID_LENGTH(tr_as1);
+                long val_go = RS_CREATEANDGO;
+                long val_en = 1;
+
+                rc = write_traceRouteCtlRowStatus(
+                    RESERVE1, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    RESERVE2, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    ACTION, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    COMMIT, (u_char *)&val_go, ASN_INTEGER, sizeof(val_go),
+                    NULL, tr_rs1, rs1_len);
+                OK(rc == SNMP_ERR_NOERROR && traceRouteCtlTableStorage != NULL,
+                   "created RS_ACTIVE traceRouteCtlTable row t1 for AdminStatus+DESTROY test");
+
+                rc = write_traceRouteCtlAdminStatus(
+                    RESERVE1, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, tr_as1, as1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    RESERVE1, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlAdminStatus(
+                    RESERVE2, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, tr_as1, as1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    RESERVE2, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlAdminStatus(
+                    ACTION, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, tr_as1, as1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    ACTION, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                rc |= write_traceRouteCtlAdminStatus(
+                    COMMIT, (u_char *)&val_en, ASN_INTEGER, sizeof(val_en),
+                    NULL, tr_as1, as1_len);
+                rc |= write_traceRouteCtlRowStatus(
+                    COMMIT, (u_char *)&val_del, ASN_INTEGER, sizeof(val_del),
+                    NULL, tr_rs1, rs1_len);
+                OK(rc == SNMP_ERR_NOERROR &&
+                   traceRouteCtlTableStorage == NULL &&
+                   traceRouteResultsTableStorage == NULL,
+                   "traceRouteCtlTable AdminStatus+RS_DESTROY COMMIT skips arming timer before destroy");
+            }
+        }
+    }
+#endif
 }
 #endif
 
@@ -837,6 +2051,272 @@ init_snmp("snmpd");
                    "dlmod_load_module preserves colon-separated dlmod_path across loads");
             }
         }
+    }
+}
+#endif
+
+/*
+ * 7. IP-FORWARD-MIB & IP-MIB MFD rollback/commit/post_request tests
+ *    (issue 1155)
+ */
+#if (defined(USING_IP_FORWARD_MIB_INETCIDRROUTETABLE_MODULE) || \
+     defined(USING_IP_MIB_INETNETTOMEDIATABLE_MODULE) || \
+     defined(USING_IP_MIB_IPADDRESSTABLE_MODULE)) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+#define T112_TEST_MFD_TABLE(pfx, undo_alloc_stmt, rs_field, flag_val) \
+do { \
+    netsnmp_subtree *sub; \
+    netsnmp_handler_registration *reg = NULL; \
+    netsnmp_mib_handler *mux = NULL; \
+    netsnmp_baby_steps_access_methods *am = NULL; \
+    netsnmp_container *container; \
+    size_t base_cnt = 0; \
+    pfx##_rowreq_ctx *rowreq_ctx, *row2, *row3, *row4; \
+    netsnmp_agent_request_info agtreq; \
+    netsnmp_request_info req; \
+    _##pfx##_initialize_interface(NULL, 0); \
+    container = pfx##_container_get(); \
+    if (container) \
+        base_cnt = CONTAINER_SIZE(container); \
+    sub = netsnmp_subtree_find(pfx##_oid, pfx##_oid_size, NULL, ""); \
+    if (sub && sub->reginfo) { \
+        reg = sub->reginfo; \
+        mux = netsnmp_find_handler_by_name(reg, "baby_steps_mux"); \
+        if (mux) \
+            am = (netsnmp_baby_steps_access_methods *)mux->myvoid; \
+    } \
+    OK(container != NULL && am != NULL && am->post_request && \
+       am->irreversible_commit, \
+       "located " #pfx " MFD container and callbacks"); \
+    rowreq_ctx = pfx##_allocate_rowreq_ctx(NULL, NULL); \
+    OK(rowreq_ctx != NULL, "allocated " #pfx " rowreq_ctx"); \
+    if (rowreq_ctx) { \
+        undo_alloc_stmt; \
+    } \
+    if (rowreq_ctx && container && am) { \
+        int dep_rc; \
+        rowreq_ctx->oid_tmp[0] = 1; \
+        rowreq_ctx->oid_idx.oids = rowreq_ctx->oid_tmp; \
+        rowreq_ctx->oid_idx.len = 1; \
+        OK(CONTAINER_INSERT(container, rowreq_ctx) == 0, \
+           "inserted " #pfx " rowreq_ctx into container"); \
+        memset(&agtreq, 0, sizeof(agtreq)); \
+        memset(&req, 0, sizeof(req)); \
+        netsnmp_request_add_list_data(&req, \
+            netsnmp_create_data_list(TABLE_CONTAINER_ROW, rowreq_ctx, NULL)); \
+        rowreq_ctx->rs_field = ROWSTATUS_DESTROY; \
+        rowreq_ctx->rs_field##_undo = ROWSTATUS_ACTIVE; \
+        rowreq_ctx->column_set_flags = flag_val; \
+        dep_rc = pfx##_check_dependencies(rowreq_ctx); \
+        OK(dep_rc == MFD_SUCCESS && \
+           (rowreq_ctx->rowreq_flags & MFD_ROW_DELETED) != 0, \
+           #pfx " destroy sets MFD_ROW_DELETED"); \
+        pfx##_undo(rowreq_ctx); \
+        OK((rowreq_ctx->rowreq_flags & MFD_ROW_DELETED) == 0, \
+           #pfx "_undo clears MFD_ROW_DELETED on rollback"); \
+        am->post_request(mux, reg, &agtreq, &req); \
+        OK(CONTAINER_FIND(container, &rowreq_ctx->oid_idx) == rowreq_ctx, \
+           #pfx " post_request keeps rolled-back live row"); \
+        row2 = pfx##_allocate_rowreq_ctx(NULL, NULL); \
+        if (row2) { \
+            row2->oid_tmp[0] = 2; \
+            row2->oid_idx.oids = row2->oid_tmp; \
+            row2->oid_idx.len = 1; \
+            row2->rowreq_flags = MFD_ROW_CREATED; \
+            netsnmp_free_request_data_sets(&req); \
+            netsnmp_request_add_list_data(&req, \
+                netsnmp_create_data_list(TABLE_CONTAINER_ROW, row2, NULL)); \
+            am->irreversible_commit(mux, reg, &agtreq, &req); \
+            OK((row2->rowreq_flags & MFD_ROW_CREATED) == 0 && \
+               CONTAINER_SIZE(container) == base_cnt + 2, \
+               #pfx " irreversible_commit inserts MFD_ROW_CREATED"); \
+            row2->rowreq_flags |= MFD_ROW_DELETED; \
+            am->irreversible_commit(mux, reg, &agtreq, &req); \
+            OK(CONTAINER_SIZE(container) == base_cnt + 1, \
+               #pfx " irreversible_commit removes MFD_ROW_DELETED"); \
+            am->post_request(mux, reg, &agtreq, &req); \
+            netsnmp_free_request_data_sets(&req); \
+        } \
+        row3 = pfx##_allocate_rowreq_ctx(NULL, NULL); \
+        if (row3) { \
+            int post_rc; \
+            row3->rowreq_flags = MFD_ROW_CREATED; \
+            netsnmp_free_request_data_sets(&req); \
+            netsnmp_request_add_list_data(&req, \
+                netsnmp_create_data_list(TABLE_CONTAINER_ROW, row3, NULL)); \
+            post_rc = am->post_request(mux, reg, &agtreq, &req); \
+            netsnmp_free_request_data_sets(&req); \
+            OK(post_rc == SNMP_ERR_NOERROR, \
+               #pfx " post_request releases uncommitted row"); \
+        } \
+        row4 = pfx##_allocate_rowreq_ctx(NULL, NULL); \
+        if (row4) { \
+            row4->oid_tmp[0] = 4; \
+            row4->oid_idx.oids = row4->oid_tmp; \
+            row4->oid_idx.len = 1; \
+            row4->rowreq_flags = MFD_ROW_DELETED; \
+            netsnmp_free_request_data_sets(&req); \
+            netsnmp_request_add_list_data(&req, \
+                netsnmp_create_data_list(TABLE_CONTAINER_ROW, row4, NULL)); \
+            am->irreversible_commit(mux, reg, &agtreq, &req); \
+            OK((row4->rowreq_flags & MFD_ROW_DELETED) == 0, \
+               #pfx " irreversible_commit clears MFD_ROW_DELETED on missing remove"); \
+            netsnmp_free_request_data_sets(&req); \
+            pfx##_release_rowreq_ctx(row4); \
+        } \
+        netsnmp_free_request_data_sets(&req); \
+        rowreq_ctx->rowreq_flags |= MFD_ROW_DELETED; \
+        netsnmp_request_add_list_data(&req, \
+            netsnmp_create_data_list(TABLE_CONTAINER_ROW, rowreq_ctx, NULL)); \
+        am->irreversible_commit(mux, reg, &agtreq, &req); \
+        am->post_request(mux, reg, &agtreq, &req); \
+        netsnmp_free_request_data_sets(&req); \
+        OK(CONTAINER_SIZE(container) == base_cnt, \
+           #pfx " container restored to initial size"); \
+    } else if (rowreq_ctx) { \
+        pfx##_release_rowreq_ctx(rowreq_ctx); \
+    } \
+    unregister_mib(NETSNMP_REMOVE_CONST(oid *, pfx##_oid), pfx##_oid_size); \
+    _##pfx##_shutdown_interface(NULL); \
+} while (0)
+#endif
+
+#if defined(USING_IP_FORWARD_MIB_INETCIDRROUTETABLE_MODULE) && \
+    !defined(NETSNMP_FEATURE_REMOVE_INETCIDRROUTETABLE_CONTAINER_GET) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+{
+    T112_TEST_MFD_TABLE(
+        inetCidrRouteTable,
+        rowreq_ctx->undo = inetCidrRouteTable_allocate_data();
+        if (!rowreq_ctx->undo) {
+            inetCidrRouteTable_release_rowreq_ctx(rowreq_ctx);
+            rowreq_ctx = NULL;
+        },
+        row_status, COLUMN_INETCIDRROUTESTATUS_FLAG);
+}
+#endif
+
+
+#if defined(USING_IP_MIB_INETNETTOMEDIATABLE_MODULE) && \
+    !defined(NETSNMP_FEATURE_REMOVE_INETNETTOMEDIATABLE_CONTAINER_GET) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+{
+    T112_TEST_MFD_TABLE(inetNetToMediaTable,
+        (void)0, inetNetToMediaRowStatus,
+        COLUMN_INETNETTOMEDIAROWSTATUS_FLAG);
+}
+#endif
+
+#if defined(USING_IP_MIB_IPADDRESSTABLE_MODULE) && \
+    !defined(NETSNMP_FEATURE_REMOVE_IPADDRESSTABLE_CONTAINER_GET) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+{
+    T112_TEST_MFD_TABLE(ipAddressTable,
+        (void)0, ipAddressRowStatus, COLUMN_IPADDRESSROWSTATUS_FLAG);
+}
+#endif
+
+#ifdef T112_TEST_MFD_TABLE
+#undef T112_TEST_MFD_TABLE
+#endif
+
+/*
+ * 8. usmDHUserKeyTable multi-varbind key-change UNDO must restore both keys
+ *    and lengths without overwriting or double-clearing on Own* undo.
+ */
+#if defined(USING_SNMP_USM_DH_OBJECTS_MIB_USMDHUSERKEYTABLE_MODULE) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+{
+    static const u_char eng[] = { 0x80, 0x00, 0x1f, 0x88, 0x01 };
+    static const u_char orig_auth[20] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+        11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+    };
+    static const u_char orig_priv[16] = {
+        21, 22, 23, 24, 25, 26, 27, 28,
+        29, 30, 31, 32, 33, 34, 35, 36
+    };
+    struct usmUser *u;
+    usmDHUserKeyTable_rowreq_ctx *dh_ctx;
+
+    u = usm_create_user();
+    dh_ctx = usmDHUserKeyTable_allocate_rowreq_ctx(NULL, NULL);
+    if (u && dh_ctx) {
+        dh_ctx->undo = usmDHUserKeyTable_allocate_data();
+        u->engineID = (u_char *)netsnmp_memdup(eng, sizeof(eng));
+        u->engineIDLen = sizeof(eng);
+        u->name = strdup("t112dh");
+        u->secName = strdup("t112dh");
+        u->authKey = (u_char *)netsnmp_memdup(orig_auth, sizeof(orig_auth));
+        u->authKeyLen = sizeof(orig_auth);
+        u->privKey = (u_char *)netsnmp_memdup(orig_priv, sizeof(orig_priv));
+        u->privKeyLen = sizeof(orig_priv);
+        if (dh_ctx->undo && u->engineID && u->name && u->secName &&
+            u->authKey && u->privKey) {
+            int r1, r2;
+
+            usm_add_user(u);
+            memcpy(dh_ctx->tbl_idx.usmUserEngineID, eng, sizeof(eng));
+            dh_ctx->tbl_idx.usmUserEngineID_len = sizeof(eng);
+            memcpy(dh_ctx->tbl_idx.usmUserName, "t112dh", 6);
+            dh_ctx->tbl_idx.usmUserName_len = 6;
+
+            r1 = usmDHUserAuthKeyChange_undo_setup(dh_ctx);
+            SNMP_FREE(u->authKey);
+            u->authKey = (u_char *)malloc(12);
+            if (u->authKey) {
+                memset(u->authKey, 0x33, 12);
+                u->authKeyLen = 12;
+            }
+            r2 = usmDHUserOwnAuthKeyChange_undo_setup(dh_ctx);
+            SNMP_FREE(u->authKey);
+            u->authKey = (u_char *)malloc(8);
+            if (u->authKey) {
+                memset(u->authKey, 0x44, 8);
+                u->authKeyLen = 8;
+            }
+            usmDHUserAuthKeyChange_undo(dh_ctx);
+            usmDHUserOwnAuthKeyChange_undo(dh_ctx);
+            OK(r1 == MFD_SUCCESS && r2 == MFD_SUCCESS &&
+               u->authKey != NULL && u->authKeyLen == sizeof(orig_auth) &&
+               memcmp(u->authKey, orig_auth, sizeof(orig_auth)) == 0 &&
+               dh_ctx->undo->authKey == NULL,
+               "usmDHUserKeyTable multi-varbind Auth+OwnAuth UNDO restores authKey");
+
+            r1 = usmDHUserPrivKeyChange_undo_setup(dh_ctx);
+            SNMP_FREE(u->privKey);
+            u->privKey = (u_char *)malloc(10);
+            if (u->privKey) {
+                memset(u->privKey, 0x55, 10);
+                u->privKeyLen = 10;
+            }
+            r2 = usmDHUserOwnPrivKeyChange_undo_setup(dh_ctx);
+            SNMP_FREE(u->privKey);
+            u->privKey = (u_char *)malloc(6);
+            if (u->privKey) {
+                memset(u->privKey, 0x66, 6);
+                u->privKeyLen = 6;
+            }
+            usmDHUserPrivKeyChange_undo(dh_ctx);
+            usmDHUserOwnPrivKeyChange_undo(dh_ctx);
+            OK(r1 == MFD_SUCCESS && r2 == MFD_SUCCESS &&
+               u->privKey != NULL && u->privKeyLen == sizeof(orig_priv) &&
+               memcmp(u->privKey, orig_priv, sizeof(orig_priv)) == 0 &&
+               dh_ctx->undo->privKey == NULL,
+               "usmDHUserKeyTable multi-varbind Priv+OwnPriv UNDO restores privKey");
+
+            usm_remove_user(u);
+        } else {
+            OK(0, "allocated usmDHUserKeyTable test user and undo context");
+        }
+        usm_free_user(u);
+        usmDHUserKeyTable_release_rowreq_ctx(dh_ctx);
+    } else {
+        if (u)
+            usm_free_user(u);
+        if (dh_ctx)
+            usmDHUserKeyTable_release_rowreq_ctx(dh_ctx);
+        OK(0, "usmDHUserKeyTable test allocation succeeded");
     }
 }
 #endif

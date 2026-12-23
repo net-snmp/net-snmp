@@ -937,7 +937,7 @@ netsnmp_table_build_result(netsnmp_handler_registration *reginfo,
 
     netsnmp_variable_list *var;
 
-    if (!reqinfo || !table_info)
+    if (!reginfo || !reqinfo || !reqinfo->requestvb || !table_info)
         return SNMPERR_GENERR;
 
     var = reqinfo->requestvb;
@@ -945,12 +945,20 @@ netsnmp_table_build_result(netsnmp_handler_registration *reginfo,
     if (var->name != var->name_loc)
         free(var->name);
     var->name = NULL;
+    var->name_length = 0;
 
     if (netsnmp_table_build_oid(reginfo, reqinfo, table_info) !=
-        SNMPERR_SUCCESS)
+        SNMPERR_SUCCESS) {
+        var->name = var->name_loc;
+        var->name_length = 0;
         return SNMPERR_GENERR;
+    }
 
-    snmp_set_var_typed_value(var, type, result, result_len);
+    if (snmp_set_var_typed_value(var, type, result, result_len) !=
+        SNMPERR_SUCCESS) {
+        var->val_len = 0;
+        return SNMPERR_GENERR;
+    }
 
     return SNMPERR_SUCCESS;
 }
@@ -968,7 +976,10 @@ netsnmp_table_build_oid(netsnmp_handler_registration *reginfo,
     oid             tmpoid[MAX_OID_LEN];
     netsnmp_variable_list *var;
 
-    if (!reginfo || !reqinfo || !table_info)
+    if (!reginfo || !reqinfo || !reqinfo->requestvb || !table_info)
+        return SNMPERR_GENERR;
+    if (reginfo->rootoid_len > MAX_OID_LEN - 2 ||
+        (reginfo->rootoid_len > 0 && !reginfo->rootoid))
         return SNMPERR_GENERR;
 
     /*
@@ -979,7 +990,8 @@ netsnmp_table_build_oid(netsnmp_handler_registration *reginfo,
      *          index & variable list updated, and use
      *          netsnmp_table_build_oid_from_index() instead of all this.
      */
-    memcpy(tmpoid, reginfo->rootoid, reginfo->rootoid_len * sizeof(oid));
+    if (reginfo->rootoid_len > 0)
+        memcpy(tmpoid, reginfo->rootoid, reginfo->rootoid_len * sizeof(oid));
     tmpoid[reginfo->rootoid_len] = 1;   /** .Entry */
     tmpoid[reginfo->rootoid_len + 1] = table_info->colnum; /** .column */
 
@@ -1005,20 +1017,26 @@ netsnmp_table_build_oid_from_index(netsnmp_handler_registration *reginfo,
 {
     oid             tmpoid[MAX_OID_LEN];
     netsnmp_variable_list *var;
-    int             len;
+    size_t          len;
 
-    if (!reginfo || !reqinfo || !table_info)
+    if (!reginfo || !reqinfo || !reqinfo->requestvb || !table_info)
+        return SNMPERR_GENERR;
+    if (reginfo->rootoid_len > MAX_OID_LEN - 2 ||
+        table_info->index_oid_len > MAX_OID_LEN - 2 - reginfo->rootoid_len ||
+        (reginfo->rootoid_len > 0 && !reginfo->rootoid))
         return SNMPERR_GENERR;
 
     var = reqinfo->requestvb;
     len = reginfo->rootoid_len;
-    memcpy(tmpoid, reginfo->rootoid, len * sizeof(oid));
+    if (len > 0)
+        memcpy(tmpoid, reginfo->rootoid, len * sizeof(oid));
     tmpoid[len++] = 1;          /* .Entry */
     tmpoid[len++] = table_info->colnum; /* .column */
     memcpy(&tmpoid[len], table_info->index_oid,
            table_info->index_oid_len * sizeof(oid));
     len += table_info->index_oid_len;
-    snmp_set_var_objid( var, tmpoid, len );
+    if (snmp_set_var_objid(var, tmpoid, len) != SNMPERR_SUCCESS)
+        return SNMPERR_GENERR;
 
     return SNMPERR_SUCCESS;
 }
@@ -1069,16 +1087,25 @@ netsnmp_check_getnext_reply(netsnmp_request_info *request,
     oid      myname[MAX_OID_LEN];
     size_t   myname_len;
 
-    build_oid_noalloc(myname, MAX_OID_LEN, &myname_len,
-                      prefix, prefix_len, newvar);
+    if (!request || !request->requestvb || !newvar || !outvar)
+        return 0;
+    if (!prefix && prefix_len > 0)
+        return 0;
+
+    if (build_oid_noalloc(myname, MAX_OID_LEN, &myname_len,
+                          prefix, prefix_len, newvar) != SNMPERR_SUCCESS ||
+        myname_len < prefix_len)
+        return 0;
     /*
      * is the build of the new indexes less than our current result 
      */
-    if ((!(*outvar) || snmp_oid_compare(myname + prefix_len,
-                                        myname_len - prefix_len,
-                                        (*outvar)->name + prefix_len,
-                                        (*outvar)->name_length -
-                                        prefix_len) < 0)) {
+    if (!(*outvar) ||
+        ((*outvar)->name_length >= prefix_len ?
+         snmp_oid_compare(myname + prefix_len, myname_len - prefix_len,
+                          (*outvar)->name + prefix_len,
+                          (*outvar)->name_length - prefix_len) < 0 :
+         snmp_oid_compare(myname, myname_len,
+                          (*outvar)->name, (*outvar)->name_length) < 0)) {
         /*
          * and greater than the requested oid 
          */
@@ -1089,21 +1116,32 @@ netsnmp_check_getnext_reply(netsnmp_request_info *request,
              * the new result must be better than the old 
              */
 #ifdef ONLY_WORKS_WITH_ONE_VARBIND
-            if (!*outvar)
+            if (!*outvar) {
                 *outvar = snmp_clone_varbind(newvar);
-	    else
-                /* 
+                if (!*outvar)
+                    return 0;
+            } else {
+                /*
                  * TODO: walk the full varbind list, setting
                  *       *all* the values - not just the first.
                  */
                 snmp_set_var_typed_value(*outvar, newvar->type,
-				newvar->val.string, newvar->val_len);
+                                         newvar->val.string, newvar->val_len);
+            }
 #else  /* Interim replacement approach - less efficient, but it works! */
-            if (*outvar)
-                snmp_free_varbind(*outvar);
-            *outvar = snmp_clone_varbind(newvar);
+            {
+                netsnmp_variable_list *cloned = snmp_clone_varbind(newvar);
+
+                if (!cloned)
+                    return 0;
+                if (*outvar)
+                    snmp_free_varbind(*outvar);
+                *outvar = cloned;
+            }
 #endif
-            snmp_set_var_objid(*outvar, myname, myname_len);
+            if (snmp_set_var_objid(*outvar, myname, myname_len) !=
+                SNMPERR_SUCCESS)
+                return 0;
 
             return 1;
         }

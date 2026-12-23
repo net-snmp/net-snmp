@@ -16,6 +16,9 @@
  */
 
 #include <net-snmp/net-snmp-config.h>
+#ifdef HAVE_LIMITS_H
+#include <limits.h>
+#endif
 #ifdef HAVE_STDLIB_H
 #include <stdlib.h>
 #endif
@@ -1305,7 +1308,18 @@ var_hrswrun(struct variable * vp,
             long_return = 0;
             return (u_char *) & long_return;
         }
-        long_return = atoi(cp) * (getpagesize() / 1024);        /* rss */
+        {
+            long long page_kb = getpagesize() / 1024;
+            long long pages = strtoll(cp, NULL, 10);
+            long long max_kb = 2147483647LL;
+
+            if (pages <= 0 || page_kb <= 0)
+                long_return = 0;
+            else if (pages > max_kb / page_kb)
+                long_return = (long) max_kb;
+            else
+                long_return = (long) (pages * page_kb);    /* rss */
+        }
 #elif defined(cygwin)
         {
             DWORD           n = lowproc.dwProcessId;

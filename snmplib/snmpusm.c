@@ -905,12 +905,27 @@ usm_generate_OID(const oid *prefix, size_t prefixLen,
                  const struct usmUser *uptr, size_t *length)
 {
     oid            *indexOid;
-    int             i;
+    size_t          i, name_len;
 
-    *length = 2 + uptr->engineIDLen + strlen(uptr->name) + prefixLen;
+    if (length)
+        *length = 0;
+    if (!prefix || !uptr || !uptr->name || !length)
+        return NULL;
+    if (uptr->engineIDLen > 0 && !uptr->engineID)
+        return NULL;
+
+    name_len = strlen(uptr->name);
+    if (prefixLen > MAX_OID_LEN - 2 ||
+        uptr->engineIDLen > MAX_OID_LEN - 2 - prefixLen ||
+        name_len > MAX_OID_LEN - 2 - prefixLen - uptr->engineIDLen)
+        return NULL;
+
+    *length = 2 + uptr->engineIDLen + name_len + prefixLen;
     indexOid = malloc(*length * sizeof(oid));
-    if (!indexOid)
-        return indexOid;
+    if (!indexOid) {
+        *length = 0;
+        return NULL;
+    }
 
     memmove(indexOid, prefix, prefixLen * sizeof(oid));
 
@@ -918,9 +933,10 @@ usm_generate_OID(const oid *prefix, size_t prefixLen,
     for (i = 0; i < uptr->engineIDLen; i++)
         indexOid[prefixLen + 1 + i] = (oid) uptr->engineID[i];
 
-    indexOid[prefixLen + uptr->engineIDLen + 1] = strlen(uptr->name);
-    for (i = 0; i < strlen(uptr->name); i++)
-        indexOid[prefixLen + uptr->engineIDLen + 2 + i] = (oid) uptr->name[i];
+    indexOid[prefixLen + uptr->engineIDLen + 1] = name_len;
+    for (i = 0; i < name_len; i++)
+        indexOid[prefixLen + uptr->engineIDLen + 2 + i] =
+            (oid) (unsigned char) uptr->name[i];
 
     return indexOid;
 }                               /* end usm_generate_OID() */
@@ -1011,7 +1027,7 @@ asn_predict_length(int type, u_char * ptr, size_t u_char_len)
 
     if (u_char_len < 0x80)
         return 1 + 1 + u_char_len;
-    else if (u_char_len < 0xFF)
+    else if (u_char_len <= 0xFF)
         return 1 + 2 + u_char_len;
     else
         return 1 + 3 + u_char_len;
@@ -1075,7 +1091,9 @@ asn_predict_length(int type, u_char * ptr, size_t u_char_len)
  */
 static int
 usm_calc_offsets(size_t globalDataLen,  /* SNMPv3Message + HeaderData */
-                 int secLevel, size_t secEngineIDLen, size_t secNameLen, size_t scopedPduLen,   /* An BER encoded sequence. */
+                 int secLevel, size_t secEngineIDLen, size_t secNameLen,
+                 size_t scopedPduLen,   /* A BER encoded sequence. */
+                 size_t privPadSize,    /* Cipher block size, or 0 for CFB. */
                  u_long engineboots,    /* XXX (asn1.c works in long, not int.) */
                  long engine_time,      /* XXX (asn1.c works in long, not int.) */
                  size_t * theTotalLength,       /* globalDataLen + msgSecurityP. + msgData */
@@ -1161,19 +1179,22 @@ usm_calc_offsets(size_t globalDataLen,  /* SNMPv3Message + HeaderData */
 
 
     /*
-     * Compute the size of the plaintext.  Round up to account for cipher
-     * block size, if necessary.
-     *
-     * XXX  This is hardwired for 1DES... If scopedPduLen is already
-     *      a multiple of 8, then *add* 8 more; otherwise, round up
-     *      to the next multiple of 8.
-     *
-     * FIX  Calculation of encrypted portion of msgData and consequent
-     *      setting and sanity checking of theTotalLength, et al. should
-     *      occur *after* encryption has taken place.
+     * Compute the size of the encrypted msgData OCTET STRING. Block ciphers
+     * (such as DES-CBC) pad plaintext up to the cipher block boundary, while
+     * stream/CFB ciphers (such as AES-CFB) preserve scopedPduLen.
      */
     if (secLevel == SNMP_SEC_LEVEL_AUTHPRIV) {
-        scopedPduLen = ROUNDUP8(scopedPduLen);
+        if (privPadSize > 1) {
+            size_t rem = scopedPduLen % privPadSize;
+
+            if (rem != 0) {
+                size_t pad = privPadSize - rem;
+
+                if (pad > ((size_t)-1) - scopedPduLen)
+                    return -1;
+                scopedPduLen += pad;
+            }
+        }
 
         if ((ret = asn_predict_length(ASN_OCTET_STR, NULL, scopedPduLen)) == -1) {
             return -1;
@@ -1499,6 +1520,8 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
     u_int           thePrivKeyLength = 0;
     const oid      *thePrivProtocol = NULL;
     u_int           thePrivProtocolLength = 0;
+    const netsnmp_priv_alg_info *priv_alg = NULL;
+    size_t          privPadSize = 0;
     int             theSecLevel = 0;    /* No defined const for bad
                                          * value (other then err).
                                          */
@@ -1626,8 +1649,14 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
                       || theSecLevel == SNMP_SEC_LEVEL_AUTHPRIV) ?
         sc_get_auth_maclen(sc_get_authtype(theAuthProtocol,
                                            theAuthProtocolLength)) : 0;
+    if (theSecLevel == SNMP_SEC_LEVEL_AUTHPRIV) {
+        priv_alg = sc_get_priv_alg_byoid(thePrivProtocol,
+                                         thePrivProtocolLength);
+        if (priv_alg && priv_alg->pad_size > 1)
+            privPadSize = priv_alg->pad_size;
+    }
     if (usm_calc_offsets(globalDataLen, theSecLevel, theEngineIDLength,
-                         theNameLength, scopedPduLen, boots_long,
+                         theNameLength, scopedPduLen, privPadSize, boots_long,
                          time_long, &theTotalLength, &authParamsOffset,
                          &privParamsOffset, &dataOffset, &datalen,
                          &msgAuthParmLen, &msgPrivParmLen, &otstlen,
@@ -1654,10 +1683,10 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
     ptr = *wholeMsg = globalData;
     if (theTotalLength > *wholeMsgLen) {
         DEBUGMSGTL(("usm", "Message won't fit in buffer.\n"));
-        return SNMPERR_USM_GENERICERROR;
+        return SNMPERR_TOO_LONG;
     }
 
-    ptr_len = *wholeMsgLen = theTotalLength;
+    ptr_len = theTotalLength;
 
 #ifdef NETSNMP_ENABLE_TESTING_CODE
     memset(&ptr[globalDataLen], 0xFF, theTotalLength - globalDataLen);
@@ -1669,11 +1698,15 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
     if (theSecLevel == SNMP_SEC_LEVEL_AUTHPRIV) {
         size_t          encrypted_length = theTotalLength - dataOffset;
         size_t          salt_length = BYTESIZE(USM_MAX_SALT_LENGTH);
+        size_t          save_salt_length = 0;
         u_char          salt[BYTESIZE(USM_MAX_SALT_LENGTH)];
-        int             priv_type = sc_get_privtype(thePrivProtocol,
-                                                    thePrivProtocolLength);
+#if defined(HAVE_AES) || !defined(NETSNMP_DISABLE_DES)
+        int             priv_type = priv_alg ? priv_alg->type : SNMPERR_GENERR;
+#endif
 #ifdef HAVE_AES
         if (USM_CREATE_USER_PRIV_AES == (priv_type & USM_PRIV_MASK_ALG)) {
+            salt_length = BYTESIZE(USM_AES_SALT_LENGTH);
+            save_salt_length = BYTESIZE(USM_AES_SALT_LENGTH) / 2;
             if (!thePrivKey ||
                 usm_set_aes_iv(salt, &salt_length,
                                htonl(boots_uint), htonl(time_uint),
@@ -1688,6 +1721,8 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
          * XXX  Hardwired to seek into a 1DES private key!
          */
         if (USM_CREATE_USER_PRIV_DES == (priv_type & USM_PRIV_MASK_ALG)) {
+            salt_length = BYTESIZE(USM_DES_SALT_LENGTH);
+            save_salt_length = BYTESIZE(USM_DES_SALT_LENGTH);
             if (!thePrivKey || thePrivKeyLength < 16 ||
                 (usm_set_salt(salt, &salt_length,
                               thePrivKey + 8, thePrivKeyLength - 8,
@@ -1723,7 +1758,7 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
 
 
         ptr = *wholeMsg;
-        ptr_len = *wholeMsgLen = theTotalLength;
+        ptr_len = theTotalLength;
 
 
         /*
@@ -1731,7 +1766,7 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
          *      under usm_calc_offsets() or tossed.
          */
         if ((encrypted_length != (theTotalLength - dataOffset))
-            || (salt_length != msgPrivParmLen)) {
+            || (save_salt_length != msgPrivParmLen)) {
             DEBUGMSGTL(("usm", "encryption length error.\n"));
             return SNMPERR_USM_ENCRYPTIONERROR;
         }
@@ -1762,8 +1797,10 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
                                ASN_OCTET_STR), otstlen);
 
     offSet = ptr_len - remaining;
-    asn_build_sequence(&ptr[offSet], &remaining,
-                       (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR), seq_len);
+    if (asn_build_sequence(&ptr[offSet], &remaining,
+                           (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
+                           seq_len) == NULL)
+        return SNMPERR_TOO_LONG;
 
     offSet = ptr_len - remaining;
     DEBUGDUMPHEADER("send", "msgAuthoritativeEngineID");
@@ -1853,9 +1890,10 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
      * FIX  4 is a magic number!
      */
     remaining = theTotalLength;
-    asn_build_sequence(ptr, &remaining,
-                       (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
-                       theTotalLength - 4);
+    if (asn_build_sequence(ptr, &remaining,
+                           (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
+                           theTotalLength - 4) == NULL)
+        return SNMPERR_TOO_LONG;
 
 
     /*
@@ -1904,6 +1942,7 @@ usm_generate_out_msg(int msgProcModel,  /* (UNUSED) */
 
     DEBUGMSGTL(("usm", "USM processing completed.\n"));
 
+    *wholeMsgLen = theTotalLength;
     return SNMPERR_SUCCESS;
 
 }                               /* end usm_generate_out_msg() */
@@ -2135,8 +2174,10 @@ usm_rgenerate_out_msg(int msgProcModel, /* (UNUSED) */
          */
         u_char         *ciphertext = NULL;
         size_t          ciphertextlen = scopedPduLen + 64;
+#if defined(HAVE_AES) || !defined(NETSNMP_DISABLE_DES)
         int             priv_type = sc_get_privtype(thePrivProtocol,
                                                     thePrivProtocolLength);
+#endif
 
         if ((ciphertext = (u_char *) malloc(ciphertextlen)) == NULL) {
             DEBUGMSGTL(("usm",
@@ -3228,8 +3269,10 @@ usm_process_in_msg(int msgProcModel,    /* (UNUSED) */
      * If needed, decrypt the scoped PDU.
      */
     if (secLevel == SNMP_SEC_LEVEL_AUTHPRIV) {
+#if defined(HAVE_AES) || !defined(NETSNMP_DISABLE_DES)
         int priv_type = sc_get_privtype(user->privProtocol,
                                         user->privProtocolLen);
+#endif
         remaining = wholeMsgLen - (data_ptr - wholeMsg);
 
         if ((value_ptr = asn_parse_sequence(data_ptr, &remaining,
@@ -4252,46 +4295,72 @@ static void
 usm_save_user(struct usmUser *user, const char *token, const char *type)
 {
     char            line[4096];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
+    int             len;
 
     memset(line, 0, sizeof(line));
 
-    snprintf(line, sizeof(line), "%s %d %d ", token, user->userStatus,
-            user->userStorageType);
-    cptr = &line[strlen(line)]; /* the NULL */
-    cptr =
-        read_config_save_octet_string(cptr, user->engineID,
-                                      user->engineIDLen);
+    len = snprintf(line, sizeof(line), "%s %d %d ", token, user->userStatus,
+                   user->userStorageType);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = line + len;
+    cptr = read_config_save_octet_string2(cptr, end - cptr, user->engineID,
+                                          user->engineIDLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_octet_string(cptr, (u_char *) user->name,
-                                         (user->name == NULL) ? 0 :
-                                         strlen(user->name));
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) user->name,
+                                          (user->name == NULL) ? 0 :
+                                          strlen(user->name));
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_octet_string(cptr, (u_char *) user->secName,
-                                         (user->secName == NULL) ? 0 :
-                                         strlen(user->secName));
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          (u_char *) user->secName,
+                                          (user->secName == NULL) ? 0 :
+                                          strlen(user->secName));
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr =
-        read_config_save_objid(cptr, user->cloneFrom, user->cloneFromLen);
+    cptr = read_config_save_objid2(cptr, end - cptr, user->cloneFrom,
+                                   user->cloneFromLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_objid(cptr, user->authProtocol,
-                                  user->authProtocolLen);
+    cptr = read_config_save_objid2(cptr, end - cptr, user->authProtocol,
+                                   user->authProtocolLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr =
-        read_config_save_octet_string(cptr, user->authKey,
-                                      user->authKeyLen);
+    cptr = read_config_save_octet_string2(cptr, end - cptr, user->authKey,
+                                          user->authKeyLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_objid(cptr, user->privProtocol,
-                                  user->privProtocolLen);
+    cptr = read_config_save_objid2(cptr, end - cptr, user->privProtocol,
+                                   user->privProtocolLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr =
-        read_config_save_octet_string(cptr, user->privKey,
-                                      user->privKeyLen);
+    cptr = read_config_save_octet_string2(cptr, end - cptr, user->privKey,
+                                          user->privKeyLen);
+    if (!cptr || cptr >= end - 1)
+        goto too_long;
     *cptr++ = ' ';
-    cptr = read_config_save_octet_string(cptr, user->userPublicString,
-                                         user->userPublicStringLen);
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                          user->userPublicString,
+                                          user->userPublicStringLen);
+    if (!cptr)
+        goto too_long;
 
     read_config_store(type, line);
+    return;
+
+too_long:
+    snmp_log(LOG_ERR, "usm_save_user: line buffer too small\n");
 }
 
 static void
@@ -4383,10 +4452,25 @@ usm_read_user(const char *line)
         usm_free_user(user);
         return NULL;
     }
+    if (!user->engineID || user->engineIDLen < 5 ||
+        user->engineIDLen > SNMP_MAX_ENG_SIZE) {
+        snmp_log(LOG_ERR,
+                 "usmUser: invalid engineID length %" NETSNMP_PRIz "u (must be 5..%d)\n",
+                 user->engineIDLen, SNMP_MAX_ENG_SIZE);
+        usm_free_user(user);
+        return NULL;
+    }
     line = read_config_read_octet_string(line, (u_char **) & user->name,
                                          &len);
     if (line == NULL) {
         DEBUGMSGTL(("usm", "Configuration line missing security name\n"));
+        usm_free_user(user);
+        return NULL;
+    }
+    if (!user->name || len < 1 || len > 32 || strlen(user->name) < 1) {
+        snmp_log(LOG_ERR,
+                 "usmUser: invalid user name length %" NETSNMP_PRIz "u (must be 1..32)\n",
+                 len);
         usm_free_user(user);
         return NULL;
     }
@@ -4397,6 +4481,13 @@ usm_read_user(const char *line)
 
     if (line == NULL) {
         DEBUGMSGTL(("usm", "Configuration line missing clone from\n"));
+        usm_free_user(user);
+        return NULL;
+    }
+    if (!user->secName || len > 255) {
+        snmp_log(LOG_ERR,
+                 "usmUser: invalid security name length %" NETSNMP_PRIz "u (max 255)\n",
+                 len);
         usm_free_user(user);
         return NULL;
     }
@@ -4715,6 +4806,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
     size_t          privKeySize;
     size_t          ret;
     int             ret2, properLen, properPrivKeyLen;
+    int             has_explicit_engineid = 0;
     const oid      *def_auth_prot, *def_priv_prot;
     size_t          def_auth_prot_len, def_priv_prot_len;
     const netsnmp_priv_alg_info *pai;
@@ -4742,6 +4834,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
     /*
      * READ: Security Name 
      */
+    buf[0] = '\0';
     cp = copy_nword(line, buf, sizeof(buf));
 
     /*
@@ -4750,6 +4843,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
      */
     if (strcmp(buf, "-M") == 0) {
         newuser->flags |= USMUSER_FLAG_KEEP_MASTER_KEY;
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));
     }
 
@@ -4768,9 +4862,15 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
         /*
          * Get the specified engineid from the line.  
          */
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));
         if (!snmp_hex_to_binary(&ebuf, &ebuf_len, &eout_len, 1, buf)) {
             *errorMsg = "invalid EngineID argument to -e";
+            SNMP_FREE(ebuf);
+            goto fail;
+        }
+        if (eout_len < 5 || eout_len > SNMP_MAX_ENG_SIZE) {
+            *errorMsg = "invalid EngineID length";
             SNMP_FREE(ebuf);
             goto fail;
         }
@@ -4778,17 +4878,10 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
         newuser->engineID = ebuf;
         newuser->engineIDLen = eout_len;
 
-        /*
-        * set the lcd entry for this engineID to the minimum boots/time
-        * values so that its a known engineid and won't return a report pdu.
-        * This is mostly important when receiving v3 traps so that the usm
-        * will at least continue processing them.
-        * Note: We do this at the end so that it only runs if the parsing
-        * was successful
-        */
-        set_enginetime(newuser->engineID, newuser->engineIDLen, 1, 0, 0);
+        has_explicit_engineid = 1;
 
 
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));        
     } else {
         newuser->engineID = snmpv3_generate_engineID(&ret);
@@ -4798,8 +4891,17 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
         newuser->engineIDLen = ret;
     }
 
+    if (buf[0] == '\0' || strlen(buf) > 32) {
+        *errorMsg = "invalid user name length";
+        goto fail;
+    }
+
     newuser->secName = strdup(buf);
     newuser->name = strdup(buf);
+    if (newuser->secName == NULL || newuser->name == NULL) {
+        *errorMsg = "malloc failed";
+        goto fail;
+    }
 
     if (!cp) {
 #ifdef NETSNMP_FORCE_SYSTEM_V3_AUTHPRIV
@@ -4822,6 +4924,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
      * READ: Authentication Type 
      */
     newuser->authProtocol[0] = 0;
+    buf[0] = '\0';
     cp = copy_nword(cp, buf, sizeof(buf));
     /* If no authentication protocol was specified, or it was explicitly
      * set to use the default, use the default auth protocol
@@ -4872,9 +4975,11 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
     /*
      * READ: Authentication Pass Phrase or key
      */
+    buf[0] = '\0';
     cp = copy_nword(cp, buf, sizeof(buf));
     if (strcmp(buf,"-m") == 0) {
         /* a master key is specified */
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));
         ret = sizeof(userKey);
         tmpp = userKey;
@@ -4918,6 +5023,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
 
     if (strcmp(buf,"-l") == 0) {
         /* a local key is directly specified */
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));
         ret = newuser->authKeyLen;
         newuser->authKeyLen = 0;
@@ -4959,6 +5065,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
      * READ: Privacy Type 
      */
     newuser->privProtocol[0] = 0;
+    buf[0] = '\0';
     cp = copy_nword(cp, buf, sizeof(buf));
     if ((strncmp(buf, "default", 7) == 0) && (NULL != def_priv_prot)) {
         SNMP_FREE(newuser->privProtocol);
@@ -5029,10 +5136,12 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
             newuser->privKeyKuLen = newuser->authKeyKuLen;
         }
     } else {
+        buf[0] = '\0';
         cp = copy_nword(cp, buf, sizeof(buf));
         
         if (strcmp(buf,"-m") == 0) {
             /* a master key is specified */
+            buf[0] = '\0';
             cp = copy_nword(cp, buf, sizeof(buf));
             ret = sizeof(userKey);
             tmpp = userKey;
@@ -5072,6 +5181,7 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
 
         if (strcmp(buf,"-l") == 0) {
             /* a local key is directly specified */
+            buf[0] = '\0';
             cp = copy_nword(cp, buf, sizeof(buf));
             ret = newuser->privKeyLen;
             newuser->privKeyLen = 0;
@@ -5114,6 +5224,15 @@ usm_create_usmUser_from_string(char *line, const char **errorMsg)
     }
 
   add:
+    if (has_explicit_engineid) {
+        /*
+         * Set the lcd entry for this engineID to the minimum boots/time
+         * values so that it is a known engineID and won't return a report
+         * pdu. This is mostly important when receiving v3 traps so that the
+         * usm will at least continue processing them.
+         */
+        set_enginetime(newuser->engineID, newuser->engineIDLen, 1, 0, 0);
+    }
     usm_add_user(newuser);
     DEBUGMSGTL(("usmUser", "created a new user %s at ", newuser->secName));
     DEBUGMSGHEX(("usmUser", newuser->engineID, newuser->engineIDLen));
@@ -5287,7 +5406,9 @@ init_usm(void)
     /*
      * XXX: def->init_sess_secmod move stuff from snmp_api.c
      */
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
     def->encode_reverse = usm_secmod_rgenerate_out_msg;
+#endif
     def->encode_forward = usm_secmod_generate_out_msg;
     def->decode = usm_secmod_process_in_msg;
     def->pdu_clone = usm_clone;

@@ -3165,15 +3165,38 @@ _transport_common(netsnmp_transport *t, int local)
     return t;
 }
 
-netsnmp_transport *
-netsnmp_dtlsudp_transport(const struct netsnmp_ep *ep, int local)
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+static char *
+netsnmp_dtlsudp6_fmtaddr(netsnmp_transport *t, const void *data, int len);
+#endif
+
+static void
+_dtlsudp_set_hostname(netsnmp_transport *t, const char *str)
 {
-    const struct sockaddr_in *addr = &ep->a.sin;
-    netsnmp_transport *t, *t2;
+    _netsnmpTLSBaseData *tlsdata;
+    char buf[SPRINT_MAX_LEN];
+    const char *cp;
 
-    DEBUGTRACETOK("dtlsudp");
+    if (!t || !t->data || !str)
+        return;
 
-    t = netsnmp_udp_transport(ep, local);
+    tlsdata = t->data;
+    /* search for a : */
+    if (NULL != (cp = strrchr(str, ':'))) {
+        snprintf(buf, sizeof(buf), "%.*s",
+                 (int) SNMP_MIN(cp - str, sizeof(buf) - 1), str);
+    } else {
+        /* else the entire spec is a host name only */
+        strlcpy(buf, str, sizeof(buf));
+    }
+    tlsdata->their_hostname = strdup(buf);
+}
+
+static netsnmp_transport *
+_dtlsudp_transport_common_init(netsnmp_transport *t, int local, int is_v6)
+{
+    netsnmp_transport *t2;
+
     if (NULL == t)
         return NULL;
 
@@ -3184,14 +3207,34 @@ netsnmp_dtlsudp_transport(const struct netsnmp_ep *ep, int local)
         return NULL;
     }
 
-    if (!local) {
+    if (!local && t2->remote && t2->remote_length > 0) {
         /* dtls needs to bind the socket for SSL_write to work */
-	if (connect(t->sock, (const struct sockaddr *)addr, sizeof(*addr)) <
-            0)
+        if (connect(t2->sock, (const struct sockaddr *)t2->remote,
+                    (socklen_t)t2->remote_length) < 0)
             snmp_log(LOG_ERR, "dtls: failed to connect\n");
     }
 
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+    if (is_v6) {
+        /* XXX: Potentially set sock opts here (SO_SNDBUF/SO_RCV_BUF) */
+        /* XXX: and buf size */
+        t2->f_fmtaddr   = netsnmp_dtlsudp6_fmtaddr;
+        t2->f_get_taddr = netsnmp_ipv6_get_taddr;
+    }
+#else
+    (void)is_v6;
+#endif
+
     return t2;
+}
+
+netsnmp_transport *
+netsnmp_dtlsudp_transport(const struct netsnmp_ep *ep, int local)
+{
+    DEBUGTRACETOK("dtlsudp");
+
+    return _dtlsudp_transport_common_init(netsnmp_udp_transport(ep, local),
+                                          local, 0);
 }
 
 
@@ -3206,43 +3249,17 @@ netsnmp_dtlsudp6_fmtaddr(netsnmp_transport *t, const void *data, int len)
 
 /*
  * Open a DTLS-based transport for SNMP.  Local is TRUE if addr is the local
- * address to bind to (i.e. this is a server-type session); otherwise addr is 
- * the remote address to send things to.  
+ * address to bind to (i.e. this is a server-type session); otherwise addr is
+ * the remote address to send things to.
  */
 
 netsnmp_transport *
 netsnmp_dtlsudp6_transport(const struct netsnmp_ep *ep, int local)
 {
-    const struct sockaddr_in6 *addr = &ep->a.sin6;
-    netsnmp_transport *t, *t2;
-
     DEBUGTRACETOK("dtlsudp");
 
-    t = netsnmp_udp6_transport(ep, local);
-    if (NULL == t)
-        return NULL;
-
-    t2 = _transport_common(t, local);
-    if (!t2) {
-        netsnmp_socketbase_close(t);
-        netsnmp_transport_free(t);
-        return NULL;
-    }
-
-    if (!local) {
-        /* dtls needs to bind the socket for SSL_write to work */
-        if (connect(t->sock, (const struct sockaddr *)addr, sizeof(*addr)) <
-            0)
-            snmp_log(LOG_ERR, "dtls: failed to connect\n");
-    }
-
-    /* XXX: Potentially set sock opts here (SO_SNDBUF/SO_RCV_BUF) */      
-    /* XXX: and buf size */        
-
-    t2->f_fmtaddr   = netsnmp_dtlsudp6_fmtaddr;
-    t2->f_get_taddr = netsnmp_ipv6_get_taddr;
-
-    return t2;
+    return _dtlsudp_transport_common_init(netsnmp_udp6_transport(ep, local),
+                                          local, 1);
 }
 #endif
 
@@ -3253,9 +3270,6 @@ netsnmp_dtlsudp_create_tstring(const char *str, int isserver,
 {
     struct netsnmp_ep ep;
     netsnmp_transport *t;
-    _netsnmpTLSBaseData *tlsdata;
-    char buf[SPRINT_MAX_LEN];
-    const char *cp;
 
     if (netsnmp_sockaddr_in3(&ep, str, default_target))
         t = netsnmp_dtlsudp_transport(&ep, isserver);
@@ -3268,18 +3282,35 @@ netsnmp_dtlsudp_create_tstring(const char *str, int isserver,
 
 
     /* see if we can extract the remote hostname */
-    if (!isserver && t && t->data && str) {
-        tlsdata = t->data;
-        /* search for a : */
-        if (NULL != (cp = strrchr(str, ':'))) {
-            snprintf(buf, sizeof(buf), "%.*s", (int) SNMP_MIN(cp - str, sizeof(buf) - 1),
-                    str);
-        } else {
-            /* else the entire spec is a host name only */
-            strlcpy(buf, str, sizeof(buf));
-        }
-        tlsdata->their_hostname = strdup(buf);
+    if (!isserver)
+        _dtlsudp_set_hostname(t, str);
+    return t;
+}
+
+static netsnmp_transport *
+netsnmp_dtlsudp_create_tspec(netsnmp_tdomain_spec *tspec)
+{
+    netsnmp_transport *t;
+    int local;
+
+    if (NULL == tspec)
+        return NULL;
+
+    local = tspec->flags & NETSNMP_TSPEC_LOCAL;
+
+    t = netsnmp_udp_create_tspec(tspec);
+    if (t != NULL) {
+        t = _dtlsudp_transport_common_init(t, local, 0);
+#ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+    } else if ((t = netsnmp_udp6_create_tspec(tspec)) != NULL) {
+        t = _dtlsudp_transport_common_init(t, local, 1);
+#endif
+    } else {
+        return NULL;
     }
+
+    if (t && !local)
+        _dtlsudp_set_hostname(t, tspec->target);
     return t;
 }
 
@@ -3376,6 +3407,7 @@ netsnmp_dtlsudp_ctor(void)
         dtlsudpDomain.prefix[i] = prefixes[i];
 
     dtlsudpDomain.f_create_from_tstring_new = netsnmp_dtlsudp_create_tstring;
+    dtlsudpDomain.f_create_from_tspec       = netsnmp_dtlsudp_create_tspec;
     dtlsudpDomain.f_create_from_ostring     = netsnmp_dtlsudp_create_ostring;
 
     if (openssl_addr_index < 0)

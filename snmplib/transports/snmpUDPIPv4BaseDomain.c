@@ -159,27 +159,29 @@ netsnmp_udpipv4base_transport_bind(netsnmp_transport *t,
                                    const struct netsnmp_ep *ep, int flags)
 {
     const struct sockaddr_in *addr = &ep->a.sin;
-#if defined(HAVE_IP_PKTINFO) || defined(HAVE_IP_RECVDSTADDR) || defined(WIN32)
+#if (defined(HAVE_IP_PKTINFO) || defined(HAVE_IP_RECVDSTADDR) ||              \
+     defined(WIN32)) &&                                                       \
+    !defined(NETSNMP_NO_LISTEN_SUPPORT)
     int                sockopt = 1;
 #endif
     int                rc;
 
     if (flags & NETSNMP_TSPEC_LOCAL) {
 #ifdef NETSNMP_NO_LISTEN_SUPPORT
-        return NULL;
-#endif /* NETSNMP_NO_LISTEN_SUPPORT */
+        goto err;
+#else /* NETSNMP_NO_LISTEN_SUPPORT */
 #if defined(HAVE_IP_PKTINFO) && !defined(WIN32)
         if (setsockopt(t->sock, SOL_IP, IP_PKTINFO, &sockopt, sizeof sockopt) == -1) {
             DEBUGMSGTL(("netsnmp_udpbase", "couldn't set IP_PKTINFO: %s\n",
                         strerror(errno)));
-            return 1;
+            goto err;
         }
         DEBUGMSGTL(("netsnmp_udpbase", "set IP_PKTINFO\n"));
 #elif defined(HAVE_IP_RECVDSTADDR)
         if (setsockopt(t->sock, IPPROTO_IP, IP_RECVDSTADDR, &sockopt, sizeof sockopt) == -1) {
             DEBUGMSGTL(("netsnmp_udp", "couldn't set IP_RECVDSTADDR: %s\n",
                         strerror(errno)));
-            return 1;
+            goto err;
         }
         DEBUGMSGTL(("netsnmp_udp", "set IP_RECVDSTADDR\n"));
 #elif defined(WIN32)
@@ -191,6 +193,7 @@ netsnmp_udpipv4base_transport_bind(netsnmp_transport *t,
             DEBUGMSGTL(("netsnmp_udpbase", "set IP_PKTINFO\n"));
         }
 #endif
+#endif /* NETSNMP_NO_LISTEN_SUPPORT */
     }
 
     DEBUGIF("netsnmp_udpbase") {
@@ -324,6 +327,33 @@ netsnmp_udpipv4base_transport_with_source(const struct netsnmp_ep *ep,
     return t;
 }
 
+static int
+_resolve_v4_source(struct netsnmp_ep *addr, const char *source)
+{
+    struct netsnmp_ep_str ep_str;
+    int             uses_port;
+    int             has_port;
+
+    memset(&ep_str, 0, sizeof(ep_str));
+    if (!netsnmp_parse_ep_str(&ep_str, source))
+        goto err;
+    has_port = (ep_str.port[0] != '\0');
+    free(ep_str.addr);
+
+    if (!netsnmp_sockaddr_in3(addr, source, ":0"))
+        goto err;
+    uses_port = netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_CLIENT_ADDR_USES_PORT);
+    if (!uses_port || !has_port)
+        addr->a.sin.sin_port = 0;
+    return 1;
+
+err:
+    memset(addr, 0, sizeof(*addr));
+    addr->a.sin.sin_family = AF_INET;
+    return 0;
+}
+
 netsnmp_transport *
 netsnmp_udpipv4base_tspec_transport(netsnmp_tdomain_spec *tspec)
 {
@@ -342,8 +372,7 @@ netsnmp_udpipv4base_tspec_transport(netsnmp_tdomain_spec *tspec)
     if (NULL != tspec->source) {
         struct netsnmp_ep src_addr;
 
-        /** get sockaddr from source */
-        if (!netsnmp_sockaddr_in3(&src_addr, tspec->source, ":0"))
+        if (!_resolve_v4_source(&src_addr, tspec->source))
             return NULL;
         return netsnmp_udpipv4base_transport_with_source(&addr, local,
                                                          &src_addr);
@@ -357,8 +386,7 @@ netsnmp_transport *
 netsnmp_udpipv4base_transport(const struct netsnmp_ep *ep, int local)
 {
     struct netsnmp_ep client_ep;
-    const char *client_addr;
-    int uses_port;
+    char *client_addr;
 
     memset(&client_ep, 0, sizeof(client_ep));
     client_ep.a.sin.sin_family = AF_INET;
@@ -366,20 +394,14 @@ netsnmp_udpipv4base_transport(const struct netsnmp_ep *ep, int local)
     if (local)
         goto out;
 
-    client_addr = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+    client_addr = netsnmp_ds_dup_string(NETSNMP_DS_LIBRARY_ID,
                                         NETSNMP_DS_LIB_CLIENT_ADDR);
     if (!client_addr)
         goto out;
 
-    if (netsnmp_sockaddr_in3(&client_ep, client_addr, ":0") < 0) {
+    if (!_resolve_v4_source(&client_ep, client_addr))
         snmp_log(LOG_ERR, "Parsing clientaddr %s failed\n", client_addr);
-        goto out;
-    }
-
-    uses_port = netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
-                                       NETSNMP_DS_LIB_CLIENT_ADDR_USES_PORT);
-    if (!uses_port)
-        client_ep.a.sin.sin_port = 0;
+    free(client_addr);
 
 out:
     return netsnmp_udpipv4base_transport_with_source(ep, local, &client_ep);

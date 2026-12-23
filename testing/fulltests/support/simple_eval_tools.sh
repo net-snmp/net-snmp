@@ -279,7 +279,7 @@ EXPECTRESULT() {
 }
 
 CHECKCOUNT() {
-   CHECKFILECOUNT "$junkoutputfile" $@
+   CHECKFILECOUNT "$junkoutputfile" "$@"
 }
 
 CHECKVALUEIS() {
@@ -314,7 +314,7 @@ CHECKFILECOUNT() {	# <pattern_to_match>
 	echo -n "checking $chkfile for $ckfcount \"$*\"..."
     fi
 
-    if [ -f $chkfile ]; then
+    if [ -f "$chkfile" ]; then
 	rval=`grep -c "$*" "$chkfile" 2>/dev/null`
     else
         COMMENT "Note: file $chkfile does not exist and we were asked to check it"
@@ -348,37 +348,37 @@ CHECKFILECOUNT() {	# <pattern_to_match>
 }
 
 CHECK() {
-    CHECKCOUNT 1 $@
+    CHECKCOUNT 1 "$@"
 }
 
 CHECKFILE() {
     file=$1
     shift
-    CHECKFILECOUNT $file 1 $@
+    CHECKFILECOUNT "$file" 1 "$@"
 }
 
 CHECKTRAPD() {
-    CHECKFILE $SNMP_SNMPTRAPD_LOG_FILE "$@"
+    CHECKFILE "$SNMP_SNMPTRAPD_LOG_FILE" "$@"
 }
 
 CHECKTRAPDCOUNT() {
     count=$1
     shift
-    CHECKFILECOUNT $SNMP_SNMPTRAPD_LOG_FILE $count "$@"
+    CHECKFILECOUNT "$SNMP_SNMPTRAPD_LOG_FILE" "$count" "$@"
 }
 
 CHECKTRAPDORDIE() {
-    CHECKORDIE "$@" $SNMP_SNMPTRAPD_LOG_FILE
+    CHECKORDIE "$@" "$SNMP_SNMPTRAPD_LOG_FILE"
 }
 
 CHECKAGENT() {
-    CHECKFILE $SNMP_SNMPD_LOG_FILE "$@"
+    CHECKFILE "$SNMP_SNMPD_LOG_FILE" "$@"
 }
 
 CHECKAGENTCOUNT() {
     count=$1
     shift
-    CHECKFILECOUNT $SNMP_SNMPD_LOG_FILE $count "$@"
+    CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE" "$count" "$@"
 }
 
 # Return 0 (true) if a process with pid $1 exists and 1 (false) if no process
@@ -435,18 +435,18 @@ WAITFORCOND() {
 }
 
 WAITFORAGENT() {
-    WAITFOR "$@" $SNMP_SNMPD_LOG_FILE
+    WAITFOR "$@" "$SNMP_SNMPD_LOG_FILE"
     SLEEP
 }
 
 WAITFORTRAPD() {
-    WAITFOR "$@" $SNMP_SNMPTRAPD_LOG_FILE
+    WAITFOR "$@" "$SNMP_SNMPTRAPD_LOG_FILE"
     SLEEP
 }
 
 # Wait until pattern "$1" appears in file "$2".
 WAITFOR() {
-    WAITFORCOND "grep '$1' $2 >/dev/null 2>&1"
+    WAITFORCOND "grep '$1' \"$2\" >/dev/null 2>&1"
 }
 
 GOOD() {
@@ -500,7 +500,7 @@ CONFIGAGENT() {
 	echo "$0: failed because var: SNMP_CONFIG_FILE wasn't set"
 	exit 1;
     fi
-    echo $* >> $SNMP_CONFIG_FILE
+    echo "$*" >> "$SNMP_CONFIG_FILE"
 }
 
 CONFIGTRAPD() {
@@ -508,7 +508,7 @@ CONFIGTRAPD() {
 	echo "$0: failed because var: SNMPTRAPD_CONFIG_FILE wasn't set"
 	exit 1;
     fi
-    echo $* >> $SNMPTRAPD_CONFIG_FILE
+    echo "$*" >> "$SNMPTRAPD_CONFIG_FILE"
 }
 
 CONFIGAPP() {
@@ -516,7 +516,7 @@ CONFIGAPP() {
 	echo "$0: failed because var: SNMPAPP_CONFIG_FILE wasn't set"
 	exit 1;
     fi
-    echo $* >> $SNMPAPP_CONFIG_FILE
+    echo "$*" >> "$SNMPAPP_CONFIG_FILE"
 }
 
 #

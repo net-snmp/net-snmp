@@ -807,6 +807,137 @@ vacm_parse_rwcommunity6(const char *token, char *confline)
 }
 
 
+static void
+_vacm_sanitize_group_name(char *dst, size_t dst_size, const char *secname)
+{
+    char *p;
+
+    snprintf(dst, dst_size, "grp%.28s", secname);
+    for (p = dst; *p; p++)
+        if (!isalnum((unsigned char)(*p)))
+            *p = '_';
+}
+
+static void
+_vacm_escape_quoted(char *dst, size_t dst_size, const char *src)
+{
+    size_t pos = 0;
+
+    if (dst_size == 0)
+        return;
+    while (*src && pos + 1 < dst_size) {
+        if ((*src == '\\' || *src == '"') && pos + 2 < dst_size)
+            dst[pos++] = '\\';
+        else if (*src == '\\' || *src == '"')
+            break;
+        dst[pos++] = *src++;
+    }
+    dst[pos] = '\0';
+}
+
+static int
+_vacm_model_id(const char *model)
+{
+    if (strcasecmp(model, "v1") == 0)
+        return SNMP_SEC_MODEL_SNMPv1;
+    if (strcasecmp(model, "v2c") == 0)
+        return SNMP_SEC_MODEL_SNMPv2c;
+    if (strcasecmp(model, "any") == 0)
+        return SNMP_SEC_MODEL_ANY;
+    return se_find_value_in_slist("snmp_secmods", model);
+}
+
+static int
+_vacm_is_reserved_comm_group(const char *grpname)
+{
+    const char *p;
+
+    if (strncmp(grpname, "grpcomm", 7) != 0 ||
+        !isdigit((unsigned char)grpname[7]))
+        return 0;
+    p = grpname + 7;
+    while (isdigit((unsigned char)*p))
+        p++;
+    return *p == '\0';
+}
+
+static int
+_vacm_group_name_in_use(const char *grpname)
+{
+    struct vacm_groupEntry *ge;
+    struct vacm_accessEntry *ae;
+    size_t glen;
+
+    if (_vacm_is_reserved_comm_group(grpname))
+        return 1;
+
+    vacm_scanGroupInit();
+    while ((ge = vacm_scanGroupNext()) != NULL) {
+        if (strcmp(ge->groupName, grpname) == 0)
+            return 1;
+    }
+
+    glen = strlen(grpname);
+    vacm_scanAccessInit();
+    while ((ae = vacm_scanAccessNext()) != NULL) {
+        if ((size_t)(unsigned char)ae->groupName[0] == glen &&
+            memcmp(ae->groupName + 1, grpname, glen) == 0)
+            return 1;
+    }
+
+    return 0;
+}
+
+static int
+_vacm_find_group_for_sec(int imodel, const char *secname,
+                          char *grpname, size_t grpname_size)
+{
+    struct vacm_groupEntry *ge;
+    size_t sec_len;
+
+    if (imodel == SE_DNE)
+        return 0;
+    sec_len = strlen(secname);
+    if (sec_len > VACM_MAX_STRING)
+        return 0;
+
+    vacm_scanGroupInit();
+    while ((ge = vacm_scanGroupNext()) != NULL) {
+        if (ge->securityModel == imodel &&
+            (size_t)(unsigned char)ge->securityName[0] == sec_len &&
+            memcmp(ge->securityName + 1, secname, sec_len) == 0) {
+            strlcpy(grpname, ge->groupName, grpname_size);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+_vacm_select_simple_group(const char *model, const char *secname,
+                          char *grpname, size_t grpname_size)
+{
+    char base[VACMSTRINGLEN];
+    unsigned int idx;
+
+    if (_vacm_find_group_for_sec(_vacm_model_id(model), secname,
+                                 grpname, grpname_size))
+        return 1;
+
+    _vacm_sanitize_group_name(grpname, grpname_size, secname);
+    if (!_vacm_group_name_in_use(grpname))
+        return 0;
+
+    strlcpy(base, grpname, sizeof(base));
+    for (idx = 1; idx != 0; idx++) {
+        snprintf(grpname, grpname_size, "%.21s_%u", base, idx);
+        if (!_vacm_group_name_in_use(grpname))
+            return 0;
+    }
+    return 0;
+}
+
+
 void
 vacm_create_simple(const char *token, char *confline,
                    int parsetype, int viewtypes)
@@ -1004,28 +1135,24 @@ vacm_create_simple(const char *token, char *confline,
         if ( strcmp( token, "authgroup" ) == 0 ) {
             strlcpy(grpname, community, sizeof(grpname));
         } else {
+            char escaped_sec[SPRINT_MAX_LEN];
+
             strlcpy(secname, community, sizeof(secname));
 
             /*
-             * sec->group mapping 
+             * sec->group mapping
              */
-            /*
-             * group   anonymousGroupNameNUM  any      anonymousSecNameNUM 
-             */
-            snprintf(grpname, sizeof(grpname), "grp%.28s", secname);
-            for (tmp=grpname; *tmp; tmp++)
-                if (!isalnum((unsigned char)(*tmp)))
-                    *tmp = '_';
-            snprintf(line, sizeof(line),
-                     "%s %s \"%s\"", grpname, model, secname);
-            DEBUGMSGTL((token, "passing: %s %s\n", "group", line));
-            vacm_parse_group("group", line);
+            if (!_vacm_select_simple_group(model, secname,
+                                           grpname, sizeof(grpname))) {
+                _vacm_escape_quoted(escaped_sec, sizeof(escaped_sec), secname);
+                snprintf(line, sizeof(line),
+                         "%s %s \"%s\"", grpname, model, escaped_sec);
+                DEBUGMSGTL((token, "passing: %s %s\n", "group", line));
+                vacm_parse_group("group", line);
+            }
         }
     } else {
-        snprintf(grpname, sizeof(grpname), "grp%.28s", secname);
-        for (tmp=grpname; *tmp; tmp++)
-            if (!isalnum((unsigned char)(*tmp)))
-                *tmp = '_';
+        _vacm_sanitize_group_name(grpname, sizeof(grpname), secname);
     }
 
     /*

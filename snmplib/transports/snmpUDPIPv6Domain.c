@@ -557,6 +557,7 @@ netsnmp_udp6_transport_init(const struct netsnmp_ep *ep, int flags)
     return t;
 }
 
+#ifndef NETSNMP_NO_LISTEN_SUPPORT
 static void
 set_ipv6_v6only_sockopt(NETSNMP_SOCKET sd)
 {
@@ -587,6 +588,7 @@ set_ipv6_recvpktinfo_sockopt(NETSNMP_SOCKET sd)
     }
 #endif
 }
+#endif /* NETSNMP_NO_LISTEN_SUPPORT */
 
 int
 netsnmp_udp6_transport_bind(netsnmp_transport *t,
@@ -608,7 +610,7 @@ netsnmp_udp6_transport_bind(netsnmp_transport *t,
         set_ipv6_v6only_sockopt(t->sock);
         set_ipv6_recvpktinfo_sockopt(t->sock);
 #else /* NETSNMP_NO_LISTEN_SUPPORT */
-        return -1;
+        goto err;
 #endif /* NETSNMP_NO_LISTEN_SUPPORT */
     }
 
@@ -694,6 +696,33 @@ netsnmp_udp6_transport_get_bound_addr(netsnmp_transport *t)
     }
 }
 
+static int
+_resolve_v6_source(struct netsnmp_ep *addr, const char *source)
+{
+    struct netsnmp_ep_str ep_str;
+    int             uses_port;
+    int             has_port;
+
+    memset(&ep_str, 0, sizeof(ep_str));
+    if (!netsnmp_parse_ep_str(&ep_str, source))
+        goto err;
+    has_port = (ep_str.port[0] != '\0');
+    free(ep_str.addr);
+
+    if (!netsnmp_sockaddr_in6_3(addr, source, ":0"))
+        goto err;
+    uses_port = netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                       NETSNMP_DS_LIB_CLIENT_ADDR_USES_PORT);
+    if (!uses_port || !has_port)
+        addr->a.sin6.sin6_port = 0;
+    return 1;
+
+err:
+    memset(addr, 0, sizeof(*addr));
+    addr->a.sin6.sin6_family = AF_INET6;
+    return 0;
+}
+
 netsnmp_transport *
 netsnmp_udpipv6base_tspec_transport(netsnmp_tdomain_spec *tspec)
 {
@@ -712,8 +741,7 @@ netsnmp_udpipv6base_tspec_transport(netsnmp_tdomain_spec *tspec)
     if (NULL != tspec->source) {
         struct netsnmp_ep src_addr;
 
-        /** get sockaddr from source */
-        if (!netsnmp_sockaddr_in6_3(&src_addr, tspec->source, ":0"))
+        if (!_resolve_v6_source(&src_addr, tspec->source))
             return NULL;
         return netsnmp_udp6_transport_with_source(&ep, local, &src_addr);
     }
@@ -792,7 +820,7 @@ netsnmp_transport *
 netsnmp_udp6_transport(const struct netsnmp_ep *ep, int local)
 {
     struct netsnmp_ep client_ep;
-    const char *client_addr;
+    char *client_addr;
 
     memset(&client_ep, 0, sizeof(client_ep));
     client_ep.a.sin6.sin6_family = AF_INET6;
@@ -800,13 +828,14 @@ netsnmp_udp6_transport(const struct netsnmp_ep *ep, int local)
     if (local)
         goto out;
 
-    client_addr = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+    client_addr = netsnmp_ds_dup_string(NETSNMP_DS_LIBRARY_ID,
                                         NETSNMP_DS_LIB_CLIENT_ADDR);
     if (!client_addr)
         goto out;
 
-    if (netsnmp_sockaddr_in6_3(&client_ep, client_addr, ":0") < 0)
+    if (!_resolve_v6_source(&client_ep, client_addr))
         snmp_log(LOG_ERR, "Parsing clientaddr %s failed\n", client_addr);
+    free(client_addr);
 
 out:
     return netsnmp_udp6_transport_with_source(ep, local, &client_ep);

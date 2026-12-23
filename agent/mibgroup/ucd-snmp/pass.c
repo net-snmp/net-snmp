@@ -68,7 +68,8 @@ pass_parse_config(const char *token, char *cptr)
 {
     struct extensible **ppass = &passthrus, **etmp, *ptmp;
     char           *tcptr, *endopt;
-    int             i;
+    int             i, miblen;
+    oid             miboid[MAX_OID_LEN];
     unsigned long   priority;
 
     /*
@@ -109,17 +110,22 @@ pass_parse_config(const char *token, char *cptr)
         config_perror("second token is not a OID");
         return;
     }
-    numpassthrus++;
+    miblen = parse_miboid(cptr, miboid);
+    if (miblen == 0) {
+        config_perror("invalid OID");
+        return;
+    }
 
     while (*ppass != NULL)
         ppass = &((*ppass)->next);
     *ppass = calloc(1, sizeof(**ppass));
     if (*ppass == NULL)
         return;
+    numpassthrus++;
     (*ppass)->type = PASSTHRU;
     (*ppass)->mibpriority = priority;
-
-    (*ppass)->miblen = parse_miboid(cptr, (*ppass)->miboid);
+    memcpy((*ppass)->miboid, miboid, miblen * sizeof(oid));
+    (*ppass)->miblen = miblen;
     while (isdigit((unsigned char)(*cptr)) || *cptr == '.')
         cptr++;
     /*

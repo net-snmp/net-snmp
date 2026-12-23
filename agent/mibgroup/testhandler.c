@@ -290,10 +290,14 @@ my_test_table_handler(netsnmp_mib_handler *handler,
 
                 *(table_info->indexes->val.integer) = x;
                 *(table_info->indexes->next_variable->val.integer) = y;
-                netsnmp_table_build_result(reginfo, requests,
-                                           table_info, ASN_INTEGER,
-                                           (u_char *) & result,
-                                           sizeof(result));
+                if (netsnmp_table_build_result(reginfo, requests,
+                                               table_info, ASN_INTEGER,
+                                               (u_char *) & result,
+                                               sizeof(result)) !=
+                    SNMPERR_SUCCESS) {
+                    netsnmp_set_request_error(reqinfo, requests,
+                                              SNMP_ERR_GENERR);
+                }
             }
 
             break;

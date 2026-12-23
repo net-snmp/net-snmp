@@ -7,6 +7,9 @@
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-features.h>
 
+#ifdef HAVE_LIMITS_H
+#include <limits.h>
+#endif
 #ifdef HAVE_STRING_H
 #include <string.h>
 #else
@@ -271,7 +274,14 @@ get_target_sessions(char *taglist, TargetFilterFunction * filterfunct,
                             }
 #endif
                             snmp_sess_init(&thissess);
-                            thissess.timeout = (targaddrs->timeout) * 10000;
+                            if (targaddrs->timeout <= 0)
+                                thissess.timeout = 0;
+                            else if ((unsigned long)targaddrs->timeout >
+                                     (unsigned long)LONG_MAX / 10000UL)
+                                thissess.timeout = LONG_MAX;
+                            else
+                                thissess.timeout =
+                                    (long)targaddrs->timeout * 10000L;
                             thissess.retries = targaddrs->retryCount;
                             DEBUGMSGTL(("target_sessions",
                                         "timeout: %d -> %ld\n",

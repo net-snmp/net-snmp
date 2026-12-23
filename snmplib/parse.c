@@ -1391,7 +1391,7 @@ regex_too_complex(const char *key)
         case '+':
             if (++plus_count > MAX_REGEX_PLUS)
                 return 1;
-            /* FALL THROUGH */
+            NETSNMP_FALLTHROUGH;
         case '*':
         case '?':
             if (!quantifiable)
@@ -4853,6 +4853,19 @@ netsnmp_unload_module(const char *name)
         return MODULE_NOT_FOUND;
     }
     unload_module_by_ID(modID, tree_head);
+    if (mp->imports) {
+        if (mp->imports != root_imports) {
+            if (mp->no_imports > 0) {
+                unsigned int    i;
+
+                for (i = 0; i < (unsigned int)mp->no_imports; ++i)
+                    SNMP_FREE(mp->imports[i].label);
+            }
+            free(mp->imports);
+        }
+        mp->no_imports = 0;
+        mp->imports = NULL;
+    }
     mp->no_imports = -1;        /* mark as unloaded */
     return MODULE_LOADED_OK;    /* Well, you know what I mean! */
 }
@@ -4881,8 +4894,10 @@ unload_all_mibs(void)
     for (mp = module_head; mp; mp = module_head) {
         struct module_import *mi = mp->imports;
         if (mi) {
-            for (i = 0; i < (unsigned int)mp->no_imports; ++i) {
-                SNMP_FREE((mi + i)->label);
+            if (mp->no_imports > 0) {
+                for (i = 0; i < (unsigned int)mp->no_imports; ++i) {
+                    SNMP_FREE((mi + i)->label);
+                }
             }
             mp->no_imports = 0;
             if (mi == root_imports)

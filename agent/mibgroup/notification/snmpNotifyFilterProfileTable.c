@@ -116,9 +116,16 @@ init_snmpNotifyFilterProfileTable(void)
     DEBUGMSGTL(("snmpNotifyFilterProfileTable", "done.\n"));
 }
 
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+static void nfp_cleanup_rowstatus_ops(void);
+#endif
+
 void
 shutdown_snmpNotifyFilterProfileTable(void)
 {
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    nfp_cleanup_rowstatus_ops();
+#endif
     shutdown_snmpNotifyFilterProfileTable_data();
 }
 
@@ -202,7 +209,163 @@ var_snmpNotifyFilterProfileTable(struct variable *vp,
 
 #ifndef NETSNMP_NO_WRITE_SUPPORT
 
-static struct snmpNotifyFilterProfileTable_data *StorageNew;
+struct nfp_rowstatus_op {
+    oid             name[MAX_OID_LEN];
+    size_t          name_len;
+    struct snmpNotifyFilterProfileTable_data *storage_new;
+    long            old_value;
+    long            set_value;
+    int             added_to_table;
+    int             modified_existing;
+    int             destroy_pending;
+    struct nfp_rowstatus_op *next;
+};
+
+static struct nfp_rowstatus_op *nfp_rowstatus_ops;
+
+static struct nfp_rowstatus_op *
+nfp_find_rowstatus_op(const oid *name, size_t name_len)
+{
+    struct nfp_rowstatus_op *op;
+
+    for (op = nfp_rowstatus_ops; op != NULL; op = op->next) {
+        if (op->name_len == name_len &&
+            snmp_oid_compare(op->name, op->name_len, name, name_len) == 0) {
+            return op;
+        }
+    }
+    return NULL;
+}
+
+static void
+nfp_remove_rowstatus_op(struct nfp_rowstatus_op *target)
+{
+    struct nfp_rowstatus_op **pp;
+
+    for (pp = &nfp_rowstatus_ops; *pp != NULL; pp = &(*pp)->next) {
+        if (*pp == target) {
+            *pp = target->next;
+            free(target);
+            return;
+        }
+    }
+}
+
+static void
+nfp_cleanup_rowstatus_ops(void)
+{
+    while (nfp_rowstatus_ops != NULL) {
+        struct nfp_rowstatus_op *op = nfp_rowstatus_ops;
+
+        if (op->storage_new != NULL && !op->added_to_table)
+            snmpNotifyFilterProfileTable_free(op->storage_new);
+        nfp_remove_rowstatus_op(op);
+    }
+}
+
+static struct snmpNotifyFilterProfileTable_data *
+nfp_find_storage(const oid *idx, size_t idx_len)
+{
+    struct snmpNotifyFilterProfileTable_data *entry;
+    struct nfp_rowstatus_op *op;
+    size_t len = idx_len;
+
+    entry = snmpNotifyFilterProfileTable_oldapi_find(
+        NULL, NETSNMP_REMOVE_CONST(oid *, idx), &len, 1, NULL, NULL);
+    if (entry != NULL)
+        return entry;
+    op = nfp_find_rowstatus_op(idx, idx_len);
+    return op ? op->storage_new : NULL;
+}
+
+struct nfp_undo {
+    struct nfp_undo *next;
+    oid            *index;
+    size_t          index_len;
+    char           *old_name;
+    size_t          old_len;
+    int             name_saved;
+    int             name_done;
+    int             old_stortype;
+    int             stortype_saved;
+    int             stortype_done;
+};
+
+struct nfp_undo_list {
+    struct nfp_undo *head;
+};
+
+#define NFP_UNDO_NAME "snmpNotifyFilterProfile_undo"
+
+static void
+nfp_free_undo_list(void *data)
+{
+    struct nfp_undo_list *list = data;
+    struct nfp_undo *u, *next;
+
+    if (!list)
+        return;
+    for (u = list->head; u; u = next) {
+        next = u->next;
+        SNMP_FREE(u->old_name);
+        SNMP_FREE(u->index);
+        free(u);
+    }
+    free(list);
+}
+
+static struct nfp_undo_list *
+nfp_get_undo_list(int create)
+{
+    netsnmp_agent_session *asp = netsnmp_get_current_agent_session();
+    struct nfp_undo_list *list;
+    netsnmp_data_list *node;
+
+    if (!asp || !asp->reqinfo)
+        return NULL;
+    list = netsnmp_agent_get_list_data(asp->reqinfo, NFP_UNDO_NAME);
+    if (list || !create)
+        return list;
+    list = SNMP_MALLOC_TYPEDEF(struct nfp_undo_list);
+    if (!list)
+        return NULL;
+    node = netsnmp_create_data_list(NFP_UNDO_NAME, list, nfp_free_undo_list);
+    if (!node) {
+        free(list);
+        return NULL;
+    }
+    netsnmp_agent_add_list_data(asp->reqinfo, node);
+    return list;
+}
+
+static struct nfp_undo *
+nfp_get_undo(const oid *idx, size_t idx_len, int create)
+{
+    struct nfp_undo_list *list = nfp_get_undo_list(create);
+    struct nfp_undo *u;
+
+    if (!list)
+        return NULL;
+    for (u = list->head; u; u = u->next) {
+        if (u->index_len == idx_len &&
+            snmp_oid_compare(u->index, u->index_len, idx, idx_len) == 0)
+            return u;
+    }
+    if (!create)
+        return NULL;
+    u = SNMP_MALLOC_TYPEDEF(struct nfp_undo);
+    if (!u)
+        return NULL;
+    u->index_len = idx_len;
+    u->index = snmp_duplicate_objid(idx, idx_len);
+    if (!u->index && idx_len) {
+        free(u);
+        return NULL;
+    }
+    u->next = list->head;
+    list->head = u;
+    return u;
+}
 
 int
 write_snmpNotifyFilterProfileName(int action,
@@ -212,11 +375,7 @@ write_snmpNotifyFilterProfileName(int action,
                                   u_char * statP,
                                   oid * name, size_t name_len)
 {
-    static char    *tmpvar;
-    static struct snmpNotifyFilterProfileTable_data *allocated_row;
-    static int      allocated_is_new;
     struct snmpNotifyFilterProfileTable_data *StorageTmp = NULL;
-    static size_t   tmplen;
     size_t          newlen = name_len - table_offset;
 
 
@@ -224,19 +383,23 @@ write_snmpNotifyFilterProfileName(int action,
                 "write_snmpNotifyFilterProfileName entering action=%d...  \n",
                 action));
     if (action != RESERVE1 && action != FREE && action != UNDO &&
-        (StorageTmp = snmpNotifyFilterProfileTable_oldapi_find(
-            NULL, &name[table_offset], &newlen, 1, NULL, NULL)) == NULL) {
-        if ((StorageTmp = StorageNew) == NULL)
-            return SNMP_ERR_NOSUCHNAME;     /* remove if you support creation here */
+        (StorageTmp = nfp_find_storage(&name[table_offset],
+                                       newlen)) == NULL) {
+        if (action == COMMIT) {
+            struct nfp_undo *u = nfp_get_undo(&name[table_offset], newlen, 0);
+
+            if (u && !u->name_done) {
+                SNMP_FREE(u->old_name);
+                u->name_done = 1;
+            }
+            return SNMP_ERR_NOERROR;
+        }
+        return SNMP_ERR_NOSUCHNAME;     /* remove if you support creation here */
     }
 
 
     switch (action) {
     case RESERVE1:
-        tmpvar = NULL;
-        tmplen = 0;
-        allocated_row = NULL;
-        allocated_is_new = 0;
         if (var_val_type != ASN_OCTET_STR) {
             return SNMP_ERR_WRONGTYPE;
         }
@@ -247,73 +410,62 @@ write_snmpNotifyFilterProfileName(int action,
 
 
     case RESERVE2:
-        /*
-         * memory reseveration, final preparation...
-         */
-        if (allocated_row != NULL) {
-            /*
-             * An earlier varbind in this SET already reserved a buffer.
-             * Replacing it would leave the ACTION copy sized for the
-             * wrong length, so refuse the second varbind instead.
-             */
-            DEBUGMSGTL(("snmpNotifyFilterProfileTable",
-                        "writing multiple snmpNotifyFilterProfileName values not supported\n"));
-            return SNMP_ERR_GENERR;
-        }
-        tmpvar = StorageTmp->snmpNotifyFilterProfileName;
-        tmplen = StorageTmp->snmpNotifyFilterProfileNameLen;
-        StorageTmp->snmpNotifyFilterProfileName = calloc(1, var_val_len + 1);
-        if (NULL == StorageTmp->snmpNotifyFilterProfileName) {
-            StorageTmp->snmpNotifyFilterProfileName = tmpvar;
-            tmpvar = NULL;
-            return SNMP_ERR_RESOURCEUNAVAILABLE;
-        }
-        allocated_row = StorageTmp;
-        allocated_is_new = (StorageTmp == StorageNew);
         break;
 
 
     case FREE:
-    case UNDO:
-        /*
-         * Release any resources that have been allocated
-         */
-        if (allocated_row != NULL) {
-            if (!allocated_is_new || StorageNew != NULL) {
-                SNMP_FREE(allocated_row->snmpNotifyFilterProfileName);
-                allocated_row->snmpNotifyFilterProfileName = tmpvar;
-                allocated_row->snmpNotifyFilterProfileNameLen = tmplen;
-            } else {
-                SNMP_FREE(tmpvar);
+    case UNDO: {
+        struct nfp_undo *u = nfp_get_undo(&name[table_offset], newlen, 0);
+
+        if (u && u->name_saved && !u->name_done) {
+            if ((StorageTmp = nfp_find_storage(&name[table_offset],
+                                               newlen)) != NULL) {
+                SNMP_FREE(StorageTmp->snmpNotifyFilterProfileName);
+                StorageTmp->snmpNotifyFilterProfileName = u->old_name;
+                StorageTmp->snmpNotifyFilterProfileNameLen = u->old_len;
+                u->old_name = NULL;
             }
-            tmpvar = NULL;
-            allocated_row = NULL;
-            allocated_is_new = 0;
+            u->name_done = 1;
         }
         break;
+    }
 
 
-    case ACTION:
-        /*
-         * The variable has been stored in string for
-         * you to use, and you have just been asked to do something with
-         * it.  Note that anything done here must be reversable in the UNDO case 
-         */
-        memcpy(StorageTmp->snmpNotifyFilterProfileName, var_val, var_val_len);
+    case ACTION: {
+        struct nfp_undo *u;
+        char           *new_buf = calloc(1, var_val_len + 1);
+
+        if (!new_buf)
+            return SNMP_ERR_RESOURCEUNAVAILABLE;
+        memcpy(new_buf, var_val, var_val_len);
+        u = nfp_get_undo(&name[table_offset], newlen, 1);
+        if (!u) {
+            free(new_buf);
+            return SNMP_ERR_RESOURCEUNAVAILABLE;
+        }
+        if (!u->name_saved) {
+            u->old_name = StorageTmp->snmpNotifyFilterProfileName;
+            u->old_len = StorageTmp->snmpNotifyFilterProfileNameLen;
+            u->name_saved = 1;
+        } else {
+            SNMP_FREE(StorageTmp->snmpNotifyFilterProfileName);
+        }
+        StorageTmp->snmpNotifyFilterProfileName = new_buf;
         StorageTmp->snmpNotifyFilterProfileNameLen = var_val_len;
         break;
+    }
 
 
-    case COMMIT:
-        /*
-         * Things are working well, so it's now safe to make the change
-         * permanently.  Make sure that anything done here can't fail! 
-         */
-        SNMP_FREE(tmpvar);
-        allocated_row = NULL;
-        allocated_is_new = 0;
+    case COMMIT: {
+        struct nfp_undo *u = nfp_get_undo(&name[table_offset], newlen, 0);
+
+        if (u && !u->name_done) {
+            SNMP_FREE(u->old_name);
+            u->name_done = 1;
+        }
         snmp_store_needed(NULL);
         break;
+    }
     }
     return SNMP_ERR_NOERROR;
 }
@@ -328,7 +480,6 @@ write_snmpNotifyFilterProfileStorType(int action,
                                       u_char * statP,
                                       oid * name, size_t name_len)
 {
-    static int      tmpvar;
     long            value;
     struct snmpNotifyFilterProfileTable_data *StorageTmp = NULL;
     size_t          newlen = name_len - table_offset;
@@ -338,10 +489,16 @@ write_snmpNotifyFilterProfileStorType(int action,
                 "write_snmpNotifyFilterProfileStorType entering action=%d...  \n",
                 action));
     if (action != RESERVE1 && action != FREE && action != UNDO &&
-        (StorageTmp = snmpNotifyFilterProfileTable_oldapi_find(
-            NULL, &name[table_offset], &newlen, 1, NULL, NULL)) == NULL) {
-        if ((StorageTmp = StorageNew) == NULL)
-            return SNMP_ERR_NOSUCHNAME;     /* remove if you support creation here */
+        (StorageTmp = nfp_find_storage(&name[table_offset],
+                                       newlen)) == NULL) {
+        if (action == COMMIT) {
+            struct nfp_undo *u = nfp_get_undo(&name[table_offset], newlen, 0);
+
+            if (u && !u->stortype_done)
+                u->stortype_done = 1;
+            return SNMP_ERR_NOERROR;
+        }
+        return SNMP_ERR_NOSUCHNAME;     /* remove if you support creation here */
     }
 
     switch (action) {
@@ -374,37 +531,42 @@ write_snmpNotifyFilterProfileStorType(int action,
         break;
 
 
-    case ACTION:
-        /*
-         * The variable has been stored in long_ret for
-         * you to use, and you have just been asked to do something with
-         * it.  Note that anything done here must be reversable in the UNDO case 
-         */
-        tmpvar = StorageTmp->snmpNotifyFilterProfileStorType;
+    case ACTION: {
+        struct nfp_undo *u = nfp_get_undo(&name[table_offset], newlen, 1);
+
+        if (!u)
+            return SNMP_ERR_RESOURCEUNAVAILABLE;
+        if (!u->stortype_saved) {
+            u->old_stortype = StorageTmp->snmpNotifyFilterProfileStorType;
+            u->stortype_saved = 1;
+        }
         StorageTmp->snmpNotifyFilterProfileStorType = *((long *) var_val);
         break;
+    }
 
 
-    case UNDO:
-        /*
-         * Back out any changes made in the ACTION case 
-         */
-        if ((StorageTmp = snmpNotifyFilterProfileTable_oldapi_find(
-                 NULL, &name[table_offset], &newlen, 1,
-                 NULL, NULL)) != NULL ||
-            (StorageTmp = StorageNew) != NULL) {
-            StorageTmp->snmpNotifyFilterProfileStorType = tmpvar;
+    case UNDO: {
+        struct nfp_undo *u = nfp_get_undo(&name[table_offset], newlen, 0);
+
+        if (u && u->stortype_saved && !u->stortype_done) {
+            if ((StorageTmp = nfp_find_storage(&name[table_offset],
+                                               newlen)) != NULL) {
+                StorageTmp->snmpNotifyFilterProfileStorType = u->old_stortype;
+            }
+            u->stortype_done = 1;
         }
         break;
+    }
 
 
-    case COMMIT:
-        /*
-         * Things are working well, so it's now safe to make the change
-         * permanently.  Make sure that anything done here can't fail! 
-         */
+    case COMMIT: {
+        struct nfp_undo *u = nfp_get_undo(&name[table_offset], newlen, 0);
+
+        if (u && !u->stortype_done)
+            u->stortype_done = 1;
         snmp_store_needed(NULL);
         break;
+    }
     }
     return SNMP_ERR_NOERROR;
 }
@@ -423,10 +585,10 @@ write_snmpNotifyFilterProfileRowStatus(int action,
                                        oid * name, size_t name_len)
 {
     struct snmpNotifyFilterProfileTable_data *StorageTmp = NULL;
-    static struct snmpNotifyFilterProfileTable_data *StorageDel;
+    struct snmpNotifyFilterProfileTable_data *StorageDel = NULL;
+    struct nfp_rowstatus_op *dop = NULL;
     size_t          newlen = name_len - table_offset;
-    static int      old_value;
-    static int      set_value;
+    long            set_value;
     netsnmp_variable_list *vars;
 
 
@@ -447,6 +609,12 @@ write_snmpNotifyFilterProfileRowStatus(int action,
         set_value = *((long *) var_val);
         if (set_value < 1 || set_value > 6 || set_value == RS_NOTREADY) {
             return SNMP_ERR_WRONGVALUE;
+        }
+        if (newlen > MAX_OID_LEN) {
+            return SNMP_ERR_GENERR;
+        }
+        if (nfp_find_rowstatus_op(&name[table_offset], newlen) != NULL) {
+            return SNMP_ERR_INCONSISTENTVALUE;
         }
         /*
          * stage one: test validity 
@@ -486,6 +654,14 @@ write_snmpNotifyFilterProfileRowStatus(int action,
              */
         }
 
+        dop = SNMP_MALLOC_TYPEDEF(struct nfp_rowstatus_op);
+        if (!dop) {
+            return SNMP_ERR_RESOURCEUNAVAILABLE;
+        }
+        memcpy(dop->name, &name[table_offset], newlen * sizeof(oid));
+        dop->name_len = newlen;
+        dop->set_value = set_value;
+
         /*
          * memory reseveration, final preparation... 
          */
@@ -497,34 +673,41 @@ write_snmpNotifyFilterProfileRowStatus(int action,
              */
             vars = NULL;
 
-            snmp_varlist_add_variable(&vars, NULL, 0,
-                                      ASN_PRIV_IMPLIED_OCTET_STR, NULL, 0);
-
-            if (header_complex_parse_oid
-                (&
-                 (name
-                  [sizeof(snmpNotifyFilterProfileTable_variables_oid) /
-                   sizeof(oid) + 2]), newlen, vars) != SNMPERR_SUCCESS) {
+            if (snmp_varlist_add_variable(&vars, NULL, 0,
+                                          ASN_PRIV_IMPLIED_OCTET_STR,
+                                          NULL, 0) == NULL ||
+                header_complex_parse_oid
+                (&(name[sizeof(snmpNotifyFilterProfileTable_variables_oid) /
+                        sizeof(oid) + 2]), newlen, vars) != SNMPERR_SUCCESS) {
                 snmp_free_var(vars);
+                free(dop);
                 return SNMP_ERR_INCONSISTENTNAME;
             }
 
-            StorageNew =
-                SNMP_MALLOC_STRUCT(snmpNotifyFilterProfileTable_data);
-            if (StorageNew == NULL) {
+            dop->storage_new = snmpNotifyFilterProfileTable_alloc();
+            if (dop->storage_new == NULL) {
                 snmp_free_var(vars);
+                free(dop);
                 return SNMP_ERR_GENERR;
             }
-            StorageNew->snmpTargetParamsName =
+            dop->storage_new->snmpTargetParamsName =
                 netsnmp_memdup(vars->val.string, vars->val_len);
-            StorageNew->snmpTargetParamsNameLen = vars->val_len;
-            StorageNew->snmpNotifyFilterProfileStorType = ST_NONVOLATILE;
+            if (vars->val_len > 0 &&
+                dop->storage_new->snmpTargetParamsName == NULL) {
+                snmp_free_var(vars);
+                snmpNotifyFilterProfileTable_free(dop->storage_new);
+                free(dop);
+                return SNMP_ERR_RESOURCEUNAVAILABLE;
+            }
+            dop->storage_new->snmpTargetParamsNameLen = vars->val_len;
+            dop->storage_new->snmpNotifyFilterProfileStorType = ST_NONVOLATILE;
 
-            StorageNew->snmpNotifyFilterProfileRowStatus = RS_NOTREADY;
+            dop->storage_new->snmpNotifyFilterProfileRowStatus = RS_NOTREADY;
             snmp_free_var(vars);
         }
 
-
+        dop->next = nfp_rowstatus_ops;
+        nfp_rowstatus_ops = dop;
         break;
 
     case RESERVE2:
@@ -532,14 +715,17 @@ write_snmpNotifyFilterProfileRowStatus(int action,
 
     case FREE:
         /*
-         * XXX: free, zero vars 
-         */
-        /*
          * Release any resources that have been allocated 
          */
-        if (StorageNew != NULL) {
-            snmpNotifyFilterProfileTable_free(StorageNew);
-            StorageNew = NULL;
+        dop = nfp_find_rowstatus_op(&name[table_offset], newlen);
+        if (dop != NULL) {
+            if (dop->storage_new != NULL) {
+                if (dop->added_to_table)
+                    snmpNotifyFilterProfileTable_extract(dop->storage_new);
+                snmpNotifyFilterProfileTable_free(dop->storage_new);
+                dop->storage_new = NULL;
+            }
+            nfp_remove_rowstatus_op(dop);
         }
         break;
 
@@ -548,42 +734,43 @@ write_snmpNotifyFilterProfileRowStatus(int action,
 
     case ACTION:
         /*
-         * The variable has been stored in set_value for you to
+         * The variable has been stored in dop->set_value for you to
          * use, and you have just been asked to do something with
          * it.  Note that anything done here must be reversable in
          * the UNDO case 
          */
+        dop = nfp_find_rowstatus_op(&name[table_offset], newlen);
+        if (dop == NULL)
+            return SNMP_ERR_GENERR;
 
         if (StorageTmp == NULL &&
-            (set_value == RS_CREATEANDGO ||
-             set_value == RS_CREATEANDWAIT)) {
+            (dop->set_value == RS_CREATEANDGO ||
+             dop->set_value == RS_CREATEANDWAIT)) {
             /*
              * row creation, so add it 
              */
-            if (StorageNew != NULL)
-                snmpNotifyFilterProfileTable_add(StorageNew);
-            /*
-             * XXX: ack, and if it is NULL? 
-             */
-        } else if (set_value != RS_DESTROY) {
+            if (dop->storage_new == NULL ||
+                snmpNotifyFilterProfileTable_add(dop->storage_new) !=
+                SNMPERR_SUCCESS) {
+                return SNMP_ERR_GENERR;
+            }
+            dop->added_to_table = 1;
+        } else if (dop->set_value != RS_DESTROY) {
             /*
              * set the flag? 
              */
             if (StorageTmp == NULL)
                 return SNMP_ERR_GENERR; /* should never ever get here */
-            
-            old_value = StorageTmp->snmpNotifyFilterProfileRowStatus;
-            StorageTmp->snmpNotifyFilterProfileRowStatus =
-                *((long *) var_val);
+
+            dop->old_value = StorageTmp->snmpNotifyFilterProfileRowStatus;
+            StorageTmp->snmpNotifyFilterProfileRowStatus = dop->set_value;
+            dop->modified_existing = 1;
         } else {
             /*
-             * destroy...  extract it for now 
+             * Defer extraction until COMMIT so concurrent varbinds or UNDO
+             * still observe the intact row.
              */
-            if (StorageTmp) {
-                StorageDel =
-                    snmpNotifyFilterProfileTable_extract(StorageTmp);
-            }
-
+            dop->destroy_pending = 1;
         }
         break;
 
@@ -591,28 +778,22 @@ write_snmpNotifyFilterProfileRowStatus(int action,
         /*
          * Back out any changes made in the ACTION case 
          */
-        if (StorageNew != NULL &&
-            (set_value == RS_CREATEANDGO ||
-             set_value == RS_CREATEANDWAIT)) {
-            /*
-             * row creation, so remove it again 
-             */
-            StorageDel =
-                snmpNotifyFilterProfileTable_extract(StorageNew);
-            if (StorageDel != NULL) {
-                snmpNotifyFilterProfileTable_free(StorageDel);
-                StorageDel = NULL;
+        dop = nfp_find_rowstatus_op(&name[table_offset], newlen);
+        if (dop != NULL) {
+            if (dop->storage_new != NULL) {
+                if (dop->added_to_table) {
+                    StorageDel =
+                        snmpNotifyFilterProfileTable_extract(dop->storage_new);
+                    snmpNotifyFilterProfileTable_free(
+                        StorageDel ? StorageDel : dop->storage_new);
+                } else {
+                    snmpNotifyFilterProfileTable_free(dop->storage_new);
+                }
+                dop->storage_new = NULL;
+            } else if (dop->modified_existing && StorageTmp != NULL) {
+                StorageTmp->snmpNotifyFilterProfileRowStatus = dop->old_value;
             }
-            StorageNew = NULL;
-        } else if (StorageDel != NULL) {
-            /*
-             * row deletion, so add it again 
-             */
-            snmpNotifyFilterProfileTable_add(StorageDel);
-            StorageDel = NULL;
-        } else if (set_value != RS_DESTROY) {
-            if (StorageTmp)
-                StorageTmp->snmpNotifyFilterProfileRowStatus = old_value;
+            nfp_remove_rowstatus_op(dop);
         }
         break;
 
@@ -624,18 +805,31 @@ write_snmpNotifyFilterProfileRowStatus(int action,
          * Things are working well, so it's now safe to make the change
          * permanently.  Make sure that anything done here can't fail! 
          */
-        if (StorageDel != NULL) {
-            snmpNotifyFilterProfileTable_free(StorageDel);
-            StorageDel = NULL;
+        dop = nfp_find_rowstatus_op(&name[table_offset], newlen);
+        if (dop != NULL) {
+            long            commit_val = dop->set_value;
+            int             destroy = dop->destroy_pending;
+
+            nfp_remove_rowstatus_op(dop);
+            if (destroy) {
+                if (StorageTmp != NULL) {
+                    StorageDel =
+                        snmpNotifyFilterProfileTable_extract(StorageTmp);
+                    if (StorageDel != NULL)
+                        snmpNotifyFilterProfileTable_free(StorageDel);
+                }
+                snmp_store_needed(NULL);
+                return SNMP_ERR_NOERROR;
+            }
+            if (StorageTmp && commit_val == RS_CREATEANDGO) {
+                if (StorageTmp->snmpNotifyFilterProfileNameLen)
+                    StorageTmp->snmpNotifyFilterProfileRowStatus = RS_ACTIVE;
+            } else if (StorageTmp && commit_val == RS_CREATEANDWAIT) {
+                if (StorageTmp->snmpNotifyFilterProfileNameLen)
+                    StorageTmp->snmpNotifyFilterProfileRowStatus =
+                        RS_NOTINSERVICE;
+            }
         }
-        if (StorageTmp && set_value == RS_CREATEANDGO) {
-            if (StorageTmp->snmpNotifyFilterProfileNameLen)
-                StorageTmp->snmpNotifyFilterProfileRowStatus = RS_ACTIVE;
-        } else if (StorageTmp && set_value == RS_CREATEANDWAIT) {
-            if (StorageTmp->snmpNotifyFilterProfileNameLen)
-                StorageTmp->snmpNotifyFilterProfileRowStatus = RS_NOTINSERVICE;
-        }
-        StorageNew = NULL;
         snmp_store_needed(NULL);
         break;
     }

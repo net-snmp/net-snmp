@@ -44,6 +44,12 @@ header_simple_table(struct variable *vp, oid *name, size_t *length,
                                  */
     oid             newname[MAX_OID_LEN];
 
+    if (vp->namelen >= MAX_OID_LEN) {
+        if (var_len)
+            *var_len = 0;
+        return MATCH_FAILED;
+    }
+
     for (i = 0, rtest = 0; i < vp->namelen && i < *length && !rtest; i++) {
         if (name[i] != vp->name[i]) {
             if (name[i] < vp->name[i])

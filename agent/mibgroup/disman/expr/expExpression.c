@@ -86,6 +86,10 @@ expExpression_createRow(const char *expOwner, const char *expName, int fixed)
     size_t expOwner_len = (expOwner) ? strlen(expOwner) : 0;
     size_t expName_len  = (expName)  ? strlen(expName)  : 0;
 
+    if (expOwner_len >= sizeof(entry->expOwner) ||
+        expName_len >= sizeof(entry->expName))
+        return NULL;
+
     /*
      * Create the expExpression entry, and the
      * (table-independent) row wrapper structure...
@@ -128,6 +132,32 @@ expExpression_createRow(const char *expOwner, const char *expName, int fixed)
     return row;
 }
 
+static void
+_expExpression_freeEntry(struct expExpression *entry)
+{
+    if (!entry)
+        return;
+
+    expExpression_disable(entry);
+    if (entry->session &&
+        entry->session != netsnmp_query_get_default_session_unchecked()) {
+        snmp_close(entry->session);
+        entry->session = NULL;
+    }
+    if (entry->pvars) {
+        snmp_free_varbind(entry->pvars);
+        entry->pvars = NULL;
+    }
+    SNMP_FREE(entry);
+}
+
+void
+expExpression_release(struct expExpression *entry)
+{
+    if (entry && --entry->in_use == 0 && entry->deleted)
+        _expExpression_freeEntry(entry);
+}
+
 /*
  * Remove a row from the expression table 
  */
@@ -141,16 +171,11 @@ expExpression_removeEntry(netsnmp_tdata_row *row)
     entry = (struct expExpression *)
         netsnmp_tdata_remove_and_delete_row(expr_table_data, row);
     if (entry) {
-        /* expExpression_disable( entry ) */
-        if (entry->session) {
-            snmp_close(entry->session);
-            entry->session = NULL;
-        }
-        if (entry->pvars) {
-            snmp_free_varbind(entry->pvars);
-            entry->pvars = NULL;
-        }
-        SNMP_FREE(entry);
+        expExpression_disable(entry);
+        if (entry->in_use > 0)
+            entry->deleted = 1;
+        else
+            _expExpression_freeEntry(entry);
     }
 }
 
@@ -222,12 +247,14 @@ expExpression_getData( unsigned int reg, void *clientarg )
     netsnmp_variable_list *var;
     int ret;
 
-    if ( !entry && reg ) {
-        snmp_alarm_unregister( reg );
+    if ( !entry ) {
+        if ( reg )
+            snmp_alarm_unregister( reg );
         return;
     }
 
-    if (( entry->expExpression[0] == '\0' ) ||
+    if (entry->deleted ||
+        ( entry->expExpression[0] == '\0' ) ||
         !(entry->flags & EXP_FLAG_ACTIVE)   ||
         !(entry->flags & EXP_FLAG_VALID))
         return;
@@ -248,6 +275,8 @@ expExpression_getData( unsigned int reg, void *clientarg )
      */
     if ( !reg && entry->alarm )
         return;
+
+    entry->in_use++;
 
     /*
      * XXX - may want to implement caching for on-demand evaluation
@@ -273,11 +302,23 @@ expExpression_getData( unsigned int reg, void *clientarg )
      *     previous contents does *not* introduce a memory leak.
      */
     if ( entry->expPrefix_len ) {
+        if ( entry->pvars ) {
+            snmp_free_varbind( entry->pvars );
+            entry->pvars = NULL;
+        }
         var = (netsnmp_variable_list *)
                    SNMP_MALLOC_TYPEDEF( netsnmp_variable_list );
+        if (!var)
+            goto out;
         snmp_set_var_objid( var, entry->expPrefix, entry->expPrefix_len);
         ret = netsnmp_query_walk( var, entry->session );
         DEBUGMSGTL(("disman:expr:run", "Walk returned %d\n", ret ));
+        if (entry->deleted) {
+            snmp_free_varbind(var);
+            goto out;
+        }
+        if (entry->pvars)
+            snmp_free_varbind(entry->pvars);
         entry->pvars = var;
     }
 
@@ -300,21 +341,53 @@ expExpression_getData( unsigned int reg, void *clientarg )
      *   and retrieve the corresponding values.
      */
     for ( row = expObject_getFirst(  entry->expOwner, entry->expName );
-          row;
-          row = expObject_getNext( row )) {
+          row && !entry->deleted; ) {
+        struct expObject *obj = (struct expObject *)row->data;
+        long cur_idx;
+        netsnmp_variable_list owner_var, name_var, idx_var;
 
-        /* XXX - may need to check whether owner/name still match */
-        expObject_getData( entry, (struct expObject *)row->data);
+        if (!obj)
+            break;
+        cur_idx = (long)obj->expObjectIndex;
+        expObject_getData(entry, obj);
+        if (entry->deleted)
+            break;
+
+        memset(&owner_var, 0, sizeof(owner_var));
+        memset(&name_var,  0, sizeof(name_var));
+        memset(&idx_var,   0, sizeof(idx_var));
+        snmp_set_var_typed_value(&owner_var, ASN_OCTET_STR,
+                                 (const u_char *)entry->expOwner,
+                                 strlen(entry->expOwner));
+        snmp_set_var_typed_value(&name_var, ASN_OCTET_STR,
+                                 (const u_char *)entry->expName,
+                                 strlen(entry->expName));
+        snmp_set_var_typed_value(&idx_var, ASN_INTEGER,
+                                 (const u_char *)&cur_idx,
+                                 sizeof(cur_idx));
+        owner_var.next_variable = &name_var;
+        name_var.next_variable = &idx_var;
+        row = netsnmp_tdata_row_next_byidx(expObject_table_data, &owner_var);
+        if (row && row->data) {
+            struct expObject *next_obj = (struct expObject *)row->data;
+            if (strcmp(next_obj->expOwner, entry->expOwner) != 0 ||
+                strcmp(next_obj->expName, entry->expName) != 0)
+                row = NULL;
+        }
     }
+
+out:
+    expExpression_release(entry);
 }
 
 
 void
 expExpression_enable( struct expExpression *entry )
 {
-    DEBUGMSGTL(("disman:expr:run", "Enabling %s\n", entry->expName));
-    if (!entry)
+    if (!entry || entry->deleted)
         return;
+
+    DEBUGMSGTL(("disman:expr:run", "Enabling %s\n", entry->expName));
 
     if (entry->alarm) {
         /* or explicitly call expExpression_disable ?? */

@@ -24,6 +24,14 @@ typedef struct override_data_s {
     size_t          set_len;
 } override_data;
 
+typedef struct override_reg_s {
+    netsnmp_handler_registration *reg;
+    override_data  *data;
+    struct override_reg_s *next;
+} override_reg;
+
+static override_reg *override_regs = NULL;
+
 /** @todo: (optionally) save values persistently when configured for
  *  read-write */
 int
@@ -264,8 +272,28 @@ netsnmp_parse_override(const char *token, char *line)
     }
     the_reg->handler->myvoid = thedata;
 
-    if (netsnmp_register_instance(the_reg) == MIB_REGISTERED_OK)
-        return;
+    {
+        override_reg *node = SNMP_MALLOC_TYPEDEF(override_reg);
+
+        if (!node) {
+            if (the_reg->handler)
+                SNMP_FREE(the_reg->handler->handler_name);
+            SNMP_FREE(the_reg->rootoid);
+            SNMP_FREE(the_reg->handler);
+            SNMP_FREE(the_reg->handlerName);
+            SNMP_FREE(the_reg);
+            config_perror("memory allocation failure");
+            goto free_the_data;
+        }
+        if (netsnmp_register_instance(the_reg) == MIB_REGISTERED_OK) {
+            node->reg = the_reg;
+            node->data = thedata;
+            node->next = override_regs;
+            override_regs = node;
+            return;
+        }
+        free(node);
+    }
 
     config_perror("oid registration failed within the agent");
 
@@ -274,11 +302,27 @@ free_the_data:
     free(thedata);
 }
 
+static void
+netsnmp_free_override(void)
+{
+    override_reg *node;
+
+    while ((node = override_regs) != NULL) {
+        override_regs = node->next;
+        netsnmp_unregister_handler(node->reg);
+        SNMP_FREE(node->data->value);
+        SNMP_FREE(node->data->set_space);
+        free(node->data);
+        free(node);
+    }
+}
+
 
 void
 init_override(void)
 {
 
-    snmpd_register_config_handler("override", netsnmp_parse_override, NULL,     /* XXX: free func */
+    snmpd_register_config_handler("override", netsnmp_parse_override,
+                                  netsnmp_free_override,
                                   "[-rw] mibnode type value");
 }

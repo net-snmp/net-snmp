@@ -56,6 +56,12 @@ SOFTWARE.
 #include <sys/select.h>
 #endif
 #include <stdio.h>
+#ifdef HAVE_LIMITS_H
+#include <limits.h>
+#endif
+#ifndef SIZE_MAX
+#define SIZE_MAX ((size_t)-1)
+#endif
 #ifdef HAVE_NETDB_H
 #include <netdb.h>
 #endif
@@ -368,13 +374,25 @@ out:
     return exitval;
 }
 
+static char *
+xstrdup_oom(const char *s)
+{
+    char *res = strdup(s);
+
+    if (!res) {
+        fprintf(stderr, "Out of memory\n");
+        exit(2);
+    }
+    return res;
+}
+
 void
 print_table(void)
 {
     int             entry, field, first_field, last_field = 0, width, part = 0;
     char          **dp;
     char            string_buf[SPRINT_MAX_LEN];
-    char           *index_fmt = NULL;
+    char            index_fmt[64];
     static int      first_pass = 1;
 
     if (!no_headers && !headers_only && first_pass)
@@ -387,24 +405,19 @@ print_table(void)
         else if (field_separator == NULL)
             snprintf(string_buf, sizeof string_buf, "%%%s%ds",
                      left_justify_flag, column[field].width + 1);
-        else if (field == 0 && !show_index)
-            snprintf(string_buf, sizeof string_buf, "%%s");
         else
-            snprintf(string_buf, sizeof string_buf, "%s%%s",
-                     field_separator);
+            snprintf(string_buf, sizeof string_buf, "%%s");
         SNMP_FREE(column[field].fmt);
-        column[field].fmt = strdup(string_buf);
+        column[field].fmt = xstrdup_oom(string_buf);
     }
     if (show_index) {
         if (column_width)
-            snprintf(string_buf, sizeof string_buf, "\nindex: %%s\n");
+            snprintf(index_fmt, sizeof index_fmt, "\nindex: %%s\n");
         else if (field_separator == NULL)
-            snprintf(string_buf, sizeof string_buf, "%%%s%ds",
+            snprintf(index_fmt, sizeof index_fmt, "%%%s%ds",
                      left_justify_flag, index_width);
         else
-            snprintf(string_buf, sizeof string_buf, "%%s");
-        SNMP_FREE(index_fmt);
-        index_fmt = strdup(string_buf);
+            snprintf(index_fmt, sizeof index_fmt, "%%s");
     }
 
     while (last_field != fields) {
@@ -436,8 +449,12 @@ print_table(void)
                         break;
                 }
             }
-            if (!no_headers && first_pass)
+            if (!no_headers && first_pass) {
+                if (!column_width && field_separator != NULL &&
+                    (field != 0 || show_index))
+                    fputs(field_separator, stdout);
                 printf(column[field].fmt, column[field].label);
+            }
         }
         last_field = field;
         if (!no_headers && first_pass)
@@ -448,7 +465,7 @@ print_table(void)
             {
                 if (!column_width)
                     width = index_width;
-                printf(index_fmt, indices[entry]);
+                printf(index_fmt, indices[entry] ? indices[entry] : "?");
             }
             for (field = first_field; field < last_field; field++) {
                 if (column_width && max_width) {
@@ -458,6 +475,9 @@ print_table(void)
                         width = column_width + 1;
                     }
                 }
+                if (!column_width && field_separator != NULL &&
+                    (field != 0 || show_index))
+                    fputs(field_separator, stdout);
                 printf(column[field].fmt, dp[field] ? dp[field] : "?");
             }
             dp += fields;
@@ -466,8 +486,46 @@ print_table(void)
     }
 
     first_pass = 0;
-    if (index_fmt)
-        free(index_fmt);
+}
+
+static int
+_snmptable_ensure_row_capacity(int needed, int need_indices)
+{
+    size_t          new_alloc;
+    size_t          new_cells;
+    size_t          old_cells;
+    char          **tmp_data;
+
+    if (needed <= allocated)
+        return 1;
+    if (allocated > INT_MAX - 10)
+        return 0;
+    new_alloc = (size_t)allocated + 10;
+    if (fields <= 0 ||
+        new_alloc > SIZE_MAX / (size_t)fields ||
+        (new_cells = new_alloc * (size_t)fields) >
+            SIZE_MAX / sizeof(char *))
+        return 0;
+    old_cells = (size_t)allocated * (size_t)fields;
+    tmp_data = (char **)realloc(data, new_cells * sizeof(char *));
+    if (!tmp_data)
+        return 0;
+    data = tmp_data;
+    memset(data + old_cells, 0, (new_cells - old_cells) * sizeof(char *));
+    if (need_indices) {
+        char **tmp_indices;
+
+        if (new_alloc > SIZE_MAX / sizeof(char *))
+            return 0;
+        tmp_indices = (char **)realloc(indices, new_alloc * sizeof(char *));
+        if (!tmp_indices)
+            return 0;
+        indices = tmp_indices;
+        memset(indices + allocated, 0,
+               (new_alloc - (size_t)allocated) * sizeof(char *));
+    }
+    allocated = (int)new_alloc;
+    return 1;
 }
 
 void
@@ -479,6 +537,12 @@ get_field_names(void)
     struct tree    *tbl = NULL;
 #endif /* NETSNMP_DISABLE_MIB_LOADING */
     int             going = 1;
+
+    if (rootlen == 0 || rootlen >= MAX_OID_LEN - 1) {
+        fprintf(stderr, "Table OID length invalid: %lu\n",
+                (unsigned long)rootlen);
+        exit(1);
+    }
 
 #ifndef NETSNMP_DISABLE_MIB_LOADING
     tbl = get_tree(root, rootlen, get_tree_head());
@@ -500,7 +564,7 @@ get_field_names(void)
         buf = NULL;
         buf_len = out_len = 0;
     } else {
-        table_name = strdup("[TRUNCATED]");
+        table_name = xstrdup_oom("[TRUNCATED]");
         out_len = 0;
     }
 
@@ -551,17 +615,21 @@ get_field_names(void)
         }
         if (fields == 1) {
             column = malloc(sizeof(*column));
+            if (!column) {
+                fprintf(stderr, "Out of memory\n");
+                exit(1);
+            }
         } else {
             struct column *tmp_column;
 
-            tmp_column = realloc(column, fields * sizeof(*column));
+            tmp_column = realloc(column, (size_t)fields * sizeof(*column));
             if (!tmp_column) {
                 fprintf(stderr, "Out of memory\n");
                 exit(1);
             }
             column = tmp_column;
         }
-        column[fields - 1].label = strdup(name_p);
+        column[fields - 1].label = xstrdup_oom(name_p);
         column[fields - 1].width = strlen(name_p);
         column[fields - 1].subid = root[rootlen];
         column[fields - 1].fmt = NULL;
@@ -636,6 +704,10 @@ get_table_entries(netsnmp_session * ss)
          * create PDU for GETNEXT request and add object name to request 
          */
         pdu = snmp_pdu_create(SNMP_MSG_GETNEXT);
+        if (!pdu) {
+            fprintf(stderr, "Out of memory\n");
+            exit(2);
+        }
         for (i = 1; i <= fields; i++) {
             name[rootlen] = column[i - 1].subid;
             snmp_add_null_var(pdu, name, name_length);
@@ -651,38 +723,11 @@ get_table_entries(netsnmp_session * ss)
                  * check resulting variables 
                  */
                 vars = response->variables;
-                entries++;
-                if (entries >= allocated) {
-                    if (allocated == 0) {
-                        allocated = 10;
-                        data = malloc(allocated * fields * sizeof(char *));
-                        memset(data, 0,
-                               allocated * fields * sizeof(char *));
-                        if (show_index)
-                            indices = malloc(allocated * sizeof(char *));
-                    } else {
-                        void *tmp_data = NULL, *tmp_indices = NULL;
-
-                        allocated += 10;
-                        tmp_data = realloc(data, allocated * fields *
-                                           sizeof(char *));
-                        if (show_index)
-                            tmp_indices = realloc(indices, allocated *
-                                                  sizeof(char *));
-                        if (tmp_data && (!show_index || tmp_indices)) {
-                            data = tmp_data;
-                            memset(data + entries * fields, 0,
-                                   (allocated - entries) * fields *
-                                   sizeof(char *));
-                            if (show_index)
-                                indices = tmp_indices;
-                        } else {
-                            free(tmp_data);
-                            free(tmp_indices);
-                            allocated -= 10;
-                        }
-                    }
+                if (!_snmptable_ensure_row_capacity(entries + 1, show_index)) {
+                    fprintf(stderr, "Out of memory\n");
+                    exit(2);
                 }
+                entries++;
                 dp = data + (entries - 1) * fields;
                 col = -1;
                 end_of_table = 1;       /* assume end of table */
@@ -774,7 +819,7 @@ get_table_entries(netsnmp_session * ss)
                             printf("Name: %s Index: %s\n", buf, name_p);
                         }
                         if (show_index) {
-                            indices[entries - 1] = strdup(name_p);
+                            indices[entries - 1] = xstrdup_oom(name_p);
                             i = strlen(name_p);
                             if (i > index_width)
                                 index_width = i;
@@ -792,9 +837,13 @@ get_table_entries(netsnmp_session * ss)
                         break;
                     }
                     out_len = 0;
-                    sprint_realloc_value((u_char **)&buf, &buf_len, &out_len, 1,
-                                         vars->name, vars->name_length,
-                                         vars);
+                    if (!sprint_realloc_value((u_char **)&buf, &buf_len,
+                                              &out_len, 1, vars->name,
+                                              vars->name_length, vars) ||
+                        !buf) {
+                        fprintf(stderr, "Out of memory\n");
+                        exit(2);
+                    }
                     for (cp = buf; *cp; cp++) {
                         if (*cp == '\n') {
                             *cp = ' ';
@@ -888,6 +937,10 @@ getbulk_table_entries(netsnmp_session * ss)
          * create PDU for GETBULK request and add object name to request 
          */
         pdu = snmp_pdu_create(SNMP_MSG_GETBULK);
+        if (!pdu) {
+            fprintf(stderr, "Out of memory\n");
+            exit(2);
+        }
         pdu->non_repeaters = 0;
         pdu->max_repetitions = max_getbulk;
         snmp_add_null_var(pdu, name, name_length);
@@ -905,8 +958,12 @@ getbulk_table_entries(netsnmp_session * ss)
                 last_var = NULL;
                 while (vars) {
                     out_len = 0;
-                    sprint_realloc_objid((u_char **)&buf, &buf_len, &out_len, 1,
-                                         vars->name, vars->name_length);
+                    if (!sprint_realloc_objid((u_char **)&buf, &buf_len,
+                                              &out_len, 1, vars->name,
+                                              vars->name_length) || !buf) {
+                        fprintf(stderr, "Out of memory\n");
+                        exit(2);
+                    }
                     if (vars->type == SNMP_ENDOFMIBVIEW ||
                         vars->name_length < rootlen + 1 ||
                         memcmp(vars->name, name,
@@ -985,36 +1042,15 @@ getbulk_table_entries(netsnmp_session * ss)
                         if (strcmp(name_p, indices[row]) == 0)
                             break;
                     if (row == entries) {
-                        entries++;
-                        if (entries >= allocated) {
-                            if (allocated == 0) {
-                                allocated = 10;
-                                data =
-                                    (char **) malloc(allocated * fields *
-                                                     sizeof(char *));
-                                memset(data, 0,
-                                       allocated * fields *
-                                       sizeof(char *));
-                                indices =
-                                    (char **) malloc(allocated *
-                                                     sizeof(char *));
-                            } else {
-                                allocated += 10;
-                                data =
-                                    (char **) realloc(data,
-                                                      allocated * fields *
-                                                      sizeof(char *));
-                                memset(data + entries * fields, 0,
-                                       (allocated -
-                                        entries) * fields *
-                                       sizeof(char *));
-                                indices =
-                                    (char **) realloc(indices,
-                                                      allocated *
-                                                      sizeof(char *));
-                            }
+                        if (!_snmptable_ensure_row_capacity(entries + 1, 1)) {
+                            fprintf(stderr, "Out of memory\n");
+                            exitval = 2;
+                            end_of_table = 1;
+                            running = 0;
+                            break;
                         }
-                        indices[row] = strdup(name_p);
+                        entries++;
+                        indices[row] = xstrdup_oom(name_p);
                         i = strlen(name_p);
                         if (i > index_width)
                             index_width = i;
@@ -1028,9 +1064,13 @@ getbulk_table_entries(netsnmp_session * ss)
                         break;
                     }
                     out_len = 0;
-                    sprint_realloc_value((u_char **)&buf, &buf_len, &out_len, 1,
-                                         vars->name, vars->name_length,
-                                         vars);
+                    if (!sprint_realloc_value((u_char **)&buf, &buf_len,
+                                              &out_len, 1, vars->name,
+                                              vars->name_length, vars) ||
+                        !buf) {
+                        fprintf(stderr, "Out of memory\n");
+                        exit(2);
+                    }
                     for (cp = buf; *cp; cp++)
                         if (*cp == '\n')
                             *cp = ' ';

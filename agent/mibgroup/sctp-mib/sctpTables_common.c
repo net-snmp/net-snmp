@@ -15,6 +15,16 @@
 
 netsnmp_feature_require(container_lifo);
 
+static netsnmp_container *
+_sctp_alloc_lifo(const char *table)
+{
+    netsnmp_container *to_delete = netsnmp_container_find("lifo");
+
+    if (to_delete == NULL)
+        snmp_log(LOG_ERR, "%s: failed to allocate lifo container\n", table);
+    return to_delete;
+}
+
 static void
 sctpAssocTable_collect_invalid(void *what, void *magic)
 {
@@ -35,7 +45,14 @@ sctpAssocTable_collect_invalid(void *what, void *magic)
 void
 sctpAssocTable_delete_invalid(netsnmp_container *assocTable)
 {
-    netsnmp_container *to_delete = netsnmp_container_find("lifo");
+    netsnmp_container *to_delete;
+
+    if (assocTable == NULL)
+        return;
+
+    to_delete = _sctp_alloc_lifo("sctpAssocTable");
+    if (to_delete == NULL)
+        return;
 
     CONTAINER_FOR_EACH(assocTable, sctpAssocTable_collect_invalid,
                        to_delete);
@@ -69,7 +86,14 @@ sctpAssocRemAddrTable_collect_invalid(void *what, void *magic)
 void
 sctpAssocRemAddrTable_delete_invalid(netsnmp_container *remAddrTable)
 {
-    netsnmp_container *to_delete = netsnmp_container_find("lifo");
+    netsnmp_container *to_delete;
+
+    if (remAddrTable == NULL)
+        return;
+
+    to_delete = _sctp_alloc_lifo("sctpAssocRemAddrTable");
+    if (to_delete == NULL)
+        return;
 
     CONTAINER_FOR_EACH(remAddrTable, sctpAssocRemAddrTable_collect_invalid,
                        to_delete);
@@ -103,7 +127,14 @@ sctpAssocLocalAddrTable_collect_invalid(void *what, void *magic)
 void
 sctpAssocLocalAddrTable_delete_invalid(netsnmp_container *localAddrTable)
 {
-    netsnmp_container *to_delete = netsnmp_container_find("lifo");
+    netsnmp_container *to_delete;
+
+    if (localAddrTable == NULL)
+        return;
+
+    to_delete = _sctp_alloc_lifo("sctpAssocLocalAddrTable");
+    if (to_delete == NULL)
+        return;
 
     CONTAINER_FOR_EACH(localAddrTable,
                        sctpAssocLocalAddrTable_collect_invalid, to_delete);

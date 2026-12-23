@@ -42,8 +42,8 @@ parse_mteOTable(const char *token, char *line)
     char   owner[MTE_STR1_LEN+1];
     char   oname[MTE_STR1_LEN+1];
     void  *vp;
-    u_long index;
-    size_t tmpint;
+    u_long index = 0;
+    unsigned int tmpint = 0;
     size_t len;
     netsnmp_tdata_row *row;
     struct mteObject  *entry;
@@ -60,11 +60,15 @@ parse_mteOTable(const char *token, char *line)
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,    &len);
     len   = MTE_STR1_LEN; vp = oname;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,    &len);
-    line  = read_config_read_data(ASN_UNSIGNED,  line, &index, &len);
+    line  = read_config_read_data_ulong(ASN_UNSIGNED, line, &index);
 
     DEBUGMSG(("disman:event:conf", "(%s, %s, %lu) ", owner, oname, index));
 
     row   = mteObjects_createEntry( owner, oname, index, 0 );
+    if (!row || !row->data) {
+        config_perror("create mteObjects entry failure");
+        return;
+    }
     /* entry = (struct mteObject *)netsnmp_tdata_row_entry( row ); */
     entry = (struct mteObject *)row->data;
 
@@ -72,10 +76,12 @@ parse_mteOTable(const char *token, char *line)
     /*
      * Read in the accessible column values
      */
-    entry->mteObjectID_len = MAX_OID_LEN;
-    vp   = entry->mteObjectID;
-    line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                &entry->mteObjectID_len);
+    if (line) {
+        entry->mteObjectID_len = MAX_OID_LEN;
+        vp   = entry->mteObjectID;
+        line = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                    &entry->mteObjectID_len);
+    }
 
     if (!strcasecmp(token, "mteObjectsTable")) {
         /*
@@ -83,16 +89,23 @@ parse_mteOTable(const char *token, char *line)
          *   these fields as separate (integer) values
          * Accept this (for backwards compatibility)
          */
-        line = read_config_read_data(ASN_UNSIGNED, line, &tmpint, &len);
-        if (tmpint == TV_TRUE)
-            entry->flags |= MTE_OBJECT_FLAG_WILD;
-        line = read_config_read_data(ASN_UNSIGNED, line, &tmpint, &len);
-        if (tmpint == RS_ACTIVE)
-            entry->flags |= MTE_OBJECT_FLAG_ACTIVE;
-    } else {
+        if (line) {
+            tmpint = 0;
+            line = read_config_read_data(ASN_UNSIGNED, line, &tmpint, &len);
+            if (tmpint == TV_TRUE)
+                entry->flags |= MTE_OBJECT_FLAG_WILD;
+        }
+        if (line) {
+            tmpint = 0;
+            line = read_config_read_data(ASN_UNSIGNED, line, &tmpint, &len);
+            if (tmpint == RS_ACTIVE)
+                entry->flags |= MTE_OBJECT_FLAG_ACTIVE;
+        }
+    } else if (line) {
         /*
          * This implementation saves the (relevant) flag bits directly
          */
+        tmpint = 0;
         line = read_config_read_data(ASN_UNSIGNED, line, &tmpint, &len);
         if (tmpint & MTE_OBJECT_FLAG_WILD)
             entry->flags |= MTE_OBJECT_FLAG_WILD;
@@ -111,6 +124,7 @@ int
 store_mteOTable(int majorID, int minorID, void *serverarg, void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr, *cp;
     void           *vp;
     size_t          tint;
@@ -138,17 +152,27 @@ store_mteOTable(int majorID, int minorID, void *serverarg, void *clientarg)
         cptr = line + strlen(line);
 
         cp = entry->mteOwner; tint = strlen( cp );
-        cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                       &cp, &tint);
         cp = entry->mteOName; tint = strlen( cp );
-        cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
-        cptr = read_config_store_data(ASN_UNSIGNED,  cptr,
-                                      &entry->mteOIndex, NULL);
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                       cptr ? end - cptr : 0, &cp, &tint);
+        cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                             cptr ? end - cptr : 0,
+                                             (u_long)entry->mteOIndex);
         vp   = entry->mteObjectID;
-        cptr = read_config_store_data(ASN_OBJECT_ID, cptr, &vp,
-                                      &entry->mteObjectID_len);
-        tint = entry->flags & (MTE_OBJECT_FLAG_WILD|MTE_OBJECT_FLAG_ACTIVE); 
-        cptr = read_config_store_data(ASN_UNSIGNED,  cptr, &tint, NULL);
-        snmpd_store_config(line);
+        cptr = read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                       cptr ? end - cptr : 0, &vp,
+                                       &entry->mteObjectID_len);
+        cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                             cptr ? end - cptr : 0,
+                                             entry->flags &
+                                             (MTE_OBJECT_FLAG_WILD |
+                                              MTE_OBJECT_FLAG_ACTIVE));
+        if (cptr)
+            snmpd_store_config(line);
+        else
+            snmp_log(LOG_ERR, "store_mteOTable: line buffer too small\n");
     }
 
     DEBUGMSGTL(("disman:event:conf", "  done.\n"));

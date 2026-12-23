@@ -213,7 +213,6 @@ expObjectTable_add(struct expObjectTable_data *thedata)
 void
 parse_expObjectTable(const char *token, char *line)
 {
-    size_t          tmpint;
     struct expObjectTable_data *StorageTmp =
         SNMP_MALLOC_STRUCT(expObjectTable_data);
 
@@ -243,8 +242,8 @@ parse_expObjectTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->expObjectIndex, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->expObjectIndex);
 
     line =
         read_config_read_data(ASN_OBJECT_ID, line,
@@ -256,12 +255,10 @@ parse_expObjectTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->expObjectIDWildcard, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->expObjectIDWildcard);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->expObjectSampleType, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->expObjectSampleType);
 
     line =
         read_config_read_data(ASN_OBJECT_ID, line,
@@ -275,14 +272,13 @@ parse_expObjectTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->
-                              expObjectDiscontinuityIDWildcard, &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->
+                                   expObjectDiscontinuityIDWildcard);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->expObjectDiscontinuityIDType,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->expObjectDiscontinuityIDType);
 
     line =
         read_config_read_data(ASN_OBJECT_ID, line,
@@ -294,13 +290,11 @@ parse_expObjectTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->expObjectConditionalWildcard,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->expObjectConditionalWildcard);
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->expObjectEntryStatus, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->expObjectEntryStatus);
 
     StorageTmp->storageType = ST_NONVOLATILE;
     expObjectTable_add(StorageTmp);
@@ -311,16 +305,81 @@ parse_expObjectTable(const char *token, char *line)
 
 
 
+static char    *
+format_expObjectTable(void *ctx, char *buf, size_t len)
+{
+    struct expObjectTable_data *StorageTmp = ctx;
+    const char     *const end = buf + len;
+    char           *cptr;
+    int             n;
+
+    n = snprintf(buf, len, "expObjectTable ");
+    if (n < 0 || (size_t) n >= len)
+        return NULL;
+    cptr = buf + n;
+    /*
+     * expObjectTable
+     */
+
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                &StorageTmp->expExpressionOwner,
+                                &StorageTmp->expExpressionOwnerLen);
+    cptr =
+        read_config_store_data2(ASN_OCTET_STR, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->expExpressionName,
+                                &StorageTmp->expExpressionNameLen);
+    cptr =
+        read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                      cptr ? end - cptr : 0,
+                                      StorageTmp->expObjectIndex);
+    cptr =
+        read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->expObjectID,
+                                &StorageTmp->expObjectIDLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->expObjectIDWildcard);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->expObjectSampleType);
+    cptr =
+        read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->expObjectDeltaDiscontinuityID,
+                                &StorageTmp->
+                                expObjectDeltaDiscontinuityIDLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->
+                                     expObjectDiscontinuityIDWildcard);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->expObjectDiscontinuityIDType);
+    cptr =
+        read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                cptr ? end - cptr : 0,
+                                &StorageTmp->expObjectConditional,
+                                &StorageTmp->expObjectConditionalLen);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->expObjectConditionalWildcard);
+    cptr =
+        read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                     StorageTmp->expObjectEntryStatus);
+    return cptr;
+}
+
 /*
- * store_expExpressionTable():
+ * store_expObjectTable():
  *   stores .conf file entries needed to configure the mib.
  */
 int
 store_expObjectTable(int majorID, int minorID, void *serverarg,
                      void *clientarg)
 {
-    char            line[SNMP_MAXBUF];
-    char           *cptr;
     struct expObjectTable_data *StorageTmp;
     struct header_complex_index *hcindex;
 
@@ -330,73 +389,9 @@ store_expObjectTable(int majorID, int minorID, void *serverarg,
          hcindex = hcindex->next) {
         StorageTmp = (struct expObjectTable_data *) hcindex->data;
 
-
-
-        if (StorageTmp->storageType == ST_NONVOLATILE) {
-
-            memset(line, 0, sizeof(line));
-            strcat(line, "expObjectTable ");
-            cptr = line + strlen(line);
-            /*
-             * expObjectTable
-             */
-
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->expExpressionOwner,
-                                       &StorageTmp->expExpressionOwnerLen);
-            cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->expExpressionName,
-                                       &StorageTmp->expExpressionNameLen);
-            cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->expObjectIndex,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_OBJECT_ID, cptr,
-                                       &StorageTmp->expObjectID,
-                                       &StorageTmp->expObjectIDLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->expObjectIDWildcard,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->expObjectSampleType,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_OBJECT_ID, cptr,
-                                       &StorageTmp->
-                                       expObjectDeltaDiscontinuityID,
-                                       &StorageTmp->
-                                       expObjectDeltaDiscontinuityIDLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       expObjectDiscontinuityIDWildcard,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       expObjectDiscontinuityIDType,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_OBJECT_ID, cptr,
-                                       &StorageTmp->expObjectConditional,
-                                       &StorageTmp->
-                                       expObjectConditionalLen);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       expObjectConditionalWildcard,
-                                       NULL);
-            cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->expObjectEntryStatus,
-                                       NULL);
-            snmpd_store_config(line);
-        }
+        if (StorageTmp->storageType == ST_NONVOLATILE)
+            snmpd_store_config_formatted("store_expObjectTable",
+                                         format_expObjectTable, StorageTmp);
     }
     DEBUGMSGTL(("expObjectTable", "storage done\n"));
     return 0;

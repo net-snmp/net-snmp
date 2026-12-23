@@ -171,6 +171,26 @@ find_sec_mod(int secmod)
     return NULL;
 }
 
+/**
+ * Return the configured default SNMPv3 security model.
+ *
+ * Queries "snmp_secmods" only when NETSNMP_DS_LIB_SECMODEL is non-NULL so an
+ * unconfigured string never reaches strcmp(..., NULL), and falls back to
+ * SNMP_SEC_MODEL_USM when unset or unresolvable (<= 0).
+ */
+int
+netsnmp_default_secmodel(void)
+{
+    const char *secmod = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                               NETSNMP_DS_LIB_SECMODEL);
+    int model = secmod ? se_find_value_in_slist("snmp_secmods", secmod)
+                       : SE_DNE;
+
+    if (model <= 0)
+        model = SNMP_SEC_MODEL_USM;
+    return model;
+}
+
 /* try to pick a reasonable security module default based on what was
    compiled into the net-snmp package */
 #ifdef USM_SEC_MODEL_NUMBER

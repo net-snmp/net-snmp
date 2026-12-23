@@ -44,14 +44,38 @@ EOF
 chmod a+x $echo_two_numbers
 CONFIGAGENT extend $index $echo_two_numbers
 
+nul_index='"nul_output"'
+echo_nul=$SNMP_TMPDIR/echo_nul
+rm -f $echo_nul
+cat <<EOF >$echo_nul
+#!${MSYS_SH:-/bin/sh}
+printf 'abc\0defgh\n'
+EOF
+chmod a+x $echo_nul
+CONFIGAGENT extend $nul_index $echo_nul
+
+fix_index='"fix_test"'
+fix_marker=$SNMP_TMPDIR/fix_marker
+fix_script=$SNMP_TMPDIR/fix_script
+rm -f $fix_marker $fix_script
+cat <<EOF >$fix_script
+#!${MSYS_SH:-/bin/sh}
+echo ran > $fix_marker
+echo fixed
+EOF
+chmod a+x $fix_script
+CONFIGAGENT extendfix $fix_index $fix_script
+
 STARTAGENT
 
 if ISDEFINED USING_UCD_SNMP_VERSIONINFO_MODULE; then
     CAPTURE "$SNMPSET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT versionUpdateConfig.0 i 1"
     CHECKORDIE "versionUpdateConfig.0 = INTEGER: 1"
+elif ISDEFINED HAVE_SIGHUP; then
+    HUPAGENT
 else
-    kill -HUP `cat $SNMP_SNMPD_PID_FILE` > /dev/null 2>&1
-    DELAY
+    STOPAGENT
+    SKIP "Neither versionUpdateConfig nor SIGHUP is available"
 fi
 
 CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT ${oid}.3.1.1.$index"
@@ -69,5 +93,32 @@ CHECKORDIE "INTEGER: 2"
 CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT ${oid}.3.1.4.$index"
 CHECKORDIE "INTEGER: 0"
 
+# Embedded NUL in extend output must not cause OOB read on nsExtendOutputFull (#1236)
+CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT ${oid}.3.1.2.$nul_index"
+CHECKORDIE "STRING: abc"
+
+# Read-only GET and GETNEXT/walk on nsExtendOutput2Table / nsExtendOutput1Table must not execute extendfix command (#1171)
+SNMPWALK="${SNMP_UPDIR}/apps/snmpwalk"
+fix_out_index='"fix_testFix"'
+CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT ${oid}.2.1.2.$fix_out_index"
+CHECK "STRING: .*fix_script"
+CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT ${oid}.4.1.2.$fix_out_index.1"
+CHECK "No Such"
+CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT ${oid}.3.1.2.$fix_out_index"
+CHECK "No Such"
+if [ -x "$SNMPWALK" ]; then
+    CAPTURE "$SNMPWALK $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT ${oid}.4.1.2.$fix_out_index"
+    CHECKCOUNT 0 "STRING:"
+    CAPTURE "$SNMPWALK $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT ${oid}.3.1.2.$fix_out_index"
+    CHECKCOUNT 0 "STRING:"
+fi
+if [ -f "$fix_marker" ]; then
+    BAD "extendfix command was executed by GET/walk on nsExtendOutput2Table"
+else
+    GOOD "extendfix command was not executed by GET/walk on nsExtendOutput2Table"
+fi
+
 STOPAGENT
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "Sanitizer"
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "runtime error"
 FINISHED

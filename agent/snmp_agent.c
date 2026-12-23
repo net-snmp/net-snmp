@@ -559,34 +559,42 @@ get_set_cache(netsnmp_agent_session *asp)
                 asp->vbcount = ptr->vbcount;
             }
             asp->requests = ptr->requests;
+            if (asp->requests)
+                asp->vbcount = ptr->vbcount;
 
             netsnmp_assert(NULL != asp->reqinfo);
             asp->reqinfo->asp = asp;
             asp->reqinfo->agent_data = ptr->agent_data;
-            
+
             /*
              * update request reqinfo, if it's out of date.
              * yyy-rks: investigate when/why sometimes they match,
              * sometimes they don't.
              */
-            if(asp->requests && asp->requests->agent_req_info != asp->reqinfo) {
-                /*
-                 * - one don't match case: agentx subagents. prev asp & reqinfo
-                 *   freed, request reqinfo ptrs not cleared.
-                 */
-                netsnmp_request_info *tmp = asp->requests;
-                DEBUGMSGTL(("verbose:asp",
-                            "  reqinfo %p doesn't match cached reqinfo %p\n",
-                            asp->reqinfo, asp->requests->agent_req_info));
-                for(; tmp; tmp = tmp->next)
-                    tmp->agent_req_info = asp->reqinfo;
-            } else if (asp->requests) {
-                /*
-                 * - match case: ?
-                 */
-                DEBUGMSGTL(("verbose:asp",
-                            "  reqinfo %p matches cached reqinfo %p\n",
-                            asp->reqinfo, asp->requests->agent_req_info));
+            if (asp->requests) {
+                int i;
+
+                if (asp->requests->agent_req_info != asp->reqinfo) {
+                    /*
+                     * - one don't match case: agentx subagents. prev asp &
+                     *   reqinfo freed, request reqinfo ptrs not cleared.
+                     */
+                    DEBUGMSGTL(("verbose:asp",
+                                "  reqinfo %p doesn't match cached "
+                                "reqinfo %p\n", asp->reqinfo,
+                                asp->requests->agent_req_info));
+                } else {
+                    /*
+                     * - match case: ?
+                     */
+                    DEBUGMSGTL(("verbose:asp",
+                                "  reqinfo %p matches cached reqinfo %p\n",
+                                asp->reqinfo, asp->requests->agent_req_info));
+                }
+                for (i = 0; i < asp->vbcount; i++) {
+                    if (asp->requests[i].agent_req_info != asp->reqinfo)
+                        asp->requests[i].agent_req_info = asp->reqinfo;
+                }
             } else {
                 DEBUGMSGTL(("verbose:asp", "  asp->requests is NULL\n"));
             }
@@ -614,6 +622,56 @@ get_set_cache(netsnmp_agent_session *asp)
  *
  *     repeats = Desired # of repetitions (of 'r' varbinds)
  */
+/**
+ * Return non-zero when a response varbind still holds an unresolved state
+ * (empty OID, ASN_NULL, ASN_PRIV_RETRY, or SNMP_ENDOFMIBVIEW) other than
+ * ASN_PRIV_STOP.
+ */
+NETSNMP_STATIC_INLINE int
+_is_unresolved_varbind(const netsnmp_variable_list *vb)
+{
+    return vb->type != ASN_PRIV_STOP &&
+        (vb->name_length == 0 || vb->type == ASN_NULL ||
+         vb->type == ASN_PRIV_RETRY || vb->type == SNMP_ENDOFMIBVIEW);
+}
+
+/**
+ * Copy prev's OID into curr (falling back to empty local storage on OOM)
+ * and mark curr with SNMP_ENDOFMIBVIEW. Returns 0 on success or -1 on OOM.
+ */
+NETSNMP_STATIC_INLINE int
+_set_bulk_endofmibview(netsnmp_variable_list *curr,
+                       const netsnmp_variable_list *prev)
+{
+    int rc = 0;
+
+    if (snmp_set_var_objid(curr, prev->name, prev->name_length)) {
+        curr->name = curr->name_loc;
+        curr->name_length = 0;
+        rc = -1;
+    }
+    snmp_set_var_typed_value(curr, SNMP_ENDOFMIBVIEW, NULL, 0);
+    return rc;
+}
+
+NETSNMP_STATIC_INLINE void
+_truncate_bulk_stop(netsnmp_agent_session *asp)
+{
+    netsnmp_variable_list *prev = NULL, *curr;
+
+    for (curr = asp->pdu->variables; curr;
+         prev = curr, curr = curr->next_variable) {
+        if (curr->type == ASN_PRIV_STOP) {
+            if (prev)
+                prev->next_variable = NULL;
+            else
+                asp->pdu->variables = NULL;
+            snmp_free_varbind(curr);
+            break;
+        }
+    }
+}
+
 NETSNMP_STATIC_INLINE void
 _reorder_getbulk(netsnmp_agent_session *asp)
 {
@@ -623,10 +681,13 @@ _reorder_getbulk(netsnmp_agent_session *asp)
     int             all_eoMib;
     netsnmp_variable_list *prev = NULL, *curr;
 
-    if (NULL == asp || NULL == asp->pdu || asp->vbcount == 0)
+    if (NULL == asp || NULL == asp->pdu || NULL == asp->orig_pdu ||
+        asp->vbcount == 0)
         return;
 
-    if (asp->pdu->errstat < asp->vbcount) {
+    if (asp->pdu->errstat <= 0) {
+        n = 0;
+    } else if (asp->pdu->errstat < asp->vbcount) {
         n = asp->pdu->errstat;
     } else {
         n = asp->vbcount;
@@ -637,9 +698,21 @@ _reorder_getbulk(netsnmp_agent_session *asp)
 
     DEBUGMSGTL(("snmp_agent:bulk", "reorder n=%d, r=%d\n", n, r));
 
+    /* Fix endOfMibView entries for non-repeaters before checking r == 0. */
+    for (i = 0, curr = asp->pdu->variables, prev = asp->orig_pdu->variables;
+         i < n && curr && prev;
+         i++, curr = curr->next_variable, prev = prev->next_variable) {
+        if (_is_unresolved_varbind(curr) &&
+            _set_bulk_endofmibview(curr, prev) != 0 &&
+            asp->status == SNMP_ERR_NOERROR)
+            asp->status = SNMP_ERR_GENERR;
+    }
+
     /* we do nothing if there is nothing repeated */
-    if (r == 0)
+    if (r == 0 || NULL == asp->bulkcache) {
+        _truncate_bulk_stop(asp);
         return;
+    }
 
     repeats = asp->pdu->errindex;
     /* Fix endOfMibView entries. */
@@ -655,17 +728,16 @@ _reorder_getbulk(netsnmp_agent_session *asp)
              *   sure it has the correct objid (i.e. that of the previous
              *   entry or that of the original request).
              */
-            if (curr->name_length == 0 || curr->type == SNMP_ENDOFMIBVIEW) {
-		if (prev == NULL) {
-		    /* Use objid from original pdu. */
-		    prev = asp->orig_pdu->variables;
-		    for (k = i; prev && k > 0; k--)
-			prev = prev->next_variable;
-		}
-		if (prev) {
-		    snmp_set_var_objid(curr, prev->name, prev->name_length);
-		    snmp_set_var_typed_value(curr, SNMP_ENDOFMIBVIEW, NULL, 0);
-		}
+            if (_is_unresolved_varbind(curr)) {
+                if (prev == NULL) {
+                    /* Use objid from original pdu. */
+                    prev = asp->orig_pdu->variables;
+                    for (k = n + i; prev && k > 0; k--)
+                        prev = prev->next_variable;
+                }
+                if (prev && _set_bulk_endofmibview(curr, prev) != 0 &&
+                    asp->status == SNMP_ERR_NOERROR)
+                    asp->status = SNMP_ERR_GENERR;
             }
             prev = curr;
         }
@@ -713,9 +785,9 @@ _reorder_getbulk(netsnmp_agent_session *asp)
     for (i = 0; i < repeats; i++) {
         if (asp->bulkcache[i]->type == SNMP_ENDOFMIBVIEW) {
             all_eoMib = 1;
-            for (j = 1, prev=asp->bulkcache[i];
-                 j < r;
-                 j++, prev=prev->next_variable) {
+            prev = asp->bulkcache[i];
+            for (j = 1; j < r && prev->next_variable; j++) {
+                prev = prev->next_variable;
                 if (prev->type != SNMP_ENDOFMIBVIEW) {
                     all_eoMib = 0;
                     break;	/* Found a real value */
@@ -732,6 +804,8 @@ _reorder_getbulk(netsnmp_agent_session *asp)
             }
         }
     }
+
+    _truncate_bulk_stop(asp);
 }
 
 
@@ -745,13 +819,16 @@ _fix_endofmibview(netsnmp_agent_session *asp)
 {
     netsnmp_variable_list *vb, *ovb;
 
-    if (asp->vbcount == 0)  /* Nothing to do! */
+    if (NULL == asp || NULL == asp->pdu || NULL == asp->orig_pdu ||
+        asp->vbcount == 0)  /* Nothing to do! */
         return;
 
     for (vb = asp->pdu->variables, ovb = asp->orig_pdu->variables;
-	 vb && ovb; vb = vb->next_variable, ovb = ovb->next_variable) {
-	if (vb->type == SNMP_ENDOFMIBVIEW)
-	    snmp_set_var_objid(vb, ovb->name, ovb->name_length);
+         vb && ovb; vb = vb->next_variable, ovb = ovb->next_variable) {
+        if (_is_unresolved_varbind(vb) &&
+            _set_bulk_endofmibview(vb, ovb) != 0 &&
+            asp->status == SNMP_ERR_NOERROR)
+            asp->status = SNMP_ERR_GENERR;
     }
 }
 
@@ -1103,16 +1180,18 @@ netsnmp_agent_check_packet(netsnmp_session * session,
          * don't log callback connections.
          * What about 'Local IPC', 'IPX' and 'AAL5 PVC'?
          */
-        if (0 == strncmp(addr_string, "callback", 8))
+        if (addr_string && 0 == strncmp(addr_string, "callback", 8))
             ;
         else if (hosts_ctl(name, STRING_UNKNOWN, STRING_UNKNOWN, STRING_UNKNOWN)){
             if (!not_log_connection) {
-                snmp_log(allow_severity, "Connection from <UNKNOWN> (%s)\n", addr_string);
+                snmp_log(allow_severity, "Connection from <UNKNOWN> (%s)\n",
+                         SNMP_STRORNULL(addr_string));
             };
             SNMP_FREE(addr_string);
             addr_string = strdup("<UNKNOWN>");
         } else {
-            snmp_log(deny_severity, "Connection from <UNKNOWN> (%s) REFUSED\n", addr_string);
+            snmp_log(deny_severity, "Connection from <UNKNOWN> (%s) REFUSED\n",
+                     SNMP_STRORNULL(addr_string));
             SNMP_FREE(addr_string);
             return 0;
         }
@@ -1483,9 +1562,11 @@ netsnmp_agent_listen_on(const char *port)
 int
 init_master_agent(void)
 {
+#ifndef NETSNMP_NO_LISTEN_SUPPORT
     char           *cptr;
     char           *buf = NULL;
     char           *st;
+#endif
 
     /* default to a default cache size */
     netsnmp_set_lookup_cache_size(-1);
@@ -1651,6 +1732,19 @@ err:
     return NULL;
 }
 
+static void
+_remove_from_live_list(netsnmp_agent_session *asp)
+{
+    if (asp->live_prev)
+        asp->live_prev->live_next = asp->live_next;
+    else if (agent_live_list == asp)
+        agent_live_list = asp->live_next;
+    if (asp->live_next)
+        asp->live_next->live_prev = asp->live_prev;
+    asp->live_prev = NULL;
+    asp->live_next = NULL;
+}
+
 void
 free_agent_snmp_session(netsnmp_agent_session *asp)
 {
@@ -1659,17 +1753,12 @@ free_agent_snmp_session(netsnmp_agent_session *asp)
 
     DEBUGMSGTL(("snmp_agent","agent_session %8p released\n", asp));
 
+    _remove_from_live_list(asp);
+
     snmp_call_callbacks(SNMP_CALLBACK_APPLICATION, SNMP_CALLBACK_FREE_SESSION,
                         asp);
 
     netsnmp_remove_from_delegated(asp);
-
-    if (asp->live_prev)
-        asp->live_prev->live_next = asp->live_next;
-    else if (agent_live_list == asp)
-        agent_live_list = asp->live_next;
-    if (asp->live_next)
-        asp->live_next->live_prev = asp->live_prev;
     
     DEBUGMSGTL(("verbose:asp", "asp %p reqinfo %p freed\n",
                 asp, asp->reqinfo));
@@ -1775,6 +1864,79 @@ netsnmp_remove_from_delegated(netsnmp_agent_session *asp)
     return 0;
 }
 
+static int
+_agent_error_for_mode(int mode)
+{
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    if (mode == MODE_SET_UNDO)
+        return SNMP_ERR_UNDOFAILED;
+    if (mode == MODE_SET_COMMIT)
+        return SNMP_ERR_COMMITFAILED;
+#endif
+    return SNMP_ERR_GENERR;
+}
+
+static int
+_agent_is_set_mode(int mode)
+{
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    switch (mode) {
+    case SNMP_MSG_SET:
+    case MODE_SET_BEGIN:
+    case MODE_SET_RESERVE1:
+    case MODE_SET_RESERVE2:
+    case MODE_SET_ACTION:
+    case MODE_SET_COMMIT:
+    case MODE_SET_FREE:
+    case MODE_SET_UNDO:
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+static int
+_agent_is_terminal_set_mode(int mode)
+{
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    switch (mode) {
+    case MODE_SET_COMMIT:
+    case MODE_SET_FREE:
+    case MODE_SET_UNDO:
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+static void
+_request_set_mode_error(netsnmp_request_info *request, int err)
+{
+    if (!request)
+        return;
+
+    if (request->status == SNMP_ERR_NOERROR
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+        || err == SNMP_ERR_COMMITFAILED
+        || err == SNMP_ERR_UNDOFAILED
+#endif
+        ) {
+        netsnmp_request_set_error(request, err);
+    } else {
+        request->processed = 1;
+        request->delegated = REQUEST_IS_NOT_DELEGATED;
+    }
+}
+
+static void
+_set_requests_mode_error(netsnmp_request_info *requests, int err)
+{
+    netsnmp_request_info *request;
+
+    for (request = requests; request; request = request->next)
+        _request_set_mode_error(request, err);
+}
+
 /*
  * netsnmp_remove_delegated_requests_for_session
  *
@@ -1794,6 +1956,7 @@ netsnmp_remove_delegated_requests_for_session(netsnmp_session *sess)
          */
         int i;
         int count = 0;
+        const int err = _agent_error_for_mode(asp->mode);
         netsnmp_request_info *request;
         for (i = 0; i <= asp->treecache_num; i++) {
             for (request = asp->treecache[i].requests_begin; request;
@@ -1801,19 +1964,21 @@ netsnmp_remove_delegated_requests_for_session(netsnmp_session *sess)
                 /*
                  * check session
                  */
-                netsnmp_assert(NULL!=request->subtree);
-                if(request->subtree->session != sess)
+                if (NULL == request->subtree ||
+                    request->subtree->session != sess ||
+                    !request->delegated)
                     continue;
 
                 /*
                  * matched! mark request as done
                  */
-                netsnmp_request_set_error(request, SNMP_ERR_GENERR);
+                _request_set_mode_error(request, err);
                 ++count;
             }
         }
         if (count) {
-            asp->flags |= SNMP_AGENT_FLAGS_CANCEL_IN_PROGRESS;
+            if (!_agent_is_set_mode(asp->mode))
+                asp->flags |= SNMP_AGENT_FLAGS_CANCEL_IN_PROGRESS;
             total_count += count;
         }
     }
@@ -1861,6 +2026,363 @@ netsnmp_agent_session_closed(netsnmp_session *sess)
         DEBUGMSGTL(("snmp_agent", "session %8p closed with %d request(s) "
                     "pending\n", sess, count));
     return count;
+}
+
+static void
+_update_request_subtree_end(netsnmp_request_info *request,
+                            struct netsnmp_subtree_s *tp,
+                            const oid *old_end,
+                            struct netsnmp_subtree_s *new_tp)
+{
+    if (request->subtree != tp &&
+        (!old_end || request->range_end != old_end))
+        return;
+
+    if (request->requestvb && tp->end_a &&
+        snmp_oid_compare(request->requestvb->name,
+                         request->requestvb->name_length,
+                         tp->end_a, tp->end_len) >= 0) {
+        if (new_tp && new_tp->end_a) {
+            if (request->subtree == tp)
+                request->subtree = new_tp;
+            if (request->range_end != NULL) {
+                request->range_end = new_tp->end_a;
+                request->range_end_len = new_tp->end_len;
+            }
+        } else {
+            request->range_end = NULL;
+            request->range_end_len = 0;
+        }
+    } else if (request->range_end != NULL) {
+        request->range_end = tp->end_a;
+        request->range_end_len = tp->end_a ? tp->end_len : 0;
+    }
+}
+
+static void
+_update_treecache_subtree_end(netsnmp_tree_cache *treecache,
+                              int treecache_num,
+                              netsnmp_request_info *requests,
+                              int vbcount,
+                              struct netsnmp_subtree_s *tp,
+                              const oid *old_end,
+                              struct netsnmp_subtree_s *new_tp)
+{
+    netsnmp_request_info *request;
+    int i;
+
+    if (treecache) {
+        for (i = 0; i <= treecache_num; i++) {
+            int has_tp = 0;
+            int has_new = 0;
+
+            for (request = treecache[i].requests_begin; request;
+                 request = request->next) {
+                _update_request_subtree_end(request, tp, old_end, new_tp);
+                if (request->subtree == tp)
+                    has_tp = 1;
+                else if (new_tp && request->subtree == new_tp)
+                    has_new = 1;
+            }
+            if (!has_tp && has_new && treecache[i].subtree == tp)
+                treecache[i].subtree = new_tp;
+        }
+    }
+    if (requests) {
+        for (i = 0; i < vbcount; i++) {
+            _update_request_subtree_end(&requests[i], tp, old_end, new_tp);
+        }
+    }
+}
+
+void
+netsnmp_agent_update_subtree_end(struct netsnmp_subtree_s *tp,
+                                 const oid *old_end,
+                                 struct netsnmp_subtree_s *new_tp)
+{
+    netsnmp_agent_session *asp;
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    agent_set_cache *set_ptr;
+#endif
+
+    if (!tp)
+        return;
+
+    for (asp = agent_live_list; asp; asp = asp->live_next) {
+        _update_treecache_subtree_end(asp->treecache, asp->treecache_num,
+                                      asp->requests, asp->vbcount,
+                                      tp, old_end, new_tp);
+    }
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    for (set_ptr = Sets; set_ptr; set_ptr = set_ptr->next) {
+        _update_treecache_subtree_end(set_ptr->treecache,
+                                      set_ptr->treecache_num,
+                                      set_ptr->requests, set_ptr->vbcount,
+                                      tp, old_end, new_tp);
+    }
+#endif
+}
+
+static void
+_replace_request_subtree(netsnmp_request_info *request,
+                         struct netsnmp_subtree_s *old_tp,
+                         const oid *old_end,
+                         struct netsnmp_subtree_s *new_tp)
+{
+    if (request->subtree == old_tp) {
+        request->subtree = new_tp;
+        if (request->range_end != NULL) {
+            request->range_end = new_tp->end_a;
+            request->range_end_len = new_tp->end_len;
+        }
+    } else if (old_end && request->range_end == old_end) {
+        request->range_end = new_tp->end_a;
+        request->range_end_len = new_tp->end_len;
+    }
+}
+
+static void
+_replace_treecache_subtree(netsnmp_tree_cache *treecache,
+                           int treecache_num,
+                           netsnmp_request_info *requests,
+                           int vbcount,
+                           struct netsnmp_subtree_s *old_tp,
+                           const oid *old_end,
+                           struct netsnmp_subtree_s *new_tp)
+{
+    netsnmp_request_info *request;
+    int i;
+
+    if (treecache) {
+        for (i = 0; i <= treecache_num; i++) {
+            if (treecache[i].subtree == old_tp)
+                treecache[i].subtree = new_tp;
+            for (request = treecache[i].requests_begin; request;
+                 request = request->next) {
+                _replace_request_subtree(request, old_tp, old_end, new_tp);
+            }
+        }
+    }
+    if (requests) {
+        for (i = 0; i < vbcount; i++) {
+            _replace_request_subtree(&requests[i], old_tp, old_end, new_tp);
+        }
+    }
+}
+
+void
+netsnmp_agent_replace_subtree(struct netsnmp_subtree_s *old_tp,
+                              const oid *old_end,
+                              struct netsnmp_subtree_s *new_tp)
+{
+    netsnmp_agent_session *asp;
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    agent_set_cache *set_ptr;
+#endif
+
+    if (!old_tp || !new_tp)
+        return;
+
+    for (asp = agent_live_list; asp; asp = asp->live_next) {
+        _replace_treecache_subtree(asp->treecache, asp->treecache_num,
+                                   asp->requests, asp->vbcount,
+                                   old_tp, old_end, new_tp);
+    }
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    for (set_ptr = Sets; set_ptr; set_ptr = set_ptr->next) {
+        _replace_treecache_subtree(set_ptr->treecache, set_ptr->treecache_num,
+                                   set_ptr->requests, set_ptr->vbcount,
+                                   old_tp, old_end, new_tp);
+    }
+#endif
+}
+
+static int _varbind_has_acm_value(const netsnmp_variable_list *vb);
+
+static void
+_clear_request_subtree_refs(netsnmp_request_info *request)
+{
+    request->subtree = NULL;
+    request->range_end = NULL;
+    request->range_end_len = 0;
+}
+
+static int
+_request_in_view(netsnmp_agent_session *asp, netsnmp_request_info *request)
+{
+    netsnmp_variable_list *vb;
+    int k;
+
+    if (NULL == asp || NULL == asp->pdu ||
+        (asp->pdu->flags & UCD_MSG_FLAG_ALWAYS_IN_VIEW))
+        return 1;
+
+    if (request->orig_repeat > 0 && NULL != request->requestvb_start) {
+        for (k = 0, vb = request->requestvb_start;
+             vb && k <= request->orig_repeat;
+             k++, vb = vb->next_variable) {
+            if (_varbind_has_acm_value(vb) &&
+                in_a_view(vb->name, &vb->name_length, asp->pdu,
+                          vb->type) != VACM_SUCCESS)
+                return 0;
+        }
+        return 1;
+    }
+
+    vb = request->requestvb;
+    if (_varbind_has_acm_value(vb) &&
+        in_a_view(vb->name, &vb->name_length, asp->pdu,
+                  vb->type) != VACM_SUCCESS)
+        return 0;
+
+    return 1;
+}
+
+static int
+_request_completed_before_invalidation(netsnmp_agent_session *asp,
+                                       netsnmp_request_info *request)
+{
+    if (request->delegated)
+        return 0;
+
+    if (_agent_is_set_mode(asp->mode))
+        return _agent_is_terminal_set_mode(asp->mode);
+
+    if (NULL == request->requestvb ||
+        request->requestvb->type == ASN_NULL ||
+        request->requestvb->type == ASN_PRIV_RETRY)
+        return 0;
+
+    if (asp->mode == MODE_GET) {
+        if (asp->oldmode == 0)
+            return 1;
+        if (asp->oldmode == SNMP_MSG_GETBULK && request->repeat > 0)
+            return 0;
+        if (!request->inclusive ||
+            request->requestvb->type == SNMP_NOSUCHINSTANCE ||
+            request->requestvb->type == SNMP_NOSUCHOBJECT ||
+            request->requestvb->type == SNMP_ENDOFMIBVIEW)
+            return 0;
+    }
+
+    if (request->requestvb->type == SNMP_ENDOFMIBVIEW)
+        return 0;
+
+    if (asp->mode == SNMP_MSG_GETBULK && request->repeat > 0)
+        return 0;
+
+    if (NULL == request->range_end ||
+        snmp_oid_compare(request->requestvb->name,
+                         request->requestvb->name_length,
+                         request->range_end,
+                         request->range_end_len) < 0)
+        return _request_in_view(asp, request);
+
+    return 0;
+}
+
+static void
+_invalidate_subtree_request(netsnmp_agent_session *asp,
+                            netsnmp_request_info *request,
+                            struct netsnmp_subtree_s *tp, int err)
+{
+    int completed;
+
+    if (request->subtree != tp &&
+        (!tp->end_a || request->range_end != tp->end_a))
+        return;
+
+    completed = _request_completed_before_invalidation(asp, request);
+    _clear_request_subtree_refs(request);
+    if (completed)
+        return;
+
+    request->inclusive = 0;
+    _request_set_mode_error(request, err);
+    if (!_agent_is_set_mode(asp->mode))
+        asp->flags |= SNMP_AGENT_FLAGS_CANCEL_IN_PROGRESS;
+    if (asp->status == SNMP_ERR_NOERROR ||
+        err == SNMP_ERR_COMMITFAILED ||
+        err == SNMP_ERR_UNDOFAILED) {
+        asp->status = request->status;
+        asp->index = request->index;
+    }
+}
+
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+static void
+_invalidate_cached_request(netsnmp_request_info *request,
+                           struct netsnmp_subtree_s *tp)
+{
+    if (request->subtree != tp &&
+        (!tp->end_a || request->range_end != tp->end_a))
+        return;
+
+    _clear_request_subtree_refs(request);
+    request->inclusive = 0;
+}
+#endif
+
+void
+netsnmp_agent_invalidate_subtree(struct netsnmp_subtree_s *tp)
+{
+    netsnmp_agent_session *asp;
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    agent_set_cache *set_ptr;
+#endif
+    netsnmp_request_info *request;
+    int i, err;
+
+    if (!tp)
+        return;
+
+    for (asp = agent_live_list; asp; asp = asp->live_next) {
+        err = _agent_error_for_mode(asp->mode);
+        if (asp->treecache) {
+            for (i = 0; i <= asp->treecache_num; i++) {
+                struct netsnmp_subtree_s *remaining = NULL;
+
+                for (request = asp->treecache[i].requests_begin; request;
+                     request = request->next) {
+                    _invalidate_subtree_request(asp, request, tp, err);
+                    if (!remaining && request->subtree &&
+                        request->subtree->reginfo)
+                        remaining = request->subtree;
+                }
+                if (asp->treecache[i].subtree == tp)
+                    asp->treecache[i].subtree = remaining;
+            }
+        }
+        if (asp->requests) {
+            for (i = 0; i < asp->vbcount; i++) {
+                _invalidate_subtree_request(asp, &asp->requests[i], tp, err);
+            }
+        }
+    }
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+    for (set_ptr = Sets; set_ptr; set_ptr = set_ptr->next) {
+        if (set_ptr->treecache) {
+            for (i = 0; i <= set_ptr->treecache_num; i++) {
+                struct netsnmp_subtree_s *remaining = NULL;
+
+                for (request = set_ptr->treecache[i].requests_begin; request;
+                     request = request->next) {
+                    _invalidate_cached_request(request, tp);
+                    if (!remaining && request->subtree &&
+                        request->subtree->reginfo)
+                        remaining = request->subtree;
+                }
+                if (set_ptr->treecache[i].subtree == tp)
+                    set_ptr->treecache[i].subtree = remaining;
+            }
+        }
+        if (set_ptr->requests) {
+            for (i = 0; i < set_ptr->vbcount; i++) {
+                _invalidate_cached_request(&set_ptr->requests[i], tp);
+            }
+        }
+    }
+#endif
 }
 
 #if 0
@@ -2014,6 +2536,12 @@ netsnmp_wrap_up_request(netsnmp_agent_session *asp, int status)
         return 1;
     }
 
+    /*
+     * Unlink before response finalization frees asp->pdu varbinds so subtree
+     * split/free callbacks cannot dereference dangling requestvb pointers.
+     */
+    _remove_from_live_list(asp);
+
     if (asp->pdu) {
 #ifndef NETSNMP_NO_WRITE_SUPPORT
         const int command = asp->pdu->command;
@@ -2065,7 +2593,6 @@ netsnmp_wrap_up_request(netsnmp_agent_session *asp, int status)
                 case SNMP_ERR_WRONGTYPE:
                 case SNMP_ERR_WRONGLENGTH:
                 case SNMP_ERR_INCONSISTENTVALUE:
-                    status = SNMP_ERR_BADVALUE;
                     asp->status = SNMP_ERR_BADVALUE;
                     break;
                 case SNMP_ERR_NOACCESS:
@@ -2073,13 +2600,11 @@ netsnmp_wrap_up_request(netsnmp_agent_session *asp, int status)
                 case SNMP_ERR_NOCREATION:
                 case SNMP_ERR_INCONSISTENTNAME:
                 case SNMP_ERR_AUTHORIZATIONERROR:
-                    status = SNMP_ERR_NOSUCHNAME;
                     asp->status = SNMP_ERR_NOSUCHNAME;
                     break;
                 case SNMP_ERR_RESOURCEUNAVAILABLE:
                 case SNMP_ERR_COMMITFAILED:
                 case SNMP_ERR_UNDOFAILED:
-                    status = SNMP_ERR_GENERR;
                     asp->status = SNMP_ERR_GENERR;
                     break;
             }
@@ -2104,7 +2629,6 @@ netsnmp_wrap_up_request(netsnmp_agent_session *asp, int status)
                     case SNMP_NOSUCHINSTANCE:
                     case SNMP_ENDOFMIBVIEW:
                     case ASN_COUNTER64:
-                        status = SNMP_ERR_NOSUCHNAME;
                         asp->status = SNMP_ERR_NOSUCHNAME;
                         asp->index = i;
                         break;
@@ -2113,12 +2637,9 @@ netsnmp_wrap_up_request(netsnmp_agent_session *asp, int status)
                 ++i;
             }
         }
-        
-        else
-        {
-          status = asp->status ;
-        }
 #endif /* snmpv1 support */
+
+        status = asp->status;
 
         /** so far so good? try and build packet */
         if (status == SNMP_ERR_NOERROR) {
@@ -2365,6 +2886,25 @@ handle_snmp_packet(int op, netsnmp_session * session, int reqid,
     return rc;
 }
 
+static int
+_treecache_expand(netsnmp_agent_session *asp)
+{
+    enum { CACHE_GROW_SIZE = 16 };
+    int new_len = asp->treecache_len + CACHE_GROW_SIZE;
+    netsnmp_tree_cache *new_cache;
+
+    new_cache = realloc(asp->treecache,
+                        sizeof(netsnmp_tree_cache) * new_len);
+    if (new_cache == NULL)
+        return 0;
+
+    memset(new_cache + asp->treecache_len, 0,
+           sizeof(netsnmp_tree_cache) * CACHE_GROW_SIZE);
+    asp->treecache = new_cache;
+    asp->treecache_len = new_len;
+    return 1;
+}
+
 netsnmp_request_info *
 netsnmp_add_varbind_to_cache(netsnmp_agent_session *asp, int vbcount,
                              netsnmp_variable_list * varbind_ptr,
@@ -2422,6 +2962,10 @@ netsnmp_add_varbind_to_cache(netsnmp_agent_session *asp, int vbcount,
         }
     }
     if (tp == NULL) {
+        if (asp->requests && vbcount > 0 && vbcount <= asp->vbcount) {
+            _clear_request_subtree_refs(&asp->requests[vbcount - 1]);
+            asp->requests[vbcount - 1].inclusive = 0;
+        }
         /*
          * no appropriate registration found 
          */
@@ -2499,9 +3043,14 @@ netsnmp_add_varbind_to_cache(netsnmp_agent_session *asp, int vbcount,
                                                     tp->global_cacheid))) {
             } else {
                 cacheid = ++(asp->treecache_num);
-                netsnmp_get_or_add_local_cachid(&asp->cache_store,
-                                                tp->global_cacheid,
-                                                cacheid);
+                if (!netsnmp_get_or_add_local_cachid(&asp->cache_store,
+                                                     tp->global_cacheid,
+                                                     cacheid)) {
+                    --(asp->treecache_num);
+                    _clear_request_subtree_refs(request);
+                    asp->status = SNMP_ERR_GENERR;
+                    return NULL;
+                }
                 goto mallocslot;        /* XXX: ick */
             }
         } else if (tp->cacheid > -1 && tp->cacheid <= asp->treecache_num &&
@@ -2517,24 +3066,12 @@ netsnmp_add_varbind_to_cache(netsnmp_agent_session *asp, int vbcount,
             /*
              * new slot needed 
              */
-            if (asp->treecache_num >= asp->treecache_len) {
-                /*
-                 * expand cache array 
-                 */
-                /*
-                 * WWW: non-linear expansion needed (with cap) 
-                 */
-#define CACHE_GROW_SIZE 16
-                asp->treecache_len =
-                    (asp->treecache_len + CACHE_GROW_SIZE);
-                asp->treecache =
-                    (netsnmp_tree_cache *)realloc(asp->treecache,
-                            sizeof(netsnmp_tree_cache) *
-                            asp->treecache_len);
-                if (asp->treecache == NULL)
-                    return NULL;
-                memset(asp->treecache + cacheid, 0,
-                       sizeof(netsnmp_tree_cache) * (CACHE_GROW_SIZE));
+            if (asp->treecache_num >= asp->treecache_len &&
+                !_treecache_expand(asp)) {
+                --(asp->treecache_num);
+                _clear_request_subtree_refs(request);
+                asp->status = SNMP_ERR_GENERR;
+                return NULL;
             }
             asp->treecache[cacheid].subtree = tp;
             asp->treecache[cacheid].requests_begin = request;
@@ -2566,9 +3103,196 @@ netsnmp_add_varbind_to_cache(netsnmp_agent_session *asp, int vbcount,
          * add the given request to the list of requests they need
          * to handle results for 
          */
-        request->requestvb = request->requestvb_start = varbind_ptr;
+        request->requestvb = varbind_ptr;
+        if (NULL == request->requestvb_start)
+            request->requestvb_start = varbind_ptr;
     }
     return request;
+}
+
+/**
+ * Return non-zero if vb holds a non-placeholder response type that must
+ * undergo VACM inspection (including noSuchObject and noSuchInstance, while
+ * skipping ASN_NULL, ASN_PRIV_RETRY, and SNMP_ENDOFMIBVIEW).
+ */
+static int
+_varbind_has_acm_value(const netsnmp_variable_list *vb)
+{
+    return NULL != vb &&
+        vb->type != ASN_NULL &&
+        vb->type != ASN_PRIV_RETRY &&
+        vb->type != SNMP_ENDOFMIBVIEW;
+}
+
+/**
+ * Reset internal buffer pointers on vb to inline storage without freeing any
+ * previously referenced heap memory.
+ */
+static void
+_detach_varbind_buffers(netsnmp_variable_list *vb)
+{
+    vb->name = vb->name_loc;
+    vb->name_length = 0;
+    vb->val.string = vb->buf;
+    vb->val_len = 0;
+    vb->data = NULL;
+    vb->dataFreeHook = NULL;
+}
+
+/**
+ * Free any handler-private data attached to vb via dataFreeHook or free() and
+ * clear data/dataFreeHook.
+ */
+static void
+_clear_varbind_data(netsnmp_variable_list *vb)
+{
+    if (vb->data) {
+        if (vb->dataFreeHook)
+            vb->dataFreeHook(vb->data);
+        else
+            free(vb->data);
+        vb->data = NULL;
+    }
+    vb->dataFreeHook = NULL;
+}
+
+/**
+ * Free all owned internals of a cleared GETBULK repetition slot and reset it
+ * to an empty ASN_NULL varbind using local storage.
+ */
+static void
+_reset_bulk_varbind(netsnmp_variable_list *vb)
+{
+    snmp_free_var_internals(vb);
+    _detach_varbind_buffers(vb);
+    vb->type = ASN_NULL;
+    vb->buf[0] = 0;
+}
+
+/**
+ * Deep-copy OID and value from src into dst while preserving dst's list
+ * linkage (next_variable) and request varbind index.
+ */
+static int
+_copy_varbind_contents(netsnmp_variable_list *src,
+                       netsnmp_variable_list *dst)
+{
+    netsnmp_variable_list *next_vb;
+    int vb_index;
+    int rc;
+
+    if (src == dst)
+        return 0;
+
+    next_vb = dst->next_variable;
+    vb_index = dst->index;
+    snmp_free_var_internals(dst);
+    /*
+     * Reset internal pointers before cloning so any partial allocation failure
+     * leaves dst in a consistent empty state.
+     */
+    _detach_varbind_buffers(dst);
+
+    rc = snmp_clone_var(src, dst);
+    if (rc)
+        _reset_bulk_varbind(dst);
+
+    dst->next_variable = next_vb;
+    dst->index = vb_index;
+    return rc;
+}
+
+/**
+ * Enforce VACM access control for a single request across its single varbind
+ * (or GETBULK slots 0..orig_repeat from requestvb_start), compacting allowed
+ * GETBULK slots and scheduling retries after excluded entries.
+ */
+static int
+_check_request_acm(netsnmp_agent_session *asp,
+                   netsnmp_request_info *request, u_char type)
+{
+    netsnmp_variable_list *vb, *write_vb, *resume_vb = NULL;
+    int view, k, write_idx = 0, denied = 0;
+
+    if (request->orig_repeat <= 0 || NULL == request->requestvb_start) {
+        vb = request->requestvb;
+        if (!_varbind_has_acm_value(vb))
+            return 0;
+
+        view = in_a_view(vb->name, &vb->name_length, asp->pdu, vb->type);
+        if (view != VACM_SUCCESS) {
+            _clear_varbind_data(vb);
+            snmp_set_var_typed_value(vb, type, NULL, 0);
+            if (ASN_PRIV_RETRY == type)
+                request->inclusive = 0;
+            return 1;
+        }
+        return 0;
+    }
+
+    write_vb = request->requestvb_start;
+    for (k = 0, vb = request->requestvb_start;
+         vb && k <= request->orig_repeat;
+         k++, vb = vb->next_variable) {
+        if (!_varbind_has_acm_value(vb))
+            break;
+
+        view = in_a_view(vb->name, &vb->name_length, asp->pdu, vb->type);
+        if (view != VACM_SUCCESS) {
+            resume_vb = vb;
+            denied++;
+            continue;
+        }
+
+        if (write_vb != vb && _copy_varbind_contents(vb, write_vb))
+            goto fail_oom;
+        resume_vb = write_vb;
+        write_vb = write_vb->next_variable;
+        write_idx++;
+    }
+
+    if (0 == denied || NULL == resume_vb)
+        return 0;
+
+    /*
+     * Preserve the furthest denied or compacted OID in write_vb so the next
+     * pass resumes lexicographically after the last processed result, and
+     * clear any trailing repetition slots after compacted entries.
+     */
+    if (write_vb != resume_vb &&
+        snmp_set_var_objid(write_vb, resume_vb->name, resume_vb->name_length))
+        goto fail_oom;
+    _clear_varbind_data(write_vb);
+    snmp_set_var_typed_value(write_vb, type, NULL, 0);
+
+    request->requestvb = write_vb;
+    request->repeat = request->orig_repeat - write_idx;
+    if (ASN_PRIV_RETRY == type)
+        request->inclusive = 0;
+    goto clear_tail;
+
+fail_oom:
+    _reset_bulk_varbind(write_vb);
+    write_vb->type = ASN_PRIV_STOP;
+    request->requestvb = write_vb;
+    request->repeat = 0;
+    if (ASN_PRIV_RETRY == type)
+        request->inclusive = 0;
+    if (SNMP_ERR_NOERROR == asp->status) {
+        asp->status = SNMP_ERR_GENERR;
+        asp->index = request->index;
+    }
+    if (0 == denied)
+        denied = 1;
+
+clear_tail:
+    for (k = write_idx + 1, vb = write_vb->next_variable;
+         vb && k <= request->orig_repeat;
+         k++, vb = vb->next_variable) {
+        _reset_bulk_varbind(vb);
+    }
+
+    return denied;
 }
 
 /*
@@ -2580,12 +3304,9 @@ netsnmp_add_varbind_to_cache(netsnmp_agent_session *asp, int vbcount,
 int
 check_acm(netsnmp_agent_session *asp, u_char type)
 {
-    int             view;
-    int             i, j, k;
+    int             i;
     netsnmp_request_info *request;
     int             ret = 0;
-    netsnmp_variable_list *vb, *vb2, *vbc;
-    int             earliest = 0;
 
     for (i = 0; i <= asp->treecache_num; i++) {
         for (request = asp->treecache[i].requests_begin;
@@ -2593,51 +3314,7 @@ check_acm(netsnmp_agent_session *asp, u_char type)
             /*
              * for each request, run it through in_a_view() 
              */
-            earliest = 0;
-            for(j = request->repeat, vb = request->requestvb_start;
-                vb && j > -1;
-                j--, vb = vb->next_variable) {
-                if (vb->type != ASN_NULL &&
-                    vb->type != ASN_PRIV_RETRY) { /* not yet processed */
-                    view =
-                        in_a_view(vb->name, &vb->name_length,
-                                  asp->pdu, vb->type);
-
-                    /*
-                     * if a ACM error occurs, mark it as type passed in 
-                     */
-                    if (view != VACM_SUCCESS) {
-                        ret++;
-                        if (request->repeat < request->orig_repeat) {
-                            /* basically this means a GETBULK */
-                            request->repeat++;
-                            if (!earliest) {
-                                request->requestvb = vb;
-                                earliest = 1;
-                            }
-
-                            /* ugh.  if a whole now exists, we need to
-                               move the contents up the chain and fill
-                               in at the end else we won't end up
-                               lexographically sorted properly */
-                            if (j > -1 && vb->next_variable &&
-                                vb->next_variable->type != ASN_NULL &&
-                                vb->next_variable->type != ASN_PRIV_RETRY) {
-                                for(k = j, vbc = vb, vb2 = vb->next_variable;
-                                    k > -2 && vbc && vb2;
-                                    k--, vbc = vb2, vb2 = vb2->next_variable) {
-                                    /* clone next into the current */
-                                    snmp_clone_var(vb2, vbc);
-                                    vbc->next_variable = vb2;
-                                }
-                            }
-                        }
-                        snmp_set_var_typed_value(vb, type, NULL, 0);
-                        if (ASN_PRIV_RETRY == type)
-                            request->inclusive = 0;
-                    }
-                }
-            }
+            ret += _check_request_acm(asp, request, type);
         }
     }
     return ret;
@@ -2742,13 +3419,16 @@ netsnmp_create_subtree_cache(netsnmp_agent_session *asp)
                             asp->pdu->errindex));
             }
 
-            asp->bulkcache =
-                (netsnmp_variable_list **) malloc(
-                    (n + asp->pdu->errindex * r) * sizeof(struct varbind_list *));
-
-            if (!asp->bulkcache) {
-                DEBUGMSGTL(("snmp_agent:bulk", "Bulkcache malloc failed\n"));
-                return SNMP_ERR_GENERR;
+            if (n + asp->pdu->errindex * r == 0) {
+                asp->bulkcache = NULL;
+            } else {
+                asp->bulkcache = calloc(n + asp->pdu->errindex * r,
+                                        sizeof(*asp->bulkcache));
+                if (!asp->bulkcache) {
+                    DEBUGMSGTL(("snmp_agent:bulk",
+                                "Bulkcache malloc failed\n"));
+                    return SNMP_ERR_GENERR;
+                }
             }
         }
         DEBUGMSGTL(("snmp_agent:bulk", "GETBULK N = %d, M = %ld, R = %d\n",
@@ -2790,10 +3470,10 @@ netsnmp_create_subtree_cache(netsnmp_agent_session *asp)
                          * overwritten anyway 
                          */
                         if (!vbptr->next_variable) {
-                            /*
-                             * XXXWWW: ack!!! 
-                             */
                             DEBUGMSGTL(("snmp_agent", "NextVar malloc failed\n"));
+                            vbptr->next_variable = vbsave;
+                            SNMP_FREE(asp->bulkcache);
+                            return SNMP_ERR_GENERR;
                         } else {
                             vbptr = vbptr->next_variable;
                             vbptr->name_length = 0;
@@ -2861,9 +3541,15 @@ netsnmp_create_subtree_cache(netsnmp_agent_session *asp)
         }
         if (view == VACM_SUCCESS) {
             request = netsnmp_add_varbind_to_cache(asp, vbcount, varbind_ptr,
-						   tp);
-            if (request && asp->pdu->command == SNMP_MSG_GETBULK) {
+                                                   tp);
+            if (NULL == request) {
+                if (asp->status != SNMP_ERR_NOERROR) {
+                    SNMP_FREE(asp->bulkcache);
+                    return asp->status;
+                }
+            } else if (asp->pdu->command == SNMP_MSG_GETBULK) {
                 request->repeat = request->orig_repeat = bulkrep;
+                request->requestvb_start = varbind_ptr;
             }
         }
 
@@ -2897,8 +3583,12 @@ netsnmp_reassign_requests(netsnmp_agent_session *asp)
      */
     asp->treecache = calloc(asp->treecache_len, sizeof(netsnmp_tree_cache));
 
-    if (asp->treecache == NULL)
+    if (asp->treecache == NULL) {
+        free(old_treecache);
+        asp->treecache_num = -1;
+        asp->treecache_len = 0;
         return SNMP_ERR_GENERR;
+    }
 
     asp->treecache_num = -1;
     if (asp->cache_store) {
@@ -2915,21 +3605,45 @@ netsnmp_reassign_requests(netsnmp_agent_session *asp)
             continue;
         }
         if (asp->requests[i].requestvb->type == ASN_NULL) {
+            if (NULL == asp->requests[i].subtree) {
+                SNMP_FREE(old_treecache);
+                _request_set_mode_error(&asp->requests[i], SNMP_ERR_GENERR);
+                if (SNMP_ERR_NOERROR == asp->status) {
+                    asp->status = SNMP_ERR_GENERR;
+                    asp->index = asp->requests[i].index;
+                }
+                return SNMP_ERR_GENERR;
+            }
             if (!netsnmp_add_varbind_to_cache(asp, asp->requests[i].index,
                                               asp->requests[i].requestvb,
                                               asp->requests[i].subtree->next)) {
                 SNMP_FREE(old_treecache);
+                if (asp->status != SNMP_ERR_NOERROR)
+                    return asp->status;
             }
         } else if (asp->requests[i].requestvb->type == ASN_PRIV_RETRY) {
             /*
              * re-add the same subtree 
              */
+            if (NULL == asp->requests[i].subtree) {
+                SNMP_FREE(old_treecache);
+                _request_set_mode_error(&asp->requests[i], SNMP_ERR_GENERR);
+                if (SNMP_ERR_NOERROR == asp->status) {
+                    asp->status = SNMP_ERR_GENERR;
+                    asp->index = asp->requests[i].index;
+                }
+                return SNMP_ERR_GENERR;
+            }
             asp->requests[i].requestvb->type = ASN_NULL;
             if (!netsnmp_add_varbind_to_cache(asp, asp->requests[i].index,
                                               asp->requests[i].requestvb,
                                               asp->requests[i].subtree)) {
                 SNMP_FREE(old_treecache);
+                if (asp->status != SNMP_ERR_NOERROR)
+                    return asp->status;
             }
+        } else {
+            _clear_request_subtree_refs(&asp->requests[i]);
         }
     }
 
@@ -3009,6 +3723,25 @@ netsnmp_check_requests_error(netsnmp_request_info *requests)
 }
 #endif /* NETSNMP_FEATURE_REMOVE_CHECK_REQUESTS_ERROR */
 
+static void
+_check_single_request_status(netsnmp_agent_session *asp,
+                             const netsnmp_request_info *request,
+                             int look_for_specific)
+{
+    if (request->agent_req_info != asp->reqinfo) {
+        DEBUGMSGTL(("verbose:asp",
+                    "**reqinfo %p doesn't match cached reqinfo %p\n",
+                    asp->reqinfo, request->agent_req_info));
+    }
+    if (request->status != SNMP_ERR_NOERROR &&
+        (!look_for_specific || request->status == look_for_specific)
+        && (look_for_specific || asp->index == 0
+            || request->index <= asp->index)) {
+        asp->index = request->index;
+        asp->status = request->status;
+    }
+}
+
 int
 netsnmp_check_requests_status(netsnmp_agent_session *asp,
                               netsnmp_request_info *requests,
@@ -3018,18 +3751,7 @@ netsnmp_check_requests_status(netsnmp_agent_session *asp,
      * find any errors marked in the requests 
      */
     while (requests) {
-        if(requests->agent_req_info != asp->reqinfo) {
-            DEBUGMSGTL(("verbose:asp",
-                        "**reqinfo %p doesn't match cached reqinfo %p\n",
-                        asp->reqinfo, requests->agent_req_info));
-        }
-        if (requests->status != SNMP_ERR_NOERROR &&
-            (!look_for_specific || requests->status == look_for_specific)
-            && (look_for_specific || asp->index == 0
-                || requests->index <= asp->index)) {
-            asp->index = requests->index;
-            asp->status = requests->status;
-        }
+        _check_single_request_status(asp, requests, look_for_specific);
         requests = requests->next;
     }
     return asp->status;
@@ -3045,7 +3767,93 @@ netsnmp_check_all_requests_status(netsnmp_agent_session *asp,
                                       asp->treecache[i].requests_begin,
                                       look_for_specific);
     }
+    if (asp->requests) {
+        for (i = 0; i < asp->vbcount; i++) {
+            if (asp->requests[i].status != SNMP_ERR_NOERROR) {
+                _check_single_request_status(asp, &asp->requests[i],
+                                             look_for_specific);
+            }
+        }
+    }
     return asp->status;
+}
+
+static void
+_isolate_invalid_subtree_requests(netsnmp_agent_session *asp, int idx,
+                                  int had_prior_error, int *inv_status)
+{
+    netsnmp_request_info *req, *next_req;
+    netsnmp_request_info *surv_head = NULL, *surv_tail = NULL;
+    netsnmp_request_info *inv_head = NULL, *inv_tail = NULL;
+    int has_valid = 0, has_invalid = 0;
+    int new_idx;
+
+    (void)had_prior_error;
+    *inv_status = SNMP_ERR_NOERROR;
+    for (req = asp->treecache[idx].requests_begin; req; req = req->next) {
+        if (NULL == req->subtree || NULL == req->subtree->reginfo)
+            has_invalid = 1;
+        else
+            has_valid = 1;
+    }
+    if (!has_invalid)
+        return;
+    if (!has_valid) {
+        asp->treecache[idx].subtree = NULL;
+        return;
+    }
+
+    for (req = asp->treecache[idx].requests_begin; req; req = next_req) {
+        next_req = req->next;
+        req->next = NULL;
+        if (NULL == req->subtree || NULL == req->subtree->reginfo) {
+            req->prev = inv_tail;
+            if (inv_tail)
+                inv_tail->next = req;
+            else
+                inv_head = req;
+            inv_tail = req;
+        } else {
+            req->prev = surv_tail;
+            if (surv_tail)
+                surv_tail->next = req;
+            else
+                surv_head = req;
+            surv_tail = req;
+        }
+    }
+
+    asp->treecache[idx].requests_begin = surv_head;
+    asp->treecache[idx].requests_end = surv_tail;
+    if (NULL == asp->treecache[idx].subtree ||
+        NULL == asp->treecache[idx].subtree->reginfo)
+        asp->treecache[idx].subtree = surv_head ? surv_head->subtree : NULL;
+
+    if (asp->treecache_num + 1 >= asp->treecache_len &&
+        !_treecache_expand(asp)) {
+        int err = _agent_error_for_mode(asp->mode);
+
+        _set_requests_mode_error(inv_head, err);
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+        if (asp->mode == MODE_SET_COMMIT || asp->mode == MODE_SET_UNDO) {
+            *inv_status = err;
+            netsnmp_check_requests_status(asp, inv_head, err);
+        } else if (asp->mode == MODE_SET_FREE && had_prior_error) {
+            *inv_status = SNMP_ERR_NOERROR;
+        } else
+#endif
+        {
+            *inv_status = err;
+            netsnmp_check_requests_status(asp, inv_head, 0);
+        }
+        netsnmp_delete_request_infos(inv_head);
+        return;
+    }
+
+    new_idx = ++(asp->treecache_num);
+    asp->treecache[new_idx].subtree = NULL;
+    asp->treecache[new_idx].requests_begin = inv_head;
+    asp->treecache[new_idx].requests_end = inv_tail;
 }
 
 int
@@ -3053,6 +3861,7 @@ handle_var_requests(netsnmp_agent_session *asp)
 {
     int             i, retstatus = SNMP_ERR_NOERROR,
         status = SNMP_ERR_NOERROR, final_status = SNMP_ERR_NOERROR;
+    const int       had_prior_error = (asp->status != SNMP_ERR_NOERROR);
     netsnmp_handler_registration *reginfo;
 
     asp->reqinfo->asp = asp;
@@ -3062,19 +3871,29 @@ handle_var_requests(netsnmp_agent_session *asp)
      * now, have the subtrees in the cache go search for their results 
      */
     for (i = 0; i <= asp->treecache_num; i++) {
+        int split_err = SNMP_ERR_NOERROR;
+
+        _isolate_invalid_subtree_requests(asp, i, had_prior_error, &split_err);
+
         /*
          * don't call handlers w/null reginfo.
          * - when is this? sub agent disconnected while request processing?
          * - should this case encompass more of this subroutine?
          *   - does check_request_status make send if handlers weren't called?
          */
-        if(NULL != asp->treecache[i].subtree->reginfo) {
+        if (NULL != asp->treecache[i].subtree &&
+            NULL != asp->treecache[i].subtree->reginfo) {
             reginfo = asp->treecache[i].subtree->reginfo;
             status = netsnmp_call_handlers(reginfo, asp->reqinfo,
                                            asp->treecache[i].requests_begin);
         }
-        else
-            status = SNMP_ERR_GENERR;
+        else {
+            status = _agent_error_for_mode(asp->mode);
+            if (asp->treecache[i].requests_begin) {
+                _set_requests_mode_error(asp->treecache[i].requests_begin,
+                                         status);
+            }
+        }
 
         /*
          * find any errors marked in the requests.  For later parts of
@@ -3096,6 +3915,14 @@ handle_var_requests(netsnmp_agent_session *asp)
 						      asp->treecache[i].
 						      requests_begin,
 						      SNMP_ERR_UNDOFAILED);
+            break;
+
+        case MODE_SET_FREE:
+            if (!had_prior_error)
+                retstatus = netsnmp_check_requests_status(
+                    asp, asp->treecache[i].requests_begin, 0);
+            else
+                retstatus = asp->status;
             break;
 #endif /* NETSNMP_NO_WRITE_SUPPORT */
 
@@ -3119,7 +3946,9 @@ handle_var_requests(netsnmp_agent_session *asp)
         /*
          * WWW: drop support for this? 
          */
-        if (final_status == SNMP_ERR_NOERROR && status != SNMP_ERR_NOERROR) {
+        if ((final_status == SNMP_ERR_NOERROR && status != SNMP_ERR_NOERROR) ||
+            status == SNMP_ERR_COMMITFAILED ||
+            status == SNMP_ERR_UNDOFAILED) {
             /*
              * we can't break here, since some processing needs to be
              * done for all requests anyway (IE, SET handling for UNDO
@@ -3130,6 +3959,12 @@ handle_var_requests(netsnmp_agent_session *asp)
              * GETNEXT, ...) 
              */
             final_status = status;
+        }
+        if (split_err != SNMP_ERR_NOERROR &&
+            (final_status == SNMP_ERR_NOERROR ||
+             split_err == SNMP_ERR_COMMITFAILED ||
+             split_err == SNMP_ERR_UNDOFAILED)) {
+            final_status = split_err;
         }
     }
 
@@ -3158,7 +3993,15 @@ netsnmp_check_delegated_requests(void)
             /*
              * check request status
              */
-            netsnmp_check_all_requests_status(asp, 0);
+#ifndef NETSNMP_NO_WRITE_SUPPORT
+            if (asp->mode == MODE_SET_COMMIT)
+                netsnmp_check_all_requests_status(asp, SNMP_ERR_COMMITFAILED);
+            else if (asp->mode == MODE_SET_UNDO)
+                netsnmp_check_all_requests_status(asp, SNMP_ERR_UNDOFAILED);
+            else if (asp->mode != MODE_SET_FREE ||
+                     asp->status == SNMP_ERR_NOERROR)
+#endif /* NETSNMP_NO_WRITE_SUPPORT */
+                netsnmp_check_all_requests_status(asp, 0);
             
             old_head = agent_delegated_list;
 
@@ -3286,23 +4129,38 @@ check_delayed_request(netsnmp_agent_session *asp)
                 asp));
 
     switch (asp->mode) {
+    case SNMP_MSG_GET:
+        if (asp->oldmode != SNMP_MSG_GETBULK &&
+            asp->oldmode != SNMP_MSG_GETNEXT) {
+            break;
+        }
+        NETSNMP_FALLTHROUGH;
     case SNMP_MSG_GETBULK:
     case SNMP_MSG_GETNEXT:
         netsnmp_check_all_requests_status(asp, 0);
+        if (asp->status != SNMP_ERR_NOERROR) {
+            status = asp->status;
+            break;
+        }
         if (asp->flags & SNMP_AGENT_FLAGS_CANCEL_IN_PROGRESS) {
             DEBUGMSGTL(("snmp_agent","canceling next walk for asp %p\n", asp));
             break;
         }
-        handle_getnext_loop(asp);
-        if (netsnmp_check_for_delegated(asp) &&
-            netsnmp_check_transaction_id(asp->pdu->transid) !=
-            SNMPERR_SUCCESS) {
-            /*
-             * add to delegated request chain 
-             */
-            if (!netsnmp_check_delegated_chain_for(asp)) {
-                asp->next = agent_delegated_list;
-                agent_delegated_list = asp;
+        status = handle_getnext_loop(asp);
+        if (netsnmp_check_for_delegated(asp)) {
+            if (status != SNMP_ERR_NOERROR &&
+                asp->status == SNMP_ERR_NOERROR) {
+                asp->status = status;
+            }
+            if (netsnmp_check_transaction_id(asp->pdu->transid) !=
+                SNMPERR_SUCCESS) {
+                /*
+                 * add to delegated request chain
+                 */
+                if (!netsnmp_check_delegated_chain_for(asp)) {
+                    asp->next = agent_delegated_list;
+                    agent_delegated_list = asp;
+                }
             }
         }
         break;
@@ -3379,12 +4237,17 @@ check_getnext_results(netsnmp_agent_session *asp)
         DEBUGMSGTL(("snmp_agent",
                     "asp->mode == SNMP_MSG_GET in ch_getnext\n"));
         asp->mode = asp->oldmode;
+        if (asp->reqinfo)
+            asp->reqinfo->mode = asp->oldmode;
+        asp->oldmode = 0;
         special = 1;
     }
 
     for (i = 0; i <= old_treecache_num; i++) {
         for (request = old_treecache[i].requests_begin; request;
              request = request->next) {
+            if (NULL == request->requestvb)
+                continue;
 
             /*
              * If we have just done the special case AgentX GET, then any
@@ -3416,7 +4279,8 @@ check_getnext_results(netsnmp_agent_session *asp)
             /*
              * out of range? 
              */
-            if (snmp_oid_compare(request->requestvb->name,
+            if (request->range_end &&
+                snmp_oid_compare(request->requestvb->name,
                                  request->requestvb->name_length,
                                  request->range_end,
                                  request->range_end_len) >= 0) {
@@ -3444,9 +4308,21 @@ check_getnext_results(netsnmp_agent_session *asp)
                 /*
                  * XXX: should set this to the original OID? 
                  */
-                snmp_set_var_objid(request->requestvb,
-                                   request->range_end,
-                                   request->range_end_len);
+                if (snmp_set_var_objid(request->requestvb,
+                                       request->range_end,
+                                       request->range_end_len)) {
+                    request->requestvb->name = request->requestvb->name_loc;
+                    request->requestvb->name_length = 0;
+                    snmp_set_var_typed_value(request->requestvb, ASN_NULL,
+                                             NULL, 0);
+                    request->inclusive = 0;
+                    netsnmp_request_set_error(request, SNMP_ERR_GENERR);
+                    if (SNMP_ERR_NOERROR == asp->status) {
+                        asp->status = SNMP_ERR_GENERR;
+                        asp->index = request->index;
+                    }
+                    continue;
+                }
                 snmp_set_var_typed_value(request->requestvb, ASN_NULL,
                                          NULL, 0);
             }
@@ -3463,6 +4339,22 @@ check_getnext_results(netsnmp_agent_session *asp)
                 request->inclusive = 1;
             }
 
+            if (special && asp->mode == SNMP_MSG_GETBULK &&
+                request->repeat > 0 &&
+                request->requestvb->type != ASN_NULL &&
+                request->requestvb->type != ASN_PRIV_RETRY) {
+                netsnmp_request_info *next_req = request->next;
+
+                request->next = NULL;
+                netsnmp_bulk_to_next_fix_requests(request);
+                request->next = next_req;
+                if (request->status != SNMP_ERR_NOERROR &&
+                    SNMP_ERR_NOERROR == asp->status) {
+                    asp->status = request->status;
+                    asp->index = request->index;
+                }
+            }
+
             if (request->requestvb->type == ASN_NULL ||
                 request->requestvb->type == ASN_PRIV_RETRY ||
                 (asp->reqinfo->mode == MODE_GETBULK
@@ -3473,14 +4365,127 @@ check_getnext_results(netsnmp_agent_session *asp)
     return count;
 }
 
+/**
+ * Account one resolved GETNEXT/GETBULK varbind toward the intermediate count
+ * and (for GETBULK) the estimated response size, marking ASN_PRIV_STOP when
+ * msgMaxSize is exceeded after at least one resolved varbind is retained.
+ * Returns 1 if truncated, 0 otherwise.
+ */
+static int
+_account_rough_varbind(netsnmp_agent_session *asp,
+                       netsnmp_variable_list *var_ptr,
+                       int *rough_size, int *count, int allow_stop)
+{
+    int val_len;
+
+    if (var_ptr->type == ASN_NULL || var_ptr->type == ASN_PRIV_RETRY)
+        return 0;
+
+    ++(*count);
+    DEBUGIF("results:intermediate") {
+        DEBUGMSGTL(("results:intermediate", "\t"));
+        DEBUGMSGVAR(("results:intermediate", var_ptr));
+        DEBUGMSG(("results:intermediate", "\n"));
+    }
+    if (asp->pdu->command != SNMP_MSG_GETBULK || asp->pdu->msgMaxSize <= 0)
+        return 0;
+
+    /*
+     * make a very rough guesstimate of the encoded varbind size by
+     * adding the name and val lengths. If these rough sizes add up
+     * to more than the msgMaxSize, stop gathering new varbinds.
+     */
+    /* sizeof(oid) is 8 on 64bit systems :-( Hardcode for 4 */
+    if (var_ptr->type == ASN_OBJECT_ID && sizeof(long) == 8)
+        val_len = var_ptr->val_len / 2;
+    else
+        val_len = var_ptr->val_len;
+
+    *rough_size += var_ptr->name_length + val_len;
+    DEBUGMSGTL(("results:intermediate", "\t+ %" NETSNMP_PRIz "d %d = %d\n",
+                var_ptr->name_length, val_len, *rough_size));
+    if (allow_stop && *count > 1 && *rough_size > asp->pdu->msgMaxSize) {
+        DEBUGMSGTL(("results", "estimating packet too big; stop gathering\n"));
+        var_ptr->type = ASN_PRIV_STOP;
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * Estimate response size across resolved varbinds in wire (row-major) order
+ * and stop GETBULK processing when msgMaxSize is exceeded.
+ */
+static int
+_getbulk_check_rough_size(netsnmp_agent_session *asp, int *count)
+{
+    netsnmp_variable_list *var_ptr;
+    int rough_size = 0;
+    int n, r, repeats, i, j;
+    int has_unresolved = 0;
+
+    *count = 0;
+    DEBUGMSGTL(("results:intermediate",
+                "getnext results, before next pass:\n"));
+    if (asp->pdu->command != SNMP_MSG_GETBULK) {
+        for (var_ptr = asp->pdu->variables; var_ptr;
+             var_ptr = var_ptr->next_variable) {
+            _account_rough_varbind(asp, var_ptr, &rough_size, count, 0);
+        }
+        return 0;
+    }
+
+    n = asp->pdu->errstat;
+    if (n < 0)
+        n = 0;
+    if (n > asp->vbcount)
+        n = asp->vbcount;
+    for (i = 0, var_ptr = asp->pdu->variables; i < n && var_ptr;
+         i++, var_ptr = var_ptr->next_variable) {
+        if (var_ptr->type == ASN_NULL || var_ptr->type == ASN_PRIV_RETRY) {
+            has_unresolved = 1;
+        } else {
+            _account_rough_varbind(asp, var_ptr, &rough_size, count, 0);
+        }
+    }
+
+    r = asp->vbcount - n;
+    repeats = asp->pdu->errindex;
+    if (asp->bulkcache && repeats > 0 && r > 0) {
+        for (j = 0; j < repeats; j++) {
+            for (i = 0; i < r; i++) {
+                const netsnmp_variable_list *prev_ptr;
+                int active;
+
+                var_ptr = asp->bulkcache[i * repeats + j];
+                if (!var_ptr)
+                    continue;
+                prev_ptr = (j > 0) ? asp->bulkcache[i * repeats + j - 1] : NULL;
+                active = (j == 0) ||
+                    (prev_ptr && prev_ptr->type != ASN_NULL &&
+                     prev_ptr->type != ASN_PRIV_RETRY &&
+                     prev_ptr->type != SNMP_ENDOFMIBVIEW);
+                if (var_ptr->type == ASN_NULL ||
+                    var_ptr->type == ASN_PRIV_RETRY) {
+                    if (active)
+                        has_unresolved = 1;
+                } else if (_account_rough_varbind(asp, var_ptr, &rough_size,
+                                                  count, !has_unresolved)) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 /** repeatedly calls getnext handlers looking for an answer till all
    requests are satisfied.  It's expected that one pass has been made
    before entering this function */
 int
 handle_getnext_loop(netsnmp_agent_session *asp)
 {
-    int             status, rough_size, count = 0, total, val_len;
-    netsnmp_variable_list *var_ptr, *last_var = NULL;
+    int             status, prev_status, count = 0, pending, total;
 
     if (NULL == asp || NULL == asp->pdu)
         return SNMP_ERR_GENERR;
@@ -3498,71 +4503,37 @@ handle_getnext_loop(netsnmp_agent_session *asp)
         if (netsnmp_check_for_delegated(asp)) {
             return SNMP_ERR_NOERROR;
         }
+        if (asp->flags & SNMP_AGENT_FLAGS_CANCEL_IN_PROGRESS)
+            return (asp->status != SNMP_ERR_NOERROR) ?
+                asp->status : SNMP_ERR_GENERR;
 
         /*
          * check vacm against results 
          */
+        prev_status = asp->status;
         check_acm(asp, ASN_PRIV_RETRY);
+        if (asp->status != prev_status || asp->status != SNMP_ERR_NOERROR)
+            return asp->status;
 
         /*
          * need to keep going we're not done yet. 
          */
-        if (!check_getnext_results(asp))
+        pending = check_getnext_results(asp);
+        if (asp->status != SNMP_ERR_NOERROR)
+            return asp->status;
+        if ((pending || (asp->pdu->command == SNMP_MSG_GETBULK &&
+                         asp->bulkcache)) &&
+            _getbulk_check_rough_size(asp, &count))
+            break;
+        if (!pending)
             /*
-             * nothing left, quit now 
+             * nothing left, quit now
              */
             break;
 
-        count = rough_size = 0;
-        DEBUGMSGTL(("results:intermediate",
-                    "getnext results, before next pass:\n"));
-        for (var_ptr = asp->pdu->variables; var_ptr; 
-             var_ptr = var_ptr->next_variable) {
-            if ((var_ptr->type == ASN_NULL && 0 == var_ptr->name_length) ||
-                (var_ptr->type == ASN_PRIV_RETRY)) {
-                continue;
-            }
-            ++count;
-            DEBUGIF("results:intermediate") {
-                DEBUGMSGTL(("results:intermediate", "\t"));
-                DEBUGMSGVAR(("results:intermediate", var_ptr));
-                DEBUGMSG(("results:intermediate", "\n"));
-            }
-            /*
-             * make a very rough guesstimate of the encoded varbind size by
-             * adding the name and val lengths. If these rough sizes add up
-             * to more than the msgMaxSize, stop gathering new varbinds.
-             *
-             * [Increasing the accuracy of this estimate would allow us to
-             * do better at filling packets and collecting fewer varbinds that
-             * we'll later have to trim. This is left as an exercise for the
-             * reader.]
-             */
-            rough_size += var_ptr->name_length;
-            /** sizeof(oid) is 8 on 64bit systems :-( Hardcode for 4 */
-            if (var_ptr->type == ASN_OBJECT_ID && sizeof(long) == 8)
-                val_len = (var_ptr->val_len / 2);
-            else
-                val_len = var_ptr->val_len;
-
-            DEBUGMSGTL(("results:intermediate", "\t+ %" NETSNMP_PRIz "d %d = %d\n",
-                        var_ptr->name_length, val_len, rough_size));
-            if (rough_size > asp->pdu->msgMaxSize) {
-                DEBUGMSGTL(("results",
-                            "estimating packet too big; stop gathering\n"));
-                asp->pdu->flags |= UCD_MSG_FLAG_BULK_TOOBIG |
-                    UCD_MSG_FLAG_FORWARD_ENCODE;
-                var_ptr->type = ASN_PRIV_STOP;
-                if (NULL != last_var)
-                    last_var->next_variable = NULL;
-                break;
-            }
-            last_var = var_ptr;
-        }
-        if (rough_size > asp->pdu->msgMaxSize)
-            break;
-
-        netsnmp_reassign_requests(asp);
+        status = netsnmp_reassign_requests(asp);
+        if (status != SNMP_ERR_NOERROR)
+            return status;
         status = handle_var_requests(asp);
         if (status != SNMP_ERR_NOERROR) {
             return status;      /* should never really happen */
@@ -3770,7 +4741,8 @@ netsnmp_handle_request(netsnmp_agent_session *asp, int status)
         /*
          * add to delegated request chain 
          */
-        asp->status = status;
+        if (!asp->status)
+            asp->status = status;
     } else {
         /*
          * if we don't have anything outstanding (delegated), wrap up
@@ -3875,6 +4847,8 @@ handle_pdu(netsnmp_agent_session *asp)
         asp->requests =
             calloc(asp->vbcount ? asp->vbcount : 1,
                    sizeof(netsnmp_request_info));
+        if (NULL == asp->requests)
+            return SNMP_ERR_GENERR;
         /*
          * collect varbinds 
          */
@@ -3942,12 +4916,8 @@ handle_pdu(netsnmp_agent_session *asp)
          * first pass 
          */
         status = handle_var_requests(asp);
-        if (status != SNMP_ERR_NOERROR) {
-            if (!inclusives)
-                return status;  /* should never really happen */
-            else
-                asp->status = SNMP_ERR_NOERROR;
-        }
+        if (status != SNMP_ERR_NOERROR)
+            return status;      /* should never really happen */
 
         /*
          * loop through our mib tree till we find an

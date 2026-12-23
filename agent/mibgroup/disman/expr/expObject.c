@@ -54,6 +54,10 @@ expObject_createRow( const char *expOwner, const char *expName, long expIndex, i
     size_t expOwner_len = (expOwner) ? strlen(expOwner) : 0;
     size_t expName_len  = (expName)  ? strlen(expName)  : 0;
 
+    if (expOwner_len >= sizeof(entry->expOwner) ||
+        expName_len >= sizeof(entry->expName))
+        return NULL;
+
     /*
      * Create the expObject entry, and the
      * (table-independent) row wrapper structure...
@@ -97,6 +101,25 @@ expObject_createRow( const char *expOwner, const char *expName, long expIndex, i
     return row;
 }
 
+static void
+_expObject_freeEntry(struct expObject *entry)
+{
+    if (!entry)
+        return;
+
+    if (entry->vars)
+        snmp_free_varbind(entry->vars);
+    if (entry->old_vars)
+        snmp_free_varbind(entry->old_vars);
+    if (entry->dvars)
+        snmp_free_varbind(entry->dvars);
+    if (entry->old_dvars)
+        snmp_free_varbind(entry->old_dvars);
+    if (entry->cvars)
+        snmp_free_varbind(entry->cvars);
+    SNMP_FREE(entry);
+}
+
 /*
  * Remove a row from the expression object table 
  */
@@ -110,12 +133,10 @@ expObject_removeEntry(netsnmp_tdata_row * row)
     entry = (struct expObject *)
         netsnmp_tdata_remove_and_delete_row(expObject_table_data, row);
     if (entry) {
-        if (entry->vars      ) snmp_free_varbind( entry->vars      );
-        if (entry->old_vars  ) snmp_free_varbind( entry->old_vars  );
-        if (entry->dvars     ) snmp_free_varbind( entry->dvars     );
-        if (entry->old_dvars ) snmp_free_varbind( entry->old_dvars );
-        if (entry->cvars     ) snmp_free_varbind( entry->cvars     );
-        SNMP_FREE(entry);
+        if (entry->in_use > 0)
+            entry->deleted = 1;
+        else
+            _expObject_freeEntry(entry);
     }
 }
 
@@ -197,6 +218,8 @@ _expObject_buildList( oid *root, size_t root_len, size_t prefix_len,
     int i;
 
     if ( prefix_len ) {
+        if ( root_len > MAX_OID_LEN )
+            return NULL;
         /*
          * For wildcarded objects, build a list of all relevant
          *   instances, using the template_list to provide the
@@ -205,6 +228,13 @@ _expObject_buildList( oid *root, size_t root_len, size_t prefix_len,
         memset( name, 0, sizeof(name));
         memcpy( name, root, root_len*sizeof(oid));
         for ( vp1 = template_list; vp1; vp1=vp1->next_variable ) {
+            size_t sfx_len;
+
+            if ( vp1->name_length < prefix_len )
+                continue;
+            sfx_len = vp1->name_length - prefix_len;
+            if ( sfx_len > MAX_OID_LEN - root_len )
+                continue;
             /*
              * Append a new varbind to the list for this object ...
              */
@@ -217,12 +247,16 @@ _expObject_buildList( oid *root, size_t root_len, size_t prefix_len,
                                  SNMP_MALLOC_TYPEDEF( netsnmp_variable_list );
                 vp2 = vp2->next_variable;
             }
+            if ( !vp2 ) {
+                snmp_free_varbind( query_list );
+                return NULL;
+            }
             /*
              * ... and set the OID using the template suffix
              */
-            for ( i=0; i <= vp1->name_length - prefix_len; i++)
+            for ( i=0; (size_t)i < sfx_len; i++)
                 name[ root_len+i ] = vp1->name[ prefix_len+i ];
-            snmp_set_var_objid( vp2, name, root_len+i );
+            snmp_set_var_objid( vp2, name, root_len+sfx_len );
         }
     } else {
         /*
@@ -241,6 +275,11 @@ expObject_getData( struct expExpression  *expr, struct expObject  *obj )
 {
     netsnmp_variable_list *var;
 
+    if (!expr || !obj || expr->deleted || obj->deleted)
+        return;
+
+    obj->in_use++;
+
     /*
      * Retrieve and store the basic object value(s)
      *   (keeping the previous values if necessary)
@@ -253,7 +292,7 @@ expObject_getData( struct expExpression  *expr, struct expObject  *obj )
          * This also takes care of releasing the prefix list
          *   once the results are no longer needed.
          */
-        var = expr->pvars;
+        var = expr->pvars ? snmp_clone_varbind(expr->pvars) : NULL;
     } else {
         if (!(obj->flags & EXP_OBJ_FLAG_OWILD ))
             /*
@@ -268,7 +307,7 @@ expObject_getData( struct expExpression  *expr, struct expObject  *obj )
                  * You can't really have wildcarded objects unless
                  *   the expression as a whole is wildcarded too.
                  */
-                return;
+                goto out;
             }
             /*
              * Set up the request list for a wildcarded object
@@ -279,6 +318,10 @@ expObject_getData( struct expExpression  *expr, struct expObject  *obj )
                                        expr->pvars );
         }
         netsnmp_query_get( var, expr->session );
+        if (obj->deleted || expr->deleted) {
+            snmp_free_varbind(var);
+            goto out;
+        }
     }
     
     if ( obj->expObjectSampleType != EXPSAMPLETYPE_ABSOLUTE ) {
@@ -312,6 +355,10 @@ expObject_getData( struct expExpression  *expr, struct expObject  *obj )
             var = _expObject_buildList( obj->expObjDeltaD,
                                         obj->expObjDeltaD_len, 0, NULL );
         netsnmp_query_get( var, expr->session );
+        if (obj->deleted || expr->deleted) {
+            snmp_free_varbind(var);
+            goto out;
+        }
         if ( obj->old_dvars )
             snmp_free_varbind( obj->old_dvars );
         obj->old_dvars = obj->dvars;
@@ -338,8 +385,16 @@ expObject_getData( struct expExpression  *expr, struct expObject  *obj )
          *    (The MIB description seems bogus?)
          */
         netsnmp_query_get( var, expr->session );
+        if (obj->deleted || expr->deleted) {
+            snmp_free_varbind(var);
+            goto out;
+        }
         if ( obj->cvars )
             snmp_free_varbind( obj->cvars );
         obj->cvars = var;
     }
+
+out:
+    if (--obj->in_use == 0 && obj->deleted)
+        _expObject_freeEntry(obj);
 }

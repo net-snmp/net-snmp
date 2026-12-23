@@ -13,10 +13,20 @@ create_word_array_helper(const char* cptr, size_t idx, char* tmp, size_t tmplen)
     char** res;
     cptr = copy_nword_const(cptr, tmp, tmplen);
     item = strdup(tmp);
-    if (cptr)
+    if (!item)
+        return NULL;
+    if (cptr) {
         res = create_word_array_helper(cptr, idx + 1, tmp, tmplen);
-    else {
+        if (!res) {
+            free(item);
+            return NULL;
+        }
+    } else {
         res = (char**)malloc(sizeof(char*) * (idx + 2));
+        if (!res) {
+            free(item);
+            return NULL;
+        }
         res[idx + 1] = NULL;
     }
     res[idx] = item;
@@ -26,9 +36,17 @@ create_word_array_helper(const char* cptr, size_t idx, char* tmp, size_t tmplen)
 static char**
 create_word_array(const char* cptr)
 {
-    size_t tmplen = strlen(cptr);
-    char* tmp = (char*)malloc(tmplen + 1);
-    char** res = create_word_array_helper(cptr, 0, tmp, tmplen + 1);
+    size_t tmplen;
+    char* tmp;
+    char** res;
+
+    if (!cptr)
+        return NULL;
+    tmplen = strlen(cptr);
+    tmp = (char*)malloc(tmplen + 1);
+    if (!tmp)
+        return NULL;
+    res = create_word_array_helper(cptr, 0, tmp, tmplen + 1);
     free(tmp);
     return res;
 }
@@ -55,43 +73,70 @@ struct netsnmp_lookup_domain {
 
 static struct netsnmp_lookup_domain* domains = NULL;
 
+static struct netsnmp_lookup_domain *
+_find_or_insert_domain(const char *application, int create,
+                       struct netsnmp_lookup_domain **prev_out)
+{
+    struct netsnmp_lookup_domain *run = domains, *prev = NULL;
+
+    while (run != NULL && strcmp(run->application, application) < 0) {
+        prev = run;
+        run = run->next;
+    }
+    if (run && strcmp(run->application, application) == 0) {
+        *prev_out = prev;
+        return run;
+    }
+    if (!create) {
+        *prev_out = prev;
+        return NULL;
+    }
+    run = SNMP_MALLOC_STRUCT(netsnmp_lookup_domain);
+    if (!run)
+        return NULL;
+    run->application = strdup(application);
+    if (!run->application) {
+        free(run);
+        return NULL;
+    }
+    if (prev) {
+        run->next = prev->next;
+        prev->next = run;
+    } else {
+        run->next = domains;
+        domains = run;
+    }
+    *prev_out = prev;
+    return run;
+}
+
 int
 netsnmp_register_default_domain(const char* application, const char* domain)
 {
-    struct netsnmp_lookup_domain *run = domains, *prev = NULL;
+    struct netsnmp_lookup_domain *run, *prev = NULL;
     int res = 0;
 
-    while (run != NULL && strcmp(run->application, application) < 0) {
-	prev = run;
-	run = run->next;
+    if (!application)
+        return 0;
+
+    run = _find_or_insert_domain(application, domain != NULL, &prev);
+    if (!run)
+        return 0;
+
+    if (run->domain != NULL) {
+        destroy_word_array(run->domain);
+        run->domain = NULL;
+        res = 1;
     }
-    if (run && strcmp(run->application, application) == 0) {
-      if (run->domain != NULL) {
-          destroy_word_array(run->domain);
-	  run->domain = NULL;
-	  res = 1;
-      }
-    } else {
-	run = SNMP_MALLOC_STRUCT(netsnmp_lookup_domain);
-	run->application = strdup(application);
-	run->userDomain = NULL;
-	if (prev) {
-	    run->next = prev->next;
-	    prev->next = run;
-	} else {
-	    run->next = domains;
-	    domains = run;
-	}
-    }
-    if (domain) {
+    if (domain)
         run->domain = create_word_array(domain);
-    } else if (run->userDomain == NULL) {
-	if (prev)
-	    prev->next = run->next;
-	else
-	    domains = run->next;
-	free(run->application);
-	free(run);
+    if (!run->domain && run->userDomain == NULL) {
+        if (prev)
+            prev->next = run->next;
+        else
+            domains = run->next;
+        free(run->application);
+        free(run);
     }
     return res;
 }
@@ -112,10 +157,13 @@ netsnmp_clear_default_domain(void)
 static void
 netsnmp_register_user_domain(const char* token, char* cptr)
 {
-    struct netsnmp_lookup_domain *run = domains, *prev = NULL;
+    struct netsnmp_lookup_domain *run, *prev = NULL;
     size_t len = strlen(cptr) + 1;
     char* application = (char*)malloc(len);
     char** domain;
+
+    if (!application)
+        return;
 
     {
         char* cp = copy_nword(cptr, application, len);
@@ -126,31 +174,28 @@ netsnmp_register_user_domain(const char* token, char* cptr)
             return;
         }
         domain = create_word_array(cp);
+        if (!domain) {
+            free(application);
+            return;
+        }
     }
 
-    while (run != NULL && strcmp(run->application, application) < 0) {
-	prev = run;
-	run = run->next;
-    }
-    if (run && strcmp(run->application, application) == 0) {
-	if (run->userDomain != NULL) {
-	    config_perror("Default transport already registered for this "
-			  "application");
+    run = _find_or_insert_domain(application, 0, &prev);
+    if (run) {
+        if (run->userDomain != NULL) {
+            config_perror("Default transport already registered for this "
+                          "application");
             destroy_word_array(domain);
             free(application);
-	    return;
-	}
+            return;
+        }
     } else {
-	run = SNMP_MALLOC_STRUCT(netsnmp_lookup_domain);
-	run->application = strdup(application);
-	run->domain = NULL;
-	if (prev) {
-	    run->next = prev->next;
-	    prev->next = run;
-	} else {
-	    run->next = domains;
-	    domains = run;
-	}
+        run = _find_or_insert_domain(application, 1, &prev);
+        if (!run) {
+            destroy_word_array(domain);
+            free(application);
+            return;
+        }
     }
     run->userDomain = domain;
     free(application);
@@ -242,46 +287,77 @@ static struct netsnmp_lookup_target* targets = NULL;
  * @return 1 if an entry for (application, domain) was already present in the
  *   targets list or 0 if such an entry was not yet present in the targets list.
  */
-int
-netsnmp_register_default_target(const char* application, const char* domain,
-				const char* target)
+static struct netsnmp_lookup_target *
+_find_or_insert_target(const char *application, const char *domain,
+                       int create, struct netsnmp_lookup_target **prev_out)
 {
     struct netsnmp_lookup_target *run = targets, *prev = NULL;
-    int i = 0, res = 0;
+    int i = 0;
+
     while (run && ((i = strcmp(run->application, application)) < 0 ||
-		   (i == 0 && strcmp(run->domain, domain) < 0))) {
-	prev = run;
-	run = run->next;
+                   (i == 0 && strcmp(run->domain, domain) < 0))) {
+        prev = run;
+        run = run->next;
     }
     if (run && i == 0 && strcmp(run->domain, domain) == 0) {
-      if (run->target != NULL) {
-	    free(run->target);
-	    run->target = NULL;
-	    res = 1;
-      }
-    } else {
-	run = SNMP_MALLOC_STRUCT(netsnmp_lookup_target);
-	run->application = strdup(application);
-	run->domain = strdup(domain);
-	run->userTarget = NULL;
-	if (prev) {
-	    run->next = prev->next;
-	    prev->next = run;
-	} else {
-	    run->next = targets;
-	    targets = run;
-	}
+        *prev_out = prev;
+        return run;
     }
-    if (target) {
-	run->target = strdup(target);
-    } else if (run->userTarget == NULL) {
-	if (prev)
-	    prev->next = run->next;
-	else
-	    targets = run->next;
-	free(run->domain);
-	free(run->application);
-	free(run);
+    if (!create) {
+        *prev_out = prev;
+        return NULL;
+    }
+    run = SNMP_MALLOC_STRUCT(netsnmp_lookup_target);
+    if (!run)
+        return NULL;
+    run->application = strdup(application);
+    run->domain = strdup(domain);
+    if (!run->application || !run->domain) {
+        free(run->domain);
+        free(run->application);
+        free(run);
+        return NULL;
+    }
+    if (prev) {
+        run->next = prev->next;
+        prev->next = run;
+    } else {
+        run->next = targets;
+        targets = run;
+    }
+    *prev_out = prev;
+    return run;
+}
+
+int
+netsnmp_register_default_target(const char* application, const char* domain,
+                                const char* target)
+{
+    struct netsnmp_lookup_target *run, *prev = NULL;
+    int res = 0;
+
+    if (!application || !domain)
+        return 0;
+
+    run = _find_or_insert_target(application, domain, target != NULL, &prev);
+    if (!run)
+        return 0;
+
+    if (run->target != NULL) {
+        free(run->target);
+        run->target = NULL;
+        res = 1;
+    }
+    if (target)
+        run->target = strdup(target);
+    if (!run->target && run->userTarget == NULL) {
+        if (prev)
+            prev->next = run->next;
+        else
+            targets = run->next;
+        free(run->domain);
+        free(run->application);
+        free(run);
     }
     return res;
 }
@@ -306,12 +382,11 @@ netsnmp_clear_default_target(void)
 static void
 netsnmp_register_user_target(const char* token, char* cptr)
 {
-    struct netsnmp_lookup_target *run = targets, *prev = NULL;
+    struct netsnmp_lookup_target *run, *prev = NULL;
     size_t len = strlen(cptr) + 1;
     char* application = (char*)malloc(len);
     char* domain = (char*)malloc(len);
     char* target = (char*)malloc(len);
-    int i = 0;
 
     if (application == NULL || domain == NULL || target == NULL) {
         goto done;
@@ -335,31 +410,28 @@ netsnmp_register_user_target(const char* token, char* cptr)
 	    config_pwarn("Trailing junk found");
     }
 
-    while (run && ((i = strcmp(run->application, application)) < 0 ||
-		   (i == 0 && strcmp(run->domain, domain) < 0))) {
-	prev = run;
-	run = run->next;
-    }
-    if (run && i == 0 && strcmp(run->domain, domain) == 0) {
-	if (run->userTarget != NULL) {
-	    config_perror("Default target already registered for this "
-			  "application-domain combination");
-	    goto done;
-	}
+    run = _find_or_insert_target(application, domain, 0, &prev);
+    if (run) {
+        if (run->userTarget != NULL) {
+            config_perror("Default target already registered for this "
+                          "application-domain combination");
+            goto done;
+        }
     } else {
-	run = SNMP_MALLOC_STRUCT(netsnmp_lookup_target);
-	run->application = strdup(application);
-	run->domain = strdup(domain);
-	run->target = NULL;
-	if (prev) {
-	    run->next = prev->next;
-	    prev->next = run;
-	} else {
-	    run->next = targets;
-	    targets = run;
-	}
+        run = _find_or_insert_target(application, domain, 1, &prev);
+        if (!run)
+            goto done;
     }
     run->userTarget = strdup(target);
+    if (!run->userTarget && run->target == NULL) {
+        if (prev)
+            prev->next = run->next;
+        else
+            targets = run->next;
+        free(run->domain);
+        free(run->application);
+        free(run);
+    }
  done:
     free(target);
     free(domain);

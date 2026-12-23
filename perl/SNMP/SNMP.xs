@@ -58,6 +58,7 @@
 
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-includes.h>
+#include <net-snmp/library/mt_support.h>
 #include <sys/types.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -132,6 +133,123 @@ static int mainloop_finish = 0;
 /* Internal flag to determine which API we're using */
 static int api_mode = SNMP_API_TRADITIONAL;
 
+/* Track session pointers opened via snmp_sess_open() so DESTROY always matches open */
+typedef struct _single_sess_node {
+    void *sess;
+    struct _single_sess_node *next;
+} _single_sess_node;
+static _single_sess_node *single_sess_head = NULL;
+
+static int
+_single_sess_add(void *sess)
+{
+    _single_sess_node *node;
+
+    if (!sess)
+        return 0;
+    node = (_single_sess_node *)malloc(sizeof(*node));
+    if (!node)
+        return 0;
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    node->sess = sess;
+    node->next = single_sess_head;
+    single_sess_head = node;
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    return 1;
+}
+
+static int
+_is_single_sess(const void *sess)
+{
+    _single_sess_node *cur;
+    int found = 0;
+
+    if (!sess)
+        return 0;
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    for (cur = single_sess_head; cur; cur = cur->next) {
+        if (cur->sess == sess) {
+            found = 1;
+            break;
+        }
+    }
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    return found;
+}
+
+static int
+_single_sess_take(void *sess)
+{
+    _single_sess_node **pp;
+    int found = 0;
+
+    if (!sess)
+        return 0;
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    pp = &single_sess_head;
+    while (*pp) {
+        _single_sess_node *cur = *pp;
+        if (cur->sess == sess) {
+            *pp = cur->next;
+            free(cur);
+            found = 1;
+            break;
+        }
+        pp = &cur->next;
+    }
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    return found;
+}
+
+static void *
+_perl_snmp_open(netsnmp_session *session)
+{
+    void *ss;
+
+    if (api_mode == SNMP_API_SINGLE) {
+        ss = snmp_sess_open(session);
+        if (ss && !_single_sess_add(ss)) {
+            snmp_sess_close((struct session_list *)ss);
+            return NULL;
+        }
+    } else {
+        ss = snmp_open(session);
+    }
+    return ss;
+}
+
+static int
+_xs_resolve_session(SV *sess_ref, void **ss_out, netsnmp_session **session_out)
+{
+    SV **sess_ptr_sv;
+    void *sess_ptr;
+    netsnmp_session *ss;
+
+    if (ss_out)
+        *ss_out = NULL;
+    if (session_out)
+        *session_out = NULL;
+    if (!sess_ref || !SvROK(sess_ref) || SvTYPE(SvRV(sess_ref)) != SVt_PVHV)
+        return 0;
+    sess_ptr_sv = hv_fetch((HV *)SvRV(sess_ref), "SessPtr", 7, 0);
+    if (!sess_ptr_sv || !*sess_ptr_sv || !SvROK(*sess_ptr_sv))
+        return 0;
+    sess_ptr = INT2PTR(void *, SvIV((SV *)SvRV(*sess_ptr_sv)));
+    if (!sess_ptr)
+        return 0;
+    ss = _is_single_sess(sess_ptr) ?
+        snmp_sess_session((struct session_list *)sess_ptr) :
+        (snmp_sess_pointer((netsnmp_session *)sess_ptr) ?
+         (netsnmp_session *)sess_ptr : NULL);
+    if (!ss)
+        return 0;
+    if (ss_out)
+        *ss_out = sess_ptr;
+    if (session_out)
+        *session_out = ss;
+    return 1;
+}
+
 /* why does ucd-snmp redefine sockaddr_in ??? */
 #define SIN_ADDR(snmp_addr) (((struct sockaddr_in *) &(snmp_addr))->sin_addr)
 
@@ -140,7 +258,47 @@ typedef struct tree SnmpMibNode;
 typedef struct snmp_xs_cb_data {
     SV* perl_cb;
     SV* sess_ref;
+    int in_send;
 } snmp_xs_cb_data;
+
+static void
+_free_xs_cb_data(snmp_xs_cb_data *data)
+{
+    if (!data)
+        return;
+    if (!PL_dirty) {
+        ENTER;
+        SAVETMPS;
+        if (data->perl_cb)
+            SvREFCNT_dec(data->perl_cb);
+        if (data->sess_ref)
+            SvREFCNT_dec(data->sess_ref);
+        FREETMPS;
+        LEAVE;
+    }
+    free(data);
+}
+
+static snmp_xs_cb_data *
+_alloc_xs_cb_data(SV *perl_callback, SV *sess_ref, int copy_sv,
+                  SV *err_str_sv, SV *err_num_sv)
+{
+    snmp_xs_cb_data *xs_cb_data;
+
+    xs_cb_data = (snmp_xs_cb_data *)malloc(sizeof(snmp_xs_cb_data));
+    if (!xs_cb_data) {
+        if (err_str_sv)
+            sv_setpv(err_str_sv, "Out of memory");
+        if (err_num_sv)
+            sv_setiv(err_num_sv, SNMPERR_MALLOC);
+        return NULL;
+    }
+    xs_cb_data->perl_cb = newSVsv(perl_callback);
+    xs_cb_data->sess_ref = copy_sv ?
+        newSVsv(sess_ref) : newRV_inc(SvRV(sess_ref));
+    xs_cb_data->in_send = 0;
+    return xs_cb_data;
+}
 
 static void __recalc_timeout _((struct timeval*,struct timeval*,
                                 struct timeval*,struct timeval*, int* ));
@@ -166,6 +324,8 @@ static SV* __push_cb_args2 _((SV * sv, SV * esv, SV * tsv));
 #define __push_cb_args(a,b) __push_cb_args2(a,b,NULL)
 static int __call_callback _((SV * sv, int flags));
 static char* __av_elem_pv _((AV * av, I32 key, char *dflt));
+static AV* _xs_av_elem_array _((AV * av, I32 key));
+static netsnmp_pdu* _xs_pdu_create _((int command, SV *err_str_sv, SV *err_num_sv));
 
 #define USE_NUMERIC_OIDS 0x08
 #define NON_LEAF_NAME 0x04
@@ -295,8 +455,10 @@ struct timeval* itvp;
 int *block;
 {
    struct timeval now;
+   int orig_block;
 
    if (!timerisset(itvp)) return;  /* interval zero means loop forever */
+   orig_block = *block;
    *block = 0;
    netsnmp_get_monotonic_clock(&now);
 
@@ -319,8 +481,8 @@ int *block;
       ctvp->tv_usec = 10;
    }
 
-   /* if snmp timeout > callback timeout or no more requests to process */
-   if (timercmp(tvp, ctvp, >) || !timerisset(tvp)) {
+   /* if no SNMP timer is active or snmp timeout > callback timeout */
+   if (orig_block || timercmp(tvp, ctvp, >)) {
       *tvp = *ctvp; /* use the smaller non-zero timeout */
       timerclear(ctvp); /* used as a flag to let callback fire on timeout */
    }
@@ -1143,7 +1305,7 @@ __send_sync_pdu(void *ss, netsnmp_pdu *pdu, netsnmp_pdu **response,
    long command = pdu->command;
    *response = NULL;
 retry:
-	if(api_mode == SNMP_API_SINGLE)
+	if (_is_single_sess(ss))
 	{
 		status = snmp_sess_synch_response(ss, pdu, response);
 	} else {
@@ -1249,30 +1411,81 @@ __snmp_xs_cb(int op, netsnmp_session *ss, int reqid, netsnmp_pdu *pdu,
   int old_numeric, old_printfull, old_format;
   netsnmp_transport *transport = NULL;
 
-  SV* cb = ((struct snmp_xs_cb_data*)cb_data)->perl_cb;
-  SV* sess_ref = ((struct snmp_xs_cb_data*)cb_data)->sess_ref;
-  SV **err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
-  SV **err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
-  SV **err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
+  SV* cb;
+  SV* sess_ref;
+  SV **err_str_svp;
+  SV **err_num_svp;
+  SV **err_ind_svp;
+  void *cb_slp;
+  int free_cb;
+  int in_send;
+
+  if (!cb_data)
+    return 1;
+  cb = ((struct snmp_xs_cb_data*)cb_data)->perl_cb;
+  sess_ref = ((struct snmp_xs_cb_data*)cb_data)->sess_ref;
+  free_cb = (cb_data != ss->callback_magic);
+  in_send = ((struct snmp_xs_cb_data*)cb_data)->in_send;
 
   if (!__is_final_callback_op(op))
     return 1;
 
+  if (PL_dirty || !sess_ref || !SvROK(sess_ref) ||
+      SvTYPE(SvRV(sess_ref)) != SVt_PVHV) {
+    if (free_cb) {
+      if (in_send)
+        ((struct snmp_xs_cb_data*)cb_data)->in_send = 2;
+      else
+        _free_xs_cb_data((snmp_xs_cb_data *)cb_data);
+    }
+    return 1;
+  }
+
+  err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
+  err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
+  err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
+  if (!err_str_svp || !*err_str_svp ||
+      !err_num_svp || !*err_num_svp ||
+      !err_ind_svp || !*err_ind_svp) {
+    if (free_cb) {
+      if (in_send)
+        ((struct snmp_xs_cb_data*)cb_data)->in_send = 2;
+      else
+        _free_xs_cb_data((snmp_xs_cb_data *)cb_data);
+    }
+    return 1;
+  }
+
   ENTER;
   SAVETMPS;
 
-  if (cb_data != ss->callback_magic)
-    free(cb_data);
+  if (free_cb) {
+    if (in_send)
+      ((struct snmp_xs_cb_data*)cb_data)->in_send = 2;
+    else
+      free(cb_data);
+  }
 
-  sv_setpv(*err_str_svp, (char*)snmp_errstring(pdu->errstat));
-  sv_setiv(*err_num_svp, pdu->errstat);
-  sv_setiv(*err_ind_svp, pdu->errindex);
+  if (pdu) {
+    sv_setpv(*err_str_svp, (char*)snmp_errstring(pdu->errstat));
+    sv_setiv(*err_num_svp, pdu->errstat);
+    sv_setiv(*err_ind_svp, pdu->errindex);
+  } else {
+    sv_setpv(*err_str_svp, "");
+    sv_setiv(*err_num_svp, 0);
+    sv_setiv(*err_ind_svp, 0);
+  }
 
   varlist_ref = &sv_undef;	/* Prevent unintialized use below. */
 
   switch (op) {
   case NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE:
+    if (!pdu)
+      break;
     traplist_ref = NULL;
+    if (!_xs_resolve_session(sess_ref, &cb_slp, NULL) ||
+        !_is_single_sess(cb_slp))
+        cb_slp = snmp_sess_pointer(ss);
     switch (pdu->command) {
     case SNMP_MSG_INFORM:
       /*
@@ -1285,7 +1498,9 @@ __snmp_xs_cb(int op, netsnmp_session *ss, int reqid, netsnmp_pdu *pdu,
         reply_pdu->command = SNMP_MSG_RESPONSE;
         reply_pdu->reqid = pdu->reqid;
         reply_pdu->errstat = reply_pdu->errindex = 0;
-        if (!snmp_send(ss, reply_pdu))
+        if (!(cb_slp && _is_single_sess(cb_slp) ?
+              snmp_sess_send((struct session_list *)cb_slp, reply_pdu) :
+              snmp_send(ss, reply_pdu)))
             snmp_free_pdu(reply_pdu);
       } else {
         warn("Couldn't clone PDU for inform response");
@@ -1300,7 +1515,7 @@ __snmp_xs_cb(int op, netsnmp_session *ss, int reqid, netsnmp_pdu *pdu,
       av_push(traplist, newSViv(pdu->command));
 #endif
       av_push(traplist, newSViv(pdu->reqid));
-      if ((transport = snmp_sess_transport(snmp_sess_pointer(ss))) != NULL) {
+      if (cb_slp && (transport = snmp_sess_transport(cb_slp)) != NULL) {
 	cp = transport->f_fmtaddr(transport, pdu->transport_data,
 				  pdu->transport_data_length);
 	av_push(traplist, newSVpv(cp, strlen(cp)));
@@ -1414,8 +1629,8 @@ __snmp_xs_cb(int op, netsnmp_session *ss, int reqid, netsnmp_pdu *pdu,
     break;
   default:;
   } /* switch op */
-  if (cb_data != ss->callback_magic)
-    sv_2mortal(cb);
+  sv_2mortal((free_cb && !in_send) ? cb : SvREFCNT_inc(cb));
+  sv_2mortal((free_cb && !in_send) ? sess_ref : SvREFCNT_inc(sess_ref));
   cb = __push_cb_args2(cb,
                  (SvTRUE(varlist_ref) ? sv_2mortal(varlist_ref):varlist_ref),
 	         (SvTRUE(traplist_ref) ? sv_2mortal(traplist_ref):traplist_ref));
@@ -1423,8 +1638,6 @@ __snmp_xs_cb(int op, netsnmp_session *ss, int reqid, netsnmp_pdu *pdu,
 
   FREETMPS;
   LEAVE;
-  if (cb_data != ss->callback_magic)
-    sv_2mortal(sess_ref);
   return 1;
 }
 
@@ -1660,6 +1873,31 @@ _bulkwalk_done(walk_context *context)
    return is_done;		/* Did the walk complete? */
 }
 
+static void
+_free_walk_context(walk_context *context)
+{
+   int i;
+
+   if (!context)
+      return;
+   _context_del(context);
+   if (!PL_dirty) {
+      if (context->perl_cb)
+         SvREFCNT_dec(context->perl_cb);
+      if (context->sess_ref)
+         SvREFCNT_dec(context->sess_ref);
+      if (context->req_oids && context->nreq_oids) {
+         for (i = 0; i < context->nreq_oids; i++) {
+            if (context->req_oids[i].vars)
+               SvREFCNT_dec((SV *)context->req_oids[i].vars);
+         }
+      }
+   }
+   if (context->req_oids)
+      Safefree(context->req_oids);
+   Safefree(context);
+}
+
 /* Callback registered with SNMP.  Return 1 from this callback to cause the
 ** current request to be deleted from the retransmit queue.
 */
@@ -1711,8 +1949,18 @@ _bulkwalk_async_cb(int		op,
    /* Ignore any future packets for this reqid. */
    context->exp_reqid = -1;
 
+   if (PL_dirty || !context->sess_ref || !SvROK(context->sess_ref) ||
+       SvTYPE(SvRV(context->sess_ref)) != SVt_PVHV) {
+      _free_walk_context(context);
+      return 1;
+   }
+
    err_str_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorStr", 8, 1);
    err_num_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorNum", 8, 1);
+   if (!err_str_svp || !*err_str_svp || !err_num_svp || !*err_num_svp) {
+      _free_walk_context(context);
+      return 1;
+   }
 
    switch (op) {
       case NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE:
@@ -1819,11 +2067,16 @@ _bulkwalk_send_pdu(walk_context *context)
    ** In either case, return a NULL pointer on error or failure.
    */
 
-   SV **sess_ptr_sv = hv_fetch((HV*)SvRV(context->sess_ref), "SessPtr", 7, 1);
-   void *ss = (void *)SvIV((SV*)SvRV(*sess_ptr_sv));
-   SV **err_str_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorStr", 8, 1);
-   SV **err_num_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorNum", 8, 1);
-   SV **err_ind_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorInd", 8, 1);
+   void *ss;
+   SV **err_str_svp;
+   SV **err_num_svp;
+   SV **err_ind_svp;
+
+   if (!_xs_resolve_session(context->sess_ref, &ss, NULL))
+      return NULL;
+   err_str_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorStr", 8, 1);
+   err_num_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorNum", 8, 1);
+   err_ind_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorInd", 8, 1);
 
    /* Create a new PDU and send the remaining set of requests to the agent. */
    pdu = snmp_pdu_create(SNMP_MSG_GETBULK);
@@ -1873,7 +2126,7 @@ _bulkwalk_send_pdu(walk_context *context)
    ** snmp_async_send() function returns the reqid on success, 0 on failure.
    */
    if (SvTRUE(context->perl_cb)) {
-    if(api_mode == SNMP_API_SINGLE)
+    if (_is_single_sess(ss))
     {
      reqid = snmp_sess_async_send(ss, pdu, _bulkwalk_async_cb, (void *)context);
     } else {
@@ -1952,11 +2205,12 @@ _bulkwalk_recv_pdu(walk_context *context, netsnmp_pdu *pdu)
    int		getlabel_flag;
    int		type;
    int		pix;
+   int          ret = -1;
    int		len;
    int		i;
    AV		*varbind;
    SV		*rv;
-   SV **sess_ptr_sv = hv_fetch((HV*)SvRV(context->sess_ref), "SessPtr", 7, 1);
+   SV **sess_ptr_sv = hv_fetch((HV*)SvRV(context->sess_ref), "SessPtr", 7, 0);
    SV **err_str_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorStr", 8, 1);
    SV **err_num_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorNum", 8, 1);
    SV **err_ind_svp = hv_fetch((HV*)SvRV(context->sess_ref), "ErrorInd", 8, 1);
@@ -2268,6 +2522,9 @@ _bulkwalk_recv_pdu(walk_context *context, netsnmp_pdu *pdu)
       goto err;
    }
 
+   ret = pix;
+
+   err:
    /* Reset the library's behavior for numeric/symbolic OID's. */
    if (context->getlabel_f & USE_NUMERIC_OIDS) {
       netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_PRINT_NUMERIC_OIDS, old_numeric);
@@ -2275,10 +2532,7 @@ _bulkwalk_recv_pdu(walk_context *context, netsnmp_pdu *pdu)
       netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_OID_OUTPUT_FORMAT, old_format);
    }
 
-   return pix;
-
-   err:
-   return -1;
+   return ret;
 
 }
 
@@ -2460,7 +2714,31 @@ __av_elem_pv(AV *av, I32 key, char *dflt)
 {
    SV **elem = av_fetch(av, key, 0);
 
-   return (elem && SvOK(*elem)) ? SvPV(*elem, na) : dflt;
+   return (elem && *elem && SvOK(*elem)) ? SvPV(*elem, na) : dflt;
+}
+
+static AV *
+_xs_av_elem_array(AV *av, I32 key)
+{
+   SV **elem = av_fetch(av, key, 0);
+
+   if (!elem || !*elem || !SvROK(*elem) || SvTYPE(SvRV(*elem)) != SVt_PVAV)
+      return NULL;
+   return (AV *)SvRV(*elem);
+}
+
+static netsnmp_pdu *
+_xs_pdu_create(int command, SV *err_str_sv, SV *err_num_sv)
+{
+   netsnmp_pdu *pdu = snmp_pdu_create(command);
+
+   if (!pdu) {
+      if (err_str_sv)
+         sv_setpv(err_str_sv, (char *)snmp_api_errstring(SNMPERR_MALLOC));
+      if (err_num_sv)
+         sv_setiv(err_num_sv, SNMPERR_MALLOC);
+   }
+   return pdu;
 }
 
 static int
@@ -2535,7 +2813,7 @@ void snmp_return_err(void *ss, SV *err_str, SV *err_num, SV *err_ind)
 	char *errstr;
 	if(ss == NULL)
 		return;
-	if(api_mode == SNMP_API_SINGLE)
+	if (_is_single_sess(ss))
 	{
 		snmp_sess_error(ss, &err, &liberr, &errstr);
 	} else {
@@ -2567,6 +2845,107 @@ int snmp_api_mode( int mode )
 	return api_mode;
 }
 
+static SV *
+_mib_tied_node_fetch(SnmpMibNode *tp, int force_retie)
+{
+    dSP;
+    char str_buf[STR_BUF_SIZE];
+    HV *mib_hv;
+    MAGIC *mg = NULL;
+    SV *mib_tied_href = NULL;
+    SV *next_node_href;
+    SV **nn_hrefp;
+
+    mib_hv = perl_get_hv("SNMP::MIB", FALSE);
+    if (mib_hv && SvMAGICAL(mib_hv))
+        mg = mg_find((SV *)mib_hv, 'P');
+    if (mg)
+        mib_tied_href = (SV *)mg->mg_obj;
+    if (!mib_tied_href || !SvROK(mib_tied_href) ||
+        SvTYPE(SvRV(mib_tied_href)) != SVt_PVHV)
+        return NULL;
+
+    __tp_sprint_num_objid(str_buf, sizeof(str_buf), tp);
+    nn_hrefp = hv_fetch((HV *)SvRV(mib_tied_href), str_buf, strlen(str_buf), 1);
+    if (!nn_hrefp || !*nn_hrefp)
+        return NULL;
+
+    if (force_retie || !SvROK(*nn_hrefp)) {
+        next_node_href = newRV((SV *)newHV());
+        sv_setsv(*nn_hrefp, next_node_href);
+        ENTER;
+        SAVETMPS;
+        PUSHMARK(sp);
+        XPUSHs(SvRV(*nn_hrefp));
+        XPUSHs(sv_2mortal(newSVpv("SNMP::MIB::NODE", 0)));
+        XPUSHs(sv_2mortal(newSVpv(str_buf, 0)));
+        XPUSHs(sv_2mortal(newSViv((IV)tp)));
+        PUTBACK;
+        perl_call_pv("SNMP::_tie", G_VOID);
+        SPAGAIN;
+        FREETMPS;
+        LEAVE;
+    }
+
+    return *nn_hrefp;
+}
+
+static SV *
+_xs_send_async_pdu(void *ss, netsnmp_pdu *pdu, SV *perl_callback,
+                   SV *sess_ref, int copy_sv, SV *err_str_sv,
+                   SV *err_num_sv)
+{
+    snmp_xs_cb_data *xs_cb_data;
+    int status;
+
+    xs_cb_data = _alloc_xs_cb_data(perl_callback, sess_ref, copy_sv,
+                                   err_str_sv, err_num_sv);
+    if (!xs_cb_data) {
+        snmp_free_pdu(pdu);
+        return &sv_undef;
+    }
+    xs_cb_data->in_send = 1;
+    if (_is_single_sess(ss)) {
+        status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
+                                      (void *)xs_cb_data);
+    } else {
+        status = snmp_async_send(ss, pdu, __snmp_xs_cb,
+                                 (void *)xs_cb_data);
+    }
+    if (status != 0) {
+        if (xs_cb_data->in_send == 2)
+            _free_xs_cb_data(xs_cb_data);
+        else
+            xs_cb_data->in_send = 0;
+        return sv_2mortal(newSViv(status));
+    }
+
+    snmp_free_pdu(pdu);
+    _free_xs_cb_data(xs_cb_data);
+    {
+        void *live_ss = NULL;
+
+        if (_xs_resolve_session(sess_ref, &live_ss, NULL)) {
+            SV **es = hv_fetch((HV *)SvRV(sess_ref), "ErrorStr", 8, 1);
+            SV **en = hv_fetch((HV *)SvRV(sess_ref), "ErrorNum", 8, 1);
+            SV **ei = hv_fetch((HV *)SvRV(sess_ref), "ErrorInd", 8, 1);
+
+            if (es && *es && en && *en && ei && *ei)
+                snmp_return_err(live_ss, *es, *en, *ei);
+        }
+    }
+    return &sv_undef;
+}
+
+#define _XS_PUSH_ASYNC_PDU(ss, pdu, cb, sref, copy, estr, enum_sv) \
+    do {                                                           \
+        SV *async_ret;                                             \
+        PUTBACK;                                                   \
+        async_ret = _xs_send_async_pdu((ss), (pdu), (cb), (sref),  \
+                                       (copy), (estr), (enum_sv)); \
+        SPAGAIN;                                                   \
+        XPUSHs(async_ret);                                         \
+    } while (0)
 MODULE = SNMP		PACKAGE = SNMP		PREFIX = snmp
 
 void
@@ -2649,12 +3028,7 @@ snmp_new_session(version, community, peer, lport, retries, timeout)
            session.timeout = timeout; /* 1000000L */
            session.authenticator = NULL;
 
-	   if(api_mode == SNMP_API_SINGLE)
-	   {
-	           ss = snmp_sess_open(&session);
-	   } else {
-		   ss = snmp_open(&session);
-	   }
+	   ss = _perl_snmp_open(&session);
 
            if (ss == NULL) {
 	      if (verbose) warn("error:snmp_new_session: Couldn't open SNMP session");
@@ -2825,12 +3199,7 @@ snmp_new_v3_session(version, peer, retries, timeout, sec_name, sec_level, sec_en
                }
             }
 
-	   if(api_mode == SNMP_API_SINGLE)
-	   {
-	           ss = snmp_sess_open(&session);
-	   } else {
-		   ss = snmp_open(&session);
-	   }
+	   ss = _perl_snmp_open(&session);
 
            if (ss == NULL) {
 	      if (verbose) warn("error:snmp_new_v3_session:Couldn't open SNMP session");
@@ -2859,7 +3228,7 @@ snmp_new_tunneled_session(version, peer, retries, timeout, sec_name, sec_level, 
 	CODE:
 	{
 	   SnmpSession session = {0};
-	   SnmpSession *ss = NULL;
+	   void *ss = NULL;
            int verbose = SvIV(perl_get_sv("SNMP::verbose", 0x01 | 0x04));
 
            snmp_sess_init(&session);
@@ -2918,7 +3287,7 @@ snmp_new_tunneled_session(version, peer, retries, timeout, sec_name, sec_level, 
                                                                 trust_cert));
            
 
-           ss = snmp_open(&session);
+           ss = _perl_snmp_open(&session);
 
            if (ss == NULL) {
 	      if (verbose) warn("error:snmp_new_v3_session:Couldn't open SNMP session");
@@ -2930,7 +3299,7 @@ snmp_new_tunneled_session(version, peer, retries, timeout, sec_name, sec_level, 
         OUTPUT:
         RETVAL
 
-SnmpSession *
+SV *
 snmp_update_session(sess_ref, version, community, peer, lport, retries, timeout)
         SV *	sess_ref
         char *	version
@@ -2941,14 +3310,14 @@ snmp_update_session(sess_ref, version, community, peer, lport, retries, timeout)
         int	timeout
 	CODE:
 	{
-           SV **sess_ptr_sv;
-	   SnmpSession *ss;
+           SV **sess_ptr_sv = NULL;
+	   SnmpSession *ss = NULL;
            int verbose = SvIV(perl_get_sv("SNMP::verbose", 0x01 | 0x04));
 
-           sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-           ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
-
-           if (!ss) goto update_end;
+           RETVAL = &sv_undef;
+           if (!_xs_resolve_session(sess_ref, NULL, &ss))
+              goto update_end;
+           sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 0);
 
            ss->version = -1;
 #ifndef NETSNMP_DISABLE_SNMPV1
@@ -2977,9 +3346,11 @@ snmp_update_session(sess_ref, version, community, peer, lport, retries, timeout)
            ss->retries = retries; /* 5 */
            ss->timeout = timeout; /* 1000000L */
            ss->authenticator = NULL;
+           if (sess_ptr_sv && *sess_ptr_sv && SvROK(*sess_ptr_sv))
+               RETVAL = newRV_inc(SvRV(*sess_ptr_sv));
 
     update_end:
-	   RETVAL = ss;
+           ;
         }
         OUTPUT:
            RETVAL
@@ -3105,7 +3476,6 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
 	{
 #ifndef NETSNMP_NO_WRITE_SUPPORT
            AV *varlist;
-           SV **varbind_ref;
            SV **varbind_val_f;
            AV *varbind;
 	   I32 varlist_len;
@@ -3116,8 +3486,6 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
 	   oid *oid_arr;
 	   size_t oid_arr_len = MAX_OID_LEN;
            char *tag_pv;
-           snmp_xs_cb_data *xs_cb_data;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -3131,11 +3499,10 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
 
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref) && SvROK(varlist_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
+               SvROK(varlist_ref) && SvTYPE(SvRV(varlist_ref)) == SVt_PVAV) {
 
 	      use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -3144,14 +3511,17 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
               sv_setiv(*err_ind_svp, 0);
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 
-              pdu = snmp_pdu_create(SNMP_MSG_SET);
+              pdu = _xs_pdu_create(SNMP_MSG_SET, *err_str_svp, *err_num_svp);
+              if (!pdu) {
+                 XPUSHs(&sv_undef);
+                 goto done;
+              }
 
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
                     tag_pv = __av_elem_pv(varbind, VARBIND_TAG_F,NULL);
                     tp=__tag2oid(tag_pv,
                                  __av_elem_pv(varbind, VARBIND_IID_F,NULL),
@@ -3209,30 +3579,9 @@ snmp_set(sess_ref, varlist_ref, perl_callback)
               } /* for all the vars */
 
               if (SvTRUE(perl_callback)) {
-                  xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newRV_inc(SvRV(sess_ref));
-
-		if(api_mode == SNMP_API_SINGLE)
-		{
-                 status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		} else {
-                 status = snmp_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		}
-                 if (status != 0) {
-                    XPUSHs(sv_2mortal(newSViv(status))); /* push the reqid?? */
-                 } else {
-                    snmp_free_pdu(pdu);
-                    SvREFCNT_dec(xs_cb_data->perl_cb);
-                    SvREFCNT_dec(xs_cb_data->sess_ref);
-                    free(xs_cb_data);
-                    snmp_return_err(ss, *err_str_svp, *err_num_svp, *err_ind_svp);
-                    XPUSHs(&sv_undef);
-                 }
-		 goto done;
+                 _XS_PUSH_ASYNC_PDU(ss, pdu, perl_callback, sess_ref, 0,
+                                    *err_str_svp, *err_num_svp);
+                 goto done;
               }
 
 	      status = __send_sync_pdu(ss, pdu, &response,
@@ -3261,49 +3610,63 @@ done:
 
 void
 snmp_catch(sess_ref, perl_callback)
-	SV *	sess_ref
+        SV *    sess_ref
         SV *    perl_callback
-	PPCODE:
-	{
-           void *sess_ptr;
-	   netsnmp_session *ss;
-           SV **sess_ptr_sv;
-           SV **err_str_svp;
-           SV **err_num_svp;
-           SV **err_ind_svp;
+        PPCODE:
+        {
+           netsnmp_session *ss = NULL;
+           SV **err_str_svp = NULL;
+           SV **err_num_svp = NULL;
+           SV **err_ind_svp = NULL;
+           snmp_xs_cb_data *xs_cb_data = NULL;
+           snmp_xs_cb_data *old_magic = NULL;
 
-           if (SvROK(sess_ref)) {
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      sess_ptr = (void *)SvIV((SV*)SvRV(*sess_ptr_sv));
+           if (SvROK(sess_ref) && SvTYPE(SvRV(sess_ref)) == SVt_PVHV) {
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
-              sv_setpv(*err_str_svp, "");
-              sv_setiv(*err_num_svp, 0);
-              sv_setiv(*err_ind_svp, 0);
-
-              ss = api_mode == SNMP_API_SINGLE ? snmp_sess_session(sess_ptr) :
-                  sess_ptr;
-              ss->callback = NULL;
-              ss->callback_magic = NULL;
+              if (err_str_svp && *err_str_svp)
+                 sv_setpv(*err_str_svp, "");
+              if (err_num_svp && *err_num_svp)
+                 sv_setiv(*err_num_svp, 0);
+              if (err_ind_svp && *err_ind_svp)
+                 sv_setiv(*err_ind_svp, 0);
 
               if (SvTRUE(perl_callback)) {
-                 snmp_xs_cb_data *xs_cb_data;
-                 xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newRV_inc(SvRV(sess_ref));
+                 xs_cb_data = _alloc_xs_cb_data(perl_callback, sess_ref, 0,
+                                                err_str_svp ? *err_str_svp : NULL,
+                                                err_num_svp ? *err_num_svp : NULL);
+                 if (!xs_cb_data) {
+                    XPUSHs(sv_2mortal(newSViv(0)));
+                    goto done;
+                 }
+              }
 
+              if (!_xs_resolve_session(sess_ref, NULL, &ss)) {
+                 _free_xs_cb_data(xs_cb_data);
+                 XPUSHs(sv_2mortal(newSViv(0)));
+                 goto done;
+              }
+
+              if (ss->callback == __snmp_xs_cb)
+                 old_magic = (snmp_xs_cb_data *)ss->callback_magic;
+              if (xs_cb_data) {
                  # it might be more efficient to pass the varbind_ref to
                  # __snmp_xs_cb as part of perl_callback so it is not freed
                  # and reconstructed for each call
                  ss->callback = __snmp_xs_cb;
                  ss->callback_magic = xs_cb_data;
-                 sv_2mortal(newSViv(1));
-                 goto done;
+              } else {
+                 ss->callback = NULL;
+                 ss->callback_magic = NULL;
               }
+              PUTBACK;
+              _free_xs_cb_data(old_magic);
+              SPAGAIN;
+              XPUSHs(sv_2mortal(newSViv(1)));
+              goto done;
            }
-           sv_2mortal(newSViv(0));
+           XPUSHs(sv_2mortal(newSViv(0)));
         done:
            ;
         }
@@ -3317,7 +3680,6 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
         PPCODE:
         {
            AV *varlist;
-           SV **varbind_ref;
            AV *varbind;
            I32 varlist_len;
            I32 varlist_ind;
@@ -3331,8 +3693,6 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
            SV *tmp_sv;
            int type;
 	   char tmp_type_str[MAX_TYPE_NAME_LEN];
-           snmp_xs_cb_data *xs_cb_data;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -3352,10 +3712,9 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
 	   
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref) && SvROK(varlist_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
+               SvROK(varlist_ref) && SvTYPE(SvRV(varlist_ref)) == SVt_PVAV) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -3372,15 +3731,18 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
                  sprintval_flag = USE_SPRINT_VALUE;
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_GET);
+              pdu = _xs_pdu_create(SNMP_MSG_GET, *err_str_svp, *err_num_svp);
+              if (!pdu) {
+                 XPUSHs(&sv_undef);
+                 goto done;
+              }
 
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
                     char *tag_pv;
-                    varbind = (AV*) SvRV(*varbind_ref);
 
                     tag_pv = __av_elem_pv(varbind, VARBIND_TAG_F, ".0");
                     tp = __tag2oid(tag_pv,
@@ -3405,30 +3767,9 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
               } /* for all the vars */
 
               if (perl_callback && SvTRUE(perl_callback)) {
-                  xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newSVsv(sess_ref);
-
-		if(api_mode == SNMP_API_SINGLE)
-		{
-		 status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
-					  (void*)xs_cb_data);
-		} else {
-                 status = snmp_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		}
-                 if (status != 0) {
-                    XPUSHs(sv_2mortal(newSViv(status))); /* push the reqid?? */
-                 } else {
-                    snmp_free_pdu(pdu);
-                    SvREFCNT_dec(xs_cb_data->perl_cb);
-                    SvREFCNT_dec(xs_cb_data->sess_ref);
-                    free(xs_cb_data);
-		    snmp_return_err(ss, *err_str_svp, *err_num_svp, *err_ind_svp);
-                    XPUSHs(&sv_undef);
-                 }
-		 goto done;
+                 _XS_PUSH_ASYNC_PDU(ss, pdu, perl_callback, sess_ref, 1,
+                                    *err_str_svp, *err_num_svp);
+                 goto done;
               }
 
 	      status = __send_sync_pdu(ss, pdu, &response,
@@ -3472,9 +3813,8 @@ snmp_get(sess_ref, retry_nosuch, varlist_ref, perl_callback)
                   vars && (varlist_ind <= varlist_len);
                   vars = vars->next_variable, varlist_ind++) {
                  int local_getlabel_flag = getlabel_flag;
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
 
                     *str_buf = '.';
                     *(str_buf+1) = '\0';
@@ -3548,7 +3888,6 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
         PPCODE:
         {
            AV *varlist;
-           SV **varbind_ref;
            AV *varbind;
            I32 varlist_len;
            I32 varlist_ind;
@@ -3562,8 +3901,6 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
            SV *tmp_sv;
            int type;
 	   char tmp_type_str[MAX_TYPE_NAME_LEN];
-           snmp_xs_cb_data *xs_cb_data;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -3587,10 +3924,9 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
 	   
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref) && SvROK(varlist_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
+               SvROK(varlist_ref) && SvTYPE(SvRV(varlist_ref)) == SVt_PVAV) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -3607,15 +3943,18 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
                  sprintval_flag = USE_SPRINT_VALUE;
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_GETNEXT);
+              pdu = _xs_pdu_create(SNMP_MSG_GETNEXT, *err_str_svp, *err_num_svp);
+              if (!pdu) {
+                 XPUSHs(&sv_undef);
+                 goto done;
+              }
 
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
                     char *tag_pv;
-                    varbind = (AV*) SvRV(*varbind_ref);
 
                     /* If the varbind includes the module prefix, capture it for use later */
                     strlcpy(tmp_buf_prefix, __av_elem_pv(varbind, VARBIND_TAG_F, ".0"), STR_BUF_SIZE);
@@ -3651,30 +3990,9 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
               } /* for all the vars */
 
               if (SvTRUE(perl_callback)) {
-                  xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newSVsv(sess_ref);
-
-		if(api_mode == SNMP_API_SINGLE)
-		{
-                 status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		} else {
-                 status = snmp_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		}
-                 if (status != 0) {
-                    XPUSHs(sv_2mortal(newSViv(status))); /* push the reqid?? */
-                 } else {
-                    snmp_free_pdu(pdu);
-                    SvREFCNT_dec(xs_cb_data->perl_cb);
-                    SvREFCNT_dec(xs_cb_data->sess_ref);
-                    free(xs_cb_data);
-                    snmp_return_err(ss, *err_str_svp, *err_num_svp, *err_ind_svp);
-                    XPUSHs(&sv_undef);
-                 }
-		 goto done;
+                 _XS_PUSH_ASYNC_PDU(ss, pdu, perl_callback, sess_ref, 1,
+                                    *err_str_svp, *err_num_svp);
+                 goto done;
               }
 
 	      status = __send_sync_pdu(ss, pdu, &response,
@@ -3720,9 +4038,8 @@ snmp_getnext(sess_ref, varlist_ref, perl_callback)
                   vars && (varlist_ind <= varlist_len);
                   vars = vars->next_variable, varlist_ind++) {
                  int local_getlabel_flag = getlabel_flag;
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
 
                     *str_buf = '.';
                     *(str_buf+1) = '\0';
@@ -3805,7 +4122,6 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
 	PPCODE:
 	{
            AV *varlist;
-           SV **varbind_ref;
            AV *varbind;
 	   I32 varlist_len;
 	   I32 varlist_ind;
@@ -3819,8 +4135,6 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
            SV *tmp_sv;
            int type;
 	   char tmp_type_str[MAX_TYPE_NAME_LEN];
-           snmp_xs_cb_data *xs_cb_data;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -3841,10 +4155,9 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
 
 	   New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref) && SvROK(varlist_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
+               SvROK(varlist_ref) && SvTYPE(SvRV(varlist_ref)) == SVt_PVAV) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -3861,7 +4174,11 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
                  sprintval_flag = USE_SPRINT_VALUE;
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_GETBULK);
+              pdu = _xs_pdu_create(SNMP_MSG_GETBULK, *err_str_svp, *err_num_svp);
+              if (!pdu) {
+                 XPUSHs(&sv_undef);
+                 goto done;
+              }
 
 	      pdu->errstat = nonrepeaters;
 	      pdu->errindex = maxrepetitions;
@@ -3869,10 +4186,9 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
                     char *tag_pv;
-                    varbind = (AV*) SvRV(*varbind_ref);
                     tag_pv = __av_elem_pv(varbind, VARBIND_TAG_F, "0");
                     __tag2oid(tag_pv,
                               __av_elem_pv(varbind, VARBIND_IID_F, NULL),
@@ -3898,30 +4214,9 @@ snmp_getbulk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref, perl_callback)
               } /* for all the vars */
 
               if (SvTRUE(perl_callback)) {
-                  xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newSVsv(sess_ref);
-
-		if(api_mode == SNMP_API_SINGLE)
-		{
-                 status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		} else {
-                 status = snmp_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		}
-                 if (status != 0) {
-                    XPUSHs(sv_2mortal(newSViv(status))); /* push the reqid?? */
-                 } else {
-                    snmp_free_pdu(pdu);
-                    SvREFCNT_dec(xs_cb_data->perl_cb);
-                    SvREFCNT_dec(xs_cb_data->sess_ref);
-                    free(xs_cb_data);
-                    snmp_return_err(ss, *err_str_svp, *err_num_svp, *err_ind_svp);
-                    XPUSHs(&sv_undef);
-                 }
-		 goto done;
+                 _XS_PUSH_ASYNC_PDU(ss, pdu, perl_callback, sess_ref, 1,
+                                    *err_str_svp, *err_num_svp);
+                 goto done;
               }
 
 	      status = __send_sync_pdu(ss, pdu, &response,
@@ -4049,7 +4344,6 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
 	PPCODE:
 	{
            AV *varlist;
-           SV **varbind_ref;
            AV *varbind;
 	   I32 varlist_len;
 	   I32 varlist_ind;
@@ -4057,7 +4351,6 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
            netsnmp_pdu *pdu = NULL;
 	   oid oid_arr[MAX_OID_LEN];
 	   size_t oid_arr_len;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -4070,15 +4363,14 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
 	   int okay;				/* Did bulkwalk complete okay */
            int best_guess;
 
-	   if (!SvROK(sess_ref) || !SvROK(varlist_ref)) {
-	      if (verbose)
-		 warn("bulkwalk: Bad session or varlist reference!\n");
+           if (!_xs_resolve_session(sess_ref, &ss, NULL) ||
+               !SvROK(varlist_ref) || SvTYPE(SvRV(varlist_ref)) != SVt_PVAV) {
+              if (verbose)
+                 warn("bulkwalk: Bad session or varlist reference!\n");
 
-	      XSRETURN_UNDEF;
-	   }
+              XSRETURN_UNDEF;
+           }
 
-	   sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	   ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
 	   err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
 	   err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
 	   err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -4103,8 +4395,8 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
 	   context->perl_cb  = newSVsv(perl_callback);
 	   context->sess_ref = newSVsv(sess_ref);
 
-	   DBPRT(3,(DBOUT "bulkwalk: sess_ref = 0x%p, sess_ptr_sv = 0x%p, ss = 0x%p\n",
-						    sess_ref, sess_ptr_sv, ss));
+           DBPRT(3,(DBOUT "bulkwalk: sess_ref = 0x%p, ss = 0x%p\n",
+                                                    sess_ref, ss));
 
            context->getlabel_f  = NO_FLAGS;	/* long/numeric name flags */
            context->sprintval_f = USE_BASIC;	/* Don't do fancy printing */
@@ -4165,15 +4457,13 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
 	      /* Get the request varbind from the varlist, parse it out to
 	      ** tag and index, and copy it to the req_oid[] array slots.
 	      */
-	      varbind_ref = av_fetch(varlist, varlist_ind, 0);
-	      if (!SvROK(*varbind_ref)) {
+	      varbind = _xs_av_elem_array(varlist, varlist_ind);
+	      if (!varbind) {
 		 sv_setpv(*err_str_svp, \
 		       (char*)snmp_api_errstring(SNMPERR_BAD_NAME));
 		 sv_setiv(*err_num_svp, SNMPERR_BAD_NAME);
 		 goto err;
 	      }
-
-	      varbind = (AV*) SvRV(*varbind_ref);
 	      __tag2oid(__av_elem_pv(varbind, VARBIND_TAG_F, "0"),
 			__av_elem_pv(varbind, VARBIND_IID_F, NULL),
 			oid_arr, &oid_arr_len, NULL, best_guess);
@@ -4331,21 +4621,7 @@ snmp_bulkwalk(sess_ref, nonrepeaters, maxrepetitions, varlist_ref,perl_callback)
 
 	/* Handle error cases and clean up after ourselves. */
         err:
-	   if (context) {
-	      _context_del(context);
-	      if (context->perl_cb)
-	         SvREFCNT_dec(context->perl_cb);
-	      if (context->sess_ref)
-	         SvREFCNT_dec(context->sess_ref);
-	      if (context->req_oids && context->nreq_oids) {
-	         bt_entry = context->req_oids;
-	         for (i = 0; i < context->nreq_oids; i++, bt_entry++)
-		    SvREFCNT_dec((SV *)bt_entry->vars);
-	      }
-	      if (context->req_oids)
-	         Safefree(context->req_oids);
-	      Safefree(context);
-	   }
+	   _free_walk_context(context);
 	   if (pdu)
 	      snmp_free_pdu(pdu);
 
@@ -4365,7 +4641,6 @@ snmp_trapV1(sess_ref,enterprise,agent,generic,specific,uptime,varlist_ref)
 	PPCODE:
 	{
            AV *varlist;
-           SV **varbind_ref;
            SV **varbind_val_f;
            AV *varbind;
 	   I32 varlist_len;
@@ -4375,23 +4650,21 @@ snmp_trapV1(sess_ref,enterprise,agent,generic,specific,uptime,varlist_ref)
            struct tree *tp;
 	   oid *oid_arr;
 	   size_t oid_arr_len = MAX_OID_LEN;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
            int type;
            int res;
            int verbose = SvIV(perl_get_sv("SNMP::verbose", 0x01 | 0x04));
-           int use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
+           int use_enums;
            struct enum_list *ep;
            int best_guess;
 	   
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL)) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
+              use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -4400,15 +4673,18 @@ snmp_trapV1(sess_ref,enterprise,agent,generic,specific,uptime,varlist_ref)
               sv_setiv(*err_ind_svp, 0);
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_TRAP);
+              pdu = _xs_pdu_create(SNMP_MSG_TRAP, *err_str_svp, *err_num_svp);
+              if (!pdu)
+                 goto err;
 
               if (SvROK(varlist_ref)) {
-              varlist = (AV*) SvRV(varlist_ref);
+                 if (SvTYPE(SvRV(varlist_ref)) != SVt_PVAV)
+                    goto err;
+                 varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
 
                     tp=__tag2oid(__av_elem_pv(varbind, VARBIND_TAG_F, NULL),
                                  __av_elem_pv(varbind, VARBIND_IID_F, NULL),
@@ -4482,7 +4758,7 @@ snmp_trapV1(sess_ref,enterprise,agent,generic,specific,uptime,varlist_ref)
               pdu->specific_type = specific;
               pdu->time = uptime;
 
-	     if(api_mode == SNMP_API_SINGLE)
+	     if (_is_single_sess(ss))
 	     {
 		if(snmp_sess_send(ss,pdu) == 0)
 			snmp_free_pdu(pdu);
@@ -4509,7 +4785,6 @@ snmp_trapV2(sess_ref,uptime,trap_oid,varlist_ref)
 	PPCODE:
 	{
            AV *varlist;
-           SV **varbind_ref;
            SV **varbind_val_f;
            AV *varbind;
 	   I32 varlist_len;
@@ -4519,23 +4794,21 @@ snmp_trapV2(sess_ref,uptime,trap_oid,varlist_ref)
            struct tree *tp;
 	   oid *oid_arr;
 	   size_t oid_arr_len = MAX_OID_LEN;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
            int type;
            int res;
            int verbose = SvIV(perl_get_sv("SNMP::verbose", 0x01 | 0x04));
-           int use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
+           int use_enums;
            struct enum_list *ep;
            int best_guess;
 	   
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL)) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
+              use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -4544,9 +4817,13 @@ snmp_trapV2(sess_ref,uptime,trap_oid,varlist_ref)
               sv_setiv(*err_ind_svp, 0);
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_TRAP2);
+              pdu = _xs_pdu_create(SNMP_MSG_TRAP2, *err_str_svp, *err_num_svp);
+              if (!pdu)
+                 goto err;
 
               if (SvROK(varlist_ref)) {
+                  if (SvTYPE(SvRV(varlist_ref)) != SVt_PVAV)
+                     goto err;
                   varlist = (AV*) SvRV(varlist_ref);
                   varlist_len = av_len(varlist);
               } else {
@@ -4574,9 +4851,8 @@ snmp_trapV2(sess_ref,uptime,trap_oid,varlist_ref)
 	      /******************************************************/
 
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
 
                     tp=__tag2oid(__av_elem_pv(varbind, VARBIND_TAG_F,NULL),
                                  __av_elem_pv(varbind, VARBIND_IID_F,NULL),
@@ -4625,7 +4901,7 @@ snmp_trapV2(sess_ref,uptime,trap_oid,varlist_ref)
                  } /* if var_ref is ok */
               } /* for all the vars */
 
-	     if(api_mode == SNMP_API_SINGLE)
+	     if (_is_single_sess(ss))
 	     {
               if (snmp_sess_send(ss, pdu) == 0)
 	         snmp_free_pdu(pdu);
@@ -4655,7 +4931,6 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
 	PPCODE:
 	{
            AV *varlist;
-           SV **varbind_ref;
            SV **varbind_val_f;
            AV *varbind;
 	   I32 varlist_len;
@@ -4666,8 +4941,6 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
            struct tree *tp;
 	   oid *oid_arr;
 	   size_t oid_arr_len = MAX_OID_LEN;
-           snmp_xs_cb_data *xs_cb_data;
-           SV **sess_ptr_sv;
            SV **err_str_svp;
            SV **err_num_svp;
            SV **err_ind_svp;
@@ -4675,16 +4948,16 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
            int type;
            int res;
            int verbose = SvIV(perl_get_sv("SNMP::verbose", 0x01 | 0x04));
-           int use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
+           int use_enums;
            struct enum_list *ep;
            int best_guess;
 	   
            New (0, oid_arr, MAX_OID_LEN, oid);
 
-           if (oid_arr && SvROK(sess_ref) && SvROK(varlist_ref)) {
+           if (oid_arr && _xs_resolve_session(sess_ref, &ss, NULL) &&
+               SvROK(varlist_ref) && SvTYPE(SvRV(varlist_ref)) == SVt_PVAV) {
 
-              sess_ptr_sv = hv_fetch((HV*)SvRV(sess_ref), "SessPtr", 7, 1);
-	      ss = (SnmpSession *)SvIV((SV*)SvRV(*sess_ptr_sv));
+              use_enums = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"UseEnums",8,1));
               err_str_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorStr", 8, 1);
               err_num_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorNum", 8, 1);
               err_ind_svp = hv_fetch((HV*)SvRV(sess_ref), "ErrorInd", 8, 1);
@@ -4693,7 +4966,9 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
               sv_setiv(*err_ind_svp, 0);
               best_guess = SvIV(*hv_fetch((HV*)SvRV(sess_ref),"BestGuess",9,1));
 	      
-              pdu = snmp_pdu_create(SNMP_MSG_INFORM);
+              pdu = _xs_pdu_create(SNMP_MSG_INFORM, *err_str_svp, *err_num_svp);
+              if (!pdu)
+                 goto err;
 
               varlist = (AV*) SvRV(varlist_ref);
               varlist_len = av_len(varlist);
@@ -4718,9 +4993,8 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
 	      /******************************************************/
 
 	      for(varlist_ind = 0; varlist_ind <= varlist_len; varlist_ind++) {
-                 varbind_ref = av_fetch(varlist, varlist_ind, 0);
-                 if (SvROK(*varbind_ref)) {
-                    varbind = (AV*) SvRV(*varbind_ref);
+                 varbind = _xs_av_elem_array(varlist, varlist_ind);
+                 if (varbind) {
 
                     tp=__tag2oid(__av_elem_pv(varbind, VARBIND_TAG_F,NULL),
                                  __av_elem_pv(varbind, VARBIND_IID_F,NULL),
@@ -4771,30 +5045,9 @@ snmp_inform(sess_ref,uptime,trap_oid,varlist_ref,perl_callback)
 
 
               if (SvTRUE(perl_callback)) {
-                  xs_cb_data =
-                      (snmp_xs_cb_data*)malloc(sizeof(snmp_xs_cb_data));
-                 xs_cb_data->perl_cb = newSVsv(perl_callback);
-                 xs_cb_data->sess_ref = newRV_inc(SvRV(sess_ref));
-
-		if(api_mode == SNMP_API_SINGLE)
-		{
-                 status = snmp_sess_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		} else {
-                 status = snmp_async_send(ss, pdu, __snmp_xs_cb,
-                                          (void*)xs_cb_data);
-		}
-                 if (status != 0) {
-                    XPUSHs(sv_2mortal(newSViv(status))); /* push the reqid?? */
-                 } else {
-                    snmp_free_pdu(pdu);
-                    SvREFCNT_dec(xs_cb_data->perl_cb);
-                    SvREFCNT_dec(xs_cb_data->sess_ref);
-                    free(xs_cb_data);
-                    snmp_return_err(ss, *err_str_svp, *err_num_svp, *err_ind_svp);
-                    XPUSHs(&sv_undef);
-                 }
-		 goto done;
+                 _XS_PUSH_ASYNC_PDU(ss, pdu, perl_callback, sess_ref, 0,
+                                    *err_str_svp, *err_num_svp);
+                 goto done;
               }
 
 	      status = __send_sync_pdu(ss, pdu, &response,
@@ -5057,23 +5310,50 @@ snmp_mainloop_finish()
 # see MainLoop() in SNMP.pm for more details
 #-----------------------------------------------------------------------------
 void
-snmp_main_loop(timeout_sec,timeout_usec,perl_callback,ss=(SnmpSession*)NULL)
+snmp_main_loop(timeout_sec,timeout_usec,perl_callback,sess_sv=NULL)
 	int 	timeout_sec
 	int 	timeout_usec
 	SV *	perl_callback
-	void *  ss
+	SV *    sess_sv
 	CODE:
 	{
-        int numfds, fd_count;
+        int numfds, fd_count, active;
         fd_set fdset;
         struct timeval time_val, *tvp;
         struct timeval last_time, *ltvp;
         struct timeval ctimeout, *ctvp;
         struct timeval interval, *itvp;
         int block;
+        void *ss = NULL;
+        int is_single;
 	SV *cb;
 
- 	mainloop_finish = 0;
+        if (sess_sv != NULL) {
+           if (SvROK(sess_sv) && SvTYPE(SvRV(sess_sv)) == SVt_PVHV) {
+              (void)_xs_resolve_session(sess_sv, &ss, NULL);
+           } else if (SvROK(sess_sv) &&
+                      sv_derived_from(sess_sv, "SnmpSessionPtr")) {
+              ss = INT2PTR(void *, SvIV((SV *)SvRV(sess_sv)));
+           }
+           if (ss == NULL ||
+               (!_is_single_sess(ss) && snmp_sess_pointer(ss) == NULL)) {
+              if (SvTRUE(perl_get_sv("SNMP::verbose", 0x01 | 0x04)))
+                 warn("error:snmp_main_loop: invalid session argument\n");
+              XSRETURN_EMPTY;
+           }
+           is_single = _is_single_sess(ss);
+        } else {
+           is_single = (api_mode == SNMP_API_SINGLE);
+           if (is_single) {
+              if (SvTRUE(perl_get_sv("SNMP::verbose", 0x01 | 0x04)))
+                 warn("error:snmp_main_loop: NULL session in single-session mode\n");
+              XSRETURN_EMPTY;
+           }
+        }
+
+        ENTER;
+        SAVEINT(mainloop_finish);
+        mainloop_finish = 0;
 
 	itvp = &interval;
 	itvp->tv_sec = timeout_sec;
@@ -5085,19 +5365,38 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,ss=(SnmpSession*)NULL)
         netsnmp_get_monotonic_clock(ltvp);
 	timersub(ltvp, itvp, ltvp);
         while (1) {
-           if (api_mode == SNMP_API_SINGLE)
-              snmp_sess_poll(ss);
+           if (is_single ? !_is_single_sess(ss)
+                         : (ss != NULL && snmp_sess_pointer(ss) == NULL))
+              break;
+           ENTER;
+           SAVETMPS;
+           if (is_single)
+              snmp_sess_poll((struct session_list *)(void *)ss);
            else
               snmp_poll();
+           FREETMPS;
+           LEAVE;
+           if (mainloop_finish)
+              goto done;
+           if (is_single ? !_is_single_sess(ss)
+                         : (ss != NULL && snmp_sess_pointer(ss) == NULL))
+              break;
            numfds = 0;
            FD_ZERO(&fdset);
            block = 1;
            tvp = &time_val;
            timerclear(tvp);
-           if (api_mode == SNMP_API_SINGLE)
-              snmp_sess_select_info(ss,&numfds, &fdset, tvp, &block);
+           if (is_single)
+              active = snmp_sess_select_info((struct session_list *)(void *)ss,
+                                             &numfds, &fdset, tvp, &block);
            else
-              snmp_select_info(&numfds, &fdset, tvp, &block);
+              active = snmp_select_info(&numfds, &fdset, tvp, &block);
+           if (mainloop_finish)
+              goto done;
+           if (is_single ? (active == 0 && block == 1)
+                         : ((ss != NULL && snmp_sess_pointer(ss) == NULL) ||
+                            (active == 0 && block == 1 && !timerisset(itvp))))
+              break;
            __recalc_timeout(tvp,ctvp,ltvp,itvp,&block);
 # printf("pre-select: numfds = %ld, block = %ld\n", numfds, block);
            if (block == 1) tvp = NULL; /* block without timeout */
@@ -5106,8 +5405,8 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,ss=(SnmpSession*)NULL)
            if (fd_count > 0) {
               ENTER;
               SAVETMPS;
-              if (api_mode == SNMP_API_SINGLE)
-                 snmp_sess_read(ss, &fdset);
+              if (is_single)
+                 snmp_sess_read((struct session_list *)(void *)ss, &fdset);
               else
                  snmp_read(&fdset);
               FREETMPS;
@@ -5117,10 +5416,18 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,ss=(SnmpSession*)NULL)
 		 SPAGAIN;
 		 ENTER;
 		 SAVETMPS;
-                 if (api_mode == SNMP_API_SINGLE)
-                    snmp_sess_timeout(ss);
+                 if (is_single)
+                    snmp_sess_timeout((struct session_list *)(void *)ss);
                  else
                     snmp_timeout();
+                 if (mainloop_finish ||
+                     (is_single ? !_is_single_sess(ss)
+                                : (ss != NULL &&
+                                   snmp_sess_pointer(ss) == NULL))) {
+                    FREETMPS;
+                    LEAVE;
+                    goto done;
+                 }
                  if (!timerisset(ctvp)) {
                     if (SvTRUE(perl_callback)) {
                        /* sv_2mortal(perl_callback); */
@@ -5164,7 +5471,8 @@ snmp_main_loop(timeout_sec,timeout_usec,perl_callback,ss=(SnmpSession*)NULL)
 
         }
 done:
-        return;
+        LEAVE;
+        XSRETURN_EMPTY;
 	}
 
 
@@ -5257,11 +5565,9 @@ snmp_mib_node_FETCH(tp_ref, key)
            struct range_list *rp;
 	   struct varbind_list *vp;
            struct module *mp;
-           SV *child_list_aref, *next_node_href, *mib_tied_href = NULL;
-	   SV **nn_hrefp;
-           HV *mib_hv, *enum_hv, *range_hv;
+           SV *child_list_aref, *node_sv;
+           HV *enum_hv, *range_hv;
            AV *index_av, *varbind_av, *ranges_av;
-           MAGIC *mg = NULL;
 	   SV *ret = NULL;
 
            if (SvROK(tp_ref)) tp = (SnmpMibNode*)SvIV((SV*)SvRV(tp_ref));
@@ -5301,30 +5607,10 @@ snmp_mib_node_FETCH(tp_ref, key)
                  if (strncmp("children", key, strlen(key))) break;
                  child_list_aref = newRV((SV*)newAV());
                  for (tp = tp->child_list; tp; tp = tp->next_peer) {
-                    mib_hv = perl_get_hv("SNMP::MIB", FALSE);
-                    if (SvMAGICAL(mib_hv)) mg = mg_find((SV*)mib_hv, 'P');
-                    if (mg) mib_tied_href = (SV*)mg->mg_obj;
-                    next_node_href = newRV((SV*)newHV());
-                    __tp_sprint_num_objid(str_buf, sizeof(str_buf), tp);
-                    nn_hrefp = hv_fetch((HV*)SvRV(mib_tied_href),
-                                        str_buf, strlen(str_buf), 1);
-                    if (!SvROK(*nn_hrefp)) {
-                       sv_setsv(*nn_hrefp, next_node_href);
-                       ENTER ;
-                       SAVETMPS ;
-                       PUSHMARK(sp) ;
-                       XPUSHs(SvRV(*nn_hrefp));
-                       XPUSHs(sv_2mortal(newSVpv("SNMP::MIB::NODE",0)));
-                       XPUSHs(sv_2mortal(newSVpv(str_buf,0)));
-                       XPUSHs(sv_2mortal(newSViv((IV)tp)));
-                       PUTBACK ;
-                       perl_call_pv("SNMP::_tie",G_VOID);
-                       /* pp_tie(ARGS); */
-                       SPAGAIN ;
-                       FREETMPS ;
-                       LEAVE ;
-                    } /* if SvROK */
-                    av_push((AV*)SvRV(child_list_aref), *nn_hrefp);
+                    node_sv = _mib_tied_node_fetch(tp, 0);
+                    if (!node_sv)
+                       break;
+                    av_push((AV*)SvRV(child_list_aref), node_sv);
                  } /* for child_list */
                  sv_setsv(ret, child_list_aref);
                  break;
@@ -5392,31 +5678,8 @@ snmp_mib_node_FETCH(tp_ref, key)
                     sv_setsv(ret, &sv_undef);
                     break;
                  }
-                 mib_hv = perl_get_hv("SNMP::MIB", FALSE);
-                 if (SvMAGICAL(mib_hv)) mg = mg_find((SV*)mib_hv, 'P');
-                 if (mg) mib_tied_href = (SV*)mg->mg_obj;
-                 __tp_sprint_num_objid(str_buf, sizeof(str_buf), tp);
-
-                 nn_hrefp = hv_fetch((HV*)SvRV(mib_tied_href),
-                                     str_buf, strlen(str_buf), 1);
-                 /* if (!SvROK(*nn_hrefp)) { */ /* bug in ucd - 2 .0.0 nodes */
-                 next_node_href = newRV((SV*)newHV());
-                 sv_setsv(*nn_hrefp, next_node_href);
-                 ENTER ;
-                 SAVETMPS ;
-                 PUSHMARK(sp) ;
-                 XPUSHs(SvRV(*nn_hrefp));
-                 XPUSHs(sv_2mortal(newSVpv("SNMP::MIB::NODE",0)));
-                 XPUSHs(sv_2mortal(newSVpv(str_buf,0)));
-                 XPUSHs(sv_2mortal(newSViv((IV)tp)));
-                 PUTBACK ;
-                 perl_call_pv("SNMP::_tie",G_VOID);
-                 /* pp_tie(ARGS); */
-                 SPAGAIN ;
-                 FREETMPS ;
-                 LEAVE ;
-                 /* } */
-                 sv_setsv(ret, *nn_hrefp);
+                 node_sv = _mib_tied_node_fetch(tp, 1);
+                 sv_setsv(ret, node_sv ? node_sv : &sv_undef);
                  break;
 	      case 'o': /* objectID */
                  if (strncmp("objectID", key, strlen(key))) break;
@@ -5430,30 +5693,8 @@ snmp_mib_node_FETCH(tp_ref, key)
                     sv_setsv(ret, &sv_undef);
                     break;
                  }
-                 mib_hv = perl_get_hv("SNMP::MIB", FALSE);
-                 if (SvMAGICAL(mib_hv)) mg = mg_find((SV*)mib_hv, 'P');
-                 if (mg) mib_tied_href = (SV*)mg->mg_obj;
-                 __tp_sprint_num_objid(str_buf, sizeof(str_buf), tp);
-                 nn_hrefp = hv_fetch((HV*)SvRV(mib_tied_href),
-                                     str_buf, strlen(str_buf), 1);
-                 if (!SvROK(*nn_hrefp)) {
-                 next_node_href = newRV((SV*)newHV());
-                 sv_setsv(*nn_hrefp, next_node_href);
-                 ENTER ;
-                 SAVETMPS ;
-                 PUSHMARK(sp) ;
-                 XPUSHs(SvRV(*nn_hrefp));
-                 XPUSHs(sv_2mortal(newSVpv("SNMP::MIB::NODE",0)));
-                 XPUSHs(sv_2mortal(newSVpv(str_buf,0)));
-                 XPUSHs(sv_2mortal(newSViv((IV)tp)));
-                 PUTBACK ;
-                 perl_call_pv("SNMP::_tie",G_VOID);
-                 /* pp_tie(ARGS); */
-                 SPAGAIN ;
-                 FREETMPS ;
-                 LEAVE ;
-                 }
-                 sv_setsv(ret, *nn_hrefp);
+                 node_sv = _mib_tied_node_fetch(tp, 0);
+                 sv_setsv(ret, node_sv ? node_sv : &sv_undef);
                  break;
 	      case 'r': /* ranges */
                  if (strncmp("reference", key, strlen(key)) == 0) {
@@ -5548,17 +5789,31 @@ MODULE = SNMP	PACKAGE = SnmpSessionPtr	PREFIX = snmp_session_
 
 void
 snmp_session_DESTROY(sess_ptr)
-	void *sess_ptr
-	CODE:
-	{
-	if(sess_ptr != NULL)
-	{
- 	 if(api_mode == SNMP_API_SINGLE)
-	 {
-           snmp_sess_close( sess_ptr );
-	 } else { 
-           snmp_close( sess_ptr );
-	 }
-	}
-	}
+        SnmpSession *sess_ptr
+        CODE:
+        {
+            if (sess_ptr != NULL) {
+                int is_single = _single_sess_take(sess_ptr);
+                netsnmp_session *ss = NULL;
+                snmp_xs_cb_data *magic = NULL;
+
+                if (is_single) {
+                    ss = snmp_sess_session(
+                        (struct session_list *)(void *)sess_ptr);
+                } else if (snmp_sess_pointer(sess_ptr) != NULL) {
+                    ss = sess_ptr;
+                }
+                if (ss && ss->callback == __snmp_xs_cb) {
+                    magic = (snmp_xs_cb_data *)ss->callback_magic;
+                    ss->callback = NULL;
+                    ss->callback_magic = NULL;
+                }
+                if (is_single) {
+                    snmp_sess_close((struct session_list *)(void *)sess_ptr);
+                } else if (ss) {
+                    snmp_close(sess_ptr);
+                }
+                _free_xs_cb_data(magic);
+            }
+        }
 

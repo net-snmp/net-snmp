@@ -275,6 +275,8 @@ extern          "C" {
     NETSNMP_IMPORT
     char           *netsnmp_ds_get_string(int storeid, int which);
     NETSNMP_IMPORT
+    char           *netsnmp_ds_dup_string(int storeid, int which);
+    NETSNMP_IMPORT
     int             netsnmp_ds_set_void(int storeid, int which, void *value);
     NETSNMP_IMPORT
     void           *netsnmp_ds_get_void(int storeid, int which);

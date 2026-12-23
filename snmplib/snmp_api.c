@@ -100,6 +100,9 @@ SOFTWARE.
 #include <sys/net/if_dl.h>
 #endif
 #endif
+#ifdef HAVE_LIMITS_H
+#include <limits.h>
+#endif
 #include <errno.h>
 
 #ifdef HAVE_LOCALE_H
@@ -150,6 +153,7 @@ netsnmp_feature_child_of(statistics, libnetsnmp);
 netsnmp_feature_child_of(snmp_api, libnetsnmp);
 netsnmp_feature_child_of(oid_is_subtree, snmp_api);
 netsnmp_feature_child_of(snmpv3_probe_contextEngineID_rfc5343, snmp_api);
+netsnmp_feature_require(container_dup);
 
 static int      _snmp_store_needed = 0;
 
@@ -1335,13 +1339,15 @@ _sess_copy(netsnmp_session * in_session)
         else
             session->retries = retry;
     }
-    if (session->timeout == SNMP_DEFAULT_TIMEOUT) {
-        int timeout = netsnmp_ds_get_int(NETSNMP_DS_LIBRARY_ID,
-                                         NETSNMP_DS_LIB_TIMEOUT);
+    if (session->timeout < 0) {
+        long timeout = netsnmp_ds_get_int(NETSNMP_DS_LIBRARY_ID,
+                                          NETSNMP_DS_LIB_TIMEOUT);
         if (timeout <= 0)
             session->timeout = DEFAULT_TIMEOUT;
+        else if (timeout > LONG_MAX / 1000000L)
+            session->timeout = LONG_MAX;
         else
-            session->timeout = timeout * 1000L * 1000L;
+            session->timeout = timeout * 1000000L;
     }
     session->sessid = snmp_get_next_sessid();
 
@@ -1372,7 +1378,7 @@ _sess_copy(netsnmp_session * in_session)
         }
     }
 
-#ifndef NETSNMP_NO_WRITE_SUPPORT
+#if defined(NETSNMP_SECMOD_USM) && !defined(NETSNMP_NO_WRITE_SUPPORT)
     if (in_session->sessUser) {
         struct usmUser *user;
 
@@ -1388,7 +1394,7 @@ _sess_copy(netsnmp_session * in_session)
             return NULL;
         }
     }
-#endif /* NETSNMP_NO_WRITE_SUPPORT */
+#endif /* NETSNMP_SECMOD_USM && !NETSNMP_NO_WRITE_SUPPORT */
 
     if (in_session->paramName) {
         session->paramName = strdup(in_session->paramName);
@@ -1585,7 +1591,7 @@ snmpv3_engineID_probe(struct session_list *slp,
                       netsnmp_session * in_session)
 {
     netsnmp_session *session;
-    int             status;
+    int             status, ret = 1;
     struct snmp_secmod_def *sptr = NULL;
 
     if (slp == NULL || slp->session == NULL) {
@@ -1594,6 +1600,7 @@ snmpv3_engineID_probe(struct session_list *slp,
 
     session = slp->session;
     netsnmp_assert_or_return(session != NULL, 0);
+    _netsnmp_sess_pin_read_depth(slp, NULL);
     sptr = find_sec_mod(session->securityModel);
 
     /*
@@ -1608,12 +1615,21 @@ snmpv3_engineID_probe(struct session_list *slp,
             DEBUGMSGTL(("snmp_api", "probing for engineID using security model callback...\n"));
             /* security model specific mechanism of determining engineID */
             status = (*sptr->probe_engineid) (slp, in_session);
-            if (status != SNMPERR_SUCCESS)
-                return 0;
+            if (status != SNMPERR_SUCCESS) {
+                ret = 0;
+                goto out;
+            }
         } else {
             /* XXX: default to the default RFC5343 contextEngineID Probe? */
-            return 0;
+            ret = 0;
+            goto out;
         }
+    }
+
+    if (slp->internal &&
+        (slp->internal->close_deferred || slp->internal->stream_closing)) {
+        ret = 0;
+        goto out;
     }
 
     /*
@@ -1623,10 +1639,18 @@ snmpv3_engineID_probe(struct session_list *slp,
     if (sptr && sptr->post_probe_engineid) {
         status = (*sptr->post_probe_engineid)(slp, in_session);
         if (status != SNMPERR_SUCCESS)
-            return 0;
+            ret = 0;
     }
 
-    return 1;
+out:
+    if (slp->internal &&
+        (slp->internal->close_deferred || slp->internal->stream_closing)) {
+        if (session->s_snmp_errno == SNMPERR_SUCCESS)
+            session->s_snmp_errno = SNMPERR_BAD_SESSION;
+        ret = 0;
+    }
+    _netsnmp_sess_unpin_read_depth(slp, NULL);
+    return ret;
 }
 
 /*******************************************************************-o-******
@@ -1778,36 +1802,17 @@ _sess_open(netsnmp_session * in_session)
     _init_snmp();
 
     {
-        char *clientaddr_save = NULL;
+        netsnmp_tdomain_spec tspec;
 
-        if (NULL != in_session->localname) {
-            clientaddr_save =
-                netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
-                                      NETSNMP_DS_LIB_CLIENT_ADDR);
-            if (clientaddr_save)
-                clientaddr_save = strdup(clientaddr_save);
-
-            netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
-                                  NETSNMP_DS_LIB_CLIENT_ADDR,
-                                  in_session->localname);
-        }
-
-        if (in_session->flags & SNMP_FLAGS_STREAM_SOCKET) {
-            transport =
-                netsnmp_tdomain_transport_full("snmp", in_session->peername,
-                                               in_session->local_port, "tcp,tcp6",
-                                               NULL);
-        } else {
-            transport =
-                netsnmp_tdomain_transport_full("snmp", in_session->peername,
-                                               in_session->local_port, NULL,
-                                               NULL);
-        }
-
-        if (NULL != in_session->localname)
-            netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
-                                  NETSNMP_DS_LIB_CLIENT_ADDR, clientaddr_save);
-        free(clientaddr_save);
+        memset(&tspec, 0, sizeof(tspec));
+        tspec.application = "snmp";
+        tspec.target = in_session->peername;
+        if (in_session->local_port)
+            tspec.flags |= NETSNMP_TSPEC_LOCAL;
+        if (in_session->flags & SNMP_FLAGS_STREAM_SOCKET)
+            tspec.default_domain = "tcp,tcp6";
+        tspec.source = in_session->localname;
+        transport = netsnmp_tdomain_transport_tspec(&tspec);
     }
 
     if (transport == NULL) {
@@ -1975,6 +1980,15 @@ snmp_sess_add_ex(netsnmp_session * in_session,
     slp->internal->check_packet = fcheck;
     slp->internal->hook_create_pdu = fcreate_pdu;
 
+    if (IS_AGENTX_VERSION(slp->session->version)) {
+        size_t snmp_max = (size_t)netsnmp_max_send_msg_size();
+
+        if (slp->session->rcvMsgMaxSize == snmp_max)
+            slp->session->rcvMsgMaxSize = transport->msgMaxSize;
+        if (slp->session->sndMsgMaxSize == snmp_max)
+            slp->session->sndMsgMaxSize = transport->msgMaxSize;
+    }
+
     /** don't let session max exceed transport max */
     if (slp->session->rcvMsgMaxSize > transport->msgMaxSize) {
         DEBUGMSGTL(("snmp_sess_add",
@@ -2090,7 +2104,9 @@ void netsnmp_cleanup_session(netsnmp_session *s)
 #ifndef NETSNMP_NO_TRAP_STATS
     free(s->trap_stats);
 #endif /* NETSNMP_NO_TRAP_STATS */
+#ifdef NETSNMP_SECMOD_USM
     usm_free_user(s->sessUser);
+#endif /* NETSNMP_SECMOD_USM */
     netsnmp_free_transport_config(s->transport_configuration);
     memset(s, 0, sizeof(*s));
 }
@@ -2219,16 +2235,17 @@ _snmp_sess_close_contents(struct session_list *slp)
     snmp_free_session(sesp);
 }
 
-int
-snmp_sess_close(struct session_list *slp)
+static void
+_snmp_mark_close_deferred(struct session_list *slp)
 {
-    if (slp == NULL) {
-        return 0;
-    }
-
-    _snmp_sess_close_contents(slp);
-    free(slp);
-    return 1;
+    slp->internal->close_deferred = 1;
+    slp->internal->stream_closing = 1;
+    slp->internal->accepted_stream = 0;
+    slp->internal->stream_established = 0;
+    if (slp->session != NULL)
+        slp->session->flags &= ~(SNMP_FLAGS_STREAM_ESTABLISHED |
+                                 SNMP_FLAGS_STREAM_REFRESH_DEADLINE);
+    timerclear(&slp->internal->packet_deadline);
 }
 
 static int
@@ -2248,6 +2265,38 @@ _sess_in_sessions_list(const struct session_list *target)
             return 1;
     }
     return 0;
+}
+
+int
+snmp_sess_close(struct session_list *slp)
+{
+    int defer = 0;
+    int already_deferred = 0;
+
+    if (slp == NULL) {
+        return 0;
+    }
+
+    if (slp->internal != NULL) {
+        snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+        if (slp->internal->read_depth > 0 || slp->internal->poll_depth > 0) {
+            if (slp->internal->close_deferred) {
+                already_deferred = 1;
+            } else {
+                _snmp_mark_close_deferred(slp);
+                if (_sess_in_sessions_list(slp))
+                    sessions_deferred_closes++;
+            }
+            defer = 1;
+        }
+        snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+        if (defer)
+            return already_deferred ? 0 : 1;
+    }
+
+    _snmp_sess_close_contents(slp);
+    free(slp);
+    return 1;
 }
 
 int
@@ -2327,6 +2376,78 @@ _snmp_reap_deferred_closes(void)
     }
 }
 
+void
+_netsnmp_sess_pin_read_depth(struct session_list *slp, netsnmp_session *ss)
+{
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (slp == NULL && ss != NULL) {
+        for (slp = Sessions; slp; slp = slp->next) {
+            if (slp->session == ss)
+                break;
+        }
+    }
+    if (slp != NULL && slp->internal != NULL)
+        slp->internal->read_depth++;
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+}
+
+void
+_netsnmp_sess_unpin_read_depth(struct session_list *slp, netsnmp_session *ss)
+{
+    int reap = 0;
+    int in_sessions = 0;
+    struct session_list *target;
+
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (slp == NULL && ss != NULL) {
+        for (slp = Sessions; slp; slp = slp->next) {
+            if (slp->session == ss)
+                break;
+        }
+    }
+    if (slp != NULL && slp->internal != NULL) {
+        if (slp->internal->read_depth > 0)
+            slp->internal->read_depth--;
+        if (slp->internal->close_deferred &&
+            slp->internal->read_depth == 0 &&
+            slp->internal->poll_depth == 0) {
+            reap = 1;
+            in_sessions = _sess_in_sessions_list(slp);
+        }
+    }
+    target = slp;
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (reap) {
+        if (in_sessions)
+            _snmp_reap_deferred_closes();
+        else
+            snmp_sess_close(target);
+    }
+}
+
+static void
+_snmp_finish_deferred_close(struct session_list *slp)
+{
+    int in_sessions;
+
+    if (slp == NULL || slp->internal == NULL)
+        return;
+
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (!slp->internal->close_deferred ||
+        slp->internal->read_depth > 0 || slp->internal->poll_depth > 0) {
+        snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+        return;
+    }
+    in_sessions = _sess_in_sessions_list(slp);
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+
+    if (in_sessions)
+        _snmp_reap_deferred_closes();
+    else
+        snmp_sess_close(slp);
+}
+
 int
 snmp_close(netsnmp_session * session)
 {
@@ -2352,15 +2473,7 @@ snmp_close(netsnmp_session * session)
                 if (slp->internal != NULL &&
                     (slp->internal->read_depth > 0 ||
                      slp->internal->poll_depth > 0)) {
-                    slp->internal->close_deferred = 1;
-                    slp->internal->stream_closing = 1;
-                    slp->internal->accepted_stream = 0;
-                    slp->internal->stream_established = 0;
-                    if (slp->session != NULL)
-                        slp->session->flags &=
-                            ~(SNMP_FLAGS_STREAM_ESTABLISHED |
-                              SNMP_FLAGS_STREAM_REFRESH_DEADLINE);
-                    timerclear(&slp->internal->packet_deadline);
+                    _snmp_mark_close_deferred(slp);
                     sessions_deferred_closes++;
                     deferred = 1;
                     break;
@@ -2590,16 +2703,11 @@ snmpv3_build(u_char ** pkt, size_t * pkt_len, size_t * offset,
     }
     if (pdu->securityModel == SNMP_DEFAULT_SECMODEL) {
         pdu->securityModel = session->securityModel;
-        if (pdu->securityModel == SNMP_DEFAULT_SECMODEL) {
-            pdu->securityModel = se_find_value_in_slist("snmp_secmods", netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_SECMODEL));
-            
-            if (pdu->securityModel <= 0) {
-                pdu->securityModel = SNMP_SEC_MODEL_USM;
-            }
-        }
+        if (pdu->securityModel == SNMP_DEFAULT_SECMODEL)
+            pdu->securityModel = netsnmp_default_secmodel();
     }
     if (pdu->securityNameLen == 0 && pdu->securityName == NULL) {
-        if (session->securityModel != SNMP_SEC_MODEL_TSM &&
+        if (pdu->securityModel != SNMP_SEC_MODEL_TSM &&
             session->securityNameLen == 0) {
             session->s_snmp_errno = SNMPERR_BAD_SEC_NAME;
             return -1;
@@ -3083,10 +3191,12 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
 {
     u_char         *global_data, *sec_params, *spdu_hdr_e;
     size_t          global_data_len, sec_params_len;
-    u_char          spdu_buf[SNMP_MAX_MSG_SIZE];
-    size_t          spdu_buf_len, spdu_len;
+    size_t          orig_out_length = *out_length;
+    u_char          spdu_stack[SNMP_MAX_MSG_SIZE];
+    u_char         *spdu_alloc = NULL, *spdu_buf = spdu_stack;
+    size_t          spdu_max_len, spdu_buf_len, spdu_len;
     u_char         *cp;
-    int             result;
+    int             result = -1;
     struct snmp_secmod_def *sptr;
 
     global_data = packet;
@@ -3103,31 +3213,42 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
 
 
     /*
-     * build a scopedPDU structure into spdu_buf
+     * build a scopedPDU structure into spdu_buf, bounded by the local
+     * buffer (growing dynamically for larger packet buffers) and the space
+     * remaining in the caller's packet buffer
      */
-    spdu_buf_len = sizeof(spdu_buf);
+    spdu_max_len = SNMP_MIN(sec_params_len, (size_t)65544);
+    if (spdu_max_len > sizeof(spdu_stack)) {
+        spdu_alloc = malloc(spdu_max_len);
+        if (spdu_alloc == NULL) {
+            session->s_snmp_errno = SNMPERR_MALLOC;
+            return -1;
+        }
+        spdu_buf = spdu_alloc;
+    }
+    spdu_buf_len = spdu_max_len;
     DEBUGDUMPSECTION("send", "ScopedPdu");
     cp = snmpv3_scopedPDU_header_build(pdu, spdu_buf, &spdu_buf_len,
                                        &spdu_hdr_e);
     if (cp == NULL)
-        return -1;
+        goto out;
 
     /*
      * build the PDU structure onto the end of spdu_buf 
      */
     DEBUGPRINTPDUTYPE("send", ((pdu_data) ? *pdu_data : 0x00));
     if (pdu_data) {
-        if (cp + pdu_data_len > spdu_buf + sizeof(spdu_buf)) {
+        if (pdu_data_len > spdu_buf_len) {
             snmp_log(LOG_ERR, "%s: PDU too big (%" NETSNMP_PRIz "d > %" NETSNMP_PRIz "d)\n",
-                     NETSNMP_FUNCTION, pdu_data_len, sizeof(spdu_buf));
-            return -1;
+                     NETSNMP_FUNCTION, pdu_data_len, spdu_buf_len);
+            goto out;
         }
         memcpy(cp, pdu_data, pdu_data_len);
         cp += pdu_data_len;
     } else {
         cp = snmp_pdu_build(pdu, cp, &spdu_buf_len);
         if (cp == NULL)
-            return -1;
+            goto out;
     }
     DEBUGINDENTADD(-4);         /* return from Scoped PDU */
 
@@ -3135,11 +3256,11 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
      * re-encode the actual ASN.1 length of the scopedPdu
      */
     spdu_len = cp - spdu_hdr_e; /* length of scopedPdu minus ASN.1 headers */
-    spdu_buf_len = sizeof(spdu_buf);
+    spdu_buf_len = spdu_max_len;
     if (asn_build_sequence(spdu_buf, &spdu_buf_len,
                            (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
                            spdu_len) == NULL)
-        return -1;
+        goto out;
     spdu_len = cp - spdu_buf;   /* the length of the entire scopedPdu */
 
 
@@ -3148,7 +3269,7 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
      * message - the entire message to transmitted on the wire is returned
      */
     cp = NULL;
-    *out_length = sizeof(spdu_buf);
+    *out_length = orig_out_length;
     DEBUGDUMPSECTION("send", "SM msgSecurityParameters");
     sptr = find_sec_mod(pdu->securityModel);
     if (sptr && sptr->encode_forward) {
@@ -3156,7 +3277,8 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
         parms.msgProcModel = pdu->msgParseModel;
         parms.globalData = global_data;
         parms.globalDataLen = global_data_len;
-        parms.maxMsgSize = SNMP_MAX_MSG_SIZE;
+        parms.maxMsgSize = (int)SNMP_MIN(orig_out_length,
+                                         (size_t)SNMP_MAX_PACKET_LEN);
         parms.secModel = pdu->securityModel;
         parms.secEngineID = pdu->securityEngineID;
         parms.secEngineIDLen = pdu->securityEngineIDLen;
@@ -3185,6 +3307,8 @@ snmpv3_packet_build(netsnmp_session * session, netsnmp_pdu *pdu,
         result = -1;
     }
     DEBUGINDENTLESS();
+  out:
+    free(spdu_alloc);
     return result;
 
 }                               /* end snmpv3_packet_build() */
@@ -3203,10 +3327,12 @@ _snmp_build(u_char ** pkt, size_t * pkt_len, size_t * offset,
 {
 #if !defined(NETSNMP_DISABLE_SNMPV1) || !defined(NETSNMP_DISABLE_SNMPV2C)
     u_char         *h0e = NULL;
-    size_t          start_offset = *offset;
     long            version;
-    int             rc = 0;
     size_t          length;
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+    size_t          start_offset = *offset;
+    int             rc = 0;
+#endif /* NETSNMP_USE_REVERSE_ASNENCODING */
 #endif /* support for community based SNMP */
 
     u_char         *cp;
@@ -3542,9 +3668,10 @@ _snmp_build(u_char ** pkt, size_t * pkt_len, size_t * offset,
     case SNMP_VERSION_2c:
 #endif
 #if !defined(NETSNMP_DISABLE_SNMPV1) || !defined(NETSNMP_DISABLE_SNMPV2C)
-        asn_build_sequence(*pkt, &length,
-                           (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
-                           cp - h0e);
+        if (asn_build_sequence(*pkt, &length,
+                               (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
+                               cp - h0e) == NULL)
+            return -1;
         break;
 #endif /* support for community based SNMP */
 
@@ -3786,14 +3913,17 @@ snmp_pdu_build(const netsnmp_pdu *pdu, u_char * cp, size_t * out_length)
     /*
      * insert actual length of variable-bindings sequence 
      */
-    asn_build_sequence(h2, &length,
-                       (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
-                       cp - h2e);
+    if (asn_build_sequence(h2, &length,
+                           (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
+                           cp - h2e) == NULL)
+        return NULL;
 
     /*
      * insert actual length of PDU sequence 
      */
-    asn_build_sequence(h1, &length, (u_char) pdu->command, cp - h1e);
+    if (asn_build_sequence(h1, &length, (u_char) pdu->command,
+                           cp - h1e) == NULL)
+        return NULL;
 
     return cp;
 }
@@ -5361,11 +5491,15 @@ netsnmp_build_packet(struct snmp_internal_session *isp, netsnmp_session *sp,
         result = isp->hook_build(sp, pdu, *pktbuf_p, len_p);
     } else {
 #ifdef NETSNMP_USE_REVERSE_ASNENCODING
-        if (!(pdu->flags & UCD_MSG_FLAG_FORWARD_ENCODE)) {
+        if (!(pdu->flags & (UCD_MSG_FLAG_FORWARD_ENCODE |
+                            UCD_MSG_FLAG_BULK_TOOBIG)) &&
+            netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                   NETSNMP_DS_LIB_REVERSE_ENCODE)) {
             result = snmp_build(pktbuf_p, pktbuf_len_p, &offset, sp, pdu);
             *pkt_p = *pktbuf_p + *pktbuf_len_p - offset;
             *len_p = offset;
         } else {
+            pdu->flags |= UCD_MSG_FLAG_FORWARD_ENCODE;
 #endif
             *pkt_p = *pktbuf_p;
             *len_p = *pktbuf_len_p;
@@ -5375,7 +5509,276 @@ netsnmp_build_packet(struct snmp_internal_session *isp, netsnmp_session *sp,
 #endif
     }
 
+    if (result < 0) {
+        *pkt_p = NULL;
+        *len_p = 0;
+    } else if (result > 0) {
+        result = 0;
+    }
+
     return result;
+}
+
+static int
+_use_forward_encode(const struct snmp_internal_session *isp, netsnmp_pdu *pdu)
+{
+    if (isp->hook_realloc_build || isp->hook_build)
+        return 0;
+#ifdef NETSNMP_USE_REVERSE_ASNENCODING
+    if ((pdu->flags & (UCD_MSG_FLAG_FORWARD_ENCODE |
+                       UCD_MSG_FLAG_BULK_TOOBIG)) ||
+        0 == netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                    NETSNMP_DS_LIB_REVERSE_ENCODE)) {
+        pdu->flags |= UCD_MSG_FLAG_FORWARD_ENCODE;
+        return 1;
+    }
+    return 0;
+#else
+    return 1;
+#endif
+}
+
+static size_t
+_forward_pktbuf_len(const netsnmp_pdu *pdu, size_t min_len)
+{
+    size_t len = min_len;
+
+    if (pdu && pdu->msgMaxSize > 0) {
+        len = SNMP_MIN((size_t)pdu->msgMaxSize, (size_t)65536);
+        if (len < min_len)
+            len = min_len;
+    }
+    return len;
+}
+
+static int
+_count_active_varbinds(const netsnmp_variable_list *vp)
+{
+    int count = 0;
+
+    for (; vp && vp->type != ASN_PRIV_STOP; vp = vp->next_variable)
+        count++;
+    return count;
+}
+
+/*
+ * Verify every active varbind encodes validly in forward mode when given
+ * sufficient buffer space, distinguishing size exhaustion from malformed
+ * varbinds (bad type, OID, or length).
+ */
+static int
+_forward_all_varbinds_valid(const netsnmp_pdu *pdu)
+{
+    u_char stack_buf[2048];
+    u_char *heap_buf = NULL;
+    size_t heap_len = 0;
+    const netsnmp_variable_list *vp;
+
+    for (vp = pdu->variables; vp && vp->type != ASN_PRIV_STOP;
+         vp = vp->next_variable) {
+        size_t nlen = vp->name_length;
+        size_t need, avail;
+        u_char *buf = stack_buf;
+
+        if ((vp->type == ASN_OCTET_STR || vp->type == ASN_IPADDRESS ||
+             vp->type == ASN_OPAQUE || vp->type == ASN_NSAP ||
+             vp->type == ASN_BIT_STR) && vp->val_len > 64000) {
+            avail = sizeof(stack_buf);
+            if (asn_build_objid(stack_buf, &avail,
+                                (u_char)(ASN_UNIVERSAL | ASN_PRIMITIVE |
+                                         ASN_OBJECT_ID),
+                                vp->name, nlen) == NULL) {
+                free(heap_buf);
+                return 0;
+            }
+            if (vp->type == ASN_BIT_STR &&
+                (!vp->val.bitstring || vp->val.bitstring[0] >= 8)) {
+                free(heap_buf);
+                return 0;
+            }
+            continue;
+        }
+
+        if (vp->val_len > 64000) {
+            free(heap_buf);
+            return 0;
+        }
+        need = 4 + 650 + vp->val_len + 32;
+        if (need > sizeof(stack_buf)) {
+            if (need > heap_len) {
+                u_char *nbuf = realloc(heap_buf, need);
+
+                if (!nbuf) {
+                    free(heap_buf);
+                    return 0;
+                }
+                heap_buf = nbuf;
+                heap_len = need;
+            }
+            buf = heap_buf;
+            avail = heap_len;
+        } else {
+            avail = sizeof(stack_buf);
+        }
+
+        if (snmp_build_var_op(buf, vp->name, &nlen, vp->type,
+                              vp->val_len, vp->val.string, &avail) == NULL) {
+            free(heap_buf);
+            return 0;
+        }
+    }
+
+    free(heap_buf);
+    return 1;
+}
+
+static int
+_restore_saved_sec_state(struct snmp_secmod_def *sptr,
+                         netsnmp_pdu *saved_sec_pdu,
+                         netsnmp_pdu *pdu, netsnmp_session *session)
+{
+    if (!saved_sec_pdu->securityStateRef || pdu->securityStateRef)
+        return SNMPERR_SUCCESS;
+    if (!sptr || !sptr->pdu_clone)
+        return SNMPERR_GENERR;
+    if (sptr->pdu_clone(saved_sec_pdu, pdu) != SNMPERR_SUCCESS) {
+        session->s_snmp_errno = SNMPERR_MALLOC;
+        return SNMPERR_MALLOC;
+    }
+    if (pdu->securityModel == NETSNMP_TSM_SECURITY_MODEL) {
+        SNMP_FREE(pdu->transport_data);
+        pdu->transport_data_length = 0;
+    }
+    return SNMPERR_SUCCESS;
+}
+
+/*
+ * Trim trailing varbinds from an oversized GETBULK response via binary
+ * search so the serialized message fits within pdu->msgMaxSize (subject to
+ * the underlying encoder's supported security models and buffer limits).
+ */
+static int
+_build_bulk_trimmed_packet(struct snmp_internal_session *isp,
+                           netsnmp_session *session, netsnmp_pdu *pdu,
+                           struct snmp_secmod_def *sptr,
+                           netsnmp_pdu *saved_sec_pdu,
+                           u_char **pktbuf_p, size_t *pktbuf_len_p,
+                           u_char **packet_p, size_t *length_p,
+                           int orig_count, int *curr_count_p,
+                           int use_forward, int orig_errno)
+{
+    int lo = 1, hi = orig_count - 1, best = 0, last_built = 0, result = 0;
+    int last_errno = orig_errno;
+    unsigned long saved_flags = pdu->flags;
+    netsnmp_variable_list *cut_vp, *saved_next;
+    int i;
+
+    if (orig_count <= 1) {
+        session->s_snmp_errno = SNMPERR_TOO_LONG;
+        return -1;
+    }
+
+    /*
+     * Keep snmp_pdu_build() from freeing varbinds mid-search in forward mode.
+     */
+    pdu->flags &= ~UCD_MSG_FLAG_BULK_TOOBIG;
+
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+
+        cut_vp = pdu->variables;
+        for (i = 1; i < mid && cut_vp; i++)
+            cut_vp = cut_vp->next_variable;
+        if (!cut_vp)
+            break;
+
+        if (_restore_saved_sec_state(sptr, saved_sec_pdu, pdu,
+                                     session) != SNMPERR_SUCCESS) {
+            *length_p = 0;
+            pdu->flags = saved_flags;
+            return -1;
+        }
+
+        saved_next = cut_vp->next_variable;
+        cut_vp->next_variable = NULL;
+        *packet_p = NULL;
+        *length_p = 0;
+        result = netsnmp_build_packet(isp, session, pdu, pktbuf_p,
+                                      pktbuf_len_p, packet_p, length_p);
+        cut_vp->next_variable = saved_next;
+
+        if (0 != result) {
+            if (use_forward &&
+                (session->s_snmp_errno == SNMPERR_TOO_LONG ||
+                 session->s_snmp_errno == SNMPERR_BAD_ASN1_BUILD)) {
+                last_errno = (session->s_snmp_errno == SNMPERR_BAD_ASN1_BUILD) ?
+                    SNMPERR_TOO_LONG : session->s_snmp_errno;
+                session->s_snmp_errno = 0;
+                last_built = 0;
+                hi = mid - 1;
+                continue;
+            }
+            *length_p = 0;
+            pdu->flags = saved_flags;
+            return result;
+        }
+
+        last_built = mid;
+        if (*length_p <= (size_t)pdu->msgMaxSize) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            last_errno = SNMPERR_TOO_LONG;
+            hi = mid - 1;
+        }
+    }
+
+    if (best <= 0) {
+        pdu->flags = saved_flags;
+        session->s_snmp_errno = last_errno ? last_errno : SNMPERR_TOO_LONG;
+        *length_p = 0;
+        return -1;
+    }
+
+    cut_vp = pdu->variables;
+    for (i = 1; i < best && cut_vp; i++)
+        cut_vp = cut_vp->next_variable;
+    if (!cut_vp) {
+        pdu->flags = saved_flags;
+        session->s_snmp_errno = SNMPERR_GENERR;
+        *length_p = 0;
+        return -1;
+    }
+    saved_next = cut_vp->next_variable;
+    cut_vp->next_variable = NULL;
+    snmp_free_varbind(saved_next);
+
+    if (last_built != best) {
+        if (_restore_saved_sec_state(sptr, saved_sec_pdu, pdu,
+                                     session) != SNMPERR_SUCCESS) {
+            *length_p = 0;
+            pdu->flags = saved_flags;
+            return -1;
+        }
+        *packet_p = NULL;
+        *length_p = 0;
+        result = netsnmp_build_packet(isp, session, pdu, pktbuf_p,
+                                      pktbuf_len_p, packet_p, length_p);
+        if (0 != result) {
+            *length_p = 0;
+            pdu->flags = saved_flags;
+            return result;
+        }
+        if (*length_p > (size_t)pdu->msgMaxSize) {
+            pdu->flags = saved_flags;
+            session->s_snmp_errno = SNMPERR_TOO_LONG;
+            return -1;
+        }
+    }
+
+    pdu->flags = saved_flags;
+    *curr_count_p = best;
+    return 0;
 }
 
 int
@@ -5384,9 +5787,12 @@ _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
     netsnmp_session *session;
     struct snmp_internal_session *isp;
     netsnmp_transport *transport = NULL;
+    struct snmp_secmod_def *sptr = NULL;
+    netsnmp_pdu     saved_sec_pdu;
     u_char         *pktbuf = NULL, *packet = NULL;
     size_t          pktbuf_len = 0, length = 0, orig_length = 0;
     int             result, orig_count = 0, curr_count = 0;
+    int             use_forward = 0;
 
     if (slp == NULL) {
         return SNMPERR_GENERR;
@@ -5474,7 +5880,8 @@ _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
      * determine max packet size
      */
     if (pdu->msgMaxSize == 0) {
-        pdu->msgMaxSize = netsnmp_max_send_msg_size();
+        pdu->msgMaxSize = IS_AGENTX_VERSION(pdu->version) ?
+            session->sndMsgMaxSize : netsnmp_max_send_msg_size();
         if (pdu->msgMaxSize > transport->msgMaxSize)
             pdu->msgMaxSize = transport->msgMaxSize;
         if (pdu->msgMaxSize > session->sndMsgMaxSize)
@@ -5484,16 +5891,48 @@ _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
     }
     netsnmp_assert(pdu->msgMaxSize > 0);
 
+    use_forward = _use_forward_encode(isp, pdu);
+
     /*
-     * allocate initial packet buffer. Buffer will be grown as needed
-     * while building the packet.
+     * Allocate initial packet buffer. Reverse encoding grows pktbuf as
+     * needed; forward encoding does not reallocate, so size it to
+     * msgMaxSize (capped at 64 KiB so stream transports with
+     * SNMP_MAX_PACKET_LEN do not attempt a 2 GiB allocation).
      */
-    pktbuf_len = SNMP_MIN_MAX_LEN;
+    if (use_forward) {
+        pktbuf_len = _forward_pktbuf_len(pdu, SNMP_MIN_MAX_LEN);
+    } else {
+        pktbuf_len = SNMP_MIN_MAX_LEN;
+    }
     if ((pktbuf = (u_char *)malloc(pktbuf_len)) == NULL) {
         DEBUGMSGTL(("sess_async_send",
                     "couldn't malloc initial packet buffer\n"));
         session->s_snmp_errno = SNMPERR_MALLOC;
         return SNMPERR_MALLOC;
+    }
+
+    memset(&saved_sec_pdu, 0, sizeof(saved_sec_pdu));
+    if (pdu->version == SNMP_VERSION_3) {
+        int sec_model = (pdu->securityModel != SNMP_DEFAULT_SECMODEL) ?
+            pdu->securityModel : session->securityModel;
+
+        if (sec_model == SNMP_DEFAULT_SECMODEL)
+            sec_model = netsnmp_default_secmodel();
+
+        sptr = find_sec_mod(sec_model);
+        /*
+         * TSM consumes and frees pdu->securityStateRef on the first
+         * encode attempt; keep a clone so GETBULK trimming can rebuild.
+         */
+        if (bulk && sec_model == NETSNMP_TSM_SECURITY_MODEL &&
+            pdu->securityStateRef && sptr && sptr->pdu_clone) {
+            saved_sec_pdu.securityModel = sec_model;
+            if (sptr->pdu_clone(pdu, &saved_sec_pdu) != SNMPERR_SUCCESS) {
+                SNMP_FREE(pktbuf);
+                session->s_snmp_errno = SNMPERR_MALLOC;
+                return SNMPERR_MALLOC;
+            }
+        }
     }
 
 #ifdef TEMPORARILY_DISABLED
@@ -5527,49 +5966,73 @@ _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
 
 
     /*
-     * Build the message to send. If a bulk response is too big, switch to
-     * forward encoding and set a flag to drop varbinds to make it fit.
+     * Build the message to send. If a bulk response exceeds msgMaxSize,
+     * trim trailing varbinds until it fits.
      */
-    do {
-        packet = NULL;
-        length = 0;
-        result = netsnmp_build_packet(isp, session, pdu, &pktbuf, &pktbuf_len,
-                                      &packet, &length);
-        if (0 != result)
-            break;
+    packet = NULL;
+    length = 0;
+    result = netsnmp_build_packet(isp, session, pdu, &pktbuf, &pktbuf_len,
+                                  &packet, &length);
 
-        if (orig_count) { /* 2nd pass, see how many varbinds remain */
-            curr_count = count_varbinds(pdu->variables);
-            DEBUGMSGTL(("sess_async_send", " vb count: %d -> %d\n", orig_count,
-                        curr_count));
-            DEBUGMSGTL(("sess_async_send", " pdu_len: %" NETSNMP_PRIz "d -> %" NETSNMP_PRIz "d (max %ld)\n",
-                        orig_length, length, pdu->msgMaxSize));
-        }
+    if (!sptr && pdu->version == SNMP_VERSION_3)
+        sptr = find_sec_mod(pdu->securityModel);
 
-        /** if length is less than max size, we're done (success). */
-        if (length <= pdu->msgMaxSize)
-            break;
-
-        DEBUGMSGTL(("sess_async_send", "length %" NETSNMP_PRIz "d exceeds maximum %ld\n",
+    if (0 == result && length > (size_t)pdu->msgMaxSize) {
+        DEBUGMSGTL(("sess_async_send",
+                    "length %" NETSNMP_PRIz "d exceeds maximum %ld\n",
                     length, pdu->msgMaxSize));
-
-        /** packet too big. if this is not a bulk request, we're done (err). */
         if (!bulk) {
-           session->s_snmp_errno = SNMPERR_TOO_LONG;
-           break;
-        }
-
-        /** rebuild bulk response with truncation and fixed size */
-        pdu->flags |= UCD_MSG_FLAG_FORWARD_ENCODE | UCD_MSG_FLAG_BULK_TOOBIG;
-        pktbuf_len = pdu->msgMaxSize;
-
-        /** save original number of varbinds & length */
-        if (0 == orig_count) {
-            curr_count = orig_count = count_varbinds(pdu->variables);
+            session->s_snmp_errno = SNMPERR_TOO_LONG;
+        } else {
+            orig_count = _count_active_varbinds(pdu->variables);
+            curr_count = orig_count;
             orig_length = length;
+            result = _build_bulk_trimmed_packet(isp, session, pdu, sptr,
+                                                &saved_sec_pdu, &pktbuf,
+                                                &pktbuf_len, &packet, &length,
+                                                orig_count, &curr_count,
+                                                use_forward, 0);
+            if (0 == result) {
+                DEBUGMSGTL(("sess_async_send", " vb count: %d -> %d\n",
+                            orig_count, curr_count));
+                DEBUGMSGTL(("sess_async_send",
+                            " pdu_len: %" NETSNMP_PRIz "d -> %"
+                            NETSNMP_PRIz "d (max %ld)\n",
+                            orig_length, length, pdu->msgMaxSize));
+            }
         }
+    } else if (0 != result && use_forward &&
+               (pdu->version != SNMP_VERSION_3 ||
+                (sptr && sptr->encode_forward)) &&
+               (session->s_snmp_errno == SNMPERR_TOO_LONG ||
+                session->s_snmp_errno == SNMPERR_BAD_ASN1_BUILD)) {
+        orig_count = _count_active_varbinds(pdu->variables);
+        curr_count = orig_count;
+        if (session->s_snmp_errno == SNMPERR_TOO_LONG ||
+            _forward_all_varbinds_valid(pdu)) {
+            if (!bulk || orig_count <= 1) {
+                session->s_snmp_errno = SNMPERR_TOO_LONG;
+            } else {
+                session->s_snmp_errno = 0;
+                result = _build_bulk_trimmed_packet(isp, session, pdu, sptr,
+                                                    &saved_sec_pdu, &pktbuf,
+                                                    &pktbuf_len, &packet,
+                                                    &length, orig_count,
+                                                    &curr_count, use_forward,
+                                                    SNMPERR_TOO_LONG);
+                if (0 == result) {
+                    DEBUGMSGTL(("sess_async_send", " vb count: %d -> %d\n",
+                                orig_count, curr_count));
+                    DEBUGMSGTL(("sess_async_send",
+                                " pdu_len: (forward overflow) -> %"
+                                NETSNMP_PRIz "d (max %ld)\n",
+                                length, pdu->msgMaxSize));
+                }
+            }
+        }
+    }
 
-    } while(1);
+    free_securityStateRef(&saved_sec_pdu);
 
     DEBUGMSGTL(("sess_async_send",
                 "final pktbuf_len after building packet %" NETSNMP_PRIz "u\n",
@@ -5579,7 +6042,7 @@ _build_initial_pdu_packet(struct session_list *slp, netsnmp_pdu *pdu, int bulk)
                     "sending %d of %d varbinds (-%d) from bulk response\n",
                     curr_count, orig_count, orig_count - curr_count));
 
-    if (length > pdu->msgMaxSize) {
+    if (result >= 0 && length > (size_t)pdu->msgMaxSize) {
         DEBUGMSGTL(("sess_async_send",
                     "length of packet (%" NETSNMP_PRIz "u) exceeded pdu maximum (%lu)\n",
                     length, pdu->msgMaxSize));
@@ -5648,6 +6111,17 @@ snmp_async_send_cp(netsnmp_session * session, netsnmp_pdu *pdu,
 {
     void           *sessp = snmp_sess_pointer(session);
     return snmp_sess_async_send_cp(sessp, pdu, callback, cb_data, cp_inc);
+}
+
+static void
+_netsnmp_add_timeout_to_tv(struct timeval *tv, u_long timeout_us)
+{
+    tv->tv_sec += timeout_us / 1000000UL;
+    tv->tv_usec += timeout_us % 1000000UL;
+    if (tv->tv_usec >= 1000000L) {
+        tv->tv_sec += 1;
+        tv->tv_usec -= 1000000L;
+    }
 }
 
 /**
@@ -5730,6 +6204,13 @@ _sess_async_send(struct session_list *slp,
             /** no packet to send?? */
             return 0;
         }
+        if (isp->close_deferred || isp->stream_closing) {
+            SNMP_FREE(isp->obuf);
+            isp->opacket = NULL;
+            isp->opacket_len = 0;
+            session->s_snmp_errno = SNMPERR_BAD_SESSION;
+            return 0;
+        }
     }
 
     /*
@@ -5802,14 +6283,17 @@ _sess_async_send(struct session_list *slp,
         rp->cb_data = cb_data;
         rp->retries = 0;
         if (pdu->flags & UCD_MSG_FLAG_PDU_TIMEOUT) {
-            rp->timeout = pdu->time * 1000000L;
+            if (pdu->time > ULONG_MAX / 1000000UL)
+                rp->timeout = ULONG_MAX;
+            else
+                rp->timeout = pdu->time * 1000000UL;
+        } else if (session->timeout < 0) {
+            rp->timeout = DEFAULT_TIMEOUT;
         } else {
             rp->timeout = session->timeout;
         }
         rp->timeM = tv;
-        tv.tv_usec += rp->timeout;
-        tv.tv_sec += tv.tv_usec / 1000000L;
-        tv.tv_usec %= 1000000L;
+        _netsnmp_add_timeout_to_tv(&tv, rp->timeout);
         rp->expireM = tv;
 
         /*
@@ -5871,7 +6355,7 @@ snmp_sess_async_send_cp(struct session_list *slp, netsnmp_pdu *pdu,
 {
     int             rc;
 
-    if (slp == NULL) {
+    if (slp == NULL || slp->session == NULL) {
         snmp_errno = SNMPERR_BAD_SESSION;       /*MTCRITICAL_RESOURCE */
         return (0);
     }
@@ -5879,9 +6363,12 @@ snmp_sess_async_send_cp(struct session_list *slp, netsnmp_pdu *pdu,
      * send pdu
      */
 
+    _netsnmp_sess_pin_read_depth(slp, NULL);
     rc = _sess_async_send(slp, pdu, callback, cb_data, cp_inc);
     if (rc == 0)
-        SET_SNMP_ERROR(slp->session->s_snmp_errno);
+        SET_SNMP_ERROR(slp->session != NULL ? slp->session->s_snmp_errno :
+                       SNMPERR_BAD_SESSION);
+    _netsnmp_sess_unpin_read_depth(slp, NULL);
     return rc;
 }
 
@@ -6135,12 +6622,14 @@ snmp_resend_request(struct session_list *slp, netsnmp_request_list *orp,
         return 0;
     }
 
-    if ((pktbuf = (u_char *)malloc(2048)) == NULL) {
+    if (_use_forward_encode(isp, rp->pdu))
+        pktbuf_len = _forward_pktbuf_len(rp->pdu, 2048);
+    else
+        pktbuf_len = 2048;
+    if ((pktbuf = (u_char *)malloc(pktbuf_len)) == NULL) {
         DEBUGMSGTL(("sess_resend",
                     "couldn't malloc initial packet buffer\n"));
         return 0;
-    } else {
-        pktbuf_len = 2048;
     }
 
     if (incr_retries) {
@@ -6195,9 +6684,7 @@ snmp_resend_request(struct session_list *slp, netsnmp_request_list *orp,
         netsnmp_get_monotonic_clock(&now);
         tv = now;
         rp->timeM = tv;
-        tv.tv_usec += rp->timeout;
-        tv.tv_sec += tv.tv_usec / 1000000L;
-        tv.tv_usec %= 1000000L;
+        _netsnmp_add_timeout_to_tv(&tv, rp->timeout);
         rp->expireM = tv;
         if (rp->callback)
             rp->callback(NETSNMP_CALLBACK_OP_RESEND, sp,
@@ -6275,22 +6762,9 @@ _sess_process_packet_handle_pdu(struct session_list *slp, netsnmp_session * sp,
           if (rp->retries <= sp->retries) {
             snmp_resend_request(slp, orp, rp, TRUE);
             break;
-          } else {
-            /* We're done with retries, so no longer waiting for a response */
-            if (callback) {
-              callback(NETSNMP_CALLBACK_OP_SEC_ERROR, sp, pdu->reqid, pdu,
-                       magic);
-            }
           }
-        } else {
-          if (SNMPV3_IGNORE_UNAUTH_REPORTS) {
-            break;
-          } else { /* We're done with retries */
-            if (callback) {
-              callback(NETSNMP_CALLBACK_OP_SEC_ERROR, sp, pdu->reqid, pdu,
-                       magic);
-            }
-          }
+        } else if (SNMPV3_IGNORE_UNAUTH_REPORTS) {
+          break;
         }
 
         /*
@@ -6324,6 +6798,15 @@ _sess_process_packet_handle_pdu(struct session_list *slp, netsnmp_session * sp,
             sp->contextEngineIDLen = pdu->securityEngineIDLen;
           }
         }
+
+        /* We're done with retries, so no longer waiting for a response */
+        if (callback == NULL ||
+            callback(NETSNMP_CALLBACK_OP_SEC_ERROR, sp, pdu->reqid, pdu,
+                     magic) == 1) {
+          remove_request(isp, orp, rp);
+          free(rp);
+        }
+        break;
       }
 
       if (callback == NULL
@@ -6912,13 +7395,25 @@ _sess_read_accept(struct session_list *slp)
         !(transport->flags & NETSNMP_TRANSPORT_FLAG_LISTEN))
         return -1;
 
+    errno = 0;
+#if defined(WIN32) && !defined(cygwin)
+    WSASetLastError(0);
+#endif
     isp->read_depth++;
     data_sock = transport->f_accept(transport);
     isp->read_depth--;
     if (!NETSNMP_IS_VALID_SOCKET(data_sock)) {
+        int err;
+#if defined(WIN32) && !defined(cygwin)
+        err = WSAGetLastError();
+        if (err == 0)
+            err = errno;
+#else
+        err = errno;
+#endif
         sp->s_snmp_errno = SNMPERR_BAD_RECVFROM;
-        sp->s_errno = errno;
-        snmp_set_detail(strerror(errno));
+        sp->s_errno = err;
+        snmp_set_detail(strerror(err));
         return -1;
     }
     if (isp->stream_closing || isp->close_deferred ||
@@ -7016,7 +7511,7 @@ _sess_read_accept(struct session_list *slp)
             if (nslp->internal->close_deferred &&
                 nslp->internal->read_depth == 0 &&
                 nslp->internal->poll_depth == 0) {
-                _snmp_reap_deferred_closes();
+                _snmp_finish_deferred_close(nslp);
             } else if (nslp->internal->accepted_stream &&
                        (nslp->session->flags & SNMP_FLAGS_STREAM_ESTABLISHED)) {
                 nslp->internal->stream_established = 1;
@@ -7536,7 +8031,7 @@ snmp_sess_read2(struct session_list *slp, netsnmp_large_fd_set * fdset)
     }
     if (isp != NULL && isp->close_deferred &&
         isp->read_depth == 0 && isp->poll_depth == 0)
-        _snmp_reap_deferred_closes();
+        _snmp_finish_deferred_close(slp);
     return rc;
 }
 
@@ -7580,7 +8075,7 @@ snmp_sess_poll(struct session_list *sessp)
         isp->poll_depth--;
         if (isp->close_deferred &&
             isp->read_depth == 0 && isp->poll_depth == 0)
-            _snmp_reap_deferred_closes();
+            _snmp_finish_deferred_close(sessp);
     }
 }
 
@@ -7775,19 +8270,23 @@ snmp_sess_select_info2_flags(struct session_list *sessp, int *numfds,
             int defer = 0;
 
             /*
-             * Defer freeing sessions while an outer Sessions walk or an outer
+             * Preserve caller-owned single sessions (not in Sessions);
+             * defer freeing Sessions entries while an outer Sessions walk or
              * callback / __sess_read() / snmp_sess_poll() frame is active.
              */
-            if (slp->internal != NULL &&
-                (slp->internal->read_depth > 0 ||
-                 slp->internal->poll_depth > 0)) {
-                defer = 1;
-            } else if (sessp != NULL) {
+            if (sessp != NULL) {
                 snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
                 in_sessions = _sess_in_sessions_list(slp);
                 if (in_sessions && sessions_walk_depth > 0)
                     defer = 1;
                 snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+                if (!in_sessions)
+                    break;
+            }
+            if (!defer && slp->internal != NULL &&
+                (slp->internal->read_depth > 0 ||
+                 slp->internal->poll_depth > 0)) {
+                defer = 1;
             }
             if (defer) {
                 if (sessp)
@@ -7798,11 +8297,7 @@ snmp_sess_select_info2_flags(struct session_list *sessp, int *numfds,
              * This session was marked for deletion.  
              */
             DEBUGMSG(("sess_select", "delete\n"));
-            if (in_sessions) {
-                snmp_close(slp->session);
-            } else {
-                snmp_sess_close(slp);
-            }
+            snmp_close(slp->session);
             DEBUGMSGTL(("sess_select", "for %s session%s: ",
                         sessp ? "single" : "all", sessp ? "" : "s"));
             if (sessp)
@@ -7985,7 +8480,7 @@ snmp_sess_timeout(struct session_list *slp)
         _sess_close_stream(slp);
         if (isp->close_deferred && isp->read_depth == 0 &&
             isp->poll_depth == 0)
-            _snmp_reap_deferred_closes();
+            _snmp_finish_deferred_close(slp);
         return;
     }
 
@@ -8080,7 +8575,7 @@ snmp_sess_timeout(struct session_list *slp)
     }
 
     if (isp->close_deferred && isp->read_depth == 0 && isp->poll_depth == 0)
-        _snmp_reap_deferred_closes();
+        _snmp_finish_deferred_close(slp);
 }
 
 /*

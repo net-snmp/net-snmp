@@ -1,0 +1,212 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER "SNMP CLI tools against malformed or empty agent responses"
+
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIFNOT NETSNMP_TRANSPORT_UDP_DOMAIN
+SKIPIF NETSNMP_DISABLE_APPS
+command -v python3 >/dev/null 2>&1 || SKIP "python3 is not available"
+
+cat <<'PY' > "$SNMP_TMPDIR/mock.py"
+import os, shlex, socket, subprocess, sys, threading
+
+apps, mibdirs, pfile = sys.argv[1], sys.argv[2], sys.argv[3]
+no_mibs = int(sys.argv[4])
+
+def ber_len(n):
+    if n < 0x80: return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, 'big')
+    return bytes([0x80 | len(b)]) + b
+def tlv(tag, val): return bytes([tag]) + ber_len(len(val)) + val
+def ber_int(n):
+    if n == 0: return tlv(0x02, b'\x00')
+    return tlv(0x02, n.to_bytes((n.bit_length() + 8) // 8, 'big', signed=True))
+def ber_oid(nums):
+    out = bytearray([nums[0] * 40 + nums[1]])
+    for x in nums[2:]:
+        if x == 0: out.append(0)
+        else:
+            p = []
+            while x: p.append(x & 0x7f); x >>= 7
+            for b in reversed(p[1:]): out.append(b | 0x80)
+            out.append(p[0])
+    return tlv(0x06, bytes(out))
+def parse_tlv(buf, pos):
+    tag = buf[pos]; l = buf[pos+1]; pos += 2
+    if l & 0x80:
+        nb = l & 0x7f; l = int.from_bytes(buf[pos:pos+nb], 'big'); pos += nb
+    return tag, buf[pos:pos+l], pos + l
+def get_req_id(pkt):
+    _, m, _ = parse_tlv(pkt, 0)
+    _, _, p = parse_tlv(m, 0)
+    _, _, p = parse_tlv(m, p)
+    _, pdu, _ = parse_tlv(m, p)
+    _, rid, _ = parse_tlv(pdu, 0)
+    return int.from_bytes(rid, 'big', signed=True)
+def build_resp(rid, vbs):
+    vb_seq = tlv(0x30, b''.join(tlv(0x30, ber_oid(o) + v) for o, v in vbs))
+    return tlv(0x30, ber_int(1) + tlv(0x04, b'public') + tlv(0xa2, ber_int(rid) + ber_int(0) + ber_int(0) + vb_seq))
+
+def run_mock(handler, cmd):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]; sock.settimeout(0.2)
+    stop = threading.Event(); calls = [0]
+    def srv():
+        while not stop.is_set():
+            try: data, addr = sock.recvfrom(4096)
+            except socket.timeout: continue
+            calls[0] += 1
+            r = handler(get_req_id(data), calls[0])
+            if r is not None: sock.sendto(r, addr)
+    t = threading.Thread(target=srv, daemon=True); t.start()
+    env = os.environ.copy()
+    env['SNMP_PERSISTENT_FILE'] = pfile
+    env['MIBDIRS'] = mibdirs
+    env['MIBS'] = '+ALL'
+    analyzer = shlex.split(os.environ.get('DYNAMIC_ANALYZER', ''))
+    try:
+        r = subprocess.run(analyzer + [c.replace('PORT', str(port)) for c in cmd],
+                           capture_output=True, text=True,
+                           timeout=(30 if analyzer else 5), env=env)
+        assert 'Sanitizer' not in r.stderr and 'runtime error' not in r.stderr, r.stderr
+        assert r.returncode >= 0, (r.returncode, r.stderr)
+        return r.returncode, r.stdout, r.stderr, calls[0]
+    finally:
+        stop.set(); t.join(timeout=1); sock.close()
+
+ran = 0
+# #746: snmpwalk / snmpbulkwalk terminate cleanly on empty noError response
+for tool in ('snmpwalk', 'snmpbulkwalk'):
+    binp = os.path.join(apps, tool)
+    if os.access(binp, os.X_OK):
+        ran += 1
+        rc, _, _, n = run_mock(lambda rid, c: build_resp(rid, []),
+            [binp, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '127.0.0.1:PORT', '.1.3.6.1.2.1.1'])
+        assert rc == 0 and n <= 2, f'{tool} rc={rc} n={n}'
+
+# #1205: snmptable -Cf prints format specifiers literally
+st = os.path.join(apps, 'snmptable')
+if not no_mibs and os.access(st, os.X_OK):
+    ran += 1
+    def tbl_h(rid, c):
+        if c == 1:
+            return build_resp(rid, [
+                ([1,3,6,1,2,1,1,9,1,2,1], ber_oid([1,3,6,1])),
+                ([1,3,6,1,2,1,1,9,1,3,1], tlv(0x04, b'desc')),
+                ([1,3,6,1,2,1,1,9,1,4,1], tlv(0x43, b'\x01')),
+            ])
+        return build_resp(rid, [([1,3,6,1,2,1,1,9,1,2,1], b'\x82\x00')])
+    _, out, _, _ = run_mock(tbl_h,
+        [st, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cf', '%s%s%n', '127.0.0.1:PORT', 'SNMPv2-MIB::sysORTable'])
+    assert '%s%s%n' in out, out
+
+# #1206: snmpps handles empty VarBindList response without crash
+sp = os.path.join(apps, 'snmpps')
+if not no_mibs and os.access(sp, os.X_OK):
+    ran += 1
+    rc, _, err, _ = run_mock(lambda rid, c: build_resp(rid, []),
+        [sp, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '127.0.0.1:PORT'])
+    assert rc == 1 and 'no processes found' in err, (rc, err)
+
+# #1207: snmpstatus handles exception sysDescr.0 varbind cleanly
+ss = os.path.join(apps, 'snmpstatus')
+if os.access(ss, os.X_OK):
+    ran += 1
+    def st_h(rid, c):
+        if c == 1:
+            return build_resp(rid, [
+                ([1,3,6,1,2,1,1,1,0], b'\x80\x00'),
+                ([1,3,6,1,2,1,1,3,0], b'\x80\x00'),
+                ([1,3,6,1,2,1,4,3,0], b'\x80\x00'),
+                ([1,3,6,1,2,1,4,10,0], b'\x80\x00'),
+            ])
+        return build_resp(rid, [([1,3,6,1,2,1,2,2,1,8,1], b'\x82\x00')])
+    rc, _, err, _ = run_mock(st_h, [ss, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '127.0.0.1:PORT'])
+    assert rc == 0, (rc, err)
+
+# #1208: snmpnetstat -Cr handles exception and short-OID varbinds in route4pr() and routepr()
+sn = os.path.join(apps, 'snmpnetstat', 'snmpnetstat')
+if os.access(sn, os.X_OK):
+    ran += 1
+    def rt4_h(rid, c):
+        if c == 1: return build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')])
+        if c == 2: return build_resp(rid, [
+            ([1,3,6,1,2,1,4,24,4,1,5, 10,0], ber_int(1)),
+            ([1,3,6,1,2,1,4,24,4,1,6, 10,0], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,24,4,1,7, 10,0], b'\x81\x00'),
+        ])
+        if c == 3: return build_resp(rid, [
+            ([1,3,6,1,2,1,4,24,4,1,5, 10,0,0,0, 255,0,0,0, 0, 10,0,0,1], ber_int(1)),
+            ([1,3,6,1,2,1,4,24,4,1,6, 10,0,0,0, 255,0,0,0, 0, 10,0,0,1], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,24,4,1,7, 10,0,0,0, 255,0,0,0, 0, 10,0,0,1], b'\x81\x00'),
+        ])
+        return build_resp(rid, [([1,3,6,1,2,1,4,24,4,1,5, 10,0,0,0, 255,0,0,0, 0, 10,0,0,1], b'\x82\x00')])
+    rc, _, _, n = run_mock(rt4_h,
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '127.0.0.1:PORT'])
+    assert rc == 0 and n == 5, (rc, n)
+
+    def rt_h(rid, c):
+        if c == 1: return build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')])
+        if c == 2: return build_resp(rid, [([1,3,6,1,2,1,4,24,4,1,5], b'\x82\x00')])
+        if c == 3: return build_resp(rid, [
+            ([1,3,6,1,2,1,4,21,1,2, 10], ber_int(1)),
+            ([1,3,6,1,2,1,4,21,1,7, 10], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,8, 10], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,9, 10], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,11, 10], b'\x80\x00'),
+        ])
+        if c == 4: return build_resp(rid, [
+            ([1,3,6,1,2,1,4,21,1,2, 10,0,0,0], ber_int(1)),
+            ([1,3,6,1,2,1,4,21,1,7, 10,0,0,0], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,8, 10,0,0,0], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,9, 10,0,0,0], b'\x80\x00'),
+            ([1,3,6,1,2,1,4,21,1,11, 10,0,0,0], b'\x80\x00'),
+        ])
+        return build_resp(rid, [([1,3,6,1,2,1,4,21,1,2, 10,0,0,0], b'\x82\x00')])
+    rc, _, _, n = run_mock(rt_h,
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '-Cf', 'inet', '127.0.0.1:PORT'])
+    assert rc == 0 and n == 5, (rc, n)
+
+    # Empty VarBindList and repeated short OID must exit loop cleanly in route4pr()/routepr()
+    rc, _, _, n = run_mock(lambda rid, c: build_resp(rid, []) if c >= 2
+                           else build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')]),
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '127.0.0.1:PORT'])
+    assert rc == 0 and n <= 4, (rc, n)
+
+    rc, _, _, n = run_mock(lambda rid, c: build_resp(rid, [([1,3,6,1,2,1,4,24,4,1,5, 10], ber_int(1))]) if c >= 2
+                           else build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')]),
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '127.0.0.1:PORT'])
+    assert rc == 0 and n <= 4, (rc, n)
+
+    def rt_empty_h(rid, c):
+        if c == 1: return build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')])
+        if c == 2: return build_resp(rid, [([1,3,6,1,2,1,4,24,4,1,5], b'\x82\x00')])
+        return build_resp(rid, [])
+    rc, _, _, n = run_mock(rt_empty_h,
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '-Cf', 'inet', '127.0.0.1:PORT'])
+    assert rc == 0 and n <= 4, (rc, n)
+
+    def rt_repeat_h(rid, c):
+        if c == 1: return build_resp(rid, [([1,3,6,1,2,1,4,24,7,1,7], b'\x82\x00')])
+        if c == 2: return build_resp(rid, [([1,3,6,1,2,1,4,24,4,1,5], b'\x82\x00')])
+        return build_resp(rid, [([1,3,6,1,2,1,4,21,1,2, 10], ber_int(1))])
+    rc, _, _, n = run_mock(rt_repeat_h,
+        [sn, '-v2c', '-c', 'public', '-r', '0', '-t', '1', '-Cr', '-Cn', '-Cf', 'inet', '127.0.0.1:PORT'])
+    assert rc == 0 and n <= 5, (rc, n)
+
+assert ran > 0, 'No CLI tools executed'
+print('ALL_OK')
+PY
+
+no_mibs=0
+ISDEFINED NETSNMP_DISABLE_MIB_LOADING && no_mibs=1
+NEWOUTPUTFILE
+python3 "$SNMP_TMPDIR/mock.py" "$builddir/apps" "${srcdir}/mibs" "$SNMP_TMPDIR/p.conf" "$no_mibs" > "$junkoutputfile" 2>&1
+
+CHECK "^ALL_OK$"
+CHECKCOUNT 0 "Sanitizer"
+CHECKCOUNT 0 "runtime error"
+
+FINISHED

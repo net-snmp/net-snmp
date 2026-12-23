@@ -17067,12 +17067,25 @@ printf '%s\n' "#define NETSNMP_USE_MYSQL 1" >>confdefs.h
 fi
 
 ##
-# Protect against CFLAGS with -Werror which causes failures for some tests
-#   (e.g. it causes type mismatches in the AC_CV_FUNCS call)
+# Protect against CFLAGS warning options (such as -Werror) which can cause
+# configure checks to fail or suppress configure -Werror probes.
 ##
-noerr_CFLAGS="$CFLAGS"
-CFLAGS=`echo $CFLAGS | sed 's/-Werror[^ ]*//g'`
-CFLAGS_without_Werror=$CFLAGS
+warn_CFLAGS=
+filtered_CFLAGS=
+for cflag in $CFLAGS; do
+    case "$cflag" in
+        -Wa,*|-Wl,*|-Wp,*)
+            filtered_CFLAGS="${filtered_CFLAGS:+$filtered_CFLAGS }$cflag"
+            ;;
+        -w|-W*)
+            warn_CFLAGS="${warn_CFLAGS:+$warn_CFLAGS }$cflag"
+            ;;
+        *)
+            filtered_CFLAGS="${filtered_CFLAGS:+$filtered_CFLAGS }$cflag"
+            ;;
+    esac
+done
+CFLAGS="$filtered_CFLAGS"
 export CFLAGS
 # -*- autoconf -*-
 #
@@ -35320,7 +35333,29 @@ printf %s "checking how to printf a size_t... " >&6; }
       long)
         netsnmp_PRIz="l";;
       "long long")
-        netsnmp_PRIz="I64";;
+        cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#include <stdio.h>
+int
+main (void)
+{
+
+#if !(defined(_UCRT) || (defined(__USE_MINGW_ANSI_STDIO) && __USE_MINGW_ANSI_STDIO))
+#error legacy msvcrt stdio
+#endif
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+  netsnmp_PRIz="ll"
+else case e in #(
+  e) netsnmp_PRIz="I64" ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext;;
       *)
         as_fn_error $? "underlying type of size_t not known" "$LINENO" 5;;
     esac
@@ -38909,9 +38944,11 @@ printf '%s\n' "$as_me: not updating unwritable cache $cache_file" >&6;}
 fi
 rm -f confcache
 ##
-# Add back in the original CFLAGS setting
+# Re-append any stripped warning flags to CFLAGS in original order
 ##
-CFLAGS="$noerr_CFLAGS ${CFLAGS#$CFLAGS_without_Werror}"
+if test -n "$warn_CFLAGS"; then
+    CFLAGS="${CFLAGS:+$CFLAGS }$warn_CFLAGS"
+fi
 export CFLAGS
 
 #

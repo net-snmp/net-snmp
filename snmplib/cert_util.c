@@ -2809,6 +2809,19 @@ _map_free(void *map, void *context)
 }
 
 static int
+_compare_fingerprints(const char *lhs, const char *rhs)
+{
+    if (lhs == rhs)
+        return 0;
+    if (NULL == lhs)
+        return -1;
+    if (NULL == rhs)
+        return 1;
+
+    return strcmp(lhs, rhs);
+}
+
+static int
 _map_compare(const void *p, const void *q)
 {
     const netsnmp_cert_map *lhs = p, *rhs = q;
@@ -2820,7 +2833,7 @@ _map_compare(const void *p, const void *q)
     else if (lhs->priority > rhs->priority)
         return 1;
 
-    return strcmp(lhs->fingerprint, rhs->fingerprint);
+    return _compare_fingerprints(lhs->fingerprint, rhs->fingerprint);
 }
 
 static int
@@ -2831,7 +2844,7 @@ _map_fp_compare(const void *p, const void *q)
 
     netsnmp_assert((lhs != NULL) && (rhs != NULL));
 
-    if ((rc = strcmp(lhs->fingerprint, rhs->fingerprint)) != 0)
+    if ((rc = _compare_fingerprints(lhs->fingerprint, rhs->fingerprint)) != 0)
         return rc;
 
     if (lhs->priority < rhs->priority)
@@ -2848,6 +2861,11 @@ _map_fp_ncompare(const void *p, const void *q)
     const netsnmp_cert_map *lhs = p, *rhs = q;
 
     netsnmp_assert((lhs != NULL) && (rhs != NULL));
+
+    if (NULL == rhs->fingerprint)
+        return lhs->fingerprint ? 1 : 0;
+    if (NULL == lhs->fingerprint)
+        return -1;
 
     return strncmp(lhs->fingerprint, rhs->fingerprint,
                    strlen(rhs->fingerprint));
@@ -3035,6 +3053,10 @@ netsnmp_certToTSN_parse_common(char **line)
     } else {
         map->fingerprint =
             netsnmp_openssl_cert_get_fingerprint(tmpcert->ocert, NS_HASH_SHA1);
+    }
+    if (NULL == map->fingerprint) {
+        netsnmp_config_error("could not obtain certificate fingerprint");
+        goto end;
     }
     
     if (NULL == *line) {

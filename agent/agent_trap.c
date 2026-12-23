@@ -92,6 +92,30 @@ struct trap_sink {
 
 struct trap_sink *sinks = NULL;
 
+struct trap_sink_iter {
+    struct trap_sink *next;
+    struct trap_sink_iter *prev;
+};
+
+static struct trap_sink_iter *_active_trap_sink_iters = NULL;
+
+static struct trap_sink *
+_trap_sink_unlink(struct trap_sink *sp, struct trap_sink *prev)
+{
+    struct trap_sink_iter *it;
+    struct trap_sink *next = sp->next;
+
+    for (it = _active_trap_sink_iters; it; it = it->prev) {
+        if (it->next == sp)
+            it->next = next;
+    }
+    if (prev)
+        prev->next = next;
+    else
+        sinks = next;
+    return next;
+}
+
 const oid       objid_enterprisetrap[] = { NETSNMP_NOTIFICATION_MIB };
 const oid       trap_version_id[] = { NETSNMP_SYSTEM_MIB };
 const int       enterprisetrap_len = OID_LENGTH(objid_enterprisetrap);
@@ -253,8 +277,9 @@ netsnmp_add_notification_session(netsnmp_session *ss, int pdutype,
  * xxx should probably also be using and unregister callback, similar to
  *     how registration is done.
  */
-void
-netsnmp_unregister_notification(const char *name, u_char len)
+static void
+_unregister_notification_for_session(const char *name, u_char len,
+                                     netsnmp_session *ss)
 {
     if (snmp_callback_available(SNMP_CALLBACK_APPLICATION,
                                 SNMPD_CALLBACK_UNREGISTER_NOTIFICATIONS) ==
@@ -263,7 +288,10 @@ netsnmp_unregister_notification(const char *name, u_char len)
          * something else wants to handle notification registrations 
          */
         struct agent_add_trap_args args;
+
+        memset(&args, 0, sizeof(args));
         DEBUGMSGTL(("trap", "removing callback trap sink\n"));
+        args.ss = ss;
         args.nameData = name;
         args.nameLen = len;
         snmp_call_callbacks(SNMP_CALLBACK_APPLICATION,
@@ -272,6 +300,12 @@ netsnmp_unregister_notification(const char *name, u_char len)
     } else
         NETSNMP_LOGONCE((LOG_WARNING,
                          "netsnmp_unregister_notification not supported\n"));
+}
+
+void
+netsnmp_unregister_notification(const char *name, u_char len)
+{
+    _unregister_notification_for_session(name, len, NULL);
 }
 
 int
@@ -293,7 +327,25 @@ handle_disconnect_packet(int operation, netsnmp_session *session, int reqid,
         snmp_log(LOG_WARNING,
                     "send_trap: re-opening of TCP connection is not supported.\n");
 
-        netsnmp_unregister_notification(session->paramName, strlen(session->paramName));
+        if (session->paramName)
+            _unregister_notification_for_session(session->paramName,
+                                                 strlen(session->paramName),
+                                                 session);
+        {
+            struct trap_sink *sp = sinks, *prev = NULL;
+
+            while (sp) {
+                if (sp->sesp == session) {
+                    struct trap_sink *next = _trap_sink_unlink(sp, prev);
+
+                    free(sp);
+                    sp = next;
+                    continue;
+                }
+                prev = sp;
+                sp = sp->next;
+            }
+        }
     }
     return 1;
 }
@@ -315,11 +367,7 @@ remove_trap_session(netsnmp_session * ss)
     DEBUGMSGTL(("trap", "removing trap sessions\n"));
     while (sp) {
         if (sp->sesp == ss) {
-            if (prev) {
-                prev->next = sp->next;
-            } else {
-                sinks = sp->next;
-            }
+            _trap_sink_unlink(sp, prev);
             /*
              * I don't believe you *really* want to close the session here;
              * it may still be in use for other purposes.  In particular this
@@ -420,13 +468,14 @@ netsnmp_create_v1v2_notification_session(const char *sink, const char* sinkport,
 
     netsnmp_cleanup_session(&session);
 
-    rc = netsnmp_add_closable_notification_session(sesp,
-                                                   !(t->flags & NETSNMP_TRANSPORT_FLAG_STREAM),
-                                                   pdutype,
+    rc = netsnmp_add_closable_notification_session(sesp, 1, pdutype,
                                                    (pdutype == SNMP_MSG_INFORM),
                                                    version, name, tag, profile);
-    if (0 == rc)
+    if (0 == rc) {
+        if (snmp_sess_pointer(sesp) != NULL)
+            snmp_close(sesp);
         return NULL;
+    }
 
     return sesp;
 }
@@ -473,12 +522,11 @@ create_trap_session(char *sink, u_short sinkport,
 void
 snmpd_free_trapsinks(void)
 {
-    struct trap_sink *sp = sinks;
+    struct trap_sink *sp;
     DEBUGMSGTL(("trap", "freeing trap sessions\n"));
-    while (sp) {
-        sinks = sinks->next;
+    while ((sp = sinks) != NULL) {
+        _trap_sink_unlink(sp, NULL);
         free_trap_session(sp);
-        sp = sinks;
     }
 }
 
@@ -850,6 +898,7 @@ netsnmp_send_traps(int trap, int specific,
     in_addr_t             *pdu_in_addr_t;
     u_long                 uptime;
     struct trap_sink *sink;
+    struct trap_sink_iter sink_iter;
     const char            *v1trapaddress;
     int                    res = 0;
 
@@ -1038,7 +1087,10 @@ netsnmp_send_traps(int trap, int specific,
      *   and call the trap callback routines,
      *   providing an appropriately formatted PDU in each case
      */
-    for (sink = sinks; sink; sink = sink->next) {
+    sink_iter.prev = _active_trap_sink_iters;
+    _active_trap_sink_iters = &sink_iter;
+    for (sink = sinks; sink; sink = sink_iter.next) {
+        sink_iter.next = sink->next;
 #ifndef NETSNMP_DISABLE_SNMPV1
         if (sink->version == SNMP_VERSION_1) {
             if (template_v1pdu &&
@@ -1053,6 +1105,7 @@ netsnmp_send_traps(int trap, int specific,
             send_trap_to_sess(sink->sesp, template_v2pdu);
         }
     }
+    _active_trap_sink_iters = sink_iter.prev;
 #ifndef NETSNMP_DISABLE_SNMPV1
     if (template_v1pdu)
         snmp_call_callbacks(SNMP_CALLBACK_APPLICATION,
@@ -1250,7 +1303,7 @@ send_trap_to_sess(netsnmp_session * sess, netsnmp_pdu *template_pdu)
     }
     DEBUGIF("trap") {
         struct session_list *sessp = snmp_sess_pointer(sess);
-        netsnmp_transport *t = sessp->transport;
+        netsnmp_transport *t = sessp ? sessp->transport : NULL;
         const void *dst = template_pdu->transport_data;
         const int dst_len = template_pdu->transport_data_length;
         char *peer = NULL;
@@ -1325,14 +1378,17 @@ send_trap_to_sess(netsnmp_session * sess, netsnmp_pdu *template_pdu)
     }
 
     if (result == 0) {
-        snmp_sess_perror("snmpd: send_trap", sess);
+        if (snmp_sess_pointer(sess) != NULL)
+            snmp_sess_perror("snmpd: send_trap", sess);
+        else
+            snmp_log(LOG_ERR, "snmpd: send_trap: session closed\n");
         snmp_free_pdu(pdu);
         /** trap stats for failure handled in callback */
     } else {
         snmp_increment_statistic(STAT_SNMPOUTTRAPS);
         snmp_increment_statistic(STAT_SNMPOUTPKTS);
 #ifndef NETSNMP_NO_TRAP_STATS
-        if (sess->trap_stats) {
+        if (snmp_sess_pointer(sess) != NULL && sess->trap_stats) {
             sess->trap_stats->sent_last_sent = netsnmp_get_agent_uptime();
             ++sess->trap_stats->sent_count;
             _dump_trap_stats(sess);
@@ -1731,6 +1787,9 @@ netsnmp_create_v3user_notification_session(const char *dest, const char *user,
     if ((rc = netsnmp_sess_config_and_open_transport(&session, transport))
         != SNMPERR_SUCCESS) {
         DEBUGMSGTL(("trap:v3user_notif_sess", "config/open failed\n"));
+        if (transport->f_close)
+            transport->f_close(transport);
+        netsnmp_transport_free(transport);
         goto bail;
     }
 
@@ -1740,15 +1799,13 @@ netsnmp_create_v3user_notification_session(const char *dest, const char *user,
         goto bail;
     }
 
-    if (netsnmp_add_closable_notification_session(ss,
-                                                  !(transport->flags & NETSNMP_TRANSPORT_FLAG_STREAM),
-                                                  pdutype,
-                                                  (pdutype == SNMP_MSG_INFORM),
-                                                  ss->version, notif_name, notif_tag,
-                                                  notif_profile) != 1) {
+    if (netsnmp_add_closable_notification_session(ss, 1, pdutype,
+            (pdutype == SNMP_MSG_INFORM), ss->version, notif_name, notif_tag,
+            notif_profile) != 1) {
         DEBUGMSGTL(("trap:v3user_notif_sess", "add notification failed\n"));
-        snmp_close(ss);
-        return NULL;
+        if (snmp_sess_pointer(ss) != NULL)
+            snmp_close(ss);
+        ss = NULL;
     }
 
   bail:
@@ -1842,6 +1899,9 @@ snmpd_parse_config_trapsess(const char *word, char *cptr)
         != SNMPERR_SUCCESS) {
         session.s_snmp_errno = rc;
         session.s_errno = 0;
+        if (transport->f_close)
+            transport->f_close(transport);
+        netsnmp_transport_free(transport);
         for (; argn > 0; argn--)
             free(argv[argn - 1]);
         goto cleanup;
@@ -1878,11 +1938,12 @@ snmpd_parse_config_trapsess(const char *word, char *cptr)
                                 NETSNMP_DS_LIB_DISABLE_V1))
         traptype = SNMP_MSG_TRAP;
 #endif
-    netsnmp_add_closable_notification_session(ss,
-                                              !(transport->flags & NETSNMP_TRANSPORT_FLAG_STREAM),
-                                              traptype,
-                                              (traptype == SNMP_MSG_INFORM),
-                                              ss->version, name, tag, profile);
+    if (netsnmp_add_closable_notification_session(ss, 1, traptype,
+            (traptype == SNMP_MSG_INFORM), ss->version, name, tag,
+            profile) != 1) {
+        if (snmp_sess_pointer(ss) != NULL)
+            snmp_close(ss);
+    }
 
   cleanup:
     netsnmp_cleanup_session(&session);

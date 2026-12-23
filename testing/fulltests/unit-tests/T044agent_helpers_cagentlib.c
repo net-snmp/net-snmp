@@ -353,6 +353,155 @@ init_snmp("snmpd");
 }
 #endif
 
+/*
+ * 5. netsnmp_get_cache_handler() / netsnmp_cache_create() failure handling (#880)
+ */
+{
+    static const oid cache_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 9999, 2 };
+    netsnmp_mib_handler *ch;
+
+    ch = netsnmp_get_cache_handler(30, NULL, NULL, cache_oid, 0);
+    OK(ch == NULL,
+       "netsnmp_get_cache_handler rejects non-NULL rootoid with zero len");
+    ch = netsnmp_get_cache_handler(30, NULL, NULL, cache_oid, -1);
+    OK(ch == NULL,
+       "netsnmp_get_cache_handler rejects negative rootoid_len cleanly");
+    ch = netsnmp_get_cache_handler(30, NULL, NULL, cache_oid,
+                                   OID_LENGTH(cache_oid));
+    OK(ch != NULL && ch->myvoid != NULL,
+       "netsnmp_get_cache_handler succeeds with valid cache OID");
+    netsnmp_handler_free(ch);
+}
+
+/*
+ * 6. netsnmp_table_build_result() resets output OID on failure
+ */
+#ifndef NETSNMP_FEATURE_REMOVE_TABLE_BUILD_RESULT
+{
+    oid                           root_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 9999, 3 };
+    netsnmp_handler_registration  reginfo;
+    netsnmp_request_info          reqinfo;
+    netsnmp_table_request_info    table_info;
+    netsnmp_variable_list         vb, idx;
+    long                          idx_val = 7;
+    long                          res_val = 42;
+    int                           rc;
+
+    memset(&reginfo, 0, sizeof(reginfo));
+    memset(&reqinfo, 0, sizeof(reqinfo));
+    memset(&table_info, 0, sizeof(table_info));
+    memset(&vb, 0, sizeof(vb));
+    memset(&idx, 0, sizeof(idx));
+
+    snmp_set_var_typed_value(&idx, ASN_INTEGER, (u_char *)&idx_val,
+                             sizeof(idx_val));
+    table_info.colnum = 2;
+    table_info.indexes = &idx;
+
+    vb.name = calloc(3, sizeof(oid));
+    OK(vb.name != NULL, "calloc allocated temporary var->name OID buffer");
+    if (vb.name) {
+        vb.name[0] = 1;
+        vb.name[1] = 3;
+        vb.name[2] = 6;
+        vb.name_length = 3;
+    }
+
+    reginfo.rootoid = root_oid;
+    reginfo.rootoid_len = OID_LENGTH(root_oid);
+    reqinfo.requestvb = &vb;
+
+    OK(netsnmp_table_build_result(NULL, &reqinfo, &table_info, ASN_INTEGER,
+                                  (u_char *)&res_val, sizeof(res_val)) ==
+       SNMPERR_GENERR,
+       "netsnmp_table_build_result rejects NULL reginfo");
+    reqinfo.requestvb = NULL;
+    OK(netsnmp_table_build_result(&reginfo, &reqinfo, &table_info, ASN_INTEGER,
+                                  (u_char *)&res_val, sizeof(res_val)) ==
+       SNMPERR_GENERR,
+       "netsnmp_table_build_result rejects NULL requestvb");
+
+    reqinfo.requestvb = &vb;
+    reginfo.rootoid_len = MAX_OID_LEN;
+    rc = netsnmp_table_build_result(&reginfo, &reqinfo, &table_info,
+                                    ASN_INTEGER, (u_char *)&res_val,
+                                    sizeof(res_val));
+    OK(rc == SNMPERR_GENERR && vb.name == vb.name_loc && vb.name_length == 0,
+       "netsnmp_table_build_result resets vb->name and length on OID failure");
+
+    reginfo.rootoid_len = OID_LENGTH(root_oid);
+    rc = netsnmp_table_build_result(&reginfo, &reqinfo, &table_info,
+                                    ASN_OCTET_STR, NULL, 4);
+    OK(rc == SNMPERR_GENERR && vb.val.string == NULL && vb.val_len == 0,
+       "netsnmp_table_build_result propagates snmp_set_var_typed_value() error");
+
+    rc = netsnmp_table_build_result(&reginfo, &reqinfo, &table_info,
+                                    ASN_INTEGER, (u_char *)&res_val,
+                                    sizeof(res_val));
+    OK(rc == SNMPERR_SUCCESS && vb.name != NULL &&
+       vb.name_length == OID_LENGTH(root_oid) + 3 &&
+       vb.name[OID_LENGTH(root_oid) + 2] == 7 &&
+       vb.val.integer && *vb.val.integer == res_val,
+       "netsnmp_table_build_result builds valid result OID and value");
+
+    snmp_free_var_internals(&vb);
+    snmp_free_var_internals(&idx);
+}
+#endif
+
+#ifdef USING_AGENTX_MASTER_MODULE
+{
+    extern void agentx_parse_agentx_timeout(const char *token, char *cptr);
+    int prev_ax_timeout =
+        netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                           NETSNMP_DS_AGENT_AGENTX_TIMEOUT);
+    char t_neg[] = "-5";
+    char t_large[] = "1h";
+    char t_valid[] = "5";
+
+    netsnmp_ds_set_int(NETSNMP_DS_APPLICATION_ID,
+                       NETSNMP_DS_AGENT_AGENTX_TIMEOUT, 12345);
+    agentx_parse_agentx_timeout("agentXTimeout", t_neg);
+    OK(netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                          NETSNMP_DS_AGENT_AGENTX_TIMEOUT) == 12345,
+       "agentx_parse_agentx_timeout rejects negative values other than -1");
+
+    agentx_parse_agentx_timeout("agentXTimeout", t_large);
+    OK(netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                          NETSNMP_DS_AGENT_AGENTX_TIMEOUT) == INT_MAX,
+       "agentx_parse_agentx_timeout clamps 1h instead of wrapping negative");
+
+    agentx_parse_agentx_timeout("agentXTimeout", t_valid);
+    OK(netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                          NETSNMP_DS_AGENT_AGENTX_TIMEOUT) == 5000000,
+       "agentx_parse_agentx_timeout converts 5s to microseconds");
+
+    netsnmp_ds_set_int(NETSNMP_DS_APPLICATION_ID,
+                       NETSNMP_DS_AGENT_AGENTX_TIMEOUT, prev_ax_timeout);
+}
+#endif
+
+#ifdef USING_SCTP_MIB_SCTPTABLES_COMMON_MODULE
+{
+    extern void sctpAssocTable_delete_invalid(netsnmp_container *);
+    extern void sctpAssocRemAddrTable_delete_invalid(netsnmp_container *);
+    extern void sctpAssocLocalAddrTable_delete_invalid(netsnmp_container *);
+    netsnmp_container *dummy = netsnmp_container_find("binary_array");
+
+    OK(dummy != NULL, "allocated dummy binary_array container for SCTP test");
+    netsnmp_container_free_list();
+    sctpAssocTable_delete_invalid(NULL);
+    sctpAssocRemAddrTable_delete_invalid(NULL);
+    sctpAssocLocalAddrTable_delete_invalid(NULL);
+    sctpAssocTable_delete_invalid(dummy);
+    sctpAssocRemAddrTable_delete_invalid(dummy);
+    sctpAssocLocalAddrTable_delete_invalid(dummy);
+    if (dummy)
+        CONTAINER_FREE(dummy);
+    OK(1, "sctp-mib invalid-row cleanup handles NULL container and lifo alloc failure");
+}
+#endif
+
 snmp_shutdown("snmpd");
 shutdown_agent();
 

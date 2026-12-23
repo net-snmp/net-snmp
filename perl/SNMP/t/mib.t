@@ -36,7 +36,7 @@ BEGIN {
 $SNMP::save_descriptions = 1;
 
 use Test;
-BEGIN {plan tests => 38}
+BEGIN {plan tests => 40}
 use SNMP;
 use Data::Dumper;
 
@@ -241,5 +241,17 @@ ok($$ranges[0]{low} == 0);
 ok($$ranges[0]{high} == 0);
 ok($$ranges[1]{low} == 484);
 ok($$ranges[1]{high} == 2147483647);
+
+######################################################################
+# #914 / #915: handle untied %SNMP::MIB without NULL dereference
+{
+    my $mib_node = $SNMP::MIB{system};
+    ok(defined($mib_node));
+    local %SNMP::MIB = ();
+    my $p = $mib_node->{parent};
+    my $n = $mib_node->{nextNode};
+    my $c = $mib_node->{children};
+    ok(!defined($p) && !defined($n) && ref($c) eq 'ARRAY' && @$c == 0);
+}
 
 snmptest_cleanup();

@@ -168,16 +168,26 @@ _collect_invalid_arp_ctx(void *p, void *q)
     inetNetToMediaTable_rowreq_ctx *ctx = p;
     _collect_ctx *cctx = q;
 
-    if (ctx->data->generation != cctx->generation)
+    if (ctx && ctx->data && ctx->data->generation != cctx->generation)
         CONTAINER_INSERT(cctx->to_delete, ctx);
 }
 
-static void _arp_hook_gc(netsnmp_arp_access *access)
+void
+inetNetToMediaTable_arp_gc(netsnmp_arp_access *access)
 {
-    netsnmp_container *container = access->magic;
+    netsnmp_container *container;
     _collect_ctx cctx;
 
+    if (!access || !access->magic)
+        return;
+
+    container = access->magic;
     cctx.to_delete = netsnmp_container_find("lifo");
+    if (!cctx.to_delete) {
+        snmp_log(LOG_ERR,
+                 "unable to create lifo container in %s\n", __func__);
+        return;
+    }
     cctx.generation = access->generation;
 
     CONTAINER_FOR_EACH(container, _collect_invalid_arp_ctx, &cctx);
@@ -244,7 +254,7 @@ inetNetToMediaTable_container_init(netsnmp_container **container_ptr_ptr,
     arp_access = netsnmp_access_arp_create(
                            NETSNMP_ACCESS_ARP_CREATE_NOFLAGS,
                            _arp_hook_update,
-                           _arp_hook_gc,
+                           inetNetToMediaTable_arp_gc,
                            &cache->timeout,
                            &cache->flags,
                            &cache->expired);
