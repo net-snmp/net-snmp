@@ -48,11 +48,47 @@ int test_main(void);
 #ifdef USING_DISMAN_EVENT_MTETRIGGER_MODULE
 #include "disman/event/mteTrigger.h"
 #endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERTABLE_MODULE
+#include "disman/event/mteTriggerTable.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERCONF_MODULE
+#include "disman/event/mteTriggerConf.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE
+#include "disman/event/mteTriggerBooleanTable.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERDELTATABLE_MODULE
+#include "disman/event/mteTriggerDeltaTable.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGEREXISTENCETABLE_MODULE
+#include "disman/event/mteTriggerExistenceTable.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERTHRESHOLDTABLE_MODULE
+#include "disman/event/mteTriggerThresholdTable.h"
+#endif
 #ifdef USING_DISMAN_EVENT_MTEEVENT_MODULE
 #include "disman/event/mteEvent.h"
 #endif
+#ifdef USING_DISMAN_EVENT_MTEEVENTTABLE_MODULE
+#include "disman/event/mteEventTable.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTEEVENTCONF_MODULE
+#include "disman/event/mteEventConf.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTEEVENTNOTIFICATIONTABLE_MODULE
+#include "disman/event/mteEventNotificationTable.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTEEVENTSETTABLE_MODULE
+#include "disman/event/mteEventSetTable.h"
+#endif
 #ifdef USING_DISMAN_EVENT_MTEOBJECTS_MODULE
 #include "disman/event/mteObjects.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTEOBJECTSTABLE_MODULE
+#include "disman/event/mteObjectsTable.h"
+#endif
+#ifdef USING_DISMAN_EVENT_MTEOBJECTSCONF_MODULE
+#include "disman/event/mteObjectsConf.h"
 #endif
 #ifdef USING_DISMAN_SCHEDULE_SCHEDCORE_MODULE
 #include "disman/schedule/schedCore.h"
@@ -69,9 +105,14 @@ _t131_reconfig_scalar_cb(netsnmp_mib_handler *handler,
 {
     (void)handler;
     (void)reginfo;
-    (void)requests;
-    if (reqinfo->mode == MODE_SET_COMMIT)
-        free_config();
+    if (reqinfo->mode == MODE_SET_COMMIT && requests &&
+        requests->requestvb && requests->requestvb->val.integer) {
+        if (*requests->requestvb->val.integer == 1)
+            free_config();
+        else
+            snmp_call_callbacks(SNMP_CALLBACK_APPLICATION,
+                                SNMPD_CALLBACK_PRE_UPDATE_CONFIG, NULL);
+    }
     return SNMP_ERR_NOERROR;
 }
 #endif
@@ -1668,6 +1709,321 @@ test_main(void)
             if (cli_ss)
                 snmp_close(cli_ss);
         }
+
+#if defined(USING_DISMAN_EVENT_MTETRIGGERTABLE_MODULE) && \
+    defined(USING_DISMAN_EVENT_MTETRIGGERCONF_MODULE) && \
+    defined(USING_DISMAN_EVENT_MTEEVENTTABLE_MODULE) && \
+    defined(USING_DISMAN_EVENT_MTEEVENTCONF_MODULE) && \
+    defined(USING_DISMAN_EVENT_MTEOBJECTSTABLE_MODULE) && \
+    defined(USING_DISMAN_EVENT_MTEOBJECTSCONF_MODULE) && \
+    !defined(NETSNMP_NO_WRITE_SUPPORT) && \
+    !defined(NETSNMP_DISABLE_SET_SUPPORT)
+        /*
+         * 2g. Multi-varbind SET combining SNMPD_CALLBACK_PRE_UPDATE_CONFIG
+         *     (clear_mteTTable / clear_mteETable / clear_mteOTable) with
+         *     DisMan Event MIB column writes and RS_DESTROY must re-resolve
+         *     rows by index in MODE_SET_COMMIT instead of dereferencing or
+         *     double-freeing cached TABLE_CONTAINER_ROW pointers.
+         */
+        {
+            extern int handle_pdu(netsnmp_agent_session *asp);
+            extern netsnmp_agent_session *netsnmp_processing_set;
+            static const oid reconfig_oid[] = {
+                1, 3, 6, 1, 2, 1, 1, 99, 0
+            };
+            static const oid trig_cmt_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 2, 2, 1, 3,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                't', 'r', '_', 'u', 'a', 'f'
+            };
+            static const oid trig_del_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 2, 2, 1, 15,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                't', 'r', '_', 'd', 'e', 'l'
+            };
+#ifdef USING_DISMAN_EVENT_MTETRIGGERDELTATABLE_MODULE
+            static const oid trig_dwild_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 2, 3, 1, 2,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                't', 'r', '_', 'u', 'a', 'f'
+            };
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGEREXISTENCETABLE_MODULE
+            static const oid trig_eobj_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 2, 4, 1, 4,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                't', 'r', '_', 'u', 'a', 'f'
+            };
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE
+            static const oid trig_bval_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 2, 5, 1, 2,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                't', 'r', '_', 'u', 'a', 'f'
+            };
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERTHRESHOLDTABLE_MODULE
+            static const oid trig_trise_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 2, 6, 1, 2,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                't', 'r', '_', 'u', 'a', 'f'
+            };
+#endif
+            static const oid ev_ena_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 4, 2, 1, 4,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                'e', 'v', '_', 'u', 'a', 'f'
+            };
+            static const oid ev_del_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 4, 2, 1, 5,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                'e', 'v', '_', 'd', 'e', 'l'
+            };
+#ifdef USING_DISMAN_EVENT_MTEEVENTNOTIFICATIONTABLE_MODULE
+            static const oid ev_nobj_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 4, 3, 1, 3,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                'e', 'v', '_', 'u', 'a', 'f'
+            };
+#endif
+#ifdef USING_DISMAN_EVENT_MTEEVENTSETTABLE_MODULE
+            static const oid ev_sval_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 4, 4, 1, 3,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                'e', 'v', '_', 'u', 'a', 'f'
+            };
+#endif
+            static const oid ob_wild_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 3, 1, 1, 4,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                6, 'o', 'b', '_', 'u', 'a', 'f', 1
+            };
+            static const oid ob_del_oid[] = {
+                1, 3, 6, 1, 2, 1, 88, 1, 3, 1, 1, 5,
+                10, 's', 'n', 'm', 'p', 'd', '.', 'c', 'o', 'n', 'f',
+                6, 'o', 'b', '_', 'd', 'e', 'l', 1
+            };
+            char tr_uaf_name[] = "tr_uaf";
+            char tr_del_name[] = "tr_del";
+            netsnmp_handler_registration *sreg;
+            netsnmp_tdata_row *trow_u, *trow_d, *erow_u, *erow_d;
+            netsnmp_tdata_row *orow_u, *orow_d;
+            struct mteEvent *ev_u = NULL, *ev_d = NULL;
+            struct mteObject *ob_u = NULL, *ob_d = NULL;
+            netsnmp_pdu *mpdu;
+            netsnmp_agent_session *masp;
+            long val_reconf = 2, val_tv = TV_TRUE, val_dest = RS_DESTROY;
+#if defined(USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE) || \
+    defined(USING_DISMAN_EVENT_MTETRIGGERTHRESHOLDTABLE_MODULE) || \
+    defined(USING_DISMAN_EVENT_MTEEVENTSETTABLE_MODULE)
+            long val_bval = 7;
+#endif
+
+            init_mteTriggerTable();
+#ifdef USING_DISMAN_EVENT_MTETRIGGERDELTATABLE_MODULE
+            init_mteTriggerDeltaTable();
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGEREXISTENCETABLE_MODULE
+            init_mteTriggerExistenceTable();
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE
+            init_mteTriggerBooleanTable();
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERTHRESHOLDTABLE_MODULE
+            init_mteTriggerThresholdTable();
+#endif
+            init_mteEventTable();
+#ifdef USING_DISMAN_EVENT_MTEEVENTNOTIFICATIONTABLE_MODULE
+            init_mteEventNotificationTable();
+#endif
+#ifdef USING_DISMAN_EVENT_MTEEVENTSETTABLE_MODULE
+            init_mteEventSetTable();
+#endif
+            init_mteObjectsTable();
+            snmp_register_callback(SNMP_CALLBACK_APPLICATION,
+                                   SNMPD_CALLBACK_PRE_UPDATE_CONFIG,
+                                   clear_mteTTable, NULL);
+            snmp_register_callback(SNMP_CALLBACK_APPLICATION,
+                                   SNMPD_CALLBACK_PRE_UPDATE_CONFIG,
+                                   clear_mteETable, NULL);
+            snmp_register_callback(SNMP_CALLBACK_APPLICATION,
+                                   SNMPD_CALLBACK_PRE_UPDATE_CONFIG,
+                                   clear_mteOTable, NULL);
+
+            sreg = netsnmp_create_handler_registration(
+                "t131_reconfig_mte", _t131_reconfig_scalar_cb,
+                reconfig_oid, OID_LENGTH(reconfig_oid), HANDLER_CAN_RWRITE);
+            OK(sreg != NULL && netsnmp_register_handler(sreg) == SNMP_ERR_NOERROR,
+               "registered trigger scalar for DisMan Event COMMIT test");
+
+            trow_u = mteTrigger_createEntry("snmpd.conf", tr_uaf_name, 1);
+            trow_d = mteTrigger_createEntry("snmpd.conf", tr_del_name, 1);
+            erow_u = mteEvent_createEntry("snmpd.conf", "ev_uaf", 1);
+            erow_d = mteEvent_createEntry("snmpd.conf", "ev_del", 1);
+            orow_u = mteObjects_createEntry("snmpd.conf", "ob_uaf", 1, 1);
+            orow_d = mteObjects_createEntry("snmpd.conf", "ob_del", 1, 1);
+            if (trow_u && trow_u->data && trow_d && trow_d->data &&
+                erow_u && erow_u->data && erow_d && erow_d->data &&
+                orow_u && orow_u->data && orow_d && orow_d->data) {
+                ((struct mteTrigger *)trow_u->data)->flags |=
+                    MTE_TRIGGER_FLAG_VALID;
+                ((struct mteTrigger *)trow_d->data)->flags |=
+                    MTE_TRIGGER_FLAG_VALID;
+                ev_u = (struct mteEvent *)erow_u->data;
+                ev_u->flags |= MTE_EVENT_FLAG_VALID;
+                ev_d = (struct mteEvent *)erow_d->data;
+                ev_d->flags |= MTE_EVENT_FLAG_VALID;
+                ob_u = (struct mteObject *)orow_u->data;
+                ob_u->flags |= MTE_OBJECT_FLAG_VALID;
+                ob_d = (struct mteObject *)orow_d->data;
+                ob_d->flags |= MTE_OBJECT_FLAG_VALID;
+
+                mpdu = snmp_pdu_create(SNMP_MSG_SET);
+                if (mpdu) {
+#ifdef NETSNMP_DISABLE_SNMPV2C
+                    mpdu->version = SNMP_VERSION_3;
+#else
+                    mpdu->version = SNMP_VERSION_2c;
+#endif
+                    mpdu->flags |= UCD_MSG_FLAG_ALWAYS_IN_VIEW;
+                    snmp_pdu_add_variable(mpdu, reconfig_oid,
+                                          OID_LENGTH(reconfig_oid),
+                                          ASN_INTEGER, &val_reconf,
+                                          sizeof(val_reconf));
+                    snmp_pdu_add_variable(mpdu, trig_cmt_oid,
+                                          OID_LENGTH(trig_cmt_oid),
+                                          ASN_OCTET_STR, "after_clear", 11);
+                    snmp_pdu_add_variable(mpdu, trig_del_oid,
+                                          OID_LENGTH(trig_del_oid),
+                                          ASN_INTEGER, &val_dest,
+                                          sizeof(val_dest));
+#ifdef USING_DISMAN_EVENT_MTETRIGGERDELTATABLE_MODULE
+                    snmp_pdu_add_variable(mpdu, trig_dwild_oid,
+                                          OID_LENGTH(trig_dwild_oid),
+                                          ASN_INTEGER, &val_tv,
+                                          sizeof(val_tv));
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGEREXISTENCETABLE_MODULE
+                    snmp_pdu_add_variable(mpdu, trig_eobj_oid,
+                                          OID_LENGTH(trig_eobj_oid),
+                                          ASN_OCTET_STR, "eobj", 4);
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE
+                    snmp_pdu_add_variable(mpdu, trig_bval_oid,
+                                          OID_LENGTH(trig_bval_oid),
+                                          ASN_INTEGER, &val_bval,
+                                          sizeof(val_bval));
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERTHRESHOLDTABLE_MODULE
+                    snmp_pdu_add_variable(mpdu, trig_trise_oid,
+                                          OID_LENGTH(trig_trise_oid),
+                                          ASN_INTEGER, &val_bval,
+                                          sizeof(val_bval));
+#endif
+                    snmp_pdu_add_variable(mpdu, ev_ena_oid,
+                                          OID_LENGTH(ev_ena_oid),
+                                          ASN_INTEGER, &val_tv,
+                                          sizeof(val_tv));
+                    snmp_pdu_add_variable(mpdu, ev_del_oid,
+                                          OID_LENGTH(ev_del_oid),
+                                          ASN_INTEGER, &val_dest,
+                                          sizeof(val_dest));
+#ifdef USING_DISMAN_EVENT_MTEEVENTNOTIFICATIONTABLE_MODULE
+                    snmp_pdu_add_variable(mpdu, ev_nobj_oid,
+                                          OID_LENGTH(ev_nobj_oid),
+                                          ASN_OCTET_STR, "nobj", 4);
+#endif
+#ifdef USING_DISMAN_EVENT_MTEEVENTSETTABLE_MODULE
+                    snmp_pdu_add_variable(mpdu, ev_sval_oid,
+                                          OID_LENGTH(ev_sval_oid),
+                                          ASN_INTEGER, &val_bval,
+                                          sizeof(val_bval));
+#endif
+                    snmp_pdu_add_variable(mpdu, ob_wild_oid,
+                                          OID_LENGTH(ob_wild_oid),
+                                          ASN_INTEGER, &val_tv,
+                                          sizeof(val_tv));
+                    snmp_pdu_add_variable(mpdu, ob_del_oid,
+                                          OID_LENGTH(ob_del_oid),
+                                          ASN_INTEGER, &val_dest,
+                                          sizeof(val_dest));
+                    masp = init_agent_snmp_session(NULL, mpdu);
+                    snmp_free_pdu(mpdu);
+                } else {
+                    masp = NULL;
+                }
+                if (masp) {
+                    int rc = handle_pdu(masp);
+
+                    OK(rc == SNMP_ERR_NOERROR &&
+                       masp->status == SNMP_ERR_NOERROR &&
+                       netsnmp_tdata_row_first(trigger_table_data) == NULL &&
+                       netsnmp_tdata_row_first(event_table_data) == NULL &&
+                       netsnmp_tdata_row_first(objects_table_data) == NULL,
+                       "DisMan Event MODE_SET_COMMIT survives PRE_UPDATE_CONFIG");
+                    if (netsnmp_processing_set == masp)
+                        netsnmp_processing_set = NULL;
+                    free_agent_snmp_session(masp);
+                    /*
+                     * Preexisting clear_mteETable/clear_mteOTable unlink and
+                     * delete rows without freeing row->data.
+                     */
+                    free(ev_u);
+                    free(ev_d);
+                    free(ob_u);
+                    free(ob_d);
+                } else {
+                    OK(0, "setup DisMan Event PRE_UPDATE_CONFIG COMMIT test");
+                    mteTrigger_removeEntry(trow_u);
+                    mteTrigger_removeEntry(trow_d);
+                    mteEvent_removeEntry(erow_u);
+                    mteEvent_removeEntry(erow_d);
+                    mteObjects_removeEntry(orow_u);
+                    mteObjects_removeEntry(orow_d);
+                }
+            } else {
+                OK(0, "create DisMan Event rows for PRE_UPDATE_CONFIG COMMIT test");
+                if (trow_u)
+                    mteTrigger_removeEntry(trow_u);
+                if (trow_d)
+                    mteTrigger_removeEntry(trow_d);
+                if (erow_u)
+                    mteEvent_removeEntry(erow_u);
+                if (erow_d)
+                    mteEvent_removeEntry(erow_d);
+                if (orow_u)
+                    mteObjects_removeEntry(orow_u);
+                if (orow_d)
+                    mteObjects_removeEntry(orow_d);
+            }
+            if (sreg)
+                netsnmp_unregister_handler(sreg);
+            snmp_unregister_callback(SNMP_CALLBACK_APPLICATION,
+                                     SNMPD_CALLBACK_PRE_UPDATE_CONFIG,
+                                     clear_mteTTable, NULL, 1);
+            snmp_unregister_callback(SNMP_CALLBACK_APPLICATION,
+                                     SNMPD_CALLBACK_PRE_UPDATE_CONFIG,
+                                     clear_mteETable, NULL, 1);
+            snmp_unregister_callback(SNMP_CALLBACK_APPLICATION,
+                                     SNMPD_CALLBACK_PRE_UPDATE_CONFIG,
+                                     clear_mteOTable, NULL, 1);
+            shutdown_mteTriggerTable();
+#ifdef USING_DISMAN_EVENT_MTETRIGGERBOOLEANTABLE_MODULE
+            shutdown_mteTriggerBooleanTable();
+#endif
+#ifdef USING_DISMAN_EVENT_MTETRIGGERTHRESHOLDTABLE_MODULE
+            shutdown_mteTriggerThresholdTable();
+#endif
+            shutdown_mteEventTable();
+#ifdef USING_DISMAN_EVENT_MTEEVENTNOTIFICATIONTABLE_MODULE
+            shutdown_mteEventNotificationTable();
+#endif
+#ifdef USING_DISMAN_EVENT_MTEEVENTSETTABLE_MODULE
+            shutdown_mteEventSetTable();
+#endif
+            shutdown_mteObjectsTable();
+        }
+#endif
 
         if (ag_srv)
             snmp_close(ag_srv);

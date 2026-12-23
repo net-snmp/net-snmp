@@ -263,13 +263,19 @@ mteEventSetTable_handler(netsnmp_mib_handler *handler,
          *  (reasonably) safe to apply them in the Commit phase
          */
         for (request = requests; request; request = request->next) {
+            netsnmp_tdata_row *row;
+
             if (request->processed)
                 continue;
 
-            entry = (struct mteEvent *) netsnmp_tdata_extract_entry(request);
+            tinfo = netsnmp_extract_table_info(request);
+            if (!tinfo || !tinfo->indexes)
+                continue;
+            row = netsnmp_tdata_row_get_byidx(event_table_data,
+                                              tinfo->indexes);
+            entry = (struct mteEvent *)netsnmp_tdata_row_entry(row);
             if (!entry)
                 continue;
-            tinfo = netsnmp_extract_table_info(request);
 
             switch (tinfo->colnum) {
             case COLUMN_MTEEVENTSETOBJECT:

@@ -405,10 +405,14 @@ mteTriggerTable_handler(netsnmp_mib_handler *handler,
             if (request->processed)
                 continue;
 
-            entry = (struct mteTrigger *) netsnmp_tdata_extract_entry(request);
+            tinfo = netsnmp_extract_table_info(request);
+            if (!tinfo || !tinfo->indexes)
+                continue;
+            row = netsnmp_tdata_row_get_byidx(trigger_table_data,
+                                              tinfo->indexes);
+            entry = (struct mteTrigger *)netsnmp_tdata_row_entry(row);
             if (!entry)
                 continue;
-            tinfo = netsnmp_extract_table_info(request);
 
             switch (tinfo->colnum) {
             case COLUMN_MTETRIGGERCOMMENT:
@@ -504,8 +508,6 @@ mteTriggerTable_handler(netsnmp_mib_handler *handler,
                     break;
 
                 case RS_DESTROY:
-                    row = (netsnmp_tdata_row *)
-                               netsnmp_tdata_extract_row(request);
                     netsnmp_remove_tdata_row(request, row);
                     mteTrigger_removeEntry(row);
                 }
