@@ -433,6 +433,32 @@ test_main(void)
            "_expObject_buildList skips short/overflow templates and copies suffix");
         snmp_free_varbind(qlist);
         snmp_free_varbind(tmpl);
+
+        {
+            oid root_max[MAX_OID_LEN];
+            oid tmpl_zero[5];
+            oid tmpl_one[6];
+
+            for (i = 0; i < MAX_OID_LEN; i++)
+                root_max[i] = 4;
+            for (i = 0; i < 6; i++) {
+                if (i < 5)
+                    tmpl_zero[i] = 5;
+                tmpl_one[i] = 6;
+            }
+            tmpl = NULL;
+            snmp_varlist_add_variable(&tmpl, tmpl_one, OID_LENGTH(tmpl_one),
+                                      ASN_INTEGER, NULL, 0);
+            snmp_varlist_add_variable(&tmpl, tmpl_zero, OID_LENGTH(tmpl_zero),
+                                      ASN_INTEGER, NULL, 0);
+            qlist = _expObject_buildList(root_max, MAX_OID_LEN, 5, tmpl);
+            OK(qlist != NULL && qlist->next_variable == NULL &&
+               qlist->name_length == MAX_OID_LEN &&
+               memcmp(qlist->name, root_max, sizeof(root_max)) == 0,
+               "_expObject_buildList handles root_len == MAX_OID_LEN without overrun");
+            snmp_free_varbind(qlist);
+            snmp_free_varbind(tmpl);
+        }
     }
 #endif
 

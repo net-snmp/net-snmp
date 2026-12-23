@@ -215,7 +215,6 @@ _expObject_buildList( oid *root, size_t root_len, size_t prefix_len,
     netsnmp_variable_list *query_list = NULL;
     netsnmp_variable_list *vp1,  *vp2 = NULL;
     oid    name[ MAX_OID_LEN ];
-    int i;
 
     if ( prefix_len ) {
         if ( root_len > MAX_OID_LEN )
@@ -226,14 +225,17 @@ _expObject_buildList( oid *root, size_t root_len, size_t prefix_len,
          *   necessary instance suffixes.
          */
         memset( name, 0, sizeof(name));
-        memcpy( name, root, root_len*sizeof(oid));
+        if ( root_len > 0 )
+            memcpy( name, root, root_len*sizeof(oid));
         for ( vp1 = template_list; vp1; vp1=vp1->next_variable ) {
             size_t sfx_len;
 
             if ( vp1->name_length < prefix_len )
                 continue;
             sfx_len = vp1->name_length - prefix_len;
-            if ( sfx_len > MAX_OID_LEN - root_len )
+            if ( sfx_len > 0 &&
+                 (root_len >= MAX_OID_LEN ||
+                  sfx_len > MAX_OID_LEN - root_len) )
                 continue;
             /*
              * Append a new varbind to the list for this object ...
@@ -254,8 +256,9 @@ _expObject_buildList( oid *root, size_t root_len, size_t prefix_len,
             /*
              * ... and set the OID using the template suffix
              */
-            for ( i=0; (size_t)i < sfx_len; i++)
-                name[ root_len+i ] = vp1->name[ prefix_len+i ];
+            if ( sfx_len > 0 )
+                memcpy( name + root_len, vp1->name + prefix_len,
+                        sfx_len * sizeof(oid) );
             snmp_set_var_objid( vp2, name, root_len+sfx_len );
         }
     } else {
