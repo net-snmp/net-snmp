@@ -303,6 +303,7 @@ int main(int argc, char **argv)
 
     netsnmp_cleanup_session(ss);
     SNMP_FREE(ss);
+    snmp_shutdown(app_name);
 
     return 0;
 }

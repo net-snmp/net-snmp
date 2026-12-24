@@ -574,6 +574,7 @@ main(int argc, char **argv)
     netsnmp_row_create(ss, var_list, rs_idx);
 
     netsnmp_cleanup_session(&session);
+    snmp_shutdown(NETSNMP_APPLICATION_CONFIG_TYPE);
     SOCK_CLEANUP;
     return 0;
 }
