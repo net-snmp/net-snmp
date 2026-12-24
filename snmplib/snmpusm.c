@@ -5305,7 +5305,16 @@ init_usm_conf(const char *app)
                                   usm_parse_config_usmUser, NULL, NULL);
     register_config_handler(app, "createUser",
                                   usm_parse_create_usmUser, NULL,
-                                  "username [-e ENGINEID] (MD5|SHA|SHA-512|SHA-384|SHA-256|SHA-224|default) authpassphrase [(DES|AES|default) [privpassphrase]]");
+                                  "username [-e ENGINEID] ("
+#ifndef NETSNMP_DISABLE_MD5
+                                  "MD5|"
+#endif
+                                  "SHA|SHA-512|SHA-384|SHA-256|SHA-224|"
+                                  "default) authpassphrase [("
+#ifndef NETSNMP_DISABLE_DES
+                                  "DES|"
+#endif
+                                  "AES|default) [privpassphrase]]");
 
     /*
      * we need to be called back later
@@ -5436,12 +5445,21 @@ init_usm(void)
                            free_engineID, NULL);
 
     register_config_handler("snmp", "defAuthType", snmpv3_authtype_conf,
-                            NULL, "MD5|SHA|SHA-512|SHA-384|SHA-256|SHA-224");
+                            NULL,
+#ifndef NETSNMP_DISABLE_MD5
+                            "MD5|"
+#endif
+                            "SHA|SHA-512|SHA-384|SHA-256|SHA-224");
     register_config_handler("snmp", "defPrivType", snmpv3_privtype_conf,
                             NULL,
+#ifndef NETSNMP_DISABLE_DES
                             "DES"
+#endif
 #ifdef HAVE_AES
-                            "|AES|AES-128"
+#ifndef NETSNMP_DISABLE_DES
+                            "|"
+#endif
+                            "AES|AES-128"
 #ifdef NETSNMP_DRAFT_BLUMENTHAL_AES_04
                             "|AES-192|AES-256"
 #endif /* NETSNMP_DRAFT_BLUMENTHAL_AES_04 */
