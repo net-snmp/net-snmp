@@ -258,15 +258,15 @@ main(int argc, char *argv[])
     } else if (status == STAT_TIMEOUT) {
         fprintf(stderr, "Timeout: No Response from %s\n",
                 session.peername);
-        goto out;
+        goto close_session;
     } else {                    /* status == STAT_ERROR */
         snmp_sess_perror("snmpstatus", ss);
         exitval = 2;
-        goto out;
+        goto close_session;
     }
 
     if (!response)
-        goto out;
+        goto close_session;
 
     exitval = 0;
 
@@ -407,6 +407,7 @@ main(int argc, char *argv[])
                down_interfaces, down_interfaces > 1 ? "s are" : " is");
     }
 
+close_session:
     snmp_close(ss);
 
 out:

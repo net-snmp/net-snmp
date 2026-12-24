@@ -239,8 +239,10 @@ main(int argc, char *argv[])
         }
     }
 
-    if (failures)
+    if (failures) {
+        snmp_free_pdu(pdu);
         goto close_session;
+    }
 
     exitval = 0;
 
