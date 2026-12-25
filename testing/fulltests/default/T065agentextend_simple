@@ -12,6 +12,8 @@ SKIPIFNOT USING_UTILITIES_EXECUTE_MODULE
 # make sure snmpget can be executed
 SNMPGET="${SNMP_UPDIR}/apps/snmpget"
 [ -x "$SNMPGET" ] || SKIP snmpget not compiled
+SNMPGETNEXT="${SNMP_UPDIR}/apps/snmpgetnext"
+[ -x "$SNMPGETNEXT" ] || SKIP snmpgetnext not compiled
 
 snmp_version=v2c
 TESTCOMMUNITY=testcommunity
@@ -30,6 +32,10 @@ fi
 
 STARTAGENT
 
+# Cold-cache GETNEXT from beginning of nsExtendOutput2Table must reload and return line 1
+CAPTURE "$SNMPGETNEXT $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT .1.3.6.1.4.1.8072.1.3.2.4.1.2"
+CHECKORDIE "STRING: hello_world"
+
 # NET-SNMP-EXTEND-MIB::nsExtendOutput1Line."hello" = STRING: "hello_world"
 CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT .1.3.6.1.4.1.8072.1.3.2.3.1.1.$index"
 CHECKORDIE "STRING: hello_world"
@@ -41,6 +47,23 @@ CHECKORDIE "STRING: hello_world"
 #NET-SNMP-EXTEND-MIB::nsExtendOutLine."hello".1 = STRING: "hello_world"
 CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT .1.3.6.1.4.1.8072.1.3.2.4.1.2.$index.1"
 CHECKORDIE "STRING: hello_world"
+
+# Embedded NUL in index must not match "hello"
+CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT .1.3.6.1.4.1.8072.1.3.2.4.1.2.7.104.101.108.108.111.0.97.1"
+CHECK "No Such Instance currently exists"
+
+# Sub-identifier > 255 must not wrap modulo 256 to match "hello"
+if ! ISDEFINED EIGHTBIT_SUBIDS; then
+    CAPTURE "$SNMPGET -Ir $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT .1.3.6.1.4.1.8072.1.3.2.4.1.2.5.104.101.364.108.111.1"
+    CHECK "No Such Instance currently exists"
+
+    CAPTURE "$SNMPGET -Ir $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT .1.3.6.1.4.1.8072.1.3.2.3.1.1.5.104.101.364.108.111"
+    CHECK "No Such Instance currently exists"
+
+    # GETNEXT before "hello" with subid > 255 advances cleanly to "hello".1
+    CAPTURE "$SNMPGETNEXT -Ir $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT .1.3.6.1.4.1.8072.1.3.2.4.1.2.5.104.97.364.108.111.1"
+    CHECKORDIE "STRING: hello_world"
+fi
 
 #NET-SNMP-EXTEND-MIB::nsExtendOutNumLines."hello" = INTEGER: 1
 CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT .1.3.6.1.4.1.8072.1.3.2.3.1.3.$index"

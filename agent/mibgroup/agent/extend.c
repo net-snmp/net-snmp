@@ -548,7 +548,7 @@ _new_extension( char *exec_name, int exec_flags, extend_registration_block *ereg
         if (strlen( eptr1->token )  > strlen( exec_name ))
             break;
         if (strlen( eptr1->token ) == strlen( exec_name ) &&
-            strcmp( eptr1->token, exec_name ) > 0 )
+            memcmp( eptr1->token, exec_name, strlen( exec_name ) ) > 0 )
             break;
     }
     if ( eptr2 )
@@ -1335,6 +1335,32 @@ handle_nsExtendOutput1Table(netsnmp_mib_handler          *handler,
          *************************/
 
 
+static int
+_extend_cmp_index(const netsnmp_extend *eptr, const oid *index_oid,
+                  size_t index_oid_len)
+{
+    size_t token_len = strlen(eptr->token);
+    size_t i;
+
+    if (index_oid_len == 0)
+        return 1;
+    if ((oid)token_len < index_oid[0])
+        return -1;
+    if ((oid)token_len > index_oid[0])
+        return 1;
+
+    for (i = 0; i < token_len; i++) {
+        if (1 + i >= index_oid_len)
+            return 1;
+        if ((oid)(u_char)eptr->token[i] < index_oid[1 + i])
+            return -1;
+        if ((oid)(u_char)eptr->token[i] > index_oid[1 + i])
+            return 1;
+    }
+
+    return 0;
+}
+
 /*
  *  Locate the appropriate entry for a given request
  */
@@ -1345,12 +1371,10 @@ _extend_find_entry( netsnmp_request_info       *request,
 {
     netsnmp_extend            *eptr;
     extend_registration_block *ereg;
-    unsigned int line_idx;
+    unsigned int line_idx = 0;
     oid oid_buf[MAX_OID_LEN];
     int oid_len;
     int i;
-    char  *token;
-    size_t token_len;
 
     if (!request || !table_info || !table_info->indexes
                  || !table_info->indexes->next_variable) {
@@ -1365,13 +1389,17 @@ _extend_find_entry( netsnmp_request_info       *request,
      *  GET handling - find the exact entry being requested
      ***/
     if ( mode == MODE_GET ) {
+        long req_line;
+
         if (!table_info->indexes->val_len || !table_info->indexes->val.string)
             return NULL;
         DEBUGMSGTL(( "nsExtendTable:output2", "GET: %s / %ld\n ",
                       table_info->indexes->val.string,
                      *table_info->indexes->next_variable->val.integer));
         for ( eptr = ereg->ehead; eptr; eptr = eptr->next ) {
-            if ( !strcmp( eptr->token, (char *) table_info->indexes->val.string ))
+            if ( strlen( eptr->token ) == table_info->indexes->val_len &&
+                 !memcmp( eptr->token, table_info->indexes->val.string,
+                          table_info->indexes->val_len ))
                 break;
         }
 
@@ -1389,9 +1417,10 @@ _extend_find_entry( netsnmp_request_info       *request,
             /*
              * ...and check the line requested is valid
              */
-            line_idx = *table_info->indexes->next_variable->val.integer;
-            if (line_idx < 1 || line_idx > eptr->numlines)
+            req_line = *table_info->indexes->next_variable->val.integer;
+            if (req_line < 1 || req_line > eptr->numlines)
                 return NULL;
+            line_idx = (unsigned int)req_line;
         }
     }
 
@@ -1399,7 +1428,7 @@ _extend_find_entry( netsnmp_request_info       *request,
          *  GETNEXT handling - find the first suitable entry
          ***/
     else {
-        if (!table_info->indexes->val_len ) {
+        if (!table_info->index_oid_len) {
             DEBUGMSGTL(( "nsExtendTable:output2", "GETNEXT: first entry\n"));
             /*
              * Beginning of the table - find the first active
@@ -1409,81 +1438,42 @@ _extend_find_entry( netsnmp_request_info       *request,
                 if ((eptr->flags & NS_EXTEND_FLAGS_ACTIVE) &&
                     ((eptr->flags & NS_EXTEND_FLAGS_WRITEABLE)
                      ? (netsnmp_cache_check_expired( eptr->cache ) != 1)
-                     : (netsnmp_cache_check_and_reload( eptr->cache ) >= 0 ))) {
+                     : (netsnmp_cache_check_and_reload( eptr->cache ) >= 0 )) &&
+                    eptr->numlines >= 1) {
                     line_idx = 1;
                     break;
                 }
             }
         } else {
-            token     =  (char *) table_info->indexes->val.string;
-            token_len =  table_info->indexes->val_len;
-            line_idx  = *table_info->indexes->next_variable->val.integer;
-            DEBUGMSGTL(( "nsExtendTable:output2", "GETNEXT: %s / %d\n ",
-                          token, line_idx ));
-            /*
-             * Otherwise, find the first entry not earlier
-             * than the requested token...
-             */
-            for (eptr = ereg->ehead; eptr; eptr = eptr->next ) {
-                if ( strlen(eptr->token) > token_len )
-                    break;
-                if ( strlen(eptr->token) == token_len &&
-                     strcmp(eptr->token, token) >= 0 )
-                    break;
-            }
-            if (!eptr)
-                return NULL;    /* (assuming there is one) */
+            DEBUGMSGTL(( "nsExtendTable:output2", "GETNEXT\n"));
+            for (eptr = ereg->ehead; eptr; eptr = eptr->next) {
+                int cmp = _extend_cmp_index(eptr, table_info->index_oid,
+                                            table_info->index_oid_len);
+                size_t token_len = strlen(eptr->token);
 
-            /*
-             * ... and make sure it's active & the output is available
-             * (or use the first following entry that is)
-             */
-            for (    ; eptr; eptr = eptr->next ) {
-                if ((eptr->flags & NS_EXTEND_FLAGS_ACTIVE) &&
+                if (cmp < 0)
+                    continue;
+                if (!(eptr->flags & NS_EXTEND_FLAGS_ACTIVE) ||
                     ((eptr->flags & NS_EXTEND_FLAGS_WRITEABLE)
-                     ? (netsnmp_cache_check_expired( eptr->cache ) != 1)
-                     : (netsnmp_cache_check_and_reload( eptr->cache ) >= 0 ))) {
+                     ? (netsnmp_cache_check_expired(eptr->cache) == 1)
+                     : (netsnmp_cache_check_and_reload(eptr->cache) < 0)))
+                    continue;
+                if (eptr->numlines < 1)
+                    continue;
+                if (cmp > 0 || table_info->index_oid_len <= 1 + token_len) {
+                    line_idx = 1;
                     break;
                 }
-                line_idx = 1;
-            }
-
-            if (!eptr)
-                return NULL;    /* (assuming there is one) */
-
-            /*
-             *  If we're working with the same entry that was requested,
-             *  see whether we've reached the end of the output...
-             */
-            if (!strcmp( eptr->token, token )) {
-                if ( eptr->numlines <= line_idx ) {
-                    /*
-                     * ... and if so, move on to the first line
-                     * of the next (active and successful) entry.
-                     */
+                if (table_info->index_oid[1 + token_len] < 1) {
                     line_idx = 1;
-                    for (eptr = eptr->next ; eptr; eptr = eptr->next ) {
-                        if ((eptr->flags & NS_EXTEND_FLAGS_ACTIVE) &&
-                            ((eptr->flags & NS_EXTEND_FLAGS_WRITEABLE)
-                             ? (netsnmp_cache_check_expired(eptr->cache) != 1)
-                             : (netsnmp_cache_check_and_reload(eptr->cache)
-                                >= 0))) {
-                            break;
-                        }
-                    }
-                } else {
-                    /*
-                     * Otherwise just use the next line of this entry.
-                     */
-                    line_idx++;
+                    break;
                 }
-            }
-            else {
-                /*
-                 * If this is not the same entry that was requested,
-                 * then we should return the first line.
-                 */
-                line_idx = 1;
+                if (table_info->index_oid[1 + token_len] <
+                    (oid)eptr->numlines) {
+                    line_idx =
+                        (unsigned int)table_info->index_oid[1 + token_len] + 1;
+                    break;
+                }
             }
         }
         if (eptr) {
@@ -1493,7 +1483,7 @@ _extend_find_entry( netsnmp_request_info       *request,
                 token_len > MAX_OID_LEN - ereg->oid_len - 5)
                 return NULL;
 
-            DEBUGMSGTL(( "nsExtendTable:output2", "GETNEXT -> %s / %d\n ",
+            DEBUGMSGTL(( "nsExtendTable:output2", "GETNEXT -> %s / %u\n ",
                           eptr->token, line_idx));
             /*
              * Since we're processing a GETNEXT request,
@@ -1509,7 +1499,7 @@ _extend_find_entry( netsnmp_request_info       *request,
                                          /* string token index */
             oid_buf[ oid_len++ ] = token_len;
             for ( i=0; i < (int)token_len; i++ )
-                oid_buf[ oid_len+i ] = eptr->token[i];
+                oid_buf[ oid_len+i ] = (u_char)eptr->token[i];
             oid_len += token_len;
                                          /* plus line number */
             oid_buf[ oid_len++ ] = line_idx;
