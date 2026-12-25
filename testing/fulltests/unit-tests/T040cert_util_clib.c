@@ -10,8 +10,22 @@
 #if defined(NETSNMP_USE_OPENSSL) && defined(HAVE_LIBSSL) && defined(NETSNMP_TRANSPORT_TLSBASE_DOMAIN)
 #include <sys/stat.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <net-snmp/library/cert_util.h>
+#include <net-snmp/library/snmp_openssl.h>
 #include <net-snmp/library/snmpTLSBaseDomain.h>
+
+static int
+_t040_set_octet_str(ASN1_STRING *str, const void *data, size_t len)
+{
+#if defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x40100000L && \
+    !defined(LIBRESSL_VERSION_NUMBER) && !defined(LIBWOLFSSL_VERSION_HEX)
+    return ASN1_STRING_set1_data(str, (const uint8_t *)data, len);
+#else
+    return ASN1_STRING_set(str, data, (int)len);
+#endif
+}
 #endif
 
 int
@@ -140,6 +154,118 @@ run_t040(void)
                                  (void *)"020102030405060708090a0b0c0d0e0f1011121314");
         OK(cert == NULL || cert != NULL,
            "netsnmp_cert_find executes without error");
+    }
+
+    /* 4. Test _cert_get_san_type() NULL extraction, no-@ leak, and loop continuation */
+    {
+        static const unsigned char bad_ip[] = { 1, 2, 3 };
+        static const char bad_email[] = { (char)0xff };
+        static const char no_at_email[] = "noatsign";
+        static const char valid_dns[] = "Host.Example.COM";
+        static const char valid_email[] = "Alice@Example.COM";
+        X509 *cert = X509_new();
+        GENERAL_NAMES *sans = sk_GENERAL_NAME_new_null();
+        GENERAL_NAME *gn;
+        ASN1_OCTET_STRING *oct;
+        ASN1_IA5STRING *ia5;
+        netsnmp_cert_map map, peer;
+        char *extracted = NULL;
+        int rc = 0;
+
+        OK(cert != NULL && sans != NULL,
+           "allocated X509 and SANs for _cert_get_san_type test");
+        if (cert && sans) {
+            gn = GENERAL_NAME_new();
+            oct = ASN1_OCTET_STRING_new();
+            if (gn && oct && _t040_set_octet_str(oct, bad_ip, sizeof(bad_ip))) {
+                gn->type = GEN_IPADD;
+                gn->d.iPAddress = oct;
+                sk_GENERAL_NAME_push(sans, gn);
+            } else {
+                GENERAL_NAME_free(gn);
+                ASN1_OCTET_STRING_free(oct);
+            }
+
+            gn = GENERAL_NAME_new();
+            ia5 = ASN1_IA5STRING_new();
+            if (gn && ia5 &&
+                _t040_set_octet_str(ia5, bad_email, sizeof(bad_email))) {
+                gn->type = GEN_EMAIL;
+                gn->d.rfc822Name = ia5;
+                sk_GENERAL_NAME_push(sans, gn);
+            } else {
+                GENERAL_NAME_free(gn);
+                ASN1_IA5STRING_free(ia5);
+            }
+
+            gn = GENERAL_NAME_new();
+            ia5 = ASN1_IA5STRING_new();
+            if (gn && ia5 &&
+                _t040_set_octet_str(ia5, no_at_email,
+                                    sizeof(no_at_email) - 1)) {
+                gn->type = GEN_EMAIL;
+                gn->d.rfc822Name = ia5;
+                sk_GENERAL_NAME_push(sans, gn);
+            } else {
+                GENERAL_NAME_free(gn);
+                ASN1_IA5STRING_free(ia5);
+            }
+
+            gn = GENERAL_NAME_new();
+            ia5 = ASN1_IA5STRING_new();
+            if (gn && ia5 &&
+                _t040_set_octet_str(ia5, valid_email,
+                                    sizeof(valid_email) - 1)) {
+                gn->type = GEN_EMAIL;
+                gn->d.rfc822Name = ia5;
+                sk_GENERAL_NAME_push(sans, gn);
+            } else {
+                GENERAL_NAME_free(gn);
+                ASN1_IA5STRING_free(ia5);
+            }
+
+            gn = GENERAL_NAME_new();
+            ia5 = ASN1_IA5STRING_new();
+            if (gn && ia5 &&
+                _t040_set_octet_str(ia5, valid_dns, sizeof(valid_dns) - 1)) {
+                gn->type = GEN_DNS;
+                gn->d.dNSName = ia5;
+                sk_GENERAL_NAME_push(sans, gn);
+            } else {
+                GENERAL_NAME_free(gn);
+                ASN1_IA5STRING_free(ia5);
+            }
+
+            rc = X509_add1_ext_i2d(cert, NID_subject_alt_name, sans, 0,
+                                   X509V3_ADD_DEFAULT);
+            sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+            sans = NULL;
+        }
+        OK(rc == 1, "added SANs to test _cert_get_san_type fallback");
+
+        if (rc == 1) {
+            memset(&map, 0, sizeof(map));
+            memset(&peer, 0, sizeof(peer));
+            peer.ocert = cert;
+            peer.fingerprint = NETSNMP_REMOVE_CONST(char *, "testfp");
+            map.fingerprint = NETSNMP_REMOVE_CONST(char *, "testfp");
+
+            map.mapType = TSNM_tlstmCertSANRFC822Name;
+            extracted = netsnmp_openssl_extract_secname(&map, &peer);
+            OK(extracted && strcmp(extracted, "Alice@example.com") == 0,
+               "netsnmp_openssl_extract_secname skips failed and no-@ GEN_EMAIL SANs safely");
+            free(extracted);
+
+            map.mapType = TSNM_tlstmCertSANDNSName;
+            extracted = netsnmp_openssl_extract_secname(&map, &peer);
+            OK(extracted && strcmp(extracted, "host.example.com") == 0,
+               "netsnmp_openssl_extract_secname lowercases valid GEN_DNS");
+            free(extracted);
+        }
+        if (sans)
+            sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+        if (cert)
+            X509_free(cert);
     }
 
     snmp_shutdown("T040cert_util");

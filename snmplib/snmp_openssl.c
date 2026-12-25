@@ -471,7 +471,7 @@ _extract_oname(const GENERAL_NAME *oname)
                        oname->type));
             break;
     }
-    DEBUGMSGT(("9:openssl:cert:san", "san=%s\n", buf));
+    DEBUGMSGT(("9:openssl:cert:san", "san=%s\n", buf ? buf : "NULL"));
     if (buf)
         OPENSSL_free(buf);
 
@@ -893,28 +893,36 @@ _cert_get_san_type(X509 *ocert, int mapType)
             if ((TSNM_tlstmCertSANDNSName == mapType) ||
                 (TSNM_tlstmCertSANAny == mapType)) {
                 lower = buf = _extract_oname( oname );
-                break;
+                if (buf)
+                    break;
             }
         }
         else if (GEN_IPADD == oname->type) {
             if ((TSNM_tlstmCertSANIpAddress == mapType) ||
                 (TSNM_tlstmCertSANAny == mapType)) {
                 buf = _extract_oname(oname);
-                break;
+                if (buf)
+                    break;
             }
         }
         else if (GEN_EMAIL == oname->type) {
             if ((TSNM_tlstmCertSANRFC822Name == mapType) ||
                 (TSNM_tlstmCertSANAny == mapType)) {
                 buf = _extract_oname(oname);
-                lower = strchr(buf, '@');
-                if (NULL == lower) {
+                if (!buf) {
                     DEBUGMSGT(("openssl:secname:extract",
-                               "email %s has no '@'!\n", buf));
-                }
-                else {
-                    ++lower;
-                    break;
+                               "failed to extract email SAN\n"));
+                } else {
+                    lower = strchr(buf, '@');
+                    if (NULL == lower) {
+                        DEBUGMSGT(("openssl:secname:extract",
+                                   "email %s has no '@'!\n", buf));
+                        SNMP_FREE(buf);
+                    }
+                    else {
+                        ++lower;
+                        break;
+                    }
                 }
             }
             
