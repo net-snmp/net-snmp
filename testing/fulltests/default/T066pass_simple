@@ -15,8 +15,17 @@ SKIPIFNOT USING_UTILITIES_EXECUTE_MODULE
 # make sure snmpget and snmpwalk can be executed
 SNMPGET="${builddir}/apps/snmpget"
 [ -x "$SNMPGET" ] || SKIP snmpget not compiled
+SNMPSET="${builddir}/apps/snmpset"
 SNMPWALK="${builddir}/apps/snmpwalk"
 [ -x "$SNMPWALK" ] || SKIP snmpwalk not compiled
+
+do_set_test=0
+if ! ISDEFINED NETSNMP_DISABLE_SET_SUPPORT &&
+   ! ISDEFINED NETSNMP_NO_WRITE_SUPPORT &&
+   [ -x "$SNMPSET" ]; then
+    do_set_test=1
+    snmp_write_access='all'
+fi
 
 snmp_version=v2c
 TESTCOMMUNITY=testcommunity
@@ -27,6 +36,22 @@ TESTCOMMUNITY=testcommunity
 #
 oid=.1.3.6.1.4.1.8072.2.255  # NET-SNMP-PASS-MIB::netSnmpPassExamples
 CONFIGAGENT pass $oid ${srcdir}/local/passtest
+
+set_oid=.1.3.6.1.4.1.8072.2.256
+set_log="${SNMP_TMPDIR}/pass_set.log"
+set_script="${SNMP_TMPDIR}/pass_set.sh"
+if [ "$do_set_test" -eq 1 ]; then
+    cat <<EOF > "$set_script"
+#!/bin/sh
+if [ "\$1" = "-s" ]; then
+    printf 'argc=%d 1=%s 2=%s 3=%s 4=%s\n' "\$#" "\$1" "\$2" "\$3" "\$4" >> "$set_log"
+    exit 0
+fi
+printf '%s\nstring\nok\n' "\$2"
+EOF
+    chmod +x "$set_script"
+    CONFIGAGENT pass $set_oid "$set_script"
+fi
 
 ORIG_AGENT_FLAGS="$AGENT_FLAGS"
 AGENT_FLAGS="$ORIG_AGENT_FLAGS -Ducd-snmp/pass"
@@ -48,6 +73,19 @@ CHECKORDIE "INTEGER: 42"
 
 CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT NET-SNMP-PASS-MIB::netSnmpPassCounter.0"
 CHECKORDIE "Counter32: 42"
+
+if [ "$do_set_test" -eq 1 ]; then
+    # "hello \"world\" \\ --extra" in hex so CAPTURE does not split on spaces/quotes
+    CAPTURE "$SNMPSET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT ${set_oid}.1 x 68656c6c6f2022776f726c6422205c202d2d6578747261"
+    CHECKORDIE '= STRING: "hello'
+    "$SNMPSET" $SNMP_FLAGS -$snmp_version -c "$TESTCOMMUNITY" \
+        "$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT" \
+        "${set_oid}.2" s "" > "${SNMP_TMPDIR}/set_empty.out" 2>&1
+    CHECKVALUEIS "$?" "0" "snmpset empty string via pass succeeded"
+    CAPTURE "cat $set_log"
+    CHECKORDIE '^argc=4 1=-s 2=\.1\.3\.6\.1\.4\.1\.8072\.2\.256\.1 3=string 4=hello "world" \\ --extra$'
+    CHECKORDIE '^argc=4 1=-s 2=\.1\.3\.6\.1\.4\.1\.8072\.2\.256\.2 3=string 4=$'
+fi
 
 STOPAGENT
 FINISHED

@@ -283,6 +283,45 @@ var_extensible_pass(struct variable *vp,
     return (NULL);
 }
 
+static int
+_pass_is_printable_str(const u_char *val, size_t len)
+{
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        if (!isprint(val[i]))
+            return 0;
+    }
+    return 1;
+}
+
+static char *
+_pass_format_quoted_arg(const u_char *val, size_t len)
+{
+    size_t i, out_len = 3;
+    char  *out, *dst;
+
+    for (i = 0; i < len; i++) {
+        if (val[i] == '"' || val[i] == '\\')
+            out_len += 2;
+        else
+            out_len++;
+    }
+    out = malloc(out_len);
+    if (!out)
+        return NULL;
+    dst = out;
+    *dst++ = '"';
+    for (i = 0; i < len; i++) {
+        if (val[i] == '"' || val[i] == '\\')
+            *dst++ = '\\';
+        *dst++ = (char) val[i];
+    }
+    *dst++ = '"';
+    *dst = '\0';
+    return out;
+}
+
 int
 setPass(int action, u_char * var_val, u_char var_val_type,
         size_t var_val_len, u_char * statP, oid * name, size_t name_len)
@@ -308,10 +347,29 @@ setPass(int action, u_char * var_val, u_char var_val_type,
                                 passthru->miblen);
             else
                 snprint_mib_oid(buf, sizeof(buf), name, name_len);
-            netsnmp_internal_pass_set_format(buf2, var_val, var_val_type,
-                                             var_val_len);
-            if (asprintf(&passthru->command, "%s -s %s %s", passthru->name, buf,
-                         buf2) < 0) {
+            if (var_val_type == ASN_OCTET_STR &&
+                (var_val_len == 0 ||
+                 (var_val && _pass_is_printable_str(var_val, var_val_len)))) {
+                char *quoted = _pass_format_quoted_arg(var_val, var_val_len);
+                int   rc;
+
+                if (!quoted)
+                    return SNMP_ERR_RESOURCEUNAVAILABLE;
+                rc = asprintf(&passthru->command, "%s -s %s string %s",
+                              passthru->name, buf, quoted);
+                free(quoted);
+                if (rc < 0) {
+                    passthru->command = NULL;
+                    return SNMP_ERR_GENERR;
+                }
+            } else {
+                netsnmp_internal_pass_set_format(buf2, var_val, var_val_type,
+                                                 var_val_len);
+                if (asprintf(&passthru->command, "%s -s %s %s", passthru->name,
+                             buf, buf2) < 0) {
+                    passthru->command = NULL;
+                    return SNMP_ERR_GENERR;
+                }
             }
             DEBUGMSGTL(("ucd-snmp/pass", "pass-running:  %s",
                         passthru->command));
