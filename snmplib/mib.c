@@ -4023,6 +4023,21 @@ parse_one_oid_index(oid ** oidStart, size_t * oidLen,
             if (uitmp > MAX_OID_LEN)
                 return SNMPERR_GENERR;  /* too big and illegal */
 
+#ifndef EIGHTBIT_SUBIDS
+            {
+                size_t check_len = SNMP_MIN((size_t)uitmp, *oidLen);
+
+                for (i = 0; i < check_len; ++i) {
+                    if (oidIndex[i] > 255) {
+                        DEBUGMSGTL(("parse_oid_indexes",
+                                    "illegal oid in index: %" NETSNMP_PRIo "u\n",
+                                    oidIndex[i]));
+                        return SNMPERR_GENERR; /* sub-identifier too large */
+                    }
+                }
+            }
+#endif
+
             /*
              * malloc by size+1 to allow a null to be appended. 
              */

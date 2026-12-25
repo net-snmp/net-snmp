@@ -272,6 +272,29 @@ for (i = 0; i < sizeof(testdata) / sizeof(testdata[0]); i++) {
            "parse_one_oid_index rejects ASN_OCTET_STR with uitmp > MAX_OID_LEN");
         snmp_reset_var_buffers(&var);
 
+#ifndef EIGHTBIT_SUBIDS
+        idx_oids[0] = 3;
+        idx_oids[1] = 'f';
+        idx_oids[2] = 256 + 'o';
+        idx_oids[3] = 'o';
+        oid_ptr = idx_oids;
+        oid_rem = 4;
+        var.type = ASN_OCTET_STR;
+        OK(parse_one_oid_index(&oid_ptr, &oid_rem, &var, 0) == SNMPERR_GENERR,
+           "parse_one_oid_index rejects ASN_OCTET_STR with subid > 255");
+        snmp_reset_var_buffers(&var);
+
+        idx_oids[0] = 'f';
+        idx_oids[1] = 256 + 'o';
+        oid_ptr = idx_oids;
+        oid_rem = 2;
+        var.type = ASN_PRIV_IMPLIED_OCTET_STR;
+        var.val_len = 0;
+        OK(parse_one_oid_index(&oid_ptr, &oid_rem, &var, 1) == SNMPERR_GENERR,
+           "parse_one_oid_index rejects implied OCTET_STR with subid > 255");
+        snmp_reset_var_buffers(&var);
+#endif
+
         idx_oids[0] = MAX_OID_LEN + 1;
         oid_ptr = idx_oids;
         oid_rem = MAX_OID_LEN + 2;
