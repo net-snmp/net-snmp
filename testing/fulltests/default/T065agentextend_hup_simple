@@ -1,0 +1,61 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER "agent/extend UCD extTable consistency after config reload"
+
+[ "x$OSTYPE" = xmsys ] && SKIP "POSIX /usr/bin/env exec test skipped on MSYS"
+[ -x /usr/bin/env ] || SKIP "/usr/bin/env not available"
+SKIPIF NETSNMP_DISABLE_MIB_LOADING
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIFNOT USING_AGENT_EXTEND_MODULE
+SKIPIF USING_UCD_SNMP_EXTENSIBLE_MODULE
+SKIPIFNOT USING_UTILITIES_EXECUTE_MODULE
+
+SNMPGET="${SNMP_UPDIR}/apps/snmpget"
+[ -x "$SNMPGET" ] || SKIP snmpget not compiled
+SNMPWALK="${SNMP_UPDIR}/apps/snmpwalk"
+[ -x "$SNMPWALK" ] || SKIP snmpwalk not compiled
+SNMPSET="${SNMP_UPDIR}/apps/snmpset"
+
+snmp_version=v2c
+snmp_write_access='all'
+TESTCOMMUNITY=testcommunity
+. ./Sv2cconfig
+
+CONFIGAGENT exec true-command /usr/bin/env echo ok
+CONFIGAGENT exec false-command /usr/bin/env false
+CONFIGAGENT execfix false-command /usr/bin/env echo fixed
+
+STARTAGENT
+
+CAPTURE "$SNMPWALK $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT UCD-SNMP-MIB::extEntry"
+CHECK 'UCD-SNMP-MIB::extNames.1 = STRING: true-command$'
+CHECK 'UCD-SNMP-MIB::extOutput.1 = STRING: ok$'
+CHECK 'UCD-SNMP-MIB::extNames.2 = STRING: false-command$'
+CHECK 'UCD-SNMP-MIB::extResult.2 = INTEGER: 1$'
+
+if ISDEFINED USING_UCD_SNMP_VERSIONINFO_MODULE &&
+   ! ISDEFINED NETSNMP_DISABLE_SET_SUPPORT &&
+   ! ISDEFINED NETSNMP_NO_WRITE_SUPPORT && [ -x "$SNMPSET" ]; then
+    CAPTURE "$SNMPSET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT versionUpdateConfig.0 i 1"
+    CHECKORDIE "versionUpdateConfig.0 = INTEGER: 1"
+elif ISDEFINED HAVE_SIGHUP; then
+    HUPAGENT
+else
+    STOPAGENT
+    SKIP "Neither versionUpdateConfig nor SIGHUP is available"
+fi
+
+CAPTURE "$SNMPWALK $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT UCD-SNMP-MIB::extEntry"
+CHECK 'UCD-SNMP-MIB::extNames.1 = STRING: true-command$'
+CHECK 'UCD-SNMP-MIB::extOutput.1 = STRING: ok$'
+CHECK 'UCD-SNMP-MIB::extNames.2 = STRING: false-command$'
+CHECK 'UCD-SNMP-MIB::extResult.2 = INTEGER: 1$'
+CHECKANDDIE 'UCD-SNMP-MIB::extNames.3'
+
+CAPTURE "$SNMPGET $SNMP_FLAGS -$snmp_version -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT UCD-SNMP-MIB::extNames.3"
+CHECK 'No Such Instance currently exists'
+
+STOPAGENT
+FINISHED

@@ -296,6 +296,13 @@ extend_clear_callback(int majorID, int minorID,
         free(eptr);
     }
     ereg_head = NULL;
+#ifndef USING_UCD_SNMP_EXTENSIBLE_MODULE
+    if (compatability_entries) {
+        memset(compatability_entries, 0,
+               max_compatability_entries * sizeof(*compatability_entries));
+    }
+    num_compatability_entries = 0;
+#endif
     return 0;
 }
 
@@ -330,6 +337,9 @@ shutdown_extend(void)
 #ifndef USING_UCD_SNMP_EXTENSIBLE_MODULE
     free(compatability_entries);
     compatability_entries = NULL;
+    num_compatability_entries = 0;
+    SNMP_FREE(cmdlinebuf);
+    cmdlinesize = 0;
 #endif
     while (ereg_head)
 	_unregister_extend(ereg_head);
@@ -1646,8 +1656,9 @@ var_extensible_old(struct variable * vp,
         return (NULL);
 
     idx = name[*length-1] -1;
-	if (idx > max_compatability_entries)
-		return NULL;
+    if (!compatability_entries || idx >= num_compatability_entries ||
+        !compatability_entries[idx].exec_entry)
+        return NULL;
     exten = &compatability_entries[idx];
     switch (vp->magic) {
     case MIBINDEX:
@@ -1705,7 +1716,9 @@ fixExec2Error(int action,
 {
 #if !defined(NETSNMP_NO_WRITE_SUPPORT) && ENABLE_EXTEND_WRITE_ACCESS
     unsigned int idx = name[name_len - 1] - 1;
-    const netsnmp_old_extend *exten = &compatability_entries[idx];
+    const netsnmp_old_extend *exten =
+        (compatability_entries && idx < num_compatability_entries) ?
+        &compatability_entries[idx] : NULL;
 
     switch (action) {
     case MODE_SET_RESERVE1:
