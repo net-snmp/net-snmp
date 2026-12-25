@@ -162,7 +162,9 @@ usmDHUserKeyTable_release_data(usmDHUserKeyTable_data * data)
 struct usmUser *
 usmDHUserKeyTable_get_user(const usmDHUserKeyTable_rowreq_ctx * rowreq_ctx)
 {
-    if (!rowreq_ctx)
+    if (!rowreq_ctx || rowreq_ctx->tbl_idx.usmUserName_len == 0 ||
+        memchr(rowreq_ctx->tbl_idx.usmUserName, '\0',
+               rowreq_ctx->tbl_idx.usmUserName_len) != NULL)
         return NULL;
 
     return usm_get_user2((const u_char *) rowreq_ctx->tbl_idx.usmUserEngineID,

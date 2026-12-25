@@ -1,5 +1,14 @@
 /* HEADER Testing USM OID parsing (usm_parse_oid, usm_parse_user) (issue 1039) */
 
+#if !defined(USING_SNMPV3_USMUSER_MODULE) && !defined(NETSNMP_SECMOD_USM)
+printf("1..0 # skip USM and usmUser module disabled\n");
+__did_plan = 1;
+return 0;
+#else
+int test_main(void);
+return test_main();
+}
+
 #include <net-snmp/net-snmp-config.h>
 #include <net-snmp/net-snmp-includes.h>
 #include <net-snmp/agent/net-snmp-agent-includes.h>
@@ -7,108 +16,165 @@
 #ifdef USING_SNMPV3_USMUSER_MODULE
 #include <snmpv3/usmUser.h>
 #endif
+#if defined(USING_SNMP_USM_DH_OBJECTS_MIB_USMDHUSERKEYTABLE_USMDHUSERKEYTABLE_DATA_GET_MODULE) && defined(NETSNMP_SECMOD_USM)
+#include "snmp-usm-dh-objects-mib/usmDHUserKeyTable/usmDHUserKeyTable.h"
+#endif
 
-#if !defined(USING_SNMPV3_USMUSER_MODULE) && !defined(NETSNMP_SECMOD_USM)
-printf("1..0 # skip USM and usmUser module disabled\n");
-__did_plan = 1;
-return 0;
-#else
+int
+test_main(void)
 {
 #ifdef USING_SNMPV3_USMUSER_MODULE
-    unsigned char *engineID = NULL, *name = NULL;
-    size_t engineIDLen = 0, nameLen = 0;
-    struct usmUser *uptr = NULL;
-    int res;
+    {
+        static const oid f1039_oid[] = { 2147483648UL, 0 };
+        static const oid fmax_oid[] = { 0xFFFFFFFFUL, 0xFFFFFFFFUL };
+        static const oid single_oid[] = { 2147483648UL };
+        static const oid large_eid_oid[] = { 5, 1, 2, 3 };
+        static const oid large_name_oid[] = { 2, 1, 2, 10, 'a', 'b' };
+        static const oid large_name_signed_oid[] = { 2, 1, 2, 2147483648UL, 'a', 'b' };
+        static const oid oob_char_eid[] = { 2, 300, 2, 1, 'a' };
+        static const oid oob_char_name[] = { 2, 1, 2, 2, 'a', 300 };
+        static const oid nul_char_name[] = { 5, 0x80, 0x00, 0x00, 0x01, 0x02, 1, 0 };
+        static const oid valid_usm_oid[] = {
+            5, 0x80, 0x00, 0x00, 0x01, 0x02, 5, 'u', 's', 'e', 'r', '1'
+        };
+        static const oid short_user_oid[] = { 1, 3, 6, 1, 6, 3, 15, 1, 2, 2, 1 };
+        static const oid malformed_user_oid[] = {
+            1, 3, 6, 1, 6, 3, 15, 1, 2, 2, 1, 13, 2147483648UL
+        };
+        unsigned char *engineID = NULL, *name = NULL;
+        size_t engineIDLen = 0, nameLen = 0;
+        struct usmUser *uptr = NULL;
+        int res;
 
-    /*
-     * 1. Issue 1039: 0x80000000 (2147483648) or 0xFFFFFFFF in *oidIndex
-     * with short oidLen. Must be rejected without buffer over-read or crash.
-     */
-    oid f1039_oid[] = { 2147483648UL, 0 };
-    res = usm_parse_oid(f1039_oid, sizeof(f1039_oid) / sizeof(f1039_oid[0]),
-                        &engineID, &engineIDLen, &name, &nameLen);
-    OK(res != 0, "usm_parse_oid with 0x80000000 in engineID length rejected");
-    OK(engineID == NULL && name == NULL, "usm_parse_oid outputs remain NULL on error");
+        /*
+         * 1. Issue 1039: 0x80000000 (2147483648) or 0xFFFFFFFF in *oidIndex
+         * with short oidLen. Must be rejected without buffer over-read or crash.
+         */
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, f1039_oid),
+                            OID_LENGTH(f1039_oid),
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with 0x80000000 in engineID length rejected");
+        OK(engineID == NULL && name == NULL, "usm_parse_oid outputs remain NULL on error");
 
-    oid fmax_oid[] = { 0xFFFFFFFFUL, 0xFFFFFFFFUL };
-    res = usm_parse_oid(fmax_oid, sizeof(fmax_oid) / sizeof(fmax_oid[0]),
-                        &engineID, &engineIDLen, &name, &nameLen);
-    OK(res != 0, "usm_parse_oid with 0xFFFFFFFF in engineID length rejected");
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, fmax_oid),
+                            OID_LENGTH(fmax_oid),
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with 0xFFFFFFFF in engineID length rejected");
 
-    /* Single element OID */
-    oid single_oid[] = { 2147483648UL };
-    res = usm_parse_oid(single_oid, sizeof(single_oid) / sizeof(single_oid[0]),
-                        &engineID, &engineIDLen, &name, &nameLen);
-    OK(res != 0, "usm_parse_oid with single element OID rejected");
+        /* Single element OID */
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, single_oid),
+                            OID_LENGTH(single_oid),
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with single element OID rejected");
 
-    /* Large engineID length exceeding oidLen */
-    oid large_eid_oid[] = { 5, 1, 2, 3 };
-    res = usm_parse_oid(large_eid_oid, sizeof(large_eid_oid) / sizeof(large_eid_oid[0]),
-                        &engineID, &engineIDLen, &name, &nameLen);
-    OK(res != 0, "usm_parse_oid with engineID length > oidLen - 2 rejected");
+        /* Large engineID length exceeding oidLen */
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, large_eid_oid),
+                            OID_LENGTH(large_eid_oid),
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with engineID length > oidLen - 2 rejected");
 
-    /* Large name length exceeding oidLen - engineIDL - 2 */
-    oid large_name_oid[] = { 2, 1, 2, 10, 'a', 'b' };
-    res = usm_parse_oid(large_name_oid, sizeof(large_name_oid) / sizeof(large_name_oid[0]),
-                        &engineID, &engineIDLen, &name, &nameLen);
-    OK(res != 0, "usm_parse_oid with name length mismatch rejected");
+        /* Large name length exceeding oidLen - engineIDL - 2 */
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, large_name_oid),
+                            OID_LENGTH(large_name_oid),
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with name length mismatch rejected");
 
-    /* 0x80000000 in name length */
-    oid large_name_signed_oid[] = { 2, 1, 2, 2147483648UL, 'a', 'b' };
-    res = usm_parse_oid(large_name_signed_oid,
-                        sizeof(large_name_signed_oid) / sizeof(large_name_signed_oid[0]),
-                        &engineID, &engineIDLen, &name, &nameLen);
-    OK(res != 0, "usm_parse_oid with 0x80000000 in name length rejected");
+        /* 0x80000000 in name length */
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, large_name_signed_oid),
+                            OID_LENGTH(large_name_signed_oid),
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with 0x80000000 in name length rejected");
 
-    /* NULL / 0 length checks */
-    res = usm_parse_oid(NULL, 10, &engineID, &engineIDLen, &name, &nameLen);
-    OK(res != 0, "usm_parse_oid with NULL oidIndex rejected");
+        /* NULL / 0 length checks */
+        res = usm_parse_oid(NULL, 10, &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with NULL oidIndex rejected");
 
-    res = usm_parse_oid(f1039_oid, 0, &engineID, &engineIDLen, &name, &nameLen);
-    OK(res != 0, "usm_parse_oid with oidLen=0 rejected");
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, f1039_oid), 0,
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with oidLen=0 rejected");
 
-    res = usm_parse_oid(f1039_oid, 1, &engineID, &engineIDLen, &name, &nameLen);
-    OK(res != 0, "usm_parse_oid with oidLen=1 rejected");
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, f1039_oid), 1,
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with oidLen=1 rejected");
 
-    /* Character > 255 in engineID */
-    oid oob_char_eid[] = { 2, 300, 2, 1, 'a' };
-    res = usm_parse_oid(oob_char_eid, sizeof(oob_char_eid) / sizeof(oob_char_eid[0]),
-                        &engineID, &engineIDLen, &name, &nameLen);
-    OK(res != 0, "usm_parse_oid with engineID sub-id > 255 rejected");
+        /* Character > 255 in engineID */
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, oob_char_eid),
+                            OID_LENGTH(oob_char_eid),
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with engineID sub-id > 255 rejected");
 
-    /* Character > 255 in name */
-    oid oob_char_name[] = { 2, 1, 2, 2, 'a', 300 };
-    res = usm_parse_oid(oob_char_name, sizeof(oob_char_name) / sizeof(oob_char_name[0]),
-                        &engineID, &engineIDLen, &name, &nameLen);
-    OK(res != 0, "usm_parse_oid with name sub-id > 255 rejected");
+        /* Character > 255 in name */
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, oob_char_name),
+                            OID_LENGTH(oob_char_name),
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with name sub-id > 255 rejected");
 
-    /* Valid USM OID index parsing */
-    oid valid_usm_oid[] = { 5, 0x80, 0x00, 0x00, 0x01, 0x02, 5, 'u', 's', 'e', 'r', '1' };
-    engineID = NULL;
-    name = NULL;
-    res = usm_parse_oid(valid_usm_oid, sizeof(valid_usm_oid) / sizeof(valid_usm_oid[0]),
-                        &engineID, &engineIDLen, &name, &nameLen);
-    OK(res == 0, "usm_parse_oid with valid OID succeeded");
-    OK(engineID != NULL && engineIDLen == 5 &&
-       engineID[0] == 0x80 && engineID[1] == 0x00 && engineID[2] == 0x00 &&
-       engineID[3] == 0x01 && engineID[4] == 0x02,
-       "usm_parse_oid parsed engineID correctly");
-    OK(name != NULL && nameLen == 5 && strcmp((char *)name, "user1") == 0,
-       "usm_parse_oid parsed name correctly");
-    free(engineID);
-    free(name);
+        /* NUL byte (0) in name */
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, nul_char_name),
+                            OID_LENGTH(nul_char_name),
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res != 0, "usm_parse_oid with NUL byte in name rejected");
 
-    /* 2. Test usm_parse_user with short name_len (< USM_MIB_LENGTH) */
-    oid short_user_oid[] = { 1, 3, 6, 1, 6, 3, 15, 1, 2, 2, 1 }; /* len = 11 < 12 */
-    uptr = usm_parse_user(short_user_oid, sizeof(short_user_oid) / sizeof(short_user_oid[0]));
-    OK(uptr == NULL, "usm_parse_user with name_len < USM_MIB_LENGTH returns NULL");
+        /* Valid USM OID index parsing */
+        engineID = NULL;
+        name = NULL;
+        res = usm_parse_oid(NETSNMP_REMOVE_CONST(oid *, valid_usm_oid),
+                            OID_LENGTH(valid_usm_oid),
+                            &engineID, &engineIDLen, &name, &nameLen);
+        OK(res == 0, "usm_parse_oid with valid OID succeeded");
+        OK(engineID != NULL && engineIDLen == 5 &&
+           engineID[0] == 0x80 && engineID[1] == 0x00 && engineID[2] == 0x00 &&
+           engineID[3] == 0x01 && engineID[4] == 0x02,
+           "usm_parse_oid parsed engineID correctly");
+        OK(name != NULL && nameLen == 5 && strcmp((char *)name, "user1") == 0,
+           "usm_parse_oid parsed name correctly");
+        free(engineID);
+        free(name);
 
-    /* usm_parse_user with crafted malformed index */
-    oid malformed_user_oid[] = { 1, 3, 6, 1, 6, 3, 15, 1, 2, 2, 1, 13, 2147483648UL };
-    uptr = usm_parse_user(malformed_user_oid,
-                          sizeof(malformed_user_oid) / sizeof(malformed_user_oid[0]));
-    OK(uptr == NULL, "usm_parse_user with crafted 0x80000000 OID index returns NULL");
+        /* 2. Test usm_parse_user with short name_len (< USM_MIB_LENGTH) */
+        uptr = usm_parse_user(NETSNMP_REMOVE_CONST(oid *, short_user_oid),
+                              OID_LENGTH(short_user_oid));
+        OK(uptr == NULL, "usm_parse_user with name_len < USM_MIB_LENGTH returns NULL");
+
+        /* usm_parse_user with crafted malformed index */
+        uptr = usm_parse_user(NETSNMP_REMOVE_CONST(oid *, malformed_user_oid),
+                              OID_LENGTH(malformed_user_oid));
+        OK(uptr == NULL, "usm_parse_user with crafted 0x80000000 OID index returns NULL");
+    }
 #endif /* USING_SNMPV3_USMUSER_MODULE */
+
+#if defined(USING_SNMP_USM_DH_OBJECTS_MIB_USMDHUSERKEYTABLE_USMDHUSERKEYTABLE_DATA_GET_MODULE) && defined(NETSNMP_SECMOD_USM)
+    {
+        static const u_char dh_eid[5] = { 0x80, 0x00, 0x00, 0x01, 0x02 };
+        usmDHUserKeyTable_rowreq_ctx ctx;
+        struct usmUser empty_u;
+
+        memset(&empty_u, 0, sizeof(empty_u));
+        empty_u.engineIDLen = sizeof(dh_eid);
+        empty_u.engineID = (u_char *)netsnmp_memdup(dh_eid, sizeof(dh_eid));
+        empty_u.name = strdup("");
+        empty_u.secName = strdup("");
+        empty_u.userStatus = RS_ACTIVE;
+        usm_add_user(&empty_u);
+
+        memset(&ctx, 0, sizeof(ctx));
+        memcpy(ctx.tbl_idx.usmUserEngineID, dh_eid, sizeof(dh_eid));
+        ctx.tbl_idx.usmUserEngineID_len = 5;
+        ctx.tbl_idx.usmUserName_len = 0;
+        OK(usmDHUserKeyTable_get_user(&ctx) == NULL,
+           "usmDHUserKeyTable_get_user rejects empty usmUserName");
+
+        ctx.tbl_idx.usmUserName[0] = '\0';
+        ctx.tbl_idx.usmUserName_len = 1;
+        OK(usmDHUserKeyTable_get_user(&ctx) == NULL,
+           "usmDHUserKeyTable_get_user rejects NUL byte in usmUserName");
+
+        usm_remove_user(&empty_u);
+        free(empty_u.engineID);
+        free(empty_u.name);
+        free(empty_u.secName);
+    }
+#endif /* USING_SNMP_USM_DH_OBJECTS_MIB_USMDHUSERKEYTABLE_USMDHUSERKEYTABLE_DATA_GET_MODULE && NETSNMP_SECMOD_USM */
 
 #ifdef NETSNMP_SECMOD_USM
     /*
@@ -146,6 +212,31 @@ return 0;
         netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
                                NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
         init_snmp("T037usm_parse_oid");
+
+#ifdef USING_SNMPV3_USMUSER_MODULE
+        {
+            static const oid empty_user_oid[] = {
+                1, 3, 6, 1, 6, 3, 15, 1, 2, 2, 1, 13,
+                5, 0x80, 0x00, 0x00, 0x01, 0x02, 0
+            };
+            static const oid nul_user_oid[] = {
+                1, 3, 6, 1, 6, 3, 15, 1, 2, 2, 1, 13,
+                5, 0x80, 0x00, 0x00, 0x01, 0x02, 1, 0
+            };
+            struct usmUser *uptr;
+
+            /* Verify usm_parse_user skips noNameUser once init_snmp registered it */
+            uptr = usm_parse_user(NETSNMP_REMOVE_CONST(oid *, empty_user_oid),
+                                  OID_LENGTH(empty_user_oid));
+            OK(uptr == NULL,
+               "usm_parse_user with empty user name rejects noNameUser");
+
+            uptr = usm_parse_user(NETSNMP_REMOVE_CONST(oid *, nul_user_oid),
+                                  OID_LENGTH(nul_user_oid));
+            OK(uptr == NULL,
+               "usm_parse_user with NUL-byte user name rejects noNameUser");
+        }
+#endif /* USING_SNMPV3_USMUSER_MODULE */
 
 #if defined(USING_SNMPV3_USMUSER_MODULE) && !defined(NETSNMP_NO_WRITE_SUPPORT)
         {
@@ -329,5 +420,4 @@ return 0;
 #else
     OK(1, "USM OID and config bounds tests # SKIP NETSNMP_SECMOD_USM not defined");
 #endif
-}
 #endif

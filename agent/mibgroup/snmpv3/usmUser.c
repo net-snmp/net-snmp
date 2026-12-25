@@ -172,7 +172,8 @@ usm_parse_oid(const oid * oidIndex, size_t oidLen,
     }
 
     for (i = 0; i < nameL; i++) {
-        if (oidIndex[i + 2 + engineIDL] > 255) {
+        if (oidIndex[i + 2 + engineIDL] == 0 ||
+            oidIndex[i + 2 + engineIDL] > 255) {
           UPO_parse_error:
             free(*engineID);
             free(*name);
@@ -218,6 +219,12 @@ usm_parse_user(oid * name, size_t name_len)
         usm_parse_oid(&name[USM_MIB_LENGTH], name_len - USM_MIB_LENGTH,
                       &engineID, &engineIDLen, &newName, &nameLen))
         return NULL;
+
+    if (nameLen == 0 || memchr(newName, '\0', nameLen) != NULL) {
+        free(engineID);
+        free(newName);
+        return NULL;
+    }
 
     /*
      * Now see if a user exists with these index values 
@@ -835,11 +842,9 @@ usm_get_key_undo_list(int create)
  *
  * Note: this function relies on each user having exactly one index OID.
  * usm_parse_oid() rejects index OIDs that do not have the exact length and
- * index OIDs with sub-identifiers above 255. usm_get_user2() compares both
- * the length and the contents of the engineID and the user name. The only
- * exception is the empty user name, for which noNameUser is returned for
- * any engineID. Since noNameUser has not been cloned, key changes for that
- * user fail before the key is modified.
+ * index OIDs with sub-identifiers above 255 or NUL bytes in the user name.
+ * usm_parse_user() rejects empty and NUL-containing user names instead of
+ * returning noNameUser.
  */
 static struct usm_key_undo *
 usm_find_key_undo(const oid *name, size_t name_len, int priv)
@@ -1719,6 +1724,11 @@ write_usmUserStatus(int action,
             usm_parse_oid(&name[USM_MIB_LENGTH], name_len - USM_MIB_LENGTH,
                           &engineID, &engineIDLen, &newName, &nameLen))
             return SNMP_ERR_INCONSISTENTNAME;
+        if (nameLen < 1) {
+            SNMP_FREE(engineID);
+            SNMP_FREE(newName);
+            return SNMP_ERR_INCONSISTENTNAME;
+        }
         uptr = usm_get_user2(engineID, engineIDLen, newName, nameLen);
         SNMP_FREE(engineID);
         SNMP_FREE(newName);
@@ -1755,6 +1765,11 @@ write_usmUserStatus(int action,
             usm_parse_oid(&name[USM_MIB_LENGTH], name_len - USM_MIB_LENGTH,
                           &engineID, &engineIDLen, &newName, &nameLen))
             return SNMP_ERR_INCONSISTENTNAME;
+        if (nameLen < 1) {
+            SNMP_FREE(engineID);
+            SNMP_FREE(newName);
+            return SNMP_ERR_INCONSISTENTNAME;
+        }
         uptr = usm_get_user2(engineID, engineIDLen, newName, nameLen);
         SNMP_FREE(engineID);
         SNMP_FREE(newName);
@@ -1772,6 +1787,11 @@ write_usmUserStatus(int action,
             usm_parse_oid(&name[USM_MIB_LENGTH], name_len - USM_MIB_LENGTH,
                           &engineID, &engineIDLen, &newName, &nameLen)) {
             /* Can't extract engine info from the OID - nothing to undo */
+            return SNMP_ERR_NOERROR;
+        }
+        if (nameLen < 1) {
+            SNMP_FREE(engineID);
+            SNMP_FREE(newName);
             return SNMP_ERR_NOERROR;
         }
         uptr = usm_get_user2(engineID, engineIDLen, newName, nameLen);

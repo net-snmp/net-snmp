@@ -484,7 +484,8 @@ usm_get_user_from_list(const u_char *engineID, size_t engineIDLen,
 
     for (ptr = puserList; ptr != NULL; ptr = ptr->next) {
         if (ptr->name && strlen(ptr->name) == nameLen &&
-            memcmp(ptr->name, name, nameLen) == 0) {
+            (nameLen == 0 ||
+             (name != NULL && memcmp(ptr->name, name, nameLen) == 0))) {
           DEBUGMSGTL(("usm", "match on user %s\n", ptr->name));
           if (ptr->engineIDLen == engineIDLen &&
             ((ptr->engineID == NULL && engineID == NULL) ||
@@ -504,7 +505,7 @@ usm_get_user_from_list(const u_char *engineID, size_t engineIDLen,
     /*
      * return "" user used to facilitate engineID discovery
      */
-    if (use_default && !strcmp(name, "")) {
+    if (use_default && nameLen == 0) {
         DEBUGMSGTL(("usm", "return noNameUser\n"));
         return noNameUser;
     }
