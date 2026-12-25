@@ -1770,6 +1770,100 @@ _dtlsudp_authenticate_server_cache(netsnmp_transport *t, bio_cache *cachep,
 }
 
 /*
+ * Verify the server certificate for a client bio_cache entry before allowing
+ * any buffered or newly queued SNMP data to be passed to SSL_write().
+ *
+ * Returns:
+ *   1 if the server certificate has been verified,
+ *   0 if the server certificate has not arrived yet while handshaking,
+ *  -1 if verification failed (the bio_cache entry has been shut down and freed).
+ */
+static int
+_dtlsudp_verify_client_cache(netsnmp_transport *t, bio_cache *cachep)
+{
+    _netsnmpTLSBaseData *tlsdata = cachep->tlsdata;
+    int verifyresult;
+
+    if (tlsdata->flags & NETSNMP_TLSBASE_CERT_FP_VERIFIED)
+        return 1;
+
+    verifyresult = netsnmp_tlsbase_verify_server_cert(tlsdata->ssl, tlsdata);
+    if (verifyresult != SNMPERR_SUCCESS) {
+        if (verifyresult == SNMPERR_TLS_NO_CERTIFICATE &&
+            !SSL_is_init_finished(tlsdata->ssl))
+            return 0;
+
+        snmp_log(LOG_ERR,
+                 "DTLSUDP: failed to verify ssl certificate (of the server)\n");
+        snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONUNKNOWNSERVERCERTIFICATE);
+        /* RFC 5953 section 5.3.1 step 5 says these are always incremented */
+        snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDSERVERCERTIFICATES);
+        snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
+        _dtlsudp_shutdown_and_free_cache(t, cachep);
+        return -1;
+    }
+
+    if (!(cachep->flags & NETSNMP_BIO_CONNECTED)) {
+        DEBUGMSGTL(("dtlsudp", "connection established using %s\n",
+                    SSL_get_version(tlsdata->ssl)));
+        cachep->flags |= NETSNMP_BIO_CONNECTED;
+    }
+    tlsdata->flags |= NETSNMP_TLSBASE_CERT_FP_VERIFIED;
+    DEBUGMSGTL(("dtlsudp", "Verified the server's certificate\n"));
+    return 1;
+}
+
+/*
+ * Advance a client DTLS handshake without calling SSL_write(), so that the
+ * server certificate is verified before any application data is encrypted and
+ * transmitted.
+ *
+ * Returns:
+ *   1 if the handshake completed and the server certificate is verified,
+ *   0 if more handshake flights are needed,
+ *  -1 on fatal error or verification failure (cachep has been freed),
+ *  -2 if sending handshake packets failed (cachep remains valid).
+ */
+static int
+_dtlsudp_drive_client_handshake(netsnmp_transport *t, bio_cache *cachep)
+{
+    _netsnmpTLSBaseData *tlsdata = cachep->tlsdata;
+    int rc;
+
+    ERR_clear_error();
+    rc = SSL_do_handshake(tlsdata->ssl);
+    while (rc <= 0) {
+        int errnum = SSL_get_error(tlsdata->ssl, rc);
+        int bytesout;
+
+        if (errnum != SSL_ERROR_WANT_READ &&
+            errnum != SSL_ERROR_WANT_WRITE) {
+            DEBUGMSGTL(("dtlsudp", "ssl handshake error\n"));
+            _openssl_log_error(rc, tlsdata->ssl, "SSL_do_handshake");
+            if (BIO_ctrl_pending(cachep->write_bio) > 0)
+                _netsnmp_send_queued_dtls_pkts(t, cachep);
+            remove_and_free_bio_cache(cachep);
+            return -1;
+        }
+
+        bytesout = _netsnmp_send_queued_dtls_pkts(t, cachep);
+        if (bytesout < 0)
+            return -2;
+        if (bytesout == 0)
+            return 0;
+
+        ERR_clear_error();
+        rc = SSL_do_handshake(tlsdata->ssl);
+    }
+
+    if (BIO_ctrl_pending(cachep->write_bio) > 0 &&
+        _netsnmp_send_queued_dtls_pkts(t, cachep) < 0)
+        return -2;
+
+    return _dtlsudp_verify_client_cache(t, cachep);
+}
+
+/*
  * If we have any outgoing SNMP data queued that OpenSSL/DTLS couldn't send
  * (likely due to DTLS control packets needing to go out first)
  * then this function attempts to send them.
@@ -1792,6 +1886,16 @@ _netsnmp_bio_try_and_write_buffered(netsnmp_transport *t, bio_cache *cachep)
     /* make sure we have something to write */
     if (!cachep->write_cache || cachep->write_cache_len == 0)
         return SNMPERR_SUCCESS;
+
+    if ((tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT) &&
+        !(tlsdata->flags & NETSNMP_TLSBASE_CERT_FP_VERIFIED)) {
+        int hrc = _dtlsudp_drive_client_handshake(t, cachep);
+
+        if (hrc == -1)
+            return SNMPERR_ABORT;
+        if (hrc <= 0)
+            return SNMPERR_GENERR;
+    }
 
     DEBUGMSGTL(("dtlsudp", "Trying to write %" NETSNMP_PRIz "d of buffered data\n",
                 cachep->write_cache_len));
@@ -2252,6 +2356,11 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
                     t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
                     return 0;
                 }
+            } else if ((tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT) &&
+                       !(tlsdata->flags & NETSNMP_TLSBASE_CERT_FP_VERIFIED) &&
+                       SSL_is_init_finished(tlsdata->ssl)) {
+                if (_dtlsudp_verify_client_cache(t, cachep) < 0)
+                    return -1;
             }
 
             /* see if we have buffered write date to send out first */
@@ -2337,6 +2446,11 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
                    !(cachep->flags & NETSNMP_BIO_AUTHENTICATED) &&
                    SSL_is_init_finished(tlsdata->ssl)) {
             (void)_dtlsudp_authenticate_server_cache(t, cachep, &addr_pair);
+        } else if ((tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT) &&
+                   !(tlsdata->flags & NETSNMP_TLSBASE_CERT_FP_VERIFIED) &&
+                   SSL_is_init_finished(tlsdata->ssl)) {
+            if (_dtlsudp_verify_client_cache(t, cachep) < 0)
+                return -1;
         }
         t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
         return rc;
@@ -2350,108 +2464,9 @@ netsnmp_dtlsudp_recv(netsnmp_transport *t, void *buf, int size,
        certificate-verification-land we need to be prepared to stop
        here and ensure all our required checks have been done. */ 
     if (0 == (tlsdata->flags & NETSNMP_TLSBASE_CERT_FP_VERIFIED)) {
-        int verifyresult;
-
         if (tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT) {
-
-            /* verify that the server's certificate is the correct one */
-
-    	    /* RFC5953: section 5.3.1, step 1:
-    	       3)  Using the destTransportDomain and
-    	           destTransportAddress values, the client will
-    	           initiate the (D)TLS handshake protocol to establish
-    	           session keys for message integrity and encryption.
-
-    	           If the attempt to establish a session is
-    	           unsuccessful, then snmpTlstmSessionOpenErrors is
-    	           incremented, an error indication is returned, and
-    	           processing stops.  If the session failed to open
-    	           because the presented server certificate was
-    	           unknown or invalid then the
-    	           snmpTlstmSessionUnknownServerCertificate or
-    	           snmpTlstmSessionInvalidServerCertificates MUST be
-    	           incremented and a snmpTlstmServerCertificateUnknown
-    	           or snmpTlstmServerInvalidCertificate notification
-    	           SHOULD be sent as appropriate.  Reasons for server
-    	           certificate invalidation includes, but is not
-    	           limited to, cryptographic validation failures and
-    	           an unexpected presented certificate identity.
-    	    */
-    	    /* RFC5953: section 5.3.1, step 1:
-    	       4)  The (D)TLS client MUST then verify that the (D)TLS
-    	           server's presented certificate is the expected
-    	           certificate.  The (D)TLS client MUST NOT transmit
-    	           SNMP messages until the server certificate has been
-    	           authenticated, the client certificate has been
-    	           transmitted and the TLS connection has been fully
-    	           established.
-
-    	           If the connection is being established from
-    	           configuration based on SNMP-TARGET-MIB
-    	           configuration, then the snmpTlstmAddrTable
-    	           DESCRIPTION clause describes how the verification
-    	           is done (using either a certificate fingerprint, or
-    	           an identity authenticated via certification path
-    	           validation).
-
-    	           If the connection is being established for reasons
-    	           other than configuration found in the
-    	           SNMP-TARGET-MIB then configuration and procedures
-    	           outside the scope of this document should be
-    	           followed.  Configuration mechanisms SHOULD be
-    	           similar in nature to those defined in the
-    	           snmpTlstmAddrTable to ensure consistency across
-    	           management configuration systems.  For example, a
-    	           command-line tool for generating SNMP GETs might
-    	           support specifying either the server's certificate
-    	           fingerprint or the expected host name as a command
-    	           line argument.
-    	    */
-    	    /* RFC5953: section 5.3.1, step 1:
-    	       5)  (D)TLS provides assurance that the authenticated
-    	           identity has been signed by a trusted configured
-    	           certification authority.  If verification of the
-    	           server's certificate fails in any way (for example
-    	           because of failures in cryptographic verification
-    	           or the presented identity did not match the
-    	           expected named entity) then the session
-    	           establishment MUST fail, the
-    	           snmpTlstmSessionInvalidServerCertificates object is
-    	           incremented.  If the session can not be opened for
-    	           any reason at all, including cryptographic
-    	           verification failures and snmpTlstmCertToTSNTable
-    	           lookup failures, then the
-    	           snmpTlstmSessionOpenErrors counter is incremented
-    	           and processing stops.
-    	    */
-
-	    /* Implementation notes:
-	       + in the following function the server's certificate and
-	         presented commonname or subjectAltName is checked
-	         according to the rules in the snmpTlstmAddrTable.
-	    */ 
-            if ((verifyresult = netsnmp_tlsbase_verify_server_cert(tlsdata->ssl, tlsdata))
-                != SNMPERR_SUCCESS) {
-                if (verifyresult == SNMPERR_TLS_NO_CERTIFICATE) {
-                    /* assume we simply haven't received it yet and there
-                       is more data to wait-for or send */
-                    /* XXX: probably need to check for whether we should
-                       send stuff from our end to continue the transaction
-                    */
-                    return -1;
-                } else {
-                    snmp_log(LOG_ERR,
-                             "DTLSUDP: failed to verify ssl certificate (of the server)\n");
-		    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONUNKNOWNSERVERCERTIFICATE);
-		    /* Step 5 says these are always incremented */
-		    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONINVALIDSERVERCERTIFICATES);
-		    snmp_increment_statistic(STAT_TLSTM_SNMPTLSTMSESSIONOPENERRORS);
-                    _dtlsudp_shutdown_and_free_cache(t, cachep);
-                    return -1;
-                }
-            }
-            tlsdata->flags |= NETSNMP_TLSBASE_CERT_FP_VERIFIED;
-            DEBUGMSGTL(("dtlsudp", "Verified the server's certificate\n"));
+            if (_dtlsudp_verify_client_cache(t, cachep) <= 0)
+                return -1;
         } else {
             if (_dtlsudp_authenticate_server_cache(t, cachep, &addr_pair) <= 0) {
                 t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
@@ -2734,6 +2749,23 @@ netsnmp_dtlsudp_send(netsnmp_transport *t, const void *buf, int size,
                 /* XXX: free and close */
             }
             return -1;
+        }
+    }
+
+    if ((tlsdata->flags & NETSNMP_TLSBASE_IS_CLIENT) &&
+        !(tlsdata->flags & NETSNMP_TLSBASE_CERT_FP_VERIFIED)) {
+        int hrc = _dtlsudp_drive_client_handshake(t, cachep);
+
+        if (hrc < 0)
+            return -1;
+        if (hrc == 0) {
+            DEBUGMSGTL(("9:dtlsudp",
+                        "cached %d bytes for fd %" NETSNMP_FMT_SKT "\n", size,
+                        t->sock));
+            if (_netsnmp_add_buffered_data(cachep, buf, size) !=
+                SNMPERR_SUCCESS)
+                return -1;
+            return _netsnmp_send_dtls_bio_data(t, cachep, &cachep->sas.sa);
         }
     }
 

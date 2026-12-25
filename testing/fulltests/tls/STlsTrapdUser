@@ -79,6 +79,9 @@ DOTRAPTEST user1TrapTest "$FLAGS"
 # failing using the untrusted cert
 DOFAILTRAPTEST user2UnknownUser "-T our_identity=unknownuser $FLAGS"
 
+# failing when server certificate does not match expected peerCert
+DOFAILTRAPTEST user3WrongServerCert "-T peerCert=$CAUSERFP $FLAGS"
+
 # using user 1 - sending an INFORM
 # (using the default "snmpapp" certificate because we don't specify another)
 DOTRAPTEST user1InformTest "-Ci $FLAGS"

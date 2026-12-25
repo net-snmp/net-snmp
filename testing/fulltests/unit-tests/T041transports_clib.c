@@ -19,6 +19,8 @@
 #endif
 #ifdef NETSNMP_TRANSPORT_UNIX_DOMAIN
 #include <net-snmp/library/snmpSocketBaseDomain.h>
+#endif
+#ifdef HAVE_SIGNAL_H
 #include <signal.h>
 #endif
 #ifdef HAVE_SYS_STAT_H
@@ -870,6 +872,10 @@ run_t041(void)
                 struct sockaddr_in dsin, dpeer;
                 socklen_t dlen = sizeof(dsin);
                 socklen_t dplen = sizeof(dpeer);
+#if !defined(WIN32) && defined(SHUT_WR)
+                void *opaque = NULL;
+                int olen = 0;
+#endif
 
                 memset(&dsin, 0, sizeof(dsin));
                 memset(&dpeer, 0, sizeof(dpeer));
@@ -884,6 +890,27 @@ run_t041(void)
                    ntohl(dpeer.sin_addr.s_addr) == INADDR_LOOPBACK &&
                    ntohs(dpeer.sin_port) == 10161,
                    "dtlsudp tspec.source binds and connects without defaultPort leak");
+#if !defined(WIN32) && defined(SHUT_WR)
+                /* Closing write half makes handshake UDP send fail; verify f_send returns -1, not 0 */
+                {
+#ifdef SIGPIPE
+                    void (*old_sig)(int) = signal(SIGPIPE, SIG_IGN);
+#endif
+                    int shut_rc = shutdown(dtls_tr->sock, SHUT_WR);
+                    int send_rc = (shut_rc == 0) ?
+                        dtls_tr->f_send(dtls_tr, "x", 1, &opaque, &olen) : 0;
+#ifdef SIGPIPE
+                    signal(SIGPIPE, old_sig);
+#endif
+                    OK(shut_rc == 0 && send_rc == -1,
+                       "dtlsudp f_send propagates handshake UDP send errors");
+                    if (shut_rc == 0) {
+                        dtls_tr->f_close(dtls_tr);
+                        netsnmp_transport_free(dtls_tr);
+                        dtls_tr = NULL;
+                    }
+                }
+#endif
             } else {
                 OK(dtls_tr != NULL,
                    "dtlsudp tspec.source opens base transport");
