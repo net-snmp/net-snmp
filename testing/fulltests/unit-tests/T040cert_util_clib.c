@@ -268,6 +268,109 @@ run_t040(void)
             X509_free(cert);
     }
 
+    /* 5. Test embedded NUL rejection in X.509 CN and SAN extraction */
+    {
+        static const char nul_dns[] = "bad.example.com\0.evil.com";
+        static const char nul_email[] = "alice\0@evil.com";
+        static const char no_at_email[] = "noatsign";
+        X509 *cert = X509_new();
+        X509_NAME *subj = X509_NAME_new();
+        GENERAL_NAMES *sans = NULL;
+        GENERAL_NAME *gn = NULL;
+        ASN1_IA5STRING *ia5 = NULL;
+        netsnmp_cert_map map, peer;
+        char *extracted = NULL;
+        int rc = 0;
+
+        OK(cert != NULL && subj != NULL,
+           "allocated X509 and subject for embedded NUL check");
+        if (cert && subj) {
+            X509_NAME_add_entry_by_NID(subj, NID_commonName, MBSTRING_ASC,
+                                       (const unsigned char *)nul_dns,
+                                       sizeof(nul_dns) - 1, -1, 0);
+            X509_set_subject_name(cert, subj);
+            X509_NAME_free(subj);
+            subj = NULL;
+
+            extracted = netsnmp_openssl_cert_get_commonName(cert, NULL, NULL);
+            OK(extracted == NULL,
+               "netsnmp_openssl_cert_get_commonName rejects embedded NUL");
+            free(extracted);
+
+            sans = sk_GENERAL_NAME_new_null();
+            if (sans) {
+                gn = GENERAL_NAME_new();
+                ia5 = ASN1_IA5STRING_new();
+                if (gn && ia5 &&
+                    _t040_set_octet_str(ia5, nul_dns, sizeof(nul_dns) - 1)) {
+                    gn->type = GEN_DNS;
+                    gn->d.dNSName = ia5;
+                    sk_GENERAL_NAME_push(sans, gn);
+                } else {
+                    GENERAL_NAME_free(gn);
+                    ASN1_IA5STRING_free(ia5);
+                }
+
+                gn = GENERAL_NAME_new();
+                ia5 = ASN1_IA5STRING_new();
+                if (gn && ia5 &&
+                    _t040_set_octet_str(ia5, nul_email,
+                                        sizeof(nul_email) - 1)) {
+                    gn->type = GEN_EMAIL;
+                    gn->d.rfc822Name = ia5;
+                    sk_GENERAL_NAME_push(sans, gn);
+                } else {
+                    GENERAL_NAME_free(gn);
+                    ASN1_IA5STRING_free(ia5);
+                }
+
+                gn = GENERAL_NAME_new();
+                ia5 = ASN1_IA5STRING_new();
+                if (gn && ia5 &&
+                    _t040_set_octet_str(ia5, no_at_email,
+                                        sizeof(no_at_email) - 1)) {
+                    gn->type = GEN_EMAIL;
+                    gn->d.rfc822Name = ia5;
+                    sk_GENERAL_NAME_push(sans, gn);
+                } else {
+                    GENERAL_NAME_free(gn);
+                    ASN1_IA5STRING_free(ia5);
+                }
+
+                rc = X509_add1_ext_i2d(cert, NID_subject_alt_name, sans, 0,
+                                       X509V3_ADD_DEFAULT);
+                sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+                sans = NULL;
+            }
+            OK(rc == 1, "added malformed SANs to test certificate");
+
+            OK(netsnmp_openssl_cert_check_host(cert, "*.example.com") == 0,
+               "netsnmp_openssl_cert_check_host rejects embedded NUL in CN and SAN");
+
+            memset(&map, 0, sizeof(map));
+            memset(&peer, 0, sizeof(peer));
+            peer.ocert = cert;
+            peer.fingerprint = NETSNMP_REMOVE_CONST(char *, "testfp");
+            map.fingerprint = NETSNMP_REMOVE_CONST(char *, "testfp");
+
+            map.mapType = TSNM_tlstmCertSANDNSName;
+            extracted = netsnmp_openssl_extract_secname(&map, &peer);
+            OK(extracted == NULL,
+               "netsnmp_openssl_extract_secname rejects embedded NUL in GEN_DNS");
+            free(extracted);
+
+            map.mapType = TSNM_tlstmCertSANRFC822Name;
+            extracted = netsnmp_openssl_extract_secname(&map, &peer);
+            OK(extracted == NULL,
+               "netsnmp_openssl_extract_secname handles rejected/no-@ GEN_EMAIL safely");
+            free(extracted);
+        }
+        if (subj)
+            X509_NAME_free(subj);
+        if (cert)
+            X509_free(cert);
+    }
+
     snmp_shutdown("T040cert_util");
 
     unlink(idx_file);

@@ -180,6 +180,13 @@ _cert_get_name(X509 *ocert, int which, char **buf, int *len, int flags)
             return NULL;
     }
     space = X509_NAME_get_text_by_NID(osubj_name, which, buf_ptr, space);
+    if (space < 0 || memchr(buf_ptr, '\0', (size_t)space) != NULL) {
+        DEBUGMSGT(("openssl:cert:name",
+                   "rejecting X509 name with embedded NUL or read error\n"));
+        if (!(buf && *buf))
+            free(buf_ptr);
+        return NULL;
+    }
     if (len)
         *len = space;
 
@@ -213,6 +220,8 @@ netsnmp_openssl_cert_get_subjectName(X509 *ocert, char **buf, int *len)
         space = 0;
     }
     buf_ptr = X509_NAME_oneline(osubj_name, buf_ptr, space);
+    if (NULL == buf_ptr)
+        return NULL;
     if (len)
         *len = strlen(buf_ptr);
 
@@ -432,12 +441,29 @@ _extract_oname(const GENERAL_NAME *oname)
 
     switch ( oname->type ) {
         case GEN_EMAIL:
-        case GEN_DNS:
+        case GEN_DNS: {
             /*case GEN_URI:*/
-            ASN1_STRING_to_UTF8((unsigned char**)&buf, oname->d.ia5);
-            if (buf)
-                rtn = strdup(buf);
+            int len = ASN1_STRING_to_UTF8((unsigned char **)&buf,
+                                          oname->d.ia5);
+            if (len < 0) {
+                if (buf) {
+                    OPENSSL_free(buf);
+                    buf = NULL;
+                }
+                break;
+            }
+            if (buf) {
+                if (memchr(buf, '\0', (size_t)len) != NULL) {
+                    DEBUGMSGT(("openssl:cert:san",
+                               "rejecting SAN with embedded NUL\n"));
+                    OPENSSL_free(buf);
+                    buf = NULL;
+                } else {
+                    rtn = strdup(buf);
+                }
+            }
             break;
+        }
 
         case GEN_IPADD: {
             const int iplen = ASN1_STRING_length(oname->d.iPAddress);
