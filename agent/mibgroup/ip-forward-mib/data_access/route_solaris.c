@@ -238,8 +238,10 @@ static int _load_v6(netsnmp_container *container)
 	entry->rt_proto = Curentry.ipv6RouteProtocol;
 	entry->rt_age = Curentry.ipv6RouteAge;
 	entry->rt_policy = calloc(3, sizeof(oid));
-	entry->rt_policy_len = 3;
-	entry->rt_policy[2] = Curentry.ipv6RoutePolicy;
+	if (entry->rt_policy) {
+	    entry->rt_policy_len = 3 * sizeof(oid);
+	    entry->rt_policy[2] = Curentry.ipv6RoutePolicy;
+	}
 	entry->rt_metric1 = Curentry.ipv6RouteMetric;
 	entry->rt_metric2 = Curentry.ipv6RouteWeight;
 

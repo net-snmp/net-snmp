@@ -358,7 +358,8 @@ inetCidrRouteTable_row_prep(inetCidrRouteTable_rowreq_ctx * rowreq_ctx)
             rowreq_ctx->tbl_idx.inetCidrRoutePfxLen;
 
         rowreq_ctx->data->rt_policy_len =
-            rowreq_ctx->tbl_idx.inetCidrRoutePolicy_len;
+            rowreq_ctx->tbl_idx.inetCidrRoutePolicy_len *
+            sizeof(rowreq_ctx->tbl_idx.inetCidrRoutePolicy[0]);
         rowreq_ctx->data->rt_policy =
             rowreq_ctx->tbl_idx.inetCidrRoutePolicy;
         /*

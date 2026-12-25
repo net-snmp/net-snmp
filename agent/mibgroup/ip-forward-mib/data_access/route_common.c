@@ -215,17 +215,27 @@ netsnmp_access_route_entry_copy(netsnmp_route_entry *lhs,
             SNMP_FREE(lhs->rt_policy);
         }
     }
+    lhs->flags &= ~NETSNMP_ACCESS_ROUTE_POLICY_STATIC;
     if (NULL != rhs->rt_policy) {
         if ((NETSNMP_ACCESS_ROUTE_POLICY_STATIC & rhs->flags) &&
             ! (NETSNMP_ACCESS_ROUTE_POLICY_DEEP_COPY & rhs->flags)) {
             lhs->rt_policy = rhs->rt_policy;
+            lhs->rt_policy_len = rhs->rt_policy_len;
+            lhs->flags |= NETSNMP_ACCESS_ROUTE_POLICY_STATIC;
+        }
+        else if (rhs->rt_policy_len > 0) {
+            if (snmp_clone_mem((void **) &lhs->rt_policy, rhs->rt_policy,
+                               rhs->rt_policy_len) == 0)
+                lhs->rt_policy_len = rhs->rt_policy_len;
+            else
+                lhs->rt_policy_len = 0;
         }
         else {
-            snmp_clone_mem((void **) &lhs->rt_policy, rhs->rt_policy,
-                           rhs->rt_policy_len * sizeof(oid));
+            lhs->rt_policy_len = 0;
         }
+    } else {
+        lhs->rt_policy_len = rhs->rt_policy_len;
     }
-    lhs->rt_policy_len = rhs->rt_policy_len;
 #endif
 
     lhs->rt_pfx_len = rhs->rt_pfx_len;
@@ -252,8 +262,13 @@ netsnmp_access_route_entry_copy(netsnmp_route_entry *lhs,
     lhs->rt_metric4 = rhs->rt_metric4;
     lhs->rt_metric5 = rhs->rt_metric5;
 
+#ifdef USING_IP_FORWARD_MIB_INETCIDRROUTETABLE_INETCIDRROUTETABLE_MODULE
+    lhs->flags = (rhs->flags & ~NETSNMP_ACCESS_ROUTE_POLICY_STATIC) |
+                 (lhs->flags & NETSNMP_ACCESS_ROUTE_POLICY_STATIC);
+#else
     lhs->flags = rhs->flags;
-   
+#endif
+
     return 0;
 }
 
