@@ -442,12 +442,21 @@ notifyTable_register_notifications(int major, int minor,
 #endif
                                              SNMP_SEC_MODEL_SNMPv2c;
         pptr->secLevel = SNMP_SEC_LEVEL_NOAUTH;
-        pptr->secNameData = NULL;
+        pptr->secNameData = netsnmp_memdup_nt(ptr->paramsData, ptr->paramsLen,
+                                              &pptr->secNameLen);
+        if (pptr->secNameData == NULL)
+            goto bail;
+        /*
+         * Mark communitySet unconditionally for v1/v2c targets so even empty
+         * communities do not fall back to secNameData ("internal...") in
+         * get_target_sessions(), where param->communityData is NULL-guarded.
+         */
+        pptr->communitySet = 1;
         if (ss->community && (ss->community_len > 0)) {
-            pptr->secNameData = netsnmp_memdup_nt(ss->community,
-                                                  ss->community_len,
-                                                  &pptr->secNameLen);
-            if (pptr->secNameData == NULL)
+            pptr->communityData = netsnmp_memdup_nt(ss->community,
+                                                    ss->community_len,
+                                                    &pptr->communityLen);
+            if (pptr->communityData == NULL)
                 goto bail;
         }
     }

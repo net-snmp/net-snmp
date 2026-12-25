@@ -314,10 +314,17 @@ get_target_sessions(char *taglist, TargetFilterFunction * filterfunct,
                                 thissess.securityModel = param->secModel;
 #if !defined(NETSNMP_DISABLE_SNMPV1) || !defined(NETSNMP_DISABLE_SNMPV2C)
                             } else {
-                                thissess.community =
-                                    netsnmp_memdup_nt(param->secNameData,
-                                                      param->secNameLen,
-                                                      &thissess.community_len);
+                                if (param->communitySet) {
+                                    if (param->communityData)
+                                        thissess.community =
+                                            netsnmp_memdup_nt(param->communityData,
+                                                              param->communityLen,
+                                                              &thissess.community_len);
+                                } else
+                                    thissess.community =
+                                        netsnmp_memdup_nt(param->secNameData,
+                                                          param->secNameLen,
+                                                          &thissess.community_len);
 #endif
                             }
 

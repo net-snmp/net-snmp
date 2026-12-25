@@ -74,6 +74,7 @@ snmpTargetParamTable_dispose(struct targetParamTable_struct *reaped)
 {
     SNMP_FREE(reaped->paramNameData);
     SNMP_FREE(reaped->secNameData);
+    SNMP_FREE(reaped->communityData);
 
     free(reaped);
     --_active;
