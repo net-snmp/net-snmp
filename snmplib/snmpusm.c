@@ -2830,11 +2830,9 @@ usm_check_and_update_timeliness(u_char * secEngineID,
     else {
         u_int           theirBoots, theirTime, theirLastTime;
         u_int           time_difference;
+        Enginetime      engine_entry;
 
-        if (get_enginetime_ex(secEngineID, secEngineIDLen,
-                              &theirBoots, &theirTime,
-                              &theirLastTime, TRUE)
-            != SNMPERR_SUCCESS) {
+        if (!secEngineID || secEngineIDLen == 0) {
             DEBUGMSGTL(("usm", "%s\n",
                         "Failed to get remote engine's times."));
 
@@ -2842,44 +2840,62 @@ usm_check_and_update_timeliness(u_char * secEngineID,
             return -1;
         }
 
-        time_difference = theirTime > time_uint ?
-            theirTime - time_uint : time_uint - theirTime;
+        engine_entry = search_enginetime_list(secEngineID, secEngineIDLen);
+#ifdef LCD_TIME_SYNC_OPT
+        if (engine_entry && engine_entry->authenticatedFlag) {
+#else
+        if (engine_entry) {
+#endif
+            if (get_enginetime_ex(secEngineID, secEngineIDLen,
+                                  &theirBoots, &theirTime,
+                                  &theirLastTime, TRUE)
+                != SNMPERR_SUCCESS) {
+                DEBUGMSGTL(("usm", "%s\n",
+                            "Failed to get remote engine's times."));
+
+                *error = SNMPERR_USM_GENERICERROR;
+                return -1;
+            }
+
+            time_difference = theirTime > time_uint ?
+                theirTime - time_uint : time_uint - theirTime;
 
 
-        /*
-         * XXX  Contrary to the pseudocode:
-         *      See if boots is invalid first.
-         */
-        if (theirBoots == ENGINEBOOT_MAX || theirBoots > boots_uint) {
-            DEBUGMSGTL(("usm", "%s\n", "Remote boot count invalid."));
+            /*
+             * XXX  Contrary to the pseudocode:
+             *      See if boots is invalid first.
+             */
+            if (theirBoots == ENGINEBOOT_MAX || theirBoots > boots_uint) {
+                DEBUGMSGTL(("usm", "%s\n", "Remote boot count invalid."));
 
-            *error = SNMPERR_USM_NOTINTIMEWINDOW;
-            return -1;
-        }
-
-
-        /*
-         * Boots is ok, see if the boots is the same but the time
-         * is old.
-         */
-        if (theirBoots == boots_uint && time_uint < theirLastTime) {
-            if (time_difference > USM_TIME_WINDOW) {
-                DEBUGMSGTL(("usm", "%s\n", "Message too old."));
                 *error = SNMPERR_USM_NOTINTIMEWINDOW;
                 return -1;
             }
 
-            else {              /* Old, but acceptable */
 
-                *error = SNMPERR_SUCCESS;
-                return 0;
+            /*
+             * Boots is ok, see if the boots is the same but the time
+             * is old or equal.
+             */
+            if (theirBoots == boots_uint && time_uint <= theirLastTime) {
+                if (time_difference > USM_TIME_WINDOW) {
+                    DEBUGMSGTL(("usm", "%s\n", "Message too old."));
+                    *error = SNMPERR_USM_NOTINTIMEWINDOW;
+                    return -1;
+                }
+
+                else {          /* Old, but acceptable */
+
+                    *error = SNMPERR_SUCCESS;
+                    return 0;
+                }
             }
         }
 
 
         /*
-         * Message is ok, either boots has been advanced, or
-         * time is greater than before with the same boots.
+         * Message is ok, either first authenticated record, boots has been
+         * advanced, or time is greater than before with the same boots.
          */
 
         if (set_enginetime(secEngineID, secEngineIDLen,
