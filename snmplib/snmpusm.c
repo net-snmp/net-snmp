@@ -3123,8 +3123,9 @@ usm_process_in_msg(int msgProcModel,    /* (UNUSED) */
     }
 
     /*
-     * Locate the engine ID record.
-     * If it is unknown, then either create one or note this as an error.
+     * Locate the engine ID record when authoritative or handling a report.
+     * Unauthenticated sessions must not allocate etimelist entries before the
+     * user lookup and message authentication have succeeded.
      */
     if ((sess && (sess->isAuthoritative == SNMP_SESS_AUTHORITATIVE ||
                   (sess->isAuthoritative == SNMP_SESS_UNKNOWNAUTH &&
@@ -3136,29 +3137,19 @@ usm_process_in_msg(int msgProcModel,    /* (UNUSED) */
             error = SNMPERR_USM_UNKNOWNENGINEID;
             goto err;
         }
-    } else {
-        if (ENSURE_ENGINE_RECORD(secEngineID, *secEngineIDLen)
-            != SNMPERR_SUCCESS) {
-            DEBUGMSGTL(("usm", "%s\n", "Couldn't ensure engine record."));
-            error = SNMPERR_USM_GENERICERROR;
-            goto err;
-        }
-
     }
-
 
     /*
      * Locate the User record.
-     * If the user/engine ID is unknown, report this as an error.
+     * Only non-authoritative client sessions may fall back to noNameUser.
      */
     if (sess && sess->sessUser)
         user = sess->sessUser;
     else
         user = usm_get_user_from_list(secEngineID, *secEngineIDLen,
-                                       secName, *secNameLen, userList,
-                                       (((sess && sess->isAuthoritative ==
-                                          SNMP_SESS_AUTHORITATIVE) ||
-                                         (!sess)) ? 0 : 1));
+                                      secName, *secNameLen, userList,
+                                      (sess && sess->isAuthoritative ==
+                                       SNMP_SESS_NONAUTHORITATIVE) ? 1 : 0);
 
     if (user == NULL) {
         DEBUGMSGTL(("usm", "Unknown User(%s)\n", secName));
@@ -3270,11 +3261,11 @@ usm_process_in_msg(int msgProcModel,    /* (UNUSED) */
     }
 #ifdef							LCD_TIME_SYNC_OPT
     /*
-     * Cache the unauthenticated time to use in case we don't have
-     * anything better - this guess will be no worse than (0,0)
-     * that we normally use.
+     * For non-authoritative client sessions, cache the unauthenticated time to
+     * use in case we don't have anything better. Authoritative and
+     * unknown-auth (snmptrapd) sessions must not record unauthenticated times.
      */
-    else {
+    else if (sess && sess->isAuthoritative == SNMP_SESS_NONAUTHORITATIVE) {
         set_enginetime(secEngineID, *secEngineIDLen,
                        boots_uint, time_uint, FALSE);
     }
