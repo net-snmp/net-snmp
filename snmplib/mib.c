@@ -3226,10 +3226,12 @@ netsnmp_sprint_realloc_objid_tree(u_char ** buf, size_t * buf_len,
     case NETSNMP_OID_OUTPUT_MODULE:
         for (cp = tbuf; *cp; cp++);
 
-        if (midpoint_offset != 0) {
+        if (midpoint_offset >= 2) {
             cp = tbuf + midpoint_offset - 2;    /*  beyond the '.'  */
+        } else if (midpoint_offset == 1) {
+            cp = tbuf;
         } else {
-            while (cp >= tbuf) {
+            while (cp > tbuf) {
                 if (isalpha(*cp)) {
                     break;
                 }
@@ -3237,17 +3239,19 @@ netsnmp_sprint_realloc_objid_tree(u_char ** buf, size_t * buf_len,
             }
         }
 
-        while (cp >= tbuf) {
-            if (*cp == '.') {
-                break;
+        if (midpoint_offset != 1) {
+            while (cp > tbuf) {
+                if (*cp == '.') {
+                    break;
+                }
+                cp--;
             }
-            cp--;
+
+            cp++;
         }
 
-        cp++;
-
         if ((NETSNMP_OID_OUTPUT_MODULE == output_format)
-            && cp > tbuf) {
+            && subtree && cp > tbuf) {
             char            modbuf[256] = { 0 }, *mod =
                 module_name(subtree->modid, modbuf);
 
@@ -4189,7 +4193,7 @@ _oid_finish_printing(const oid * objid, size_t objidlen,
                      u_char ** buf, size_t * buf_len, size_t * out_len,
                      int allow_realloc, int *buf_overflow) {
     char            intbuf[64];
-    if (*buf != NULL && *(*buf + *out_len - 1) != '.') {
+    if (*buf != NULL && *out_len > 0 && *(*buf + *out_len - 1) != '.') {
         if (!*buf_overflow && !snmp_cstrcat(buf, buf_len, out_len,
                                             allow_realloc, ".")) {
             *buf_overflow = 1;
@@ -4204,7 +4208,7 @@ _oid_finish_printing(const oid * objid, size_t objidlen,
         }
     }
 
-    if (*buf != NULL) {
+    if (*buf != NULL && *out_len > 0) {
         *(*buf + *out_len - 1) = '\0';  /* remove trailing dot */
         *out_len = *out_len - 1;
     }
@@ -4257,7 +4261,7 @@ _get_realloc_symbol(const oid * objid, size_t objidlen,
         return NULL;
     }
 
-    for (; subtree; subtree = subtree->next_peer) {
+    for (; subtree && objidlen > 0; subtree = subtree->next_peer) {
         if (*objid == subtree->subid) {
 	    while (subtree->next_peer && subtree->next_peer->subid == *objid)
 		subtree = subtree->next_peer;
@@ -4350,7 +4354,8 @@ _get_realloc_symbol(const oid * objid, size_t objidlen,
         }
 
         if (extended_index) {
-            if (*buf != NULL && *(*buf + *out_len - 1) == '.') {
+            if (*buf != NULL && *out_len > 0 &&
+                *(*buf + *out_len - 1) == '.') {
                 (*out_len)--;
             }
             if (!*buf_overflow &&
@@ -4648,7 +4653,10 @@ get_tree(const oid * objid, size_t objidlen, struct tree *subtree)
 {
     struct tree    *return_tree = NULL;
 
-    for (; subtree; subtree = subtree->next_peer) {
+    if (!objid)
+        return NULL;
+
+    for (; subtree && objidlen > 0; subtree = subtree->next_peer) {
         if (*objid == subtree->subid)
             goto found;
     }

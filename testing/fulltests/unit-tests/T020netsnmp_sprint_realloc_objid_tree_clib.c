@@ -85,11 +85,39 @@ for (i = 0; i < sizeof(objid_array) / sizeof(objid_array[0]); i++) {
     free(buf);
 }
 
-/* An unknown OID used as table index must not be reported as overflow */
+/* Unknown root OID and zero-length OID must not overflow or read OOB */
 {
+    static const oid unknown_oid[] = { 7, 1, 2 };
     static const oid vacm_unknown_sub[] = {
         1, 3, 6, 1, 6, 3, 16, 1, 5, 2, 1, 3, 1, 'v', 3, 7, 1, 2
     };
+    static const oid vacm_empty_sub[] = {
+        1, 3, 6, 1, 6, 3, 16, 1, 5, 2, 1, 3, 1, 'v', 0
+    };
+    oid *exact_empty;
+
+    buf = NULL;
+    buf_len = out_len = buf_overflow = 0;
+    tree = netsnmp_sprint_realloc_objid_tree((u_char **)&buf, &buf_len,
+                                             &out_len, 1, &buf_overflow,
+                                             unknown_oid,
+                                             OID_LENGTH(unknown_oid));
+    OK(tree == NULL && buf_overflow == 0 && buf &&
+       strcmp(buf, ".7.1.2") == 0,
+       "unknown root OID does not trigger overflow or pointer UB");
+    free(buf);
+
+    buf = NULL;
+    buf_len = out_len = buf_overflow = 0;
+    tree = netsnmp_sprint_realloc_objid_tree((u_char **)&buf, &buf_len,
+                                             &out_len, 1, &buf_overflow,
+                                             unknown_oid, 0);
+    OK(tree == NULL && buf_overflow == 0 && buf && strcmp(buf, "") == 0,
+       "zero-length OID handled cleanly without OOB read");
+    free(buf);
+
+    OK(get_tree(unknown_oid, 0, get_tree_head()) == NULL,
+       "get_tree() with objidlen=0 returns NULL without OOB read");
 
     netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
                            NETSNMP_DS_LIB_EXTENDED_INDEX, 1);
@@ -105,6 +133,21 @@ for (i = 0; i < sizeof(objid_array) / sizeof(objid_array[0]); i++) {
         ("extended-index TYPE_OBJID with unknown nested OID succeeds: buf=%s",
          buf ? buf : "(NULL)"));
     free(buf);
+
+    exact_empty = malloc(sizeof(vacm_empty_sub));
+    memcpy(exact_empty, vacm_empty_sub, sizeof(vacm_empty_sub));
+    buf = NULL;
+    buf_len = out_len = buf_overflow = 0;
+    tree = netsnmp_sprint_realloc_objid_tree((u_char **)&buf, &buf_len,
+                                             &out_len, 1, &buf_overflow,
+                                             exact_empty,
+                                             OID_LENGTH(vacm_empty_sub));
+    OKF(tree != NULL && buf_overflow == 0 && buf != NULL &&
+        strstr(buf, "[]") != NULL,
+        ("extended-index TYPE_OBJID with 0-len OID index avoids OOB read: buf=%s",
+         buf ? buf : "(NULL)"));
+    free(buf);
+    free(exact_empty);
 
     netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
                            NETSNMP_DS_LIB_EXTENDED_INDEX, 0);
