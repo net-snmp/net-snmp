@@ -117,6 +117,157 @@
         netsnmp_cleanup_session(&session);
     }
 
+#if !defined(NETSNMP_DISABLE_SNMPV2C) && !defined(NETSNMP_NOTIFY_ONLY) && \
+    defined(NETSNMP_TRANSPORT_UDP_DOMAIN) && defined(HAVE_SYS_SOCKET_H) && \
+    !defined(WIN32)
+    /*
+     * Test 4b: Pending SNMPv3 request on SNMP_DEFAULT_VERSION session must
+     * reject a forged SNMPv2c RESPONSE with the same reqid.
+     */
+    {
+        int srv;
+        struct sockaddr_in sin_addr;
+        socklen_t sin_len;
+        struct sockaddr_storage cli_addr;
+        socklen_t cli_len = sizeof(cli_addr);
+        char peer[64];
+        netsnmp_session vsess;
+        void *ss;
+        netsnmp_pdu *req, *resp;
+        u_char req_pkt[512], *resp_pkt = NULL;
+        ssize_t n;
+        size_t resp_len = 0, resp_alloc = 0;
+        fd_set fds;
+        int numfds = 0, block = 1, send_rc, build_rc, sel_rc;
+        struct timeval tv;
+        uint32_t unknown_before;
+        static const oid sysdescr_oid[] = { 1, 3, 6, 1, 2, 1, 1, 1, 0 };
+        static const u_char eid[] = { 0x80, 0x00, 0x1f, 0x88, 0x01 };
+
+        srv = socket(AF_INET, SOCK_DGRAM, 0);
+        OK(srv >= 0, "created loopback UDP socket");
+        if (srv >= 0) {
+            memset(&sin_addr, 0, sizeof(sin_addr));
+            sin_addr.sin_family = AF_INET;
+            sin_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sin_len = sizeof(sin_addr);
+            if (bind(srv, (struct sockaddr *)&sin_addr, sin_len) == 0 &&
+                getsockname(srv, (struct sockaddr *)&sin_addr, &sin_len) == 0) {
+                snprintf(peer, sizeof(peer), "udp:127.0.0.1:%u",
+                         ntohs(sin_addr.sin_port));
+                snmp_sess_init(&vsess);
+                vsess.peername = peer;
+                vsess.version = SNMP_DEFAULT_VERSION;
+                vsess.community = (u_char *)NETSNMP_REMOVE_CONST(char *, "public");
+                vsess.community_len = 6;
+                vsess.securityModel = SNMP_SEC_MODEL_USM;
+                vsess.securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                vsess.securityName = NETSNMP_REMOVE_CONST(char *, "v3user");
+                vsess.securityNameLen = 6;
+                vsess.securityEngineID = (u_char *)netsnmp_memdup(eid, sizeof(eid));
+                vsess.securityEngineIDLen = sizeof(eid);
+                ss = snmp_sess_open(&vsess);
+                free(vsess.securityEngineID);
+                OK(ss != NULL, "opened SNMP_DEFAULT_VERSION UDP session");
+                if (ss) {
+                    req = snmp_pdu_create(SNMP_MSG_GET);
+                    req->version = SNMP_VERSION_3;
+                    req->reqid = 0x12345;
+                    req->securityModel = SNMP_SEC_MODEL_USM;
+                    req->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+                    req->securityName = strdup("v3user");
+                    req->securityNameLen = 6;
+                    req->securityEngineID = netsnmp_memdup(eid, sizeof(eid));
+                    req->securityEngineIDLen = sizeof(eid);
+                    snmp_add_null_var(req, sysdescr_oid,
+                                      OID_LENGTH(sysdescr_oid));
+                    send_rc = snmp_sess_async_send(ss, req, NULL, NULL);
+                    OK(send_rc == 0x12345, "sent async SNMPv3 request");
+                    if (send_rc == 0) {
+                        snmp_free_pdu(req);
+                    } else {
+                        n = recvfrom(srv, req_pkt, sizeof(req_pkt), 0,
+                                     (struct sockaddr *)&cli_addr, &cli_len);
+                        OK(n > 0, "received outgoing SNMPv3 request packet");
+                        if (n > 0) {
+                            netsnmp_session r_sess;
+                            u_char *wire;
+                            size_t wire_len;
+                            ssize_t sent;
+
+                            snmp_sess_init(&r_sess);
+                            r_sess.version = SNMP_VERSION_2c;
+                            r_sess.community =
+                                (u_char *)NETSNMP_REMOVE_CONST(char *,
+                                                               "public");
+                            r_sess.community_len = 6;
+                            resp = snmp_pdu_create(SNMP_MSG_RESPONSE);
+                            resp->version = SNMP_VERSION_2c;
+                            resp->flags |= UCD_MSG_FLAG_FORWARD_ENCODE;
+                            resp->community = netsnmp_memdup("public", 6);
+                            resp->community_len = 6;
+                            resp->reqid = send_rc;
+                            snmp_add_var(resp, sysdescr_oid,
+                                         OID_LENGTH(sysdescr_oid), 's',
+                                         "spoofed");
+                            resp_alloc = 512;
+                            resp_len = 0;
+                            resp_pkt = malloc(resp_alloc);
+                            build_rc = resp_pkt ?
+                                snmp_build(&resp_pkt, &resp_alloc, &resp_len,
+                                           &r_sess, resp) : -1;
+                            OK(build_rc == 0,
+                               "built forged SNMPv2c RESPONSE packet");
+                            if (build_rc == 0) {
+                                wire = resp_len ?
+                                    resp_pkt + resp_alloc - resp_len : resp_pkt;
+                                wire_len = resp_len ? resp_len : resp_alloc;
+                                sent = sendto(srv, wire, wire_len, 0,
+                                              (struct sockaddr *)&cli_addr,
+                                              cli_len);
+                                OK(sent == (ssize_t)wire_len,
+                                   "sent forged SNMPv2c RESPONSE packet");
+                                unknown_before = snmp_get_statistic(
+                                    STAT_SNMPUNKNOWNPDUHANDLERS);
+                                FD_ZERO(&fds);
+                                tv.tv_sec = 0;
+                                tv.tv_usec = 100000;
+                                block = 1;
+                                snmp_sess_select_info(ss, &numfds, &fds, &tv,
+                                                      &block);
+                                sel_rc = select(numfds, &fds, NULL, NULL, &tv);
+                                OK(sel_rc > 0,
+                                   "socket readable with forged SNMPv2c response");
+                                if (sel_rc > 0)
+                                    snmp_sess_read(ss, &fds);
+                                OK(snmp_get_statistic(
+                                       STAT_SNMPUNKNOWNPDUHANDLERS) ==
+                                   unknown_before + 1,
+                                   "forged SNMPv2c response rejected as unhandled");
+                                FD_ZERO(&fds);
+                                tv.tv_sec = 0;
+                                tv.tv_usec = 0;
+                                block = 1;
+                                snmp_sess_select_info(ss, &numfds, &fds, &tv,
+                                                      &block);
+                                OK(block == 0,
+                                   "pending SNMPv3 request ignores forged SNMPv2c response");
+                            }
+                            free(resp_pkt);
+                            snmp_free_pdu(resp);
+                            r_sess.community = NULL;
+                            r_sess.community_len = 0;
+                            netsnmp_cleanup_session(&r_sess);
+                        }
+                    }
+                    snmp_sess_close(ss);
+                }
+            }
+            close(srv);
+        }
+    }
+#endif
+
     /*
      * Test 5: RFC 5343 contextEngineID probe (80:00:00:00:06) via snmp_parse
      * with debugging enabled for recv and snmp_parse tokens (exercises secLevelName

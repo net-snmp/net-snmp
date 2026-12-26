@@ -6734,6 +6734,10 @@ _sess_process_packet_handle_pdu(struct session_list *slp, netsnmp_session * sp,
       snmp_callback   callback;
       void           *magic;
 
+      if (rp->pdu && rp->pdu->version != pdu->version) {
+        continue;
+      }
+
       if (pdu->version == SNMP_VERSION_3) {
 	/*
 	 * msgId must match for v3 messages.  
