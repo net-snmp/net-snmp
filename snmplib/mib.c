@@ -424,6 +424,29 @@ sprint_realloc_asciistring(u_char ** buf, size_t * buf_len,
     return 1;
 }
 
+static size_t
+_utf8_seq_len(const u_char *cp, size_t rem)
+{
+    u_char          c = cp[0];
+
+    if (c >= 0xc2 && c <= 0xdf && rem >= 2) {
+        if ((cp[1] & 0xc0) == 0x80 && !(c == 0xc2 && cp[1] < 0xa0))
+            return 2;
+    } else if (c >= 0xe0 && c <= 0xef && rem >= 3) {
+        if ((cp[1] & 0xc0) == 0x80 && (cp[2] & 0xc0) == 0x80 &&
+            !(c == 0xe0 && cp[1] < 0xa0) &&
+            !(c == 0xed && cp[1] >= 0xa0))
+            return 3;
+    } else if (c >= 0xf0 && c <= 0xf4 && rem >= 4) {
+        if ((cp[1] & 0xc0) == 0x80 && (cp[2] & 0xc0) == 0x80 &&
+            (cp[3] & 0xc0) == 0x80 &&
+            !(c == 0xf0 && cp[1] < 0x90) &&
+            !(c == 0xf4 && cp[1] > 0x8f))
+            return 4;
+    }
+    return 0;
+}
+
 /**
  * Prints an octet string into a buffer.
  *
@@ -608,14 +631,35 @@ sprint_realloc_octet_string(u_char ** buf, size_t * buf_len,
                         if (!allow_realloc || !snmp_realloc(buf, buf_len))
                             return 0;
                     }
-                    if (memchr(cp, '\0', cnt) == NULL) {
-                        /* No embedded '\0' - use memcpy() to preserve UTF-8 */
-                        memcpy(*buf + *out_len, cp, cnt);
-                        *out_len += cnt;
+                    {
+                        int             idx = 0;
+
+                        while (idx < cnt) {
+                            u_char          ch = cp[idx];
+
+                            if ((ch >= 0x20 && ch < 0x7f) ||
+                                (ch >= '\t' && ch <= '\r')) {
+                                *(*buf + (*out_len)++) = ch;
+                                idx++;
+                            } else if (code == 't' && ch >= 0x80) {
+                                size_t          ulen =
+                                    _utf8_seq_len(cp + idx,
+                                                  (size_t)(cnt - idx));
+
+                                if (ulen > 0) {
+                                    memcpy(*buf + *out_len, cp + idx, ulen);
+                                    *out_len += ulen;
+                                    idx += (int)ulen;
+                                } else {
+                                    *(*buf + (*out_len)++) = '.';
+                                    idx++;
+                                }
+                            } else {
+                                *(*buf + (*out_len)++) = '.';
+                                idx++;
+                            }
+                        }
                         *(*buf + *out_len) = '\0';
-                    } else if (!sprint_realloc_asciistring(buf, buf_len,
-                                     out_len, allow_realloc, cp, cnt)) {
-                        return 0;
                     }
                     cp += cnt;
                     break;
