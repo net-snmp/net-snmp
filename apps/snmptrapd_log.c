@@ -828,6 +828,31 @@ realloc_handle_ent_fmt(u_char ** buf, size_t * buf_len, size_t * out_len,
 
 
 static int
+_format_enterprise_trap_oid(u_char **obuf, size_t *obuf_len, size_t *oout_len,
+                            const netsnmp_pdu *pdu)
+{
+    oid             trap_oid[MAX_OID_LEN + 2] = { 0 };
+    size_t          trap_oid_len;
+
+    trap_oid_len = pdu->enterprise_length;
+    if (trap_oid_len > MAX_OID_LEN)
+        trap_oid_len = MAX_OID_LEN;
+    if (trap_oid_len > 0 && pdu->enterprise)
+        memcpy(trap_oid, pdu->enterprise, trap_oid_len * sizeof(oid));
+    else
+        trap_oid_len = 0;
+    if (trap_oid_len == 0 || trap_oid[trap_oid_len - 1] != 0) {
+        trap_oid[trap_oid_len] = 0;
+        trap_oid_len++;
+    }
+    trap_oid[trap_oid_len] = pdu->specific_type;
+    trap_oid_len++;
+
+    return sprint_realloc_objid(obuf, obuf_len, oout_len, 1,
+                                trap_oid, trap_oid_len);
+}
+
+static int
 realloc_handle_trap_fmt(u_char ** buf, size_t * buf_len, size_t * out_len,
                         int allow_realloc,
                         options_type * options, netsnmp_pdu *pdu)
@@ -886,8 +911,7 @@ realloc_handle_trap_fmt(u_char ** buf, size_t * buf_len, size_t * out_len,
             /*
              * Get object ID for the trap.  
              */
-            size_t          obuf_len = 64, oout_len = 0, trap_oid_len = 0;
-            oid             trap_oid[MAX_OID_LEN + 2] = { 0 };
+            size_t          obuf_len = 64, oout_len = 0;
             u_char         *obuf = NULL;
             char           *ptr = NULL;
 
@@ -896,25 +920,14 @@ realloc_handle_trap_fmt(u_char ** buf, size_t * buf_len, size_t * out_len,
                 return 0;
             }
 
-            trap_oid_len = pdu->enterprise_length;
-            memcpy(trap_oid, pdu->enterprise, trap_oid_len * sizeof(oid));
-            if (trap_oid[trap_oid_len - 1] != 0) {
-                trap_oid[trap_oid_len] = 0;
-                trap_oid_len++;
-            }
-            trap_oid[trap_oid_len] = pdu->specific_type;
-            trap_oid_len++;
-
             /*
              * Find the element after the last dot.  
              */
-            if (!sprint_realloc_objid(&obuf, &obuf_len, &oout_len, 1,
-                                      trap_oid, trap_oid_len)) {
-                if (obuf != NULL) {
-                    free(obuf);
-                }
+            if (!_format_enterprise_trap_oid(&obuf, &obuf_len, &oout_len,
+                                             pdu)) {
+                free(obuf);
                 free(temp_buf);
-		return 0;
+                return 0;
             }
 
             ptr = strrchr((char *) obuf, '.');
@@ -1420,8 +1433,7 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
      * Handle enterprise specific traps.  
      */
     if (pdu->trap_type == SNMP_TRAP_ENTERPRISESPECIFIC) {
-        size_t          obuf_len = 64, oout_len = 0, trap_oid_len = 0;
-        oid             trap_oid[MAX_OID_LEN + 2] = { 0 };
+        size_t          obuf_len = 64, oout_len = 0;
         char           *ent_spec_code = NULL;
         u_char         *obuf = NULL;
 
@@ -1430,25 +1442,10 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
         }
 
         /*
-         * Get object ID for the trap.  
-         */
-        trap_oid_len = pdu->enterprise_length;
-        memcpy(trap_oid, pdu->enterprise, trap_oid_len * sizeof(oid));
-        if (trap_oid[trap_oid_len - 1] != 0) {
-            trap_oid[trap_oid_len] = 0;
-            trap_oid_len++;
-        }
-        trap_oid[trap_oid_len] = pdu->specific_type;
-        trap_oid_len++;
-
-        /*
          * Find the element after the last dot.  
          */
-        if (!sprint_realloc_objid(&obuf, &obuf_len, &oout_len, 1,
-                                  trap_oid, trap_oid_len)) {
-            if (obuf != NULL) {
-                free(obuf);
-            }
+        if (!_format_enterprise_trap_oid(&obuf, &obuf_len, &oout_len, pdu)) {
+            free(obuf);
             return 0;
         }
         ent_spec_code = strrchr((char *) obuf, '.');
