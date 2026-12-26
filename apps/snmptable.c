@@ -690,6 +690,8 @@ get_table_entries(netsnmp_session * ss)
     char           *name_p = NULL;
     char          **dp;
     int             have_current_index;
+    oid             req_name[MAX_OID_LEN];
+    size_t          req_name_len;
 
     /*
      * TODO:
@@ -732,6 +734,8 @@ get_table_entries(netsnmp_session * ss)
                 col = -1;
                 end_of_table = 1;       /* assume end of table */
                 have_current_index = 0;
+                req_name_len = name_length;
+                memcpy(req_name, name, req_name_len * sizeof(oid));
                 name_length = rootlen + 1;
                 for (vars = response->variables;
                      vars && col + 1 < fields;
@@ -752,6 +756,22 @@ get_table_entries(netsnmp_session * ss)
                             fprintf(stderr, " => ignored\n");
                         }
                         continue;
+                    }
+                    req_name[rootlen] = column[col].subid;
+                    if (snmp_oid_compare(vars->name, vars->name_length,
+                                         req_name, req_name_len) <= 0) {
+                        out_len = 0;
+                        if (sprint_realloc_objid((u_char **)&buf, &buf_len,
+                                                 &out_len, 1, vars->name,
+                                                 vars->name_length) && buf) {
+                            fprintf(stderr, "OID not increasing: %s\n", buf);
+                        } else {
+                            fprintf(stderr, "OID not increasing\n");
+                        }
+                        running = 0;
+                        end_of_table = 1;
+                        exitval = 2;
+                        break;
                     }
 
                     /*
@@ -926,6 +946,8 @@ getbulk_table_entries(netsnmp_session * ss)
     int             status;
     int             i;
     int             row, col;
+    const oid      *prev_name;
+    size_t          prev_len;
     char           *buf = NULL;
     size_t          buf_len = 0, out_len = 0;
     char           *cp;
@@ -978,6 +1000,16 @@ getbulk_table_entries(netsnmp_session * ss)
                     if (localdebug) {
                         printf("%s => taken\n",
                                buf ? (char *) buf : "[NIL]");
+                    }
+                    prev_name = last_var ? last_var->name : name;
+                    prev_len = last_var ? last_var->name_length : name_length;
+                    if (snmp_oid_compare(vars->name, vars->name_length,
+                                         prev_name, prev_len) <= 0) {
+                        fprintf(stderr, "OID not increasing: %s\n", buf);
+                        running = 0;
+                        end_of_table = 1;
+                        exitval = 2;
+                        break;
                     }
                     for (col = 0; col < fields; col++)
                         if (column[col].subid == vars->name[rootlen])
@@ -1083,10 +1115,12 @@ getbulk_table_entries(netsnmp_session * ss)
                     last_var = vars;
                     vars = vars->next_variable;
                 }
-                if (last_var) {
+                if (running && last_var) {
                     name_length = last_var->name_length;
                     memcpy(name, last_var->name,
                            name_length * sizeof(oid));
+                } else {
+                    running = 0;
                 }
                 if (buf) {
                     free(buf);
