@@ -115,6 +115,24 @@
         snmp_free_pdu(pdu);
         free(disc_buf);
         netsnmp_cleanup_session(&session);
+
+        /* snmp_parse() rejects a non-v3 msgVersion on an SNMPv3 session */
+        disc_buf = netsnmp_memdup(discovery_pkt, sizeof(discovery_pkt));
+#ifndef NETSNMP_DISABLE_SNMPV2C
+        disc_buf[4] = SNMP_VERSION_2c;
+#else
+        disc_buf[4] = 99;
+#endif
+        memset(&session, 0, sizeof(session));
+        snmp_sess_init(&session);
+        session.version = SNMP_VERSION_3;
+        pdu = SNMP_MALLOC_TYPEDEF(netsnmp_pdu);
+        rc = snmp_parse(NULL, &session, pdu, disc_buf, sizeof(discovery_pkt));
+        OKF(rc == SNMPERR_BAD_VERSION,
+            ("snmp_parse rejects non-v3 msgVersion on v3 session: rc=%d", rc));
+        snmp_free_pdu(pdu);
+        free(disc_buf);
+        netsnmp_cleanup_session(&session);
     }
 
 #if !defined(NETSNMP_DISABLE_SNMPV2C) && !defined(NETSNMP_NOTIFY_ONLY) && \
