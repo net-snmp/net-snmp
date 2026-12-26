@@ -333,6 +333,17 @@ init_options(options_type * options)
 
 
 static int
+_fail_format_trap(u_char **buf, const size_t *buf_len, const size_t *out_len)
+{
+    if (buf && *buf && buf_len && *buf_len > 0 && out_len) {
+        size_t term = (*out_len < *buf_len) ? *out_len : (*buf_len - 1);
+
+        *(*buf + term) = '\0';
+    }
+    return 0;
+}
+
+static int
 realloc_output_temp_bfr(u_char ** buf, size_t * buf_len, size_t * out_len,
                         int allow_realloc,
                         u_char ** temp_buf, options_type * options)
@@ -388,9 +399,8 @@ realloc_output_temp_bfr(u_char ** buf, size_t * buf_len, size_t * out_len,
              char_to_write > 0; char_to_write--) {
             if ((*out_len + 1) >= *buf_len) {
                 if (!(allow_realloc && snmp_realloc(buf, buf_len))) {
-                    *(*buf + *out_len) = '\0';
                     free(*temp_buf);
-                    return 0;
+                    return _fail_format_trap(buf, buf_len, out_len);
                 }
             }
             if (options->leading_zeroes ||
@@ -420,9 +430,8 @@ realloc_output_temp_bfr(u_char ** buf, size_t * buf_len, size_t * out_len,
              char_to_write > 0; char_to_write--) {
             if ((*out_len + 1) >= *buf_len) {
                 if (!(allow_realloc && snmp_realloc(buf, buf_len))) {
-                    *(*buf + *out_len) = '\0';
                     free(*temp_buf);
-                    return 0;
+                    return _fail_format_trap(buf, buf_len, out_len);
                 }
             }
             *(*buf + *out_len) = ' ';
@@ -1354,7 +1363,7 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
     else
         snprintf(safe_bfr, sizeof(safe_bfr), "(unknown)");
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, safe_bfr)) {
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     }
 
     /*
@@ -1362,14 +1371,14 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
      */
     convert_agent_addr(*(struct in_addr *)pdu->agent_addr, host, sizeof(host));
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, host))
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, " ["))
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc,
                       inet_ntoa(*agent_inaddr)))
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, "] "))
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
 
     /*
      * Append PDU transport info.  
@@ -1382,19 +1391,19 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
             if (tstr != NULL) {
                 free(tstr);
             }
-            return 0;
+            return _fail_format_trap(buf, buf_len, out_len);
         }
         if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, tstr)) {
             if (tstr != NULL) {
                 free(tstr);
             }
-            return 0;
+            return _fail_format_trap(buf, buf_len, out_len);
         }
         if (tstr != NULL) {
             free(tstr);
         }
         if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, ") ")) {
-            return 0;
+            return _fail_format_trap(buf, buf_len, out_len);
         }
     }
 
@@ -1403,11 +1412,11 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
      */
     if (!realloc_handle_wrap_fmt
         (buf, buf_len, out_len, allow_realloc, pdu)) {
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     }
 
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, "\n\t")) {
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     }
 
     /*
@@ -1415,18 +1424,18 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
      */
     if (!sprint_realloc_objid(buf, buf_len, out_len, allow_realloc,
                               pdu->enterprise, pdu->enterprise_length)) {
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     }
 
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, " ")) {
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     }
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc,
                       trap_description(pdu->trap_type))) {
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     }
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, " Trap (")) {
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     }
 
     /*
@@ -1438,7 +1447,7 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
         u_char         *obuf = NULL;
 
         if ((obuf = calloc(obuf_len, 1)) == NULL) {
-            return 0;
+            return _fail_format_trap(buf, buf_len, out_len);
         }
 
         /*
@@ -1446,7 +1455,7 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
          */
         if (!_format_enterprise_trap_oid(&obuf, &obuf_len, &oout_len, pdu)) {
             free(obuf);
-            return 0;
+            return _fail_format_trap(buf, buf_len, out_len);
         }
         ent_spec_code = strrchr((char *) obuf, '.');
         if (ent_spec_code != NULL) {
@@ -1461,7 +1470,7 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
         if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc,
                           ent_spec_code)) {
             free(obuf);
-            return 0;
+            return _fail_format_trap(buf, buf_len, out_len);
         }
         free(obuf);
     } else {
@@ -1470,7 +1479,7 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
          */
         snprintf(safe_bfr, sizeof(safe_bfr), "%ld", pdu->specific_type);
         if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, safe_bfr)) {
-            return 0;
+            return _fail_format_trap(buf, buf_len, out_len);
         }
     }
 
@@ -1478,14 +1487,14 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
      * Finish the line.  
      */
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, ") Uptime: ")) {
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     }
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc,
                       uptime_string(pdu->time, safe_bfr))) {
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     }
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, "\n")) {
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     }
 
     /*
@@ -1493,16 +1502,16 @@ realloc_format_plain_trap(u_char ** buf, size_t * buf_len,
      */
     for (vars = pdu->variables; vars != NULL; vars = vars->next_variable) {
         if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, "\t")) {
-            return 0;
+            return _fail_format_trap(buf, buf_len, out_len);
         }
         if (!sprint_realloc_variable(buf, buf_len, out_len, allow_realloc,
                                      vars->name, vars->name_length,
                                      vars)) {
-            return 0;
+            return _fail_format_trap(buf, buf_len, out_len);
         }
     }
     if (!snmp_cstrcat(buf, buf_len, out_len, allow_realloc, "\n")) {
-        return 0;
+        return _fail_format_trap(buf, buf_len, out_len);
     }
 
     /*
@@ -1537,8 +1546,8 @@ realloc_format_trap(u_char ** buf, size_t * buf_len, size_t * out_len,
     char            next_chr;   /* for speed */
     int             reset_options = TRUE;       /* reset opts on next NORMAL state */
 
-    if (buf == NULL) {
-        return 0;
+    if (buf == NULL || format_str == NULL) {
+        return _fail_format_trap(buf, buf_len, out_len);
     }
 
     memset(separator, 0, sizeof(separator));
@@ -1563,7 +1572,7 @@ realloc_format_trap(u_char ** buf, size_t * buf_len, size_t * out_len,
             } else {
                 if ((*out_len + 1) >= *buf_len) {
                     if (!(allow_realloc && snmp_realloc(buf, buf_len))) {
-                        return 0;
+                        return _fail_format_trap(buf, buf_len, out_len);
                     }
                 }
                 *(*buf + *out_len) = next_chr;
@@ -1611,7 +1620,7 @@ realloc_format_trap(u_char ** buf, size_t * buf_len, size_t * out_len,
              */
             if (!realloc_handle_backslash
                 (buf, buf_len, out_len, allow_realloc, next_chr)) {
-                return 0;
+                return _fail_format_trap(buf, buf_len, out_len);
             }
             state = PARSE_NORMAL;
             break;
@@ -1640,13 +1649,13 @@ realloc_format_trap(u_char ** buf, size_t * buf_len, size_t * out_len,
                 if (!realloc_dispatch_format_cmd
                     (buf, buf_len, out_len, allow_realloc, &options, pdu,
                      transport)) {
-                    return 0;
+                    return _fail_format_trap(buf, buf_len, out_len);
                 }
                 state = PARSE_NORMAL;
             } else {
                 if ((*out_len + 1) >= *buf_len) {
                     if (!(allow_realloc && snmp_realloc(buf, buf_len))) {
-                        return 0;
+                        return _fail_format_trap(buf, buf_len, out_len);
                     }
                 }
                 *(*buf + *out_len) = next_chr;
@@ -1671,13 +1680,13 @@ realloc_format_trap(u_char ** buf, size_t * buf_len, size_t * out_len,
                 if (!realloc_dispatch_format_cmd
                     (buf, buf_len, out_len, allow_realloc, &options, pdu,
                      transport)) {
-                    return 0;
+                    return _fail_format_trap(buf, buf_len, out_len);
                 }
                 state = PARSE_NORMAL;
             } else {
                 if ((*out_len + 1) >= *buf_len) {
                     if (!(allow_realloc && snmp_realloc(buf, buf_len))) {
-                        return 0;
+                        return _fail_format_trap(buf, buf_len, out_len);
                     }
                 }
                 *(*buf + *out_len) = next_chr;
@@ -1709,13 +1718,13 @@ realloc_format_trap(u_char ** buf, size_t * buf_len, size_t * out_len,
                 if (!realloc_dispatch_format_cmd
                     (buf, buf_len, out_len, allow_realloc, &options, pdu,
                      transport)) {
-                    return 0;
+                    return _fail_format_trap(buf, buf_len, out_len);
                 }
                 state = PARSE_NORMAL;
             } else {
                 if ((*out_len + 1) >= *buf_len) {
                     if (!(allow_realloc && snmp_realloc(buf, buf_len))) {
-                        return 0;
+                        return _fail_format_trap(buf, buf_len, out_len);
                     }
                 }
                 *(*buf + *out_len) = next_chr;
@@ -1731,7 +1740,7 @@ realloc_format_trap(u_char ** buf, size_t * buf_len, size_t * out_len,
             reset_options = TRUE;
             if ((*out_len + 1) >= *buf_len) {
                 if (!(allow_realloc && snmp_realloc(buf, buf_len))) {
-                    return 0;
+                    return _fail_format_trap(buf, buf_len, out_len);
                 }
             }
             *(*buf + *out_len) = next_chr;
@@ -1740,6 +1749,11 @@ realloc_format_trap(u_char ** buf, size_t * buf_len, size_t * out_len,
         }
     }
 
+    if ((*out_len + 1) > *buf_len) {
+        if (!(allow_realloc && snmp_realloc(buf, buf_len))) {
+            return _fail_format_trap(buf, buf_len, out_len);
+        }
+    }
     *(*buf + *out_len) = '\0';
     return 1;
 }
