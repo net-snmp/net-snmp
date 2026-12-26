@@ -4548,25 +4548,21 @@ _get_realloc_symbol(const oid * objid, size_t objidlen,
                 goto finish_it;
             if (extended_index) {
                 if (in_dices->isimplied) {
-                    if (!*buf_overflow
-                        && !netsnmp_sprint_realloc_objid_tree(buf, buf_len,
-                                                              out_len,
-                                                              allow_realloc,
-                                                              buf_overflow,
-                                                              objid,
-                                                              numids)) {
-                        *buf_overflow = 1;
+                    if (!*buf_overflow) {
+                        netsnmp_sprint_realloc_objid_tree(buf, buf_len,
+                                                          out_len,
+                                                          allow_realloc,
+                                                          buf_overflow,
+                                                          objid, numids);
                     }
                 } else {
-                    if (!*buf_overflow
-                        && !netsnmp_sprint_realloc_objid_tree(buf, buf_len,
-                                                              out_len,
-                                                              allow_realloc,
-                                                              buf_overflow,
-                                                              objid + 1,
-                                                              numids -
-                                                              1)) {
-                        *buf_overflow = 1;
+                    if (!*buf_overflow) {
+                        netsnmp_sprint_realloc_objid_tree(buf, buf_len,
+                                                          out_len,
+                                                          allow_realloc,
+                                                          buf_overflow,
+                                                          objid + 1,
+                                                          numids - 1);
                     }
                 }
             } else {

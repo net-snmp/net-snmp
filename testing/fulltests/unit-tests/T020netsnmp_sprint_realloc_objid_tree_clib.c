@@ -1,5 +1,11 @@
 /* HEADER Testing netsnmp_sprint_realloc_objid_tree() */
 
+#ifdef NETSNMP_DISABLE_MIB_LOADING
+printf("1..0 # skip MIB loading disabled\n");
+__did_plan = 1;
+return 0;
+#else
+
 static const oid objid1[] = {
     1, 3, 6, 1, 2, 1, 4, 32, 1, 5, 1, 1, 4, 127, 0, 0, 0, 8
 };
@@ -79,4 +85,30 @@ for (i = 0; i < sizeof(objid_array) / sizeof(objid_array[0]); i++) {
     free(buf);
 }
 
+/* An unknown OID used as table index must not be reported as overflow */
+{
+    static const oid vacm_unknown_sub[] = {
+        1, 3, 6, 1, 6, 3, 16, 1, 5, 2, 1, 3, 1, 'v', 3, 7, 1, 2
+    };
+
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_EXTENDED_INDEX, 1);
+
+    buf = NULL;
+    buf_len = out_len = buf_overflow = 0;
+    tree = netsnmp_sprint_realloc_objid_tree((u_char **)&buf, &buf_len,
+                                             &out_len, 1, &buf_overflow,
+                                             vacm_unknown_sub,
+                                             OID_LENGTH(vacm_unknown_sub));
+    OKF(tree != NULL && buf_overflow == 0 && buf != NULL &&
+        strstr(buf, "[.7.1.2]") != NULL,
+        ("extended-index TYPE_OBJID with unknown nested OID succeeds: buf=%s",
+         buf ? buf : "(NULL)"));
+    free(buf);
+
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_EXTENDED_INDEX, 0);
+}
+
 snmp_shutdown("T020");
+#endif
