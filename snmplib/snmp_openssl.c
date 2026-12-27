@@ -148,11 +148,14 @@ static char *
 _cert_get_name(X509 *ocert, int which, char **buf, int *len, int flags)
 {
 #ifdef X509_NAME_GET_TEXT_BY_NID_ARG1_IS_CONST
-    const X509_NAME *osubj_name;
+    const X509_NAME       *osubj_name;
 #else
-    X509_NAME       *osubj_name;
+    X509_NAME             *osubj_name;
 #endif
-    int              space;
+    const X509_NAME_ENTRY *entry;
+    const ASN1_STRING     *data;
+    unsigned char   *utf8 = NULL;
+    int              pos, space;
     char            *buf_ptr;
 
     if ((NULL == ocert) || ((buf && !len) || (len && !buf)))
@@ -164,29 +167,42 @@ _cert_get_name(X509 *ocert, int which, char **buf, int *len, int flags)
         return NULL;
     }
 
-    /** see if buf is big enough, or allocate buf if none specified */
-    space = X509_NAME_get_text_by_NID(osubj_name, which, NULL, 0);
-    if (-1 == space)
+    pos = X509_NAME_get_index_by_NID(osubj_name, which, -1);
+    if (pos < 0)
         return NULL;
-    ++space; /* for NUL */
+    entry = X509_NAME_get_entry(osubj_name, pos);
+    if (NULL == entry)
+        return NULL;
+    data = X509_NAME_ENTRY_get_data(entry);
+    if (NULL == data)
+        return NULL;
+
+    space = ASN1_STRING_to_UTF8(&utf8, data);
+    if (space < 0 || NULL == utf8 ||
+        memchr(utf8, '\0', (size_t)space) != NULL) {
+        if (utf8)
+            OPENSSL_free(utf8);
+        return NULL;
+    }
+
+    /** see if buf is big enough, or allocate buf if none specified */
     if (buf && *buf) {
-        if (*len < space)
+        if (*len <= space) {
+            OPENSSL_free(utf8);
             return NULL;
+        }
         buf_ptr = *buf;
     }
     else {
-        buf_ptr = calloc(1,space);
-        if (!buf_ptr)
+        buf_ptr = calloc(1, (size_t)space + 1);
+        if (!buf_ptr) {
+            OPENSSL_free(utf8);
             return NULL;
+        }
     }
-    space = X509_NAME_get_text_by_NID(osubj_name, which, buf_ptr, space);
-    if (space < 0 || memchr(buf_ptr, '\0', (size_t)space) != NULL) {
-        DEBUGMSGT(("openssl:cert:name",
-                   "rejecting X509 name with embedded NUL or read error\n"));
-        if (!(buf && *buf))
-            free(buf_ptr);
-        return NULL;
-    }
+    memcpy(buf_ptr, utf8, (size_t)space);
+    buf_ptr[space] = '\0';
+    OPENSSL_free(utf8);
     if (len)
         *len = space;
 
@@ -939,13 +955,13 @@ _cert_get_san_type(X509 *ocert, int mapType)
                     DEBUGMSGT(("openssl:secname:extract",
                                "failed to extract email SAN\n"));
                 } else {
-                    lower = strchr(buf, '@');
-                    if (NULL == lower) {
+                    lower = strrchr(buf, '@');
+                    if (NULL == lower || lower == buf || '\0' == lower[1]) {
                         DEBUGMSGT(("openssl:secname:extract",
-                                   "email %s has no '@'!\n", buf));
+                                   "email %s is invalid!\n", buf));
                         SNMP_FREE(buf);
-                    }
-                    else {
+                        lower = NULL;
+                    } else {
                         ++lower;
                         break;
                     }
@@ -971,14 +987,15 @@ netsnmp_openssl_cert_check_host(X509 *ocert, const char *hostname)
     GENERAL_NAMES      *onames;
     const GENERAL_NAME *oname = NULL;
     char               *buf = NULL;
-    int                 count, i, match = 0;
+    int                 count, i, match = 0, has_dns_san = 0;
     const char         *dot;
 
     if (!ocert || !hostname)
         return 0;
 
     /* We only support wildcard patterns like *.example.com */
-    if (hostname[0] != '*' || hostname[1] != '.')
+    if (hostname[0] != '*' || hostname[1] != '.' ||
+        hostname[2] == '\0' || hostname[2] == '.')
         return 0;
 
     onames = (GENERAL_NAMES *)X509_get_ext_d2i(ocert, NID_subject_alt_name,
@@ -988,10 +1005,11 @@ netsnmp_openssl_cert_check_host(X509 *ocert, const char *hostname)
         for (i = 0; i < count; ++i) {
             oname = sk_GENERAL_NAME_value(onames, i);
             if (GEN_DNS == oname->type) {
+                has_dns_san = 1;
                 buf = _extract_oname(oname);
                 if (buf) {
                     dot = strchr(buf, '.');
-                    if (dot && strcasecmp(dot, hostname + 1) == 0) {
+                    if (dot && dot > buf && strcasecmp(dot, hostname + 1) == 0) {
                         match = 1;
                     }
                     free(buf);
@@ -1003,11 +1021,11 @@ netsnmp_openssl_cert_check_host(X509 *ocert, const char *hostname)
         GENERAL_NAMES_free(onames);
     }
 
-    if (!match) {
+    if (!match && !has_dns_san) {
         buf = netsnmp_openssl_cert_get_commonName(ocert, NULL, NULL);
         if (buf) {
             dot = strchr(buf, '.');
-            if (dot && strcasecmp(dot, hostname + 1) == 0) {
+            if (dot && dot > buf && strcasecmp(dot, hostname + 1) == 0) {
                 match = 1;
             }
             free(buf);

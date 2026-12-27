@@ -54,9 +54,6 @@ netsnmp_feature_require(cert_util);
 #include <net-snmp/library/snmpTLSBaseDomain.h>
 #include "snmpTLSBaseDomain.h"
 
-#ifndef X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS
-#define X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS 0
-#endif
 /*
  * Since OpenSSL 4.1, X509_check_host() only matches the subject commonName
  * if this flag is set. Older OpenSSL versions match the commonName if the
@@ -489,12 +486,12 @@ netsnmp_tlsbase_verify_server_cert(SSL *ssl, _netsnmpTLSBaseData *tlsdata) {
             for (i = 0; i < their_hostname_len; ++i) {
                 lower_hostname[i] = tolower((unsigned char) their_hostname[i]);
             }
-            /* RFC 1034 section 3.5
-               Disable support for "w*.example.com" and "*w.example.com"
-               multilevel wildcards
+            /* RFC 1034 section 3.5 / RFC 6125 section 6.4.3
+               Disable support for partial wildcards ("w*.example.com" and
+               "*w.example.com") and multi-label wildcards.
             */
             if (_cert_matches_name(remote_cert, lower_hostname, 0,
-                                   X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS |
+                                   X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
                                    (_cert_has_dns_san(remote_cert) ? 0 :
                                     X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT))) {
                 DEBUGMSGTL(("tls_x509:verify", "Successful match on a subjectAltname of dns or a common name: %s\n", lower_hostname));
