@@ -250,6 +250,7 @@ struct snmp_internal_session {
     int            accepted_stream;
     int            stream_established; /* peer authenticated or authorized */
     int            stream_closing;     /* _sess_close_stream() in progress/done */
+    int            stream_send_failed; /* accepted stream send failed */
     int            close_deferred;     /* snmp_close() deferred until walk ends */
     unsigned int   read_depth;         /* nesting depth inside callbacks/reads */
     unsigned int   poll_depth;         /* nesting depth inside snmp_sess_poll */
@@ -6236,6 +6237,16 @@ _sess_async_send(struct session_list *slp,
     if (result < 0) {
         session->s_snmp_errno = SNMPERR_BAD_SENDTO;
         session->s_errno = errno;
+        /*
+         * Close accepted streams if sending fails, whatever the transport and
+         * the reason are. As an example, netsnmp_tlstcp_send() also fails if
+         * the wrong security model is used. Leave closing the stream to
+         * __sess_read() or snmp_sess_select_info2_flags() because the callers
+         * of this function still use the session.
+         */
+        if (isp->accepted_stream &&
+            (transport->flags & NETSNMP_TRANSPORT_FLAG_STREAM))
+            isp->stream_send_failed = 1;
         if (callback)
             callback(NETSNMP_CALLBACK_OP_SEND_FAILED, session,
                      pdu->reqid, pdu, cb_data);
@@ -6679,6 +6690,9 @@ snmp_resend_request(struct session_list *slp, netsnmp_request_list *orp,
         sp->s_snmp_errno = SNMPERR_BAD_SENDTO;
         sp->s_errno = errno;
         snmp_set_detail(strerror(errno));
+        if (isp->accepted_stream &&
+            (transport->flags & NETSNMP_TRANSPORT_FLAG_STREAM))
+            isp->stream_send_failed = 1;
         if (rp->callback) {
             rp->callback(NETSNMP_CALLBACK_OP_SEND_FAILED, sp,
                          rp->pdu->reqid, rp->pdu, rp->cb_data);
@@ -7616,6 +7630,11 @@ __sess_read(struct session_list *slp)
     if (isp->stream_closing || isp->close_deferred)
         return 0;
 
+    if (isp->stream_send_failed) {
+        _sess_close_stream(slp);
+        return -1;
+    }
+
     /* to avoid subagent crash */
     if (!NETSNMP_IS_VALID_SOCKET(transport->sock)) {
         snmp_log(LOG_INFO, "transport->sock is invalid\n");
@@ -7900,7 +7919,10 @@ __sess_read(struct session_list *slp)
                 }
             }
             if (!NETSNMP_IS_VALID_SOCKET(transport->sock) ||
-                isp->stream_closing || isp->close_deferred) {
+                isp->stream_closing || isp->close_deferred ||
+                isp->stream_send_failed) {
+                if (!isp->stream_closing && isp->stream_send_failed)
+                    _sess_close_stream(slp);
                 SNMP_FREE(opaque);
                 return -1;
             }
@@ -8264,6 +8286,17 @@ snmp_sess_select_info2_flags(struct session_list *sessp, int *numfds,
             if (sessp)
                 break;
             continue;
+        }
+
+        if (slp->internal != NULL && slp->internal->stream_send_failed &&
+            !slp->internal->stream_closing &&
+            !slp->internal->close_deferred &&
+            slp->internal->read_depth == 0 &&
+            slp->internal->poll_depth == 0) {
+            _sess_close_stream(slp);
+            if (sessp)
+                break;
+            /* Fall through such that the code below frees this session. */
         }
 
         if (slp->internal != NULL && slp->internal->close_deferred) {

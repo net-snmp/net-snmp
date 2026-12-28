@@ -30,6 +30,11 @@ static const u_char t132_probe[] = {
 #ifndef NETSNMP_DISABLE_SNMPV2C
 static const oid t132_sysdescr[] = { 1, 3, 6, 1, 2, 1, 1, 1, 0 };
 
+/* If set, save requests instead of replying from inside the callback. */
+static int t132_delegate;
+static netsnmp_session *t132_delegated_session;
+static netsnmp_pdu *t132_delegated_pdu;
+
 /* Send a 60 KB reply. Returns 1 upon success and 0 upon failure. */
 static int
 _t132_send_large_reply(netsnmp_session *session, netsnmp_pdu *pdu)
@@ -71,6 +76,13 @@ _t132_large_reply_cb(int op, netsnmp_session *session, int reqid,
     if (op != NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE || !pdu)
         return 1;
 
+    if (t132_delegate) {
+        if (!t132_delegated_pdu) {
+            t132_delegated_session = session;
+            t132_delegated_pdu = snmp_clone_pdu(pdu);
+        }
+        return 1;
+    }
     _t132_send_large_reply(session, pdu);
     return 1;
 }
@@ -370,6 +382,53 @@ run_t132(void)
         }
         netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_SERVERSENDBUF,
                            0);
+    }
+
+    /*
+     * Verify that a session for which sending fails outside snmp_read(), e.g. a
+     * delayed AgentX or proxy reply, is freed by a single snmp_select_info2()
+     * call.
+     */
+    {
+        int fd_late = socket(AF_INET, SOCK_STREAM, 0);
+
+        OK(fd_late >= 0 &&
+           connect(fd_late, (struct sockaddr *)&sin, sizeof(sin)) == 0,
+           "connect peer for delayed replies");
+        if (fd_late >= 0) {
+            int iter, failed = 0;
+
+            t132_delegate = 1;
+            if (_t132_send_get(fd_late)) {
+                for (iter = 0; iter < 200 && !t132_delegated_pdu; iter++)
+                    _t132_pump_once(-1, 10000);
+            }
+            t132_delegate = 0;
+            OK(t132_delegated_pdu != NULL, "received request to be delayed");
+            if (t132_delegated_pdu) {
+                netsnmp_large_fd_set fdset;
+                struct timeval timeout;
+                int fds = 0, block = 1;
+
+                for (iter = 0; iter < 500 && !failed; iter++)
+                    failed = !_t132_send_large_reply(t132_delegated_session,
+                                                     t132_delegated_pdu);
+                OKF(failed, ("delayed reply %d failed", iter));
+                OK(snmp_sess_pointer(t132_delegated_session) != NULL,
+                   "session still exists after the send failure");
+
+                timerclear(&timeout);
+                netsnmp_large_fd_set_init(&fdset, FD_SETSIZE);
+                NETSNMP_LARGE_FD_ZERO(&fdset);
+                snmp_select_info2(&fds, &fdset, &timeout, &block);
+                netsnmp_large_fd_set_cleanup(&fdset);
+                OK(snmp_sess_pointer(t132_delegated_session) == NULL,
+                   "a single snmp_select_info2() call freed the session");
+                snmp_free_pdu(t132_delegated_pdu);
+                t132_delegated_pdu = NULL;
+            }
+            close(fd_late);
+        }
     }
 #endif
 
