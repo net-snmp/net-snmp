@@ -9,12 +9,16 @@
 
 #if defined(NETSNMP_USE_OPENSSL) && defined(HAVE_LIBSSL) && defined(NETSNMP_TRANSPORT_TLSBASE_DOMAIN)
 #include <sys/stat.h>
+#include <dirent.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <net-snmp/library/cert_util.h>
 #include <net-snmp/library/snmp_openssl.h>
 #include <net-snmp/library/snmpTLSBaseDomain.h>
+#include "snmplib/transports/snmpTLSBaseDomain.h"
 
 static int
 _t040_set_octet_str(ASN1_STRING *str, const void *data, size_t len)
@@ -369,6 +373,121 @@ run_t040(void)
             X509_NAME_free(subj);
         if (cert)
             X509_free(cert);
+    }
+
+    /* 5. Test sslctx_client_setup() sets SSL_OP_NO_RENEGOTIATION */
+    {
+        char priv_dir[192], crt_file[224], key_file[224];
+        const char *prev_confpath = getenv("SNMPCONFPATH");
+        char *saved_confpath = prev_confpath ? strdup(prev_confpath) : NULL;
+        EVP_PKEY_CTX *pkctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
+        EVP_PKEY *pkey = NULL;
+        X509 *c_cert = NULL;
+        X509_NAME *c_subj;
+        FILE *cfp = NULL, *kfp = NULL;
+
+        snprintf(priv_dir, sizeof(priv_dir), "%s/private", tls_dir);
+        snprintf(crt_file, sizeof(crt_file), "%s/t040.pem", certs_dir);
+        snprintf(key_file, sizeof(key_file), "%s/t040.key", priv_dir);
+        mkdir(priv_dir, 0700);
+
+        if (pkctx && EVP_PKEY_keygen_init(pkctx) == 1 &&
+            EVP_PKEY_CTX_set_ec_paramgen_curve_nid(
+                pkctx, NID_X9_62_prime256v1) == 1)
+            EVP_PKEY_keygen(pkctx, &pkey);
+        if (pkctx)
+            EVP_PKEY_CTX_free(pkctx);
+
+        if (pkey && (c_cert = X509_new()) != NULL) {
+            X509_set_version(c_cert, 2);
+            ASN1_INTEGER_set(X509_get_serialNumber(c_cert), 1);
+            X509_gmtime_adj(X509_getm_notBefore(c_cert), 0);
+            X509_gmtime_adj(X509_getm_notAfter(c_cert), 86400);
+            X509_set_pubkey(c_cert, pkey);
+            c_subj = X509_get_subject_name(c_cert);
+            X509_NAME_add_entry_by_txt(c_subj, "CN", MBSTRING_ASC,
+                                       (const unsigned char *)"t040", -1,
+                                       -1, 0);
+            X509_set_issuer_name(c_cert, c_subj);
+            if (X509_sign(c_cert, pkey, EVP_sha256()) > 0) {
+                cfp = fopen(crt_file, "wb");
+                kfp = fopen(key_file, "wb");
+                if (cfp && kfp) {
+                    PEM_write_X509(cfp, c_cert);
+                    PEM_write_PrivateKey(kfp, pkey, NULL, NULL, 0, NULL, NULL);
+                }
+                if (cfp)
+                    fclose(cfp);
+                if (kfp) {
+                    fclose(kfp);
+                    chmod(key_file, 0600);
+                }
+            }
+        }
+        if (c_cert)
+            X509_free(c_cert);
+        if (pkey)
+            EVP_PKEY_free(pkey);
+
+        unlink(idx_file);
+        netsnmp_setenv("SNMPCONFPATH", pdir, 1);
+        netsnmp_certs_shutdown();
+        netsnmp_certs_init();
+        netsnmp_certs_agent_init();
+        netsnmp_certs_load();
+
+        {
+            _netsnmpTLSBaseData tlsbase;
+            SSL_CTX *tls_ctx, *dtls_ctx;
+
+            memset(&tlsbase, 0, sizeof(tlsbase));
+            tlsbase.our_identity = NETSNMP_REMOVE_CONST(char *, "t040");
+            tls_ctx = sslctx_client_setup(TLS_method(), &tlsbase);
+            OK(tls_ctx != NULL,
+               "sslctx_client_setup(TLS_method) creates client context");
+#ifdef SSL_OP_NO_RENEGOTIATION
+            OK(tls_ctx != NULL &&
+               (SSL_CTX_get_options(tls_ctx) & SSL_OP_NO_RENEGOTIATION) != 0,
+               "sslctx_client_setup(TLS_method) sets SSL_OP_NO_RENEGOTIATION");
+#endif
+            if (tls_ctx)
+                SSL_CTX_free(tls_ctx);
+
+            dtls_ctx = sslctx_client_setup(DTLS_method(), &tlsbase);
+            OK(dtls_ctx != NULL,
+               "sslctx_client_setup(DTLS_method) creates client context");
+#ifdef SSL_OP_NO_RENEGOTIATION
+            OK(dtls_ctx != NULL &&
+               (SSL_CTX_get_options(dtls_ctx) & SSL_OP_NO_RENEGOTIATION) != 0,
+               "sslctx_client_setup(DTLS_method) sets SSL_OP_NO_RENEGOTIATION");
+#endif
+            if (dtls_ctx)
+                SSL_CTX_free(dtls_ctx);
+        }
+
+        if (saved_confpath) {
+            netsnmp_setenv("SNMPCONFPATH", saved_confpath, 1);
+            free(saved_confpath);
+        } else {
+            unsetenv("SNMPCONFPATH");
+        }
+        {
+            DIR *d = opendir(idx_dir);
+            if (d) {
+                struct dirent *de;
+                while ((de = readdir(d)) != NULL) {
+                    char path[512];
+                    if (de->d_name[0] == '.')
+                        continue;
+                    snprintf(path, sizeof(path), "%s/%s", idx_dir, de->d_name);
+                    unlink(path);
+                }
+                closedir(d);
+            }
+        }
+        unlink(key_file);
+        unlink(crt_file);
+        rmdir(priv_dir);
     }
 
     snmp_shutdown("T040cert_util");

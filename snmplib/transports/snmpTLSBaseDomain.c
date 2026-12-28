@@ -889,6 +889,9 @@ _sslctx_common_setup(SSL_CTX *the_ctx, _netsnmpTLSBaseData *tlsbase) {
 #ifdef SSL_OP_NO_TICKET
     SSL_CTX_set_options(the_ctx, SSL_OP_NO_TICKET);
 #endif
+#ifdef SSL_OP_NO_RENEGOTIATION
+    SSL_CTX_set_options(the_ctx, SSL_OP_NO_RENEGOTIATION);
+#endif
 #if defined(HAVE_SSL_CTX_SET_NUM_TICKETS) && \
     (!defined(OPENSSL_VERSION_NUMBER) || OPENSSL_VERSION_NUMBER >= 0x10101000L)
     SSL_CTX_set_num_tickets(the_ctx, 0);
