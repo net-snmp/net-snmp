@@ -180,6 +180,7 @@ disk_parse_config(const char *token, char *cptr)
     entry->minspace = minspace;
     entry->minpercent = minpercent;
     entry->flags |= NETSNMP_FS_FLAG_UCD;
+    entry->flags &= ~NETSNMP_FS_FLAG_UCD_AUTO;
     disk_insert_entry(entry);
 }
 
@@ -219,7 +220,7 @@ disk_free_config(void)
 
         entry->minspace = -1;
         entry->minpercent = -1;
-        entry->flags &= ~NETSNMP_FS_FLAG_UCD;
+        entry->flags &= ~(NETSNMP_FS_FLAG_UCD | NETSNMP_FS_FLAG_UCD_AUTO);
     }
     if (disks) {
         free(disks);
@@ -280,7 +281,8 @@ _refresh_disks(int minpercent)
                  */
                 entry->minspace = -1;
                 entry->minpercent = minpercent;
-                entry->flags |= NETSNMP_FS_FLAG_UCD;
+                entry->flags |= NETSNMP_FS_FLAG_UCD |
+                    NETSNMP_FS_FLAG_UCD_AUTO;
             }
             /*
              * Ensure there is space for the new entry
