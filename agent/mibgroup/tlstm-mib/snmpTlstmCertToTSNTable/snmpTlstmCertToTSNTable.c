@@ -1054,7 +1054,8 @@ _parse_mib_maps(const char *token, char *line)
 {
     netsnmp_tdata_row *row;
     certToTSN_entry   *entry;
-    netsnmp_cert_map *map = netsnmp_certToTSN_parse_common(&line);
+    netsnmp_cert_map  *map = netsnmp_certToTSN_parse_common(&line);
+    int                rowStatus;
 
     if ((NULL == map) || (NULL == line)) {
         netsnmp_config_error("incomplete line");
@@ -1063,27 +1064,27 @@ _parse_mib_maps(const char *token, char *line)
     }
 
     map->flags = NSCM_FROM_MIB | NSCM_NONVOLATILE;
-    row = _entry_from_map(map);
-    if (NULL == row) {
-        netsnmp_cert_map_free(map);
-        return;
-    }
-    
-    entry = (certToTSN_entry*)row->data;
-    entry->rowStatus = atoi(line);
-    entry->storageType = ST_NONVOLATILE;
+    rowStatus = atoi(line);
 
     /*
      * if row is active, add it to the maps container so it is available
      * for use. Do not add it to the table, since it will be added
      * during cache_load.
      */
-    if (RS_ACTIVE == entry->rowStatus) {
+    if (RS_ACTIVE == rowStatus) {
         if (netsnmp_cert_map_add(map) != 0)
             netsnmp_cert_map_free(map);
     }
     else {
+        row = _entry_from_map(map);
         netsnmp_cert_map_free(map);
+        if (NULL == row)
+            return;
+
+        entry = (certToTSN_entry *)row->data;
+        entry->rowStatus = rowStatus;
+        entry->storageType = ST_NONVOLATILE;
+
         if (netsnmp_tdata_add_row(_table, row) != SNMPERR_SUCCESS)
             tlstmCertToTSNTable_removeEntry(NULL, row);
     }

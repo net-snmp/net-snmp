@@ -1450,6 +1450,29 @@ run_t126(void)
            "snmpTlstmCertToTSNTable persists valid _save_map entry");
         OK(strstr(content, "snmpTlstmCertToTSNEntry 1234 ") == NULL,
            "snmpTlstmCertToTSNTable drops oversized _save_map entry cleanly");
+        {
+            char               act_line[] =
+                "snmpTlstmCertToTSNEntry 1235 --sha1 01020304 --sn 0x6d61700a75736572 1";
+            char               dup_line[] =
+                "snmpTlstmCertToTSNEntry 1235 --sha1 01020304 --sn 0x6d61700a75736572 1";
+            char               inact_line[] =
+                "snmpTlstmCertToTSNEntry 1236 --sha1 01020304 --sn inactive 2";
+            netsnmp_container *maps = netsnmp_cert_map_container();
+            size_t             before = maps ? CONTAINER_SIZE(maps) : 0;
+
+            OK(netsnmp_config(act_line) == SNMPERR_SUCCESS,
+               "reload active snmpTlstmCertToTSNEntry line");
+            OK(maps && CONTAINER_SIZE(maps) == before + 1,
+               "reloaded active snmpTlstmCertToTSNEntry adds map entry");
+            OK(netsnmp_config(dup_line) == SNMPERR_SUCCESS,
+               "reload duplicate active snmpTlstmCertToTSNEntry line");
+            OK(maps && CONTAINER_SIZE(maps) == before + 1,
+               "duplicate active snmpTlstmCertToTSNEntry does not add map");
+            OK(netsnmp_config(inact_line) == SNMPERR_SUCCESS,
+               "reload inactive snmpTlstmCertToTSNEntry line");
+            OK(maps && CONTAINER_SIZE(maps) == before + 1,
+               "inactive snmpTlstmCertToTSNEntry stays out of maps container");
+        }
 #endif
 #ifdef USING_TLSTM_MIB_SNMPTLSTMADDRTABLE_MODULE
         OK(strstr(content, "snmpTlstmAddrEntry 0x746c615f6f6b --sha1 01020304 0x686f73740a6e616d65 1") != NULL,
