@@ -81,6 +81,7 @@ DOFAILTRAPTEST user2UnknownUser "-T our_identity=unknownuser $FLAGS"
 
 # failing when server certificate does not match expected peerCert
 DOFAILTRAPTEST user3WrongServerCert "-T peerCert=$CAUSERFP $FLAGS"
+CHECKVALUEISNT "$trap_rc" "0" "snmptrap exited non-zero for user3WrongServerCert"
 
 # using user 1 - sending an INFORM
 # (using the default "snmpapp" certificate because we don't specify another)
