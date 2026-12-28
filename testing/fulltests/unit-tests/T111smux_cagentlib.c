@@ -1555,6 +1555,49 @@ init_snmp("snmpd");
         }
     }
 
+    /*
+     * 15. The smuxtimeout directive controls how long to wait for a response.
+     */
+    {
+        char   cfg[] = ".1.3.6.1.4.1.99999.116 secret";
+        char   timeout_cfg[] = "smuxtimeout 10000";
+        char   invalid_cfg[] = "smuxtimeout 0";
+        oid    peer_oid[] = { 1, 3, 6, 1, 4, 1, 99999, 116 };
+        oid    sub1[] = { 1, 3, 6, 1, 4, 1, 99999, 116, 1 };
+        oid    inst1[] = { 1, 3, 6, 1, 4, 1, 99999, 116, 1, 0 };
+        size_t inst1_len = OID_LENGTH(inst1), var_len = 0;
+        u_char var_type = 0, *val;
+        int    sv2[2] = { -1, -1 };
+        pid_t  pid;
+
+        smux_free_peer_auth();
+        smux_parse_peer_auth("smuxpeer", cfg);
+        OK(netsnmp_config(timeout_cfg) == SNMPERR_SUCCESS,
+           "smuxtimeout directive accepted");
+        /* An invalid value must not change the timeout. */
+        netsnmp_config(invalid_cfg);
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv2) == 0) {
+            OK(_t111_smux_open_and_register(sv2, peer_oid,
+                                            OID_LENGTH(peer_oid), sub1,
+                                            OID_LENGTH(sub1)),
+               "SMUX peer registered for smuxtimeout test");
+            pid = _t111_smux_fork_responder(sv2, inst1, OID_LENGTH(inst1),
+                                            (const u_char *) "", 0, 800000);
+            close(sv2[1]);
+            val = var_smux_get(sub1, OID_LENGTH(sub1), inst1, &inst1_len, 1,
+                               &var_len, &var_type);
+            OK(pid > 0 && val && var_type == ASN_INTEGER &&
+               *(long *) val == 77,
+               "response after 800 ms accepted with smuxtimeout 10000");
+            if (pid > 0)
+                waitpid(pid, NULL, 0);
+            OK(smux_process(sv2[0]) == -1,
+               "smux_process cleans up peer after smuxtimeout test");
+        } else {
+            OK(0, "socketpair for smuxtimeout test");
+        }
+    }
+
     smux_free_peer_auth();
 }
 

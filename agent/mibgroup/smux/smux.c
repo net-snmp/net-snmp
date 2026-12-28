@@ -89,7 +89,10 @@ NETSNMP_SOCKET  smux_listen_sd = NETSNMP_INVALID_SOCKET;
 #endif
 #endif
 
-static struct timeval smux_rcv_timeout = { 0, 500000 };
+#define SMUX_DEFAULT_RCV_TIMEOUT_MS 500
+#define SMUX_MAX_RCV_TIMEOUT_MS     60000
+
+static long   smux_rcv_timeout_ms = SMUX_DEFAULT_RCV_TIMEOUT_MS;
 static long   smux_reqid;
 
 static u_char  *smux_open_process(NETSNMP_SOCKET, u_char *, size_t *, int *);
@@ -213,6 +216,28 @@ smux_free_peer_auth(void)
     nauths = 0;
 }
 
+static void
+smux_parse_timeout(const char *token, char *cptr)
+{
+    char *end;
+    long  timeout_ms;
+
+    timeout_ms = strtol(cptr, &end, 10);
+    if (end == cptr || skip_white_const(end) != NULL || timeout_ms < 1 ||
+        timeout_ms > SMUX_MAX_RCV_TIMEOUT_MS) {
+        netsnmp_config_error("%s must be between 1 and %d milliseconds", token,
+                             SMUX_MAX_RCV_TIMEOUT_MS);
+        return;
+    }
+    smux_rcv_timeout_ms = timeout_ms;
+}
+
+static void
+smux_free_timeout(void)
+{
+    smux_rcv_timeout_ms = SMUX_DEFAULT_RCV_TIMEOUT_MS;
+}
+
 void
 init_smux(void)
 {
@@ -222,6 +247,8 @@ init_smux(void)
     snmpd_register_config_handler("smuxsocket",
                                   smux_parse_smux_socket, NULL,
                                   "SMUX bind address");
+    snmpd_register_config_handler("smuxtimeout", smux_parse_timeout,
+                                  smux_free_timeout, "MILLISECONDS");
 }
 
 void
@@ -582,10 +609,12 @@ _smux_ber_frame_len(const u_char *buf, size_t avail, size_t max_buf,
 static void
 _smux_init_deadline(struct timeval *deadline)
 {
-    struct timeval now;
+    struct timeval now, timeout;
 
+    timeout.tv_sec = smux_rcv_timeout_ms / 1000;
+    timeout.tv_usec = (smux_rcv_timeout_ms % 1000) * 1000;
     netsnmp_get_monotonic_clock(&now);
-    NETSNMP_TIMERADD(&now, &smux_rcv_timeout, deadline);
+    NETSNMP_TIMERADD(&now, &timeout, deadline);
 }
 
 static int

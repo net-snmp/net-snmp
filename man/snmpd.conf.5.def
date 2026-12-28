@@ -1717,6 +1717,11 @@ The default is to listen on all IPv4 interfaces ("0.0.0.0"), unless the
 package has been configured with "\-\-enable\-local\-smux" at build time, which 
 causes it to only listen on 127.0.0.1 by default. SMUX uses the well-known
 TCP port 199.
+.IP "smuxtimeout MILLISECONDS"
+defines how long the agent waits for a SMUX peer to respond to a request. The
+connection with a peer that does not respond in time is closed. The agent does
+not process any other requests while waiting for a SMUX peer. The default is
+500 milliseconds and the maximum is 60000 milliseconds.
 .PP
 Note the Net-SNMP agent will only operate as a SMUX \fImaster\fR
 agent. It does not support acting in an SMUX subagent role.
