@@ -367,6 +367,18 @@ sprint_realloc_hexstring(u_char ** buf, size_t * buf_len, size_t * out_len,
 
 
 
+/*
+ * Whether to copy the control character @ch (tab, newline, vertical tab, form
+ * feed or carriage return) unmodified into the output.
+ */
+static int
+_keep_whitespace(u_char ch)
+{
+    return ch >= '\t' && ch <= '\r' &&
+        !netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID,
+                                NETSNMP_DS_LIB_ESCAPE_WHITESPACE);
+}
+
 /**
  * Prints an ascii string into a buffer.
  *
@@ -394,7 +406,7 @@ sprint_realloc_asciistring(u_char ** buf, size_t * buf_len,
     int             i;
 
     for (i = 0; i < (int) len; i++) {
-        if (isprint(*cp) || isspace(*cp)) {
+        if (isprint(*cp) || _keep_whitespace(*cp)) {
             if (*cp == '\\' || *cp == '"') {
                 if ((*out_len >= *buf_len) &&
                     !(allow_realloc && snmp_realloc(buf, buf_len))) {
@@ -638,7 +650,7 @@ sprint_realloc_octet_string(u_char ** buf, size_t * buf_len,
                             u_char          ch = cp[idx];
 
                             if ((ch >= 0x20 && ch < 0x7f) ||
-                                (ch >= '\t' && ch <= '\r')) {
+                                _keep_whitespace(ch)) {
                                 *(*buf + (*out_len)++) = ch;
                                 idx++;
                             } else if (code == 't' && ch >= 0x80) {

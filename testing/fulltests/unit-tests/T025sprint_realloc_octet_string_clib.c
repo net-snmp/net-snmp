@@ -322,6 +322,33 @@ for (i = 0; i < (int)(sizeof(tests) / sizeof(tests[0])); i++) {
     }
 }
 
+/* Whitespace handling, with and without display hint. */
+{
+    static const char text[] = "a\tb\r\nc\v\fd e";
+    static const char *const hints[] = { "255a", "255t", NULL };
+    static const char *const expected[2][2] = {
+        { "a\tb\r\nc\v\fd e", "\"a\tb\r\nc\v\fd e\"" },
+        { "a.b..c..d e", "\"a.b..c..d e\"" }
+    };
+    int escape;
+
+    variable.val.string = (unsigned char *)NETSNMP_REMOVE_CONST(char *, text);
+    variable.val_len = sizeof(text) - 1;
+    for (escape = 0; escape < 2; escape++) {
+        netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_ESCAPE_WHITESPACE, escape);
+        for (i = 0; i < 3; i++) {
+            ret = snprint_octet_string(buf, buf_len, &variable, NULL,
+                                       hints[i], NULL);
+            OKF(ret > 0 && strcmp(buf, expected[escape][!hints[i]]) == 0,
+                ("whitespace with hint %s, escape %d",
+                 hints[i] ? hints[i] : "(none)", escape));
+        }
+    }
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_ESCAPE_WHITESPACE, 0);
+}
+
 /* Edge cases: verify they complete without hanging or crashing. */
 for (i = 0; i < (int)(sizeof(malformed_tests) / sizeof(malformed_tests[0])); i++) {
     memset(buf, 0, buf_len);

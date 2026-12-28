@@ -313,6 +313,10 @@ of boolean values.  These will accept any of \fI1\fR, \fIyes\fR or
 or any of \fI0\fR, \fIno\fR or \fIfalse\fR to disable it.
 The default in each case is for the feature to be turned off, so these
 directives are typically only used to enable the appropriate behaviour.
+.IP o
+Tabs, newlines and other control characters in string values are logged and
+passed to \fItraphandle\fR commands as a dot, such that a notification sender
+cannot forge log messages or variable bindings.
 .SH FILES
 SYSCONFDIR/snmp/snmptrapd.conf
 .SH "SEE ALSO"
