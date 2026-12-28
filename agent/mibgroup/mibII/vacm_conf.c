@@ -1036,6 +1036,40 @@ _vacm_select_simple_group(const char *token, const char *model,
         return -1;
     }
 
+    if (imodel == SNMP_SEC_MODEL_ANY) {
+        const size_t sec_len = strlen(secname);
+        const char *found = NULL;
+        struct vacm_groupEntry *ge;
+
+        /*
+         * vacm_getGroupEntry() prefers "any" entries over entries for a
+         * specific security model. Hence only add an "any" entry if it refers
+         * to the group that is already in use for secname.
+         */
+        vacm_scanGroupInit();
+        while ((ge = vacm_scanGroupNext()) != NULL) {
+            if ((size_t)(unsigned char)ge->securityName[0] != sec_len ||
+                memcmp(ge->securityName + 1, secname, sec_len) != 0)
+                continue;
+            if (found && strcmp(found, ge->groupName) != 0) {
+                netsnmp_config_warn(
+                    "user \"%s\" is a member of multiple groups; ignoring %s directive for security model \"any\"",
+                    secname, token);
+                return -1;
+            }
+            found = ge->groupName;
+        }
+        if (found) {
+            strlcpy(grpname, found, grpname_size);
+            if (_vacm_is_simple_group(secname, grpname))
+                return 0;
+            netsnmp_config_warn(
+                "user \"%s\" is already a member of group \"%s\"; ignoring %s directive (group access rights apply)",
+                secname, grpname, token);
+            return -1;
+        }
+    }
+
     _vacm_sanitize_group_name(grpname, grpname_size, secname);
     if (!_vacm_group_name_in_use(grpname))
         return 0;
