@@ -14,6 +14,8 @@ extern          "C" {
 #include <net-snmp/types.h>
 #include <net-snmp/library/snmp_transport.h>
 
+NETSNMP_IMPORT const oid netsnmp_CallbackDomain[];
+
 typedef struct netsnmp_callback_pass_s {
     int             return_transport_num;
     netsnmp_pdu    *pdu;

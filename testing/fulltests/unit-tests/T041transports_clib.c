@@ -141,13 +141,22 @@ run_t041(void)
     /* 1. Callback transport: netsnmp_callback_open, hook_build, and send with pre-existing pdu->transport_data */
 #if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && !defined(NETSNMP_DISABLE_SNMPV2C)
     {
+        static const oid expect_cb_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 3, 6 };
         netsnmp_session *srv_ss, *cli_ss;
+        netsnmp_transport *srv_tr;
         netsnmp_pdu *pdu;
         int rc;
 
         srv_ss = netsnmp_callback_open(0, NULL, NULL, NULL);
         OK(srv_ss != NULL && srv_ss->local_port > 0,
            "callback server session opened");
+        srv_tr = srv_ss ? snmp_sess_transport(snmp_sess_pointer(srv_ss)) : NULL;
+        OK(srv_tr != NULL &&
+           srv_tr->domain == netsnmp_CallbackDomain &&
+           srv_tr->domain_length == OID_LENGTH(expect_cb_oid) &&
+           snmp_oid_compare(srv_tr->domain, srv_tr->domain_length,
+                            expect_cb_oid, OID_LENGTH(expect_cb_oid)) == 0,
+           "netsnmp_CallbackDomain matches netSnmpCallbackDomain (.6)");
         cli_ss = netsnmp_callback_open(srv_ss ? srv_ss->local_port : 1,
                                        NULL, NULL, NULL);
         OK(cli_ss != NULL, "callback client session opened");

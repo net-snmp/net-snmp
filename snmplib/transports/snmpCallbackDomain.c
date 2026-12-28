@@ -50,6 +50,8 @@
 
 #ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
 
+const oid netsnmp_CallbackDomain[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 3, 6 };
+
 typedef struct netsnmp_callback_info_s {
     int             linkedto;
     void           *parent_data;
@@ -429,6 +431,8 @@ netsnmp_callback_transport(int to)
      */
 
     t->msgMaxSize = SNMP_MAX_PACKET_LEN;
+    t->domain = netsnmp_CallbackDomain;
+    t->domain_length = OID_LENGTH(netsnmp_CallbackDomain);
     t->f_recv    = netsnmp_callback_recv;
     t->f_send    = netsnmp_callback_send;
     t->f_close   = netsnmp_callback_close;
@@ -592,6 +596,8 @@ netsnmp_callback_create_pdu(netsnmp_transport *transport,
     pdu = cp->pdu;
     pdu->transport_data = opaque;
     pdu->transport_data_length = olength;
+    pdu->tDomain = transport->domain;
+    pdu->tDomainLen = transport->domain_length;
     if (opaque)                 /* if created, we're the server */
         *((int *) opaque) = cp->return_transport_num;
     SNMP_FREE(cp);
