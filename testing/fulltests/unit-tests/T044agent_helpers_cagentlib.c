@@ -8,6 +8,13 @@
 #include <net-snmp/agent/mib_module_config.h>
 #include <net-snmp/agent/agent_module_config.h>
 #include <net-snmp/agent/stash_cache.h>
+#ifdef USING_UTIL_FUNCS_RESTART_MODULE
+#include <signal.h>
+#ifndef WIN32
+#include <sys/wait.h>
+#endif
+#include "util_funcs/restart.h"
+#endif
 #ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
 #include <net-snmp/library/snmpCallbackDomain.h>
 #endif
@@ -688,6 +695,119 @@ init_snmp("snmpd");
     if (dummy)
         CONTAINER_FREE(dummy);
     OK(1, "sctp-mib invalid-row cleanup handles NULL container and lifo alloc failure");
+}
+#endif
+
+#if defined(USING_UTIL_FUNCS_RESTART_MODULE) && defined(HAVE_EXECV) && !defined(NETSNMP_NO_WRITE_SUPPORT)
+{
+    long            val = 1;
+    struct timeval  now, next_tv;
+    int             rc;
+    unsigned int    id1, id2;
+#ifdef HAVE_SIGACTION
+    struct sigaction sa_before, sa_after;
+#endif
+
+    snmp_alarm_unregister_all();
+    rc = restart_hook(COMMIT, (u_char *)&val, ASN_OCTET_STR, sizeof(val),
+                      NULL, NULL, 0);
+    OK(rc == SNMP_ERR_WRONGTYPE,
+       "restart_hook rejects non-integer var_val_type");
+
+#ifdef HAVE_SIGACTION
+    memset(&sa_before, 0, sizeof(sa_before));
+    memset(&sa_after, 0, sizeof(sa_after));
+    sigaction(SIGALRM, NULL, &sa_before);
+#endif
+
+    rc = restart_hook(COMMIT, (u_char *)&val, ASN_INTEGER, sizeof(val),
+                      NULL, NULL, 0);
+    OK(rc == SNMP_ERR_NOERROR,
+       "restart_hook COMMIT schedules restart without error");
+
+#ifdef HAVE_SIGACTION
+    sigaction(SIGALRM, NULL, &sa_after);
+    OK(sa_before.sa_handler == sa_after.sa_handler,
+       "restart_hook schedules restart via snmp_alarm instead of SIGALRM");
+#endif
+
+    netsnmp_get_monotonic_clock(&now);
+    id1 = netsnmp_get_next_alarm_time(&next_tv, &now);
+    OK(id1 != 0, "restart_hook scheduled an snmp_alarm");
+
+    rc = restart_hook(COMMIT, (u_char *)&val, ASN_INTEGER, sizeof(val),
+                      NULL, NULL, 0);
+    id2 = netsnmp_get_next_alarm_time(&next_tv, &now);
+    OK(rc == SNMP_ERR_NOERROR && id2 != 0 && id2 == id1,
+       "repeated restart_hook COMMIT reuses existing snmp_alarm");
+
+    snmp_alarm_unregister(id1);
+
+#ifndef WIN32
+    {
+        struct snmp_alarm *a;
+        pid_t              pid;
+        int                st = 0;
+
+        /* Missing saved argv must return without execv() and clear alarm id */
+        fflush(NULL);
+        pid = fork();
+        if (pid == 0) {
+            unsigned int rid;
+
+            argvrestartname = NULL;
+            argvrestartp = NULL;
+            if (restart_hook(COMMIT, (u_char *)&val, ASN_INTEGER,
+                             sizeof(val), NULL, NULL, 0) != SNMP_ERR_NOERROR)
+                _exit(2);
+            a = sa_find_next();
+            if (!a)
+                _exit(3);
+            rid = a->clientreg;
+            a->t_nextM.tv_sec -= NETSNMP_RESTARTSLEEP + 5;
+            run_alarms();
+            if (sa_find_next() != NULL)
+                _exit(4);
+            /* Verify restart_alarm_id was cleared so another COMMIT succeeds */
+            if (restart_hook(COMMIT, (u_char *)&val, ASN_INTEGER,
+                             sizeof(val), NULL, NULL, 0) != SNMP_ERR_NOERROR)
+                _exit(5);
+            a = sa_find_next();
+            if (!a || a->clientreg == rid)
+                _exit(6);
+            _exit(7);
+        }
+        OK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+           WEXITSTATUS(st) == 7,
+           "restart_doit skips execv when argvrestartname/argvrestartp are NULL");
+
+        /* Valid NULL-terminated argvrestartp must shut down and execv() */
+        fflush(NULL);
+        pid = fork();
+        if (pid == 0) {
+            char  sh_path[] = "/bin/sh";
+            char  arg0[] = "sh";
+            char  arg1[] = "-c";
+            char  arg2[] = "exit 42";
+            char *argv_exec[] = { arg0, arg1, arg2, NULL };
+
+            argvrestartname = sh_path;
+            argvrestartp = argv_exec;
+            if (restart_hook(COMMIT, (u_char *)&val, ASN_INTEGER,
+                             sizeof(val), NULL, NULL, 0) != SNMP_ERR_NOERROR)
+                _exit(2);
+            a = sa_find_next();
+            if (!a)
+                _exit(3);
+            a->t_nextM.tv_sec -= NETSNMP_RESTARTSLEEP + 5;
+            run_alarms();
+            _exit(1);
+        }
+        OK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+           WEXITSTATUS(st) == 42,
+           "restart_doit executes NULL-terminated argvrestartp via execv");
+    }
+#endif
 }
 #endif
 
