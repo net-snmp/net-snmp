@@ -112,7 +112,7 @@ netsnmp_fsys_arch_init( void )
 void
 netsnmp_fsys_arch_load( void )
 {
-    int n, i;
+    int n, i, type;
     struct NSFS_STATFS *stats;
     netsnmp_fsys_info *entry;
 
@@ -129,6 +129,11 @@ netsnmp_fsys_arch_load( void )
      * ... and insert this into the filesystem container.
      */
     for ( i=0; i<n; i++ ) {
+        type = _fs_type( stats[i].f_fstypename );
+        if ((type & _NETSNMP_FS_TYPE_SKIP_BIT) ||
+            netsnmp_fsys_ignore_mount_point(stats[i].f_mntonname))
+            continue;
+
         entry = netsnmp_fsys_by_path( stats[i].f_mntonname,
                                       NETSNMP_FS_FIND_CREATE );
         if (!entry)
@@ -150,7 +155,7 @@ netsnmp_fsys_arch_load( void )
         entry->inums_total = stats[i].f_files;
         entry->inums_avail = stats[i].f_ffree;
 
-        entry->type = _fs_type( stats[i].f_fstypename );
+        entry->type = type;
         entry->flags |= NETSNMP_FS_FLAG_ACTIVE;
 
         if (! (stats[i].NSFS_FLAGS & MNT_LOCAL )) {

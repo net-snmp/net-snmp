@@ -27,12 +27,6 @@
 #ifdef HAVE_SYS_STATVFS_H
 #include <sys/statvfs.h>
 #endif
-#if defined(HAVE_PCRE_H)
-#include <pcre.h>
-#elif defined(HAVE_REGEX_H)
-#include <sys/types.h>
-#include <regex.h>
-#endif
 
 #ifdef solaris2
 #define _NETSNMP_GETMNTENT_TWO_ARGS 1
@@ -188,44 +182,6 @@ netsnmp_fsys_arch_init( void )
     return;
 }
 
-static int
-ignore_mount_point(const char *name)
-{
-    conf_mount_list *m_ptr;
-#ifdef HAVE_PCRE_H
-    int                      found_ndx[3];
-#endif
-
-    if (!ignoremount_list)
-        return FALSE;
-
-    for (m_ptr = ignoremount_list; m_ptr; m_ptr = m_ptr->next) {
-#if defined(HAVE_PCRE_H)
-        if (m_ptr->regex_ptr) {
-            if (pcre_exec(m_ptr->regex_ptr, NULL, name, strlen(name), 0, 0,
-                found_ndx, 3) >= 0)
-                return TRUE;
-        } else {
-            if (strcmp(name, m_ptr->name) == 0)
-                return TRUE;
-        }
-#elif defined(HAVE_REGEX_H)
-        if (m_ptr->regex_ptr) {
-            if (regexec(m_ptr->regex_ptr, name, 0, NULL, 0) == 0)
-                return TRUE;
-        } else {
-            if (strcmp(name, m_ptr->name) == 0)
-                return TRUE;
-        }
-#else
-        if (strcmp(name, m_ptr->name) == 0)
-            return TRUE;
-#endif
-    }
-
-    return FALSE;
-}
-
 void
 netsnmp_fsys_arch_load( void )
 {
@@ -238,6 +194,7 @@ netsnmp_fsys_arch_load( void )
 #endif
     struct NSFS_STATFS stat_buf;
     netsnmp_fsys_info *entry;
+    int                type;
     char              *tmpbuf = NULL;
 
     /*
@@ -261,6 +218,11 @@ netsnmp_fsys_arch_load( void )
           ((m = getmntent(fp)) != NULL )
 #endif
     {
+        type = _fsys_type(m->NSFS_TYPE);
+        if ((type & _NETSNMP_FS_TYPE_SKIP_BIT) ||
+            netsnmp_fsys_ignore_mount_point(m->NSFS_PATH))
+            continue;
+
         entry = netsnmp_fsys_by_path( m->NSFS_PATH, NETSNMP_FS_FIND_CREATE );
         if (!entry) {
             continue;
@@ -268,9 +230,8 @@ netsnmp_fsys_arch_load( void )
 
         strlcpy(entry->path, m->NSFS_PATH, sizeof(entry->path));
         strlcpy(entry->device, m->NSFS_DEV, sizeof(entry->device));
-        entry->type = _fsys_type(m->NSFS_TYPE);
-        if (!(entry->type & _NETSNMP_FS_TYPE_SKIP_BIT))
-            entry->flags |= NETSNMP_FS_FLAG_ACTIVE;
+        entry->type = type;
+        entry->flags |= NETSNMP_FS_FLAG_ACTIVE;
 
         if ( _fsys_remote( entry->device, entry->type ))
             entry->flags |= NETSNMP_FS_FLAG_REMOTE;
@@ -295,21 +256,11 @@ netsnmp_fsys_arch_load( void )
          */
 
         /*
-         *  Skip ignored mount points
-         */
-        if (ignore_mount_point(entry->path))
-            continue;
-
-        /*
          *  Optionally skip retrieving statistics for remote mounts
          */
         if ( (entry->flags & NETSNMP_FS_FLAG_REMOTE) &&
             netsnmp_ds_get_boolean(NETSNMP_DS_APPLICATION_ID,
                                    NETSNMP_DS_AGENT_SKIPNFSINHOSTRESOURCES))
-            continue;
-
-        /* Skip AUTOFS entries */
-        if (entry->type == NETSNMP_FS_TYPE_AUTOFS)
             continue;
 
 #ifdef irix6

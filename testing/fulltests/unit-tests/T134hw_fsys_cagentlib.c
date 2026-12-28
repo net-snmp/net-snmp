@@ -73,6 +73,55 @@ test_main(void)
                             NETSNMP_FS_FIND_EXIST) == NULL,
        "released UCD fsys entry is pruned on subsequent reload");
 
+#if defined(linux) && defined(USING_HARDWARE_FSYS_FSYS_MNTENT_MODULE)
+    OK(netsnmp_fsys_by_path("/proc", NETSNMP_FS_FIND_EXIST) == NULL,
+       "skipped pseudo-filesystem (/proc) is not added to container");
+#endif
+
+    OK(netsnmp_config("ignoremount /nonexistent/t134/ignored") ==
+       SNMPERR_SUCCESS &&
+       netsnmp_fsys_ignore_mount_point("/nonexistent/t134/ignored") &&
+       !netsnmp_fsys_ignore_mount_point("/nonexistent/t134/other"),
+       "netsnmp_fsys_ignore_mount_point filters configured mount paths");
+
+#if defined(HAVE_PCRE_H) || defined(HAVE_REGEX_H)
+    {
+        char re_cfg[] = "ignoremount -r ^/nonexistent/t134/re_[0-9][0-9]*$";
+
+        OK(netsnmp_config(re_cfg) == SNMPERR_SUCCESS &&
+           netsnmp_fsys_ignore_mount_point("/nonexistent/t134/re_42") &&
+           !netsnmp_fsys_ignore_mount_point("/nonexistent/t134/re_abc"),
+           "netsnmp_fsys_ignore_mount_point filters regex patterns");
+    }
+#endif
+
+#if defined(USING_HARDWARE_FSYS_FSYS_MNTENT_MODULE) || \
+    defined(USING_HARDWARE_FSYS_FSYS_GETFSSTATS_MODULE) || \
+    defined(USING_HARDWARE_FSYS_FSYS_MNTCTL_MODULE)
+    {
+        netsnmp_fsys_info *first;
+        char              *ignored_path = NULL;
+
+        first = netsnmp_fsys_get_first();
+        if (first && first->path[0] != '\0' && !strpbrk(first->path, " \t"))
+            ignored_path = strdup(first->path);
+        if (ignored_path) {
+            char cfg[SNMP_MAXPATH + 32];
+
+            snprintf(cfg, sizeof(cfg), "ignoremount %s", ignored_path);
+            OK(netsnmp_config(cfg) == SNMPERR_SUCCESS,
+               "configured ignoremount rule");
+            if (cache) {
+                cache->expired = 1;
+                netsnmp_cache_check_and_reload(cache);
+            }
+            OK(netsnmp_fsys_by_path(ignored_path, NETSNMP_FS_FIND_EXIST) == NULL,
+               "ignored mount point is absent from container after reload");
+            free(ignored_path);
+        }
+    }
+#endif
+
 #ifdef USING_UCD_SNMP_DISK_HW_MODULE
     if (cache) {
         char             all_cfg[] = "includeAllDisks 10%";
