@@ -1,0 +1,65 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER system MIB directives removed from snmpd.conf with SIGHUP
+
+SKIPIFNOT USING_MIBII_SYSTEM_MIB_MODULE
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIF NETSNMP_DISABLE_SET_SUPPORT
+SKIPIF NETSNMP_NO_WRITE_SUPPORT
+SKIPIFNOT HAVE_SIGHUP
+
+#
+# Begin test
+#
+
+snmp_write_access=all
+. ./Sv2cconfig
+
+SYSTEM=.1.3.6.1.2.1.1
+
+cp $SNMP_CONFIG_FILE $SNMP_TMPDIR/base.conf
+
+CONFIGAGENT sysdescr configured descr
+CONFIGAGENT sysobjectid .1.3.6.1.4.1.8072.9999.1
+CONFIGAGENT syscontact configured contact
+CONFIGAGENT sysname configured name
+CONFIGAGENT syslocation configured location
+CONFIGAGENT sysservices 12
+
+STARTAGENT
+
+FLAGS="-On $SNMP_FLAGS -v 2c -c testcommunity $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+
+CAPTURE "snmpwalk $FLAGS $SYSTEM"
+CHECKORDIE "$SYSTEM.1.0 = STRING: configured descr"
+CHECKORDIE "$SYSTEM.2.0 = OID: .1.3.6.1.4.1.8072.9999.1"
+CHECKORDIE "$SYSTEM.4.0 = STRING: configured contact"
+CHECKORDIE "$SYSTEM.5.0 = STRING: configured name"
+CHECKORDIE "$SYSTEM.6.0 = STRING: configured location"
+CHECKORDIE "$SYSTEM.7.0 = INTEGER: 12"
+
+# Keep only syscontact, with another value
+cp $SNMP_TMPDIR/base.conf $SNMP_CONFIG_FILE
+CONFIGAGENT syscontact changed contact
+HUPAGENT
+DELAY
+
+CAPTURE "snmpwalk $FLAGS $SYSTEM"
+CHECKORDIE "$SYSTEM.4.0 = STRING: changed contact"
+CHECKCOUNT 0 "configured"
+CHECKCOUNT 0 "8072.9999.1"
+CHECKCOUNT 0 "$SYSTEM.7.0 = INTEGER: 12"
+
+# A value that was set through SNMP does not come from snmpd.conf
+CAPTURE "snmpset $FLAGS $SYSTEM.5.0 s runtimename"
+CHECKORDIE "$SYSTEM.5.0 = STRING: runtimename"
+HUPAGENT
+DELAY
+CAPTURE "snmpget $FLAGS $SYSTEM.5.0"
+CHECK "$SYSTEM.5.0 = STRING: runtimename"
+
+STOPAGENT
+
+FINISHED
