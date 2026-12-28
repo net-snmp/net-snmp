@@ -1,9 +1,19 @@
 /* HEADER Testing agent helpers (instance, stash_cache, override, iquery) */
 
+    int test_main(void);
+    return test_main();
+}
+
 #include <net-snmp/net-snmp-features.h>
 #include <net-snmp/agent/mib_module_config.h>
 #include <net-snmp/agent/agent_module_config.h>
 #include <net-snmp/agent/stash_cache.h>
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+#include <net-snmp/library/snmpCallbackDomain.h>
+#endif
+#ifdef USING_MIBII_VACM_CONF_MODULE
+#include "mibII/vacm_conf.h"
+#endif
 
 extern netsnmp_stash_cache_info *netsnmp_get_new_stash_cache(void);
 extern Netsnmp_Node_Handler override_handler;
@@ -12,6 +22,9 @@ extern netsnmp_session *netsnmp_iquery_session(char *secName, int version,
                                                u_char *engineID,
                                                size_t engIDLen);
 
+int
+test_main(void)
+{
 SOCK_STARTUP;
 
 init_agent("snmpd");
@@ -350,6 +363,90 @@ init_snmp("snmpd");
     ss = netsnmp_iquery_session(NULL, SNMP_VERSION_3, SNMP_SEC_MODEL_USM,
                                 SNMP_SEC_LEVEL_NOAUTH, NULL, 0);
     OK(ss == NULL, "netsnmp_iquery_session(NULL, ...) returns NULL without crashing");
+}
+#endif
+
+/*
+ * 4b. vacm_check_view_contents() rejects empty/embedded-NUL/oversized
+ *     callback secName.
+ */
+#if defined(USING_MIBII_VACM_CONF_MODULE) &&                                  \
+    !defined(NETSNMP_DISABLE_SNMPV2C) &&                                      \
+    defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN)
+{
+    netsnmp_pdu pdu;
+    char        empty_sn[] = "";
+    char        nul_sn[] = "a\0b";
+    char        ok_sn[] = "usr_ok";
+    char        over_sn[SNMP_MAX_SEC_NAME_SIZE + 2];
+
+    memset(&pdu, 0, sizeof(pdu));
+    pdu.version = SNMP_VERSION_2c;
+    pdu.securityModel = SNMP_SEC_MODEL_SNMPv2c;
+    pdu.tDomain = netsnmp_CallbackDomain;
+
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOSECNAME,
+       "vacm_check_view_contents rejects NULL callback securityName");
+
+    pdu.securityName = empty_sn;
+    pdu.securityNameLen = 0;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOSECNAME,
+       "vacm_check_view_contents rejects empty callback securityName");
+
+    pdu.securityName = nul_sn;
+    pdu.securityNameLen = 3;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOSECNAME,
+       "vacm_check_view_contents rejects embedded-NUL callback securityName");
+
+    memset(over_sn, 'x', sizeof(over_sn) - 1);
+    over_sn[sizeof(over_sn) - 1] = '\0';
+    pdu.securityName = over_sn;
+    pdu.securityNameLen = sizeof(over_sn) - 1;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOSECNAME,
+       "vacm_check_view_contents rejects oversized callback securityName");
+
+    pdu.securityNameLen = 0;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOSECNAME,
+       "vacm_check_view_contents rejects oversized zero-len callback securityName");
+
+    pdu.securityName = ok_sn;
+    pdu.securityNameLen = 0;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOGROUP,
+       "vacm_check_view_contents accepts non-empty zero-len callback securityName");
+
+    pdu.securityNameLen = sizeof(ok_sn) - 1;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOGROUP,
+       "vacm_check_view_contents accepts explicit-len callback securityName");
+
+    {
+        char *non_nt_sn = malloc(sizeof(ok_sn) - 1);
+
+        OK(non_nt_sn != NULL, "allocated non-NUL-terminated callback securityName");
+        if (non_nt_sn) {
+            memcpy(non_nt_sn, ok_sn, sizeof(ok_sn) - 1);
+            pdu.securityName = non_nt_sn;
+            pdu.securityNameLen = sizeof(ok_sn) - 1;
+            OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                        VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+               VACM_NOGROUP,
+               "vacm_check_view_contents copies non-NUL-terminated callback securityName safely");
+            free(non_nt_sn);
+        }
+    }
 }
 #endif
 

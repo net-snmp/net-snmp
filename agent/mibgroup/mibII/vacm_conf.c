@@ -51,6 +51,7 @@
 #include <net-snmp/agent/net-snmp-agent-includes.h>
 
 #include <net-snmp/agent/agent_callbacks.h>
+#include <net-snmp/library/snmpCallbackDomain.h>
 #include <net-snmp/library/snmpTCPDomain.h>
 #include <net-snmp/library/snmpTCPIPv6Domain.h>
 #include <net-snmp/library/snmpUDPDomain.h>
@@ -1557,6 +1558,9 @@ vacm_check_view_contents(netsnmp_pdu *pdu, oid * name, size_t namelen,
     char            vacm_default_context[1] = "";
     const char     *contextName = vacm_default_context;
     const char     *pdu_community;
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+    char            callbackSecName[SNMP_MAX_SEC_NAME_SIZE + 1];
+#endif
 #endif
     const char     *sn = NULL;
     char           *vn;
@@ -1660,7 +1664,31 @@ vacm_check_view_contents(netsnmp_pdu *pdu, oid * name, size_t namelen,
             SNMP_FREE(pdu->contextName);
             pdu->contextName = strdup(contextName);
             pdu->contextNameLen = strlen(contextName);
-#endif	
+#endif
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+        } else if (pdu->tDomain == netsnmp_CallbackDomain) {
+            if (pdu->securityName && pdu->securityName[0] != '\0') {
+                size_t sn_len = pdu->securityNameLen;
+
+                if (sn_len == 0) {
+                    const char *nul = memchr(pdu->securityName, '\0',
+                                             sizeof(callbackSecName));
+
+                    sn_len = nul ? (size_t)(nul - pdu->securityName)
+                                 : sizeof(callbackSecName);
+                }
+                if (sn_len < sizeof(callbackSecName) &&
+                    memchr(pdu->securityName, '\0', sn_len) == NULL) {
+                    memcpy(callbackSecName, pdu->securityName, sn_len);
+                    callbackSecName[sn_len] = '\0';
+                    sn = callbackSecName;
+                } else {
+                    sn = NULL;
+                }
+            } else {
+                sn = NULL;
+            }
+#endif
         } else {
             /*
              * Map other <community, transport-address> pairs to security names
@@ -1673,6 +1701,11 @@ vacm_check_view_contents(netsnmp_pdu *pdu, oid * name, size_t namelen,
             /** @todo alternate com2sec mappings for non v4 transports.
                 Should be implemented via registration */
             sn = NULL;
+        }
+        if (sn && !pdu->securityName) {
+            pdu->securityName = strdup(sn);
+            if (pdu->securityName)
+                pdu->securityNameLen = strlen(sn);
         }
 
     } else
