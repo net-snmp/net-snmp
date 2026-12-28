@@ -27,6 +27,20 @@
 #include <sys/stat.h>
 #endif
 
+#ifdef NETSNMP_TRANSPORT_UDP_DOMAIN
+static int (*_t041_orig_close)(netsnmp_transport *) = NULL;
+static int   _t041_fail_close_called = 0;
+
+static int
+_t041_failing_close(netsnmp_transport *t)
+{
+    _t041_fail_close_called++;
+    if (_t041_orig_close)
+        _t041_orig_close(t);
+    return -1;
+}
+#endif
+
 #if defined(NETSNMP_TRANSPORT_UDP_DOMAIN) && !defined(WIN32)
 static const char *t041_expected_clientaddr_ptr = NULL;
 static int         t041_clientaddr_intact_in_open = 0;
@@ -1211,5 +1225,50 @@ run_t041(void)
     netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
                            NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
     snmp_shutdown("T041reinit");
+#endif
+#ifdef NETSNMP_TRANSPORT_UDP_DOMAIN
+    /* 10. snmp_sess_close() and snmp_close() propagate f_close() errors */
+    {
+        netsnmp_session sess, *ss;
+        void *sessp;
+
+        init_snmp("T041close");
+        netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_DONT_PERSIST_STATE, 1);
+        snmp_sess_init(&sess);
+#if !defined(NETSNMP_DISABLE_SNMPV2C)
+        sess.version = SNMP_VERSION_2c;
+#elif !defined(NETSNMP_DISABLE_SNMPV1)
+        sess.version = SNMP_VERSION_1;
+#else
+        sess.version = SNMP_VERSION_3;
+        sess.flags |= SNMP_FLAGS_DONT_PROBE;
+#endif
+        sess.peername = NETSNMP_REMOVE_CONST(char *, "udp:127.0.0.1:10161");
+        sessp = snmp_sess_open(&sess);
+        OK(sessp != NULL, "snmp_sess_open(udp) for close error test");
+        if (sessp) {
+            netsnmp_transport *tr = snmp_sess_transport(sessp);
+
+            _t041_fail_close_called = 0;
+            _t041_orig_close = tr->f_close;
+            tr->f_close = _t041_failing_close;
+            OK(snmp_sess_close(sessp) == 0 && _t041_fail_close_called == 1,
+               "snmp_sess_close returns 0 when transport f_close fails");
+        }
+
+        ss = snmp_open(&sess);
+        OK(ss != NULL, "snmp_open(udp) for close error test");
+        if (ss) {
+            netsnmp_transport *tr = snmp_sess_transport(snmp_sess_pointer(ss));
+
+            _t041_fail_close_called = 0;
+            _t041_orig_close = tr->f_close;
+            tr->f_close = _t041_failing_close;
+            OK(snmp_close(ss) == 0 && _t041_fail_close_called == 1,
+               "snmp_close returns 0 when transport f_close fails");
+        }
+        snmp_shutdown("T041close");
+    }
 #endif
     SOCK_CLEANUP;

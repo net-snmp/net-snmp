@@ -2162,13 +2162,14 @@ remove_request(struct snmp_internal_session *isp,
  * dequeues any pending requests, and closes any sockets allocated for
  * the session.  Returns 0 on error, 1 otherwise.
  */
-static void
+static int
 _snmp_sess_close_contents(struct session_list *slp)
 {
     netsnmp_transport *transport;
     struct snmp_internal_session *isp;
     netsnmp_session *sesp = NULL;
     struct snmp_secmod_def *sptr;
+    int rc = 1;
 
     if (slp->session != NULL &&
         (sptr = find_sec_mod(slp->session->securityModel)) != NULL &&
@@ -2207,7 +2208,8 @@ _snmp_sess_close_contents(struct session_list *slp)
     slp->transport = NULL;
 
     if (transport) {
-        transport->f_close(transport);
+        if (transport->f_close(transport) < 0)
+            rc = 0;
         netsnmp_transport_free(transport);
     }
 
@@ -2234,6 +2236,7 @@ _snmp_sess_close_contents(struct session_list *slp)
     }
 
     snmp_free_session(sesp);
+    return rc;
 }
 
 static void
@@ -2273,6 +2276,7 @@ snmp_sess_close(struct session_list *slp)
 {
     int defer = 0;
     int already_deferred = 0;
+    int rc;
 
     if (slp == NULL) {
         return 0;
@@ -2295,9 +2299,9 @@ snmp_sess_close(struct session_list *slp)
             return already_deferred ? 0 : 1;
     }
 
-    _snmp_sess_close_contents(slp);
+    rc = _snmp_sess_close_contents(slp);
     free(slp);
-    return 1;
+    return rc;
 }
 
 int
@@ -2511,8 +2515,7 @@ snmp_close(netsnmp_session * session)
         return 1;
     }
     if (close_detached) {
-        _snmp_sess_close_contents(&detached);
-        return 1;
+        return _snmp_sess_close_contents(&detached);
     }
     return snmp_sess_close(slp);
 }

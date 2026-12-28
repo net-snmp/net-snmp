@@ -1123,6 +1123,8 @@ netsnmp_tlstcp_close(netsnmp_transport *t)
     char out_buf[4096];
     BIO *write_bio;
     int out_bytes;
+    int had_buffered;
+    int close_failed = 0;
     int rc = 0;
 
     if (NULL == t || NULL == t->data)
@@ -1137,7 +1139,13 @@ netsnmp_tlstcp_close(netsnmp_transport *t)
 
     _tlstcp_sync_socks(t);
 
+    had_buffered = tlsdata->write_cache_len > 0;
     _tlstcp_drain(t);
+    if (had_buffered &&
+        (tlsdata->write_cache_len > 0 ||
+         tlsdata->handshake_state == NETSNMP_TLS_HANDSHAKE_FAILED ||
+         (tlsdata->flags & NETSNMP_TLSBASE_PEER_ERROR)))
+        close_failed = 1;
 
     DEBUGMSGTL(("tlstcp", "Shutting down SSL connection\n"));
     if (tlsdata->ssl && !(t->flags & NETSNMP_TRANSPORT_FLAG_LISTEN) &&
@@ -1177,7 +1185,7 @@ netsnmp_tlstcp_close(netsnmp_transport *t)
         rc = netsnmp_socketbase_close(t);
     }
 
-    return rc;
+    return close_failed ? -1 : rc;
 }
 
 static NETSNMP_SOCKET

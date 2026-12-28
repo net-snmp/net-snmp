@@ -14122,6 +14122,9 @@ ABI CHANGES
    and freeing the session are deferred until the library has finished
    processing that session. Callback data hence must remain valid until these
    callbacks have been invoked.
+ * snmp_close() and snmp_sess_close() now return 0 if closing the transport
+   fails, e.g. because data queued for a TLS or DTLS session could not be
+   sent. The session has been freed in that case and must not be closed again.
  * Accepted stream sessions (e.g. TCP or Unix domain sockets) that have not
    been established are closed after 30 seconds (unless refreshed via
    SNMP_FLAGS_STREAM_REFRESH_DEADLINE) and may be evicted earlier at the

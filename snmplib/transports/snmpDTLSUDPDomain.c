@@ -2883,6 +2883,8 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
 
     bio_cache *cachep = NULL;
     _netsnmpTLSBaseData *tlsbase = NULL;
+    int write_failed = 0;
+    int rc;
 
     DEBUGTRACETOK("9:dtlsudp");
 
@@ -3014,6 +3016,8 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
         }
 
         /** dump anything that wasn't sent */
+        if (!cachep || cachep->write_cache_len > 0)
+            write_failed = 1;
         if (cachep && cachep->write_cache_len > 0) {
             DEBUGMSGTL(("dtlsudp:close",
 			"dumping %" NETSNMP_PRIz "d bytes from write_cache\n",
@@ -3047,7 +3051,8 @@ netsnmp_dtlsudp_close(netsnmp_transport *t)
         t->data = NULL;
         t->data_length = 0;
     }
-    return netsnmp_socketbase_close(t);
+    rc = netsnmp_socketbase_close(t);
+    return write_failed ? -1 : rc;
 }
 
 static char *
