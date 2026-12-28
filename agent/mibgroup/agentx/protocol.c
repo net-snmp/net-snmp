@@ -1568,6 +1568,24 @@ agentx_parse_header(netsnmp_pdu *pdu, const u_char *data, size_t *length)
 }
 
 
+/*
+ * Append a varbind to pdu. 'last' is the last varbind of pdu or NULL. Unlike
+ * snmp_pdu_add_variable(), this does not iterate over all varbinds.
+ *
+ * Returns the last varbind of pdu.
+ */
+static netsnmp_variable_list *
+agentx_append_varbind(netsnmp_pdu *pdu, netsnmp_variable_list *last,
+                      const oid *name, size_t name_length, u_char type,
+                      const void *value, size_t len)
+{
+    netsnmp_variable_list *var;
+
+    var = snmp_varlist_add_variable(last ? &last : &pdu->variables, name,
+                                    name_length, type, value, len);
+    return var ? var : last;
+}
+
 int
 agentx_parse(netsnmp_session * session, netsnmp_pdu *pdu, u_char * data,
              size_t len)
@@ -1592,6 +1610,7 @@ agentx_parse(netsnmp_session * session, netsnmp_pdu *pdu, u_char * data,
     u_int           parsed_range_bound;
     int             inc;        /* Inclusive SearchRange flag */
     int             type;       /* VarBind data type */
+    netsnmp_variable_list *last = NULL; /* last varbind of pdu */
     size_t         *length = &len;
     const int       dbgindent = debug_indent_get();
     int             res = SNMP_ERR_NOERROR;
@@ -1618,9 +1637,6 @@ agentx_parse(netsnmp_session * session, netsnmp_pdu *pdu, u_char * data,
      */
 #define SNMPERR_INCOMPLETE_PACKET SNMPERR_ASN_PARSE_ERR
 #endif
-
-    if (len > 65536)
-        goto parse_err;
 
     /*
      *  Handle (common) header ....
@@ -1800,11 +1816,11 @@ agentx_parse(netsnmp_session * session, netsnmp_pdu *pdu, u_char * data,
             /*
              * 'agentx_parse_oid()' returns the number of sub_ids 
              */
-            snmp_pdu_add_variable(pdu, oid_buf.buf, oid_buf.used,
-                                  inc ? ASN_PRIV_INCL_RANGE :
-                                  ASN_PRIV_EXCL_RANGE,
-                                  end_oid_buf.buf,
-                                  end_oid_buf.used * sizeof(oid));
+            last = agentx_append_varbind(pdu, last, oid_buf.buf, oid_buf.used,
+                                         inc ? ASN_PRIV_INCL_RANGE :
+                                         ASN_PRIV_EXCL_RANGE,
+                                         end_oid_buf.buf,
+                                         end_oid_buf.used * sizeof(oid));
         }
 
         DEBUGINDENTLESS();
@@ -1851,8 +1867,8 @@ agentx_parse(netsnmp_session * session, netsnmp_pdu *pdu, u_char * data,
                                         AGENTX_FLAGS_NETWORK_BYTE_ORDER);
             if (bufp == NULL)
                 goto parse_err;
-            snmp_pdu_add_variable(pdu, oid_buf.buf, oid_buf.used, type,
-                                  data_buf.buf, data_buf.used);
+            last = agentx_append_varbind(pdu, last, oid_buf.buf, oid_buf.used,
+                                         type, data_buf.buf, data_buf.used);
         }
         DEBUGINDENTLESS();
         break;
