@@ -3335,8 +3335,13 @@ netsnmp_create_subtree_cache(netsnmp_agent_session *asp)
     if (NULL == asp || NULL == asp->pdu)
         return SNMP_ERR_GENERR;
 
-    if (asp->pdu->msgMaxSize == 0)
+    if (asp->pdu->msgMaxSize == 0) {
         asp->pdu->msgMaxSize = netsnmp_max_send_msg_size();
+        /* sndMsgMaxSize does not exceed the transport message size limit. */
+        if (asp->session && asp->session->sndMsgMaxSize > 0 &&
+            asp->pdu->msgMaxSize > asp->session->sndMsgMaxSize)
+            asp->pdu->msgMaxSize = asp->session->sndMsgMaxSize;
+    }
     DEBUGMSGTL(("msgMaxSize", "pdu max size %lu\n", asp->pdu->msgMaxSize));
 
     if (asp->treecache == NULL && asp->treecache_len == 0) {
