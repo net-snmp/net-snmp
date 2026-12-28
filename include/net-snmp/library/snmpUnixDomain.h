@@ -1,6 +1,8 @@
 #ifndef _SNMPUNIXDOMAIN_H
 #define _SNMPUNIXDOMAIN_H
 
+config_require(SocketBase);
+
 #ifdef NETSNMP_TRANSPORT_UNIX_DOMAIN
 
 #if defined(cygwin) || defined(mingw32) || defined(mingw32msvc)
@@ -15,8 +17,6 @@
 #endif
 
 #include <net-snmp/library/snmp_transport.h>
-
-config_require(SocketBase);
 
 #ifdef __cplusplus
 extern          "C" {
