@@ -514,8 +514,14 @@ _free_mount_config(void)
     conf_mount_list *m_ptr = ignoremount_list, *m_next;
     while (m_ptr) {
         m_next = m_ptr->next;
-#if defined(HAVE_PCRE_H) || defined(HAVE_REGEX_H)
-        free(m_ptr->regex_ptr);
+#if defined(HAVE_PCRE_H)
+        if (m_ptr->regex_ptr)
+            pcre_free(m_ptr->regex_ptr);
+#elif defined(HAVE_REGEX_H)
+        if (m_ptr->regex_ptr) {
+            regfree(m_ptr->regex_ptr);
+            free(m_ptr->regex_ptr);
+        }
 #endif
         free(m_ptr->name);
         free(m_ptr);
