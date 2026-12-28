@@ -465,6 +465,38 @@ netsnmp_callback_hook_parse(netsnmp_session * sp,
     return SNMP_ERR_NOERROR;
 }
 
+/*
+ * Populate a NUL-terminated PDU string/length pair when dst_len is 0: compute
+ * dst_len for an already non-empty dst, or replace an unset/empty dst from src.
+ */
+static int
+_callback_copy_str_field(netsnmp_session * sp, char **dst, size_t * dst_len,
+                         const char *src, size_t src_len)
+{
+    size_t          copy_len;
+    char           *copy;
+
+    if (*dst_len != 0)
+        return 0;
+    if (*dst != NULL && (*dst)[0] != '\0') {
+        *dst_len = strlen(*dst);
+        return 0;
+    }
+    if (src == NULL)
+        return 0;
+
+    copy_len = src_len ? src_len : strlen(src);
+    copy = netsnmp_memdup_nt(src, copy_len, NULL);
+    if (copy == NULL) {
+        sp->s_snmp_errno = SNMPERR_MALLOC;
+        return -1;
+    }
+    free(*dst);
+    *dst = copy;
+    *dst_len = copy_len;
+    return 0;
+}
+
 int
 netsnmp_callback_hook_build(netsnmp_session * sp,
                             netsnmp_pdu *pdu, u_char * ptk, size_t * len)
@@ -515,18 +547,52 @@ netsnmp_callback_hook_build(netsnmp_session * sp,
             u_char *community;
 
             if (sp->community_len == 0) {
-                sp->s_snmp_errno = SNMPERR_BAD_COMMUNITY;
-                return -1;
+                if (!sp->community && !sp->securityName) {
+                    sp->s_snmp_errno = SNMPERR_BAD_COMMUNITY;
+                    return -1;
+                }
+                if (sp->community) {
+                    community = netsnmp_memdup_nt("", 0, NULL);
+                    if (community == NULL) {
+                        sp->s_snmp_errno = SNMPERR_MALLOC;
+                        return -1;
+                    }
+                    free(pdu->community);
+                    pdu->community = community;
+                    pdu->community_len = 0;
+                }
+            } else {
+                community = netsnmp_memdup(sp->community, sp->community_len);
+                if (community == NULL) {
+                    sp->s_snmp_errno = SNMPERR_MALLOC;
+                    return -1;
+                }
+                free(pdu->community);
+                pdu->community = community;
+                pdu->community_len = sp->community_len;
             }
-            community = netsnmp_memdup(sp->community, sp->community_len);
-            if (community == NULL) {
-                sp->s_snmp_errno = SNMPERR_MALLOC;
-                return -1;
-            }
-            free(pdu->community);
-            pdu->community = community;
-            pdu->community_len = sp->community_len;
         }
+        if (pdu->securityModel == -1) {
+            if (sp->securityModel == SNMP_SEC_MODEL_SNMPv1 ||
+                sp->securityModel == SNMP_SEC_MODEL_SNMPv2c)
+                pdu->securityModel = sp->securityModel;
+            else
+                pdu->securityModel =
+#ifndef NETSNMP_DISABLE_SNMPV1
+                    (pdu->version == SNMP_VERSION_1) ? SNMP_SEC_MODEL_SNMPv1 :
+#endif
+                                                       SNMP_SEC_MODEL_SNMPv2c;
+        }
+        if (pdu->securityLevel == 0) {
+            pdu->securityLevel = sp->securityLevel;
+            if (pdu->securityLevel == 0)
+                pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+        }
+        if (_callback_copy_str_field(sp, &pdu->securityName,
+                                     &pdu->securityNameLen,
+                                     sp->securityName,
+                                     sp->securityNameLen) < 0)
+            return -1;
         break;
 #endif
     case SNMP_VERSION_3:
@@ -537,31 +603,38 @@ netsnmp_callback_hook_build(netsnmp_session * sp,
         }
         if (pdu->securityLevel == 0)
             pdu->securityLevel = sp->securityLevel;
-        if (pdu->securityNameLen == 0) {
-            if (sp->securityName != NULL) {
-                char *security_name = netsnmp_memdup_nt(sp->securityName,
-                                                        sp->securityNameLen,
-                                                        NULL);
-                if (security_name == NULL) {
-                    sp->s_snmp_errno = SNMPERR_MALLOC;
-                    return -1;
-                }
-                free(pdu->securityName);
-                pdu->securityName = security_name;
-                pdu->securityNameLen = sp->securityNameLen;
-            } else if (pdu->securityName == NULL) {
-                if (pdu->securityModel != SNMP_SEC_MODEL_TSM) {
-                    sp->s_snmp_errno = SNMPERR_BAD_SEC_NAME;
-                    return -1;
-                }
-                pdu->securityName = strdup("");
-                if (pdu->securityName == NULL) {
-                    sp->s_snmp_errno = SNMPERR_MALLOC;
-                    return -1;
-                }
+        if (_callback_copy_str_field(sp, &pdu->securityName,
+                                     &pdu->securityNameLen,
+                                     sp->securityName,
+                                     sp->securityNameLen) < 0)
+            return -1;
+        if (pdu->securityName == NULL) {
+            if (pdu->securityModel != SNMP_SEC_MODEL_TSM) {
+                sp->s_snmp_errno = SNMPERR_BAD_SEC_NAME;
+                return -1;
+            }
+            pdu->securityName = strdup("");
+            if (pdu->securityName == NULL) {
+                sp->s_snmp_errno = SNMPERR_MALLOC;
+                return -1;
             }
         }
         /* WHAT ELSE ?? */
+    }
+    switch (pdu->version) {
+#ifndef NETSNMP_DISABLE_SNMPV1
+    case SNMP_VERSION_1:
+#endif
+#ifndef NETSNMP_DISABLE_SNMPV2C
+    case SNMP_VERSION_2c:
+#endif
+    case SNMP_VERSION_3:
+        if (_callback_copy_str_field(sp, &pdu->contextName,
+                                     &pdu->contextNameLen,
+                                     sp->contextName,
+                                     sp->contextNameLen) < 0)
+            return -1;
+        break;
     }
     ch = SNMP_MALLOC_TYPEDEF(callback_hack);
     if (ch == NULL) {

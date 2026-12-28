@@ -130,6 +130,48 @@ _t041_clientaddr_log_cb(int majorID, int minorID, void *serverarg,
 }
 #endif
 
+#if defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN) && !defined(NETSNMP_DISABLE_SNMPV2C)
+struct t041_cb_seen {
+    int        called;
+    const oid *tDomain;
+    size_t     tDomainLen;
+    int        secModel;
+    int        secLevel;
+    char      *secName;
+    size_t     secNameLen;
+    char      *ctxName;
+    size_t     ctxNameLen;
+};
+
+static int
+_t041_cb_recv(int op, netsnmp_session *session, int reqid,
+              netsnmp_pdu *pdu, void *magic)
+{
+    struct t041_cb_seen *seen = magic;
+
+    (void)session;
+    (void)reqid;
+    if (op == NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE && pdu && seen) {
+        seen->called++;
+        seen->tDomain = pdu->tDomain;
+        seen->tDomainLen = pdu->tDomainLen;
+        seen->secModel = pdu->securityModel;
+        seen->secLevel = pdu->securityLevel;
+        free(seen->secName);
+        seen->secName = pdu->securityName ?
+            netsnmp_memdup_nt(pdu->securityName, pdu->securityNameLen, NULL) :
+            NULL;
+        seen->secNameLen = pdu->securityNameLen;
+        free(seen->ctxName);
+        seen->ctxName = pdu->contextName ?
+            netsnmp_memdup_nt(pdu->contextName, pdu->contextNameLen, NULL) :
+            NULL;
+        seen->ctxNameLen = pdu->contextNameLen;
+    }
+    return 1;
+}
+#endif
+
 int
 run_t041(void)
 {
@@ -145,9 +187,15 @@ run_t041(void)
         netsnmp_session *srv_ss, *cli_ss;
         netsnmp_transport *srv_tr;
         netsnmp_pdu *pdu;
-        int rc;
+        struct t041_cb_seen seen;
+        fd_set fds;
+        int numfds = 0, block = 0, rc;
+        struct timeval tv;
 
-        srv_ss = netsnmp_callback_open(0, NULL, NULL, NULL);
+        memset(&seen, 0, sizeof(seen));
+        srv_ss = netsnmp_callback_open(0, _t041_cb_recv, NULL, NULL);
+        if (srv_ss)
+            srv_ss->callback_magic = &seen;
         OK(srv_ss != NULL && srv_ss->local_port > 0,
            "callback server session opened");
         srv_tr = srv_ss ? snmp_sess_transport(snmp_sess_pointer(srv_ss)) : NULL;
@@ -161,11 +209,17 @@ run_t041(void)
                                        NULL, NULL, NULL);
         OK(cli_ss != NULL, "callback client session opened");
 
-        if (cli_ss) {
+        if (cli_ss && srv_ss) {
             cli_ss->version = SNMP_VERSION_2c;
             free(cli_ss->community);
             cli_ss->community = (u_char *)strdup("public");
             cli_ss->community_len = 6;
+            free(cli_ss->securityName);
+            cli_ss->securityName = strdup("cbsec");
+            cli_ss->securityNameLen = 0;
+            free(cli_ss->contextName);
+            cli_ss->contextName = strdup("cbctx");
+            cli_ss->contextNameLen = 0;
 
             /* Test snmp_send on callback transport when pdu->transport_data is pre-populated */
             pdu = snmp_pdu_create(SNMP_MSG_TRAP2);
@@ -177,8 +231,52 @@ run_t041(void)
                "snmp_send over callback transport preserves and frees orig_transport_data");
             if (rc == 0)
                 snmp_free_pdu(pdu);
+
+            FD_ZERO(&fds);
+            tv.tv_sec = 0;
+            tv.tv_usec = 100000;
+            block = 0;
+            snmp_select_info(&numfds, &fds, &tv, &block);
+            if (select(numfds, &fds, NULL, NULL, &tv) > 0)
+                snmp_read(&fds);
+            OKF(seen.called == 1 &&
+                seen.tDomain == netsnmp_CallbackDomain &&
+                seen.secModel == SNMP_SEC_MODEL_SNMPv2c &&
+                seen.secLevel == SNMP_SEC_LEVEL_NOAUTH &&
+                seen.secName && strcmp(seen.secName, "cbsec") == 0 &&
+                seen.secNameLen == 5 &&
+                seen.ctxName && strcmp(seen.ctxName, "cbctx") == 0 &&
+                seen.ctxNameLen == 5,
+                ("callback transport resolves v2c security defaults and "
+                 "propagates names (called=%d dom=%d m=%d l=%d sec=%s/%zu ctx=%s/%zu)",
+                 seen.called, seen.tDomain == netsnmp_CallbackDomain,
+                 seen.secModel, seen.secLevel,
+                 seen.secName ? seen.secName : "(null)", seen.secNameLen,
+                 seen.ctxName ? seen.ctxName : "(null)", seen.ctxNameLen));
+
+            /* Non-SNMP (e.g. AGENTX_VERSION_1 == 193) PDUs must not inherit session defContext */
+            cli_ss->version = 193;
+            pdu = snmp_pdu_create(SNMP_MSG_TRAP2);
+            pdu->version = 193;
+            pdu->flags |= UCD_MSG_FLAG_ALWAYS_IN_VIEW;
+            rc = snmp_send(cli_ss, pdu);
+            OK(rc != 0, "sent AGENTX_VERSION_1 PDU over callback transport");
+            if (rc == 0)
+                snmp_free_pdu(pdu);
+            FD_ZERO(&fds);
+            tv.tv_sec = 0;
+            tv.tv_usec = 100000;
+            block = 0;
+            snmp_select_info(&numfds, &fds, &tv, &block);
+            if (select(numfds, &fds, NULL, NULL, &tv) > 0)
+                snmp_read(&fds);
+            OK(seen.called == 2 && seen.ctxName == NULL &&
+               seen.ctxNameLen == 0,
+               "callback transport does not copy contextName to AGENTX_VERSION_1 PDUs");
         }
 
+        free(seen.secName);
+        free(seen.ctxName);
         if (cli_ss)
             snmp_close(cli_ss);
         if (srv_ss)
