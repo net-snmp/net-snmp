@@ -1,0 +1,139 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER "mibII/system_mib reverts removed config directives on SIGHUP"
+
+SKIPIFNOT USING_MIBII_SYSTEM_MIB_MODULE
+SKIPIFNOT HAVE_SIGHUP
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+
+SNMPGET="${SNMP_UPDIR}/apps/snmpget"
+[ -x "$SNMPGET" ] || SKIP "snmpget not compiled"
+SNMPSET="${SNMP_UPDIR}/apps/snmpset"
+
+snmp_version=v2c
+snmp_write_access='all'
+TESTCOMMUNITY=testcommunity
+. ./Sv2cconfig
+
+STARTAGENT
+
+AGENT_ADDR="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+ARGS="-On -Oe $SNMP_FLAGS -v2c -c $TESTCOMMUNITY $AGENT_ADDR"
+
+# 1. Record cold-boot default scalar responses before configuring directives
+DEFAULT_SYSDESCR=$($SNMPGET $ARGS .1.3.6.1.2.1.1.1.0)
+CHECKVALUEIS "$?" "0" "cold-boot sysDescr.0 GET succeeds"
+DEFAULT_SYSOBJECTID=$($SNMPGET $ARGS .1.3.6.1.2.1.1.2.0)
+CHECKVALUEIS "$?" "0" "cold-boot sysObjectID.0 GET succeeds"
+DEFAULT_SYSCONTACT=$($SNMPGET $ARGS .1.3.6.1.2.1.1.4.0)
+CHECKVALUEIS "$?" "0" "cold-boot sysContact.0 GET succeeds"
+DEFAULT_SYSNAME=$($SNMPGET $ARGS .1.3.6.1.2.1.1.5.0)
+CHECKVALUEIS "$?" "0" "cold-boot sysName.0 GET succeeds"
+DEFAULT_SYSLOCATION=$($SNMPGET $ARGS .1.3.6.1.2.1.1.6.0)
+CHECKVALUEIS "$?" "0" "cold-boot sysLocation.0 GET succeeds"
+DEFAULT_SYSSERVICES=$($SNMPGET $ARGS .1.3.6.1.2.1.1.7.0)
+CHECKVALUEIS "$?" "0" "cold-boot sysServices.0 GET succeeds"
+
+# Helper pattern: count existing 'restarted' log entries so repeated HUPs wait reliably
+hup_restarted_gt() {
+    _cur=$(grep -c 'restarted' "$SNMP_SNMPD_LOG_FILE" 2>/dev/null)
+    [ -n "$_cur" ] && [ "$_cur" -gt "$1" ]
+}
+
+hup_and_wait() {
+    _hup_count=$(grep -c 'restarted' "$SNMP_SNMPD_LOG_FILE" 2>/dev/null)
+    [ -n "$_hup_count" ] || _hup_count=0
+    HUPAGENT
+    WAITFORCOND "hup_restarted_gt $_hup_count"
+}
+
+# 2. Configure all system_mib directives and reload via SIGHUP
+CONFIGAGENT "sysdescr CustomDescr1212"
+CONFIGAGENT "sysobjectid .1.3.6.1.4.1.8072.9999.1212"
+CONFIGAGENT "syscontact custom1212@example.com"
+CONFIGAGENT "sysname CustomHost1212"
+CONFIGAGENT "syslocation Room1212"
+CONFIGAGENT "sysservices 12"
+
+hup_and_wait
+
+CAPTURE "$SNMPGET $ARGS .1.3.6.1.2.1.1.1.0 .1.3.6.1.2.1.1.2.0 .1.3.6.1.2.1.1.4.0 .1.3.6.1.2.1.1.5.0 .1.3.6.1.2.1.1.6.0 .1.3.6.1.2.1.1.7.0"
+CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING: CustomDescr1212$'
+CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID: \.1\.3\.6\.1\.4\.1\.8072\.9999\.1212$'
+CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING: custom1212@example\.com$'
+CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.5\.0 = STRING: CustomHost1212$'
+CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.6\.0 = STRING: Room1212$'
+CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.7\.0 = INTEGER: 12$'
+
+if ! ISDEFINED NETSNMP_NO_WRITE_SUPPORT &&
+   ! ISDEFINED NETSNMP_DISABLE_SET_SUPPORT && [ -x "$SNMPSET" ]; then
+    CAPTURE "$SNMPSET $ARGS .1.3.6.1.2.1.1.6.0 s AttemptBlocked"
+    CHECKORDIE 'notWritable'
+fi
+
+# 3. Remove all system_mib directives and reload via SIGHUP
+grep -v -E '^(sysdescr|sysobjectid|syscontact|sysname|syslocation|sysservices)[[:space:]]' "$SNMP_CONFIG_FILE" > "${SNMP_CONFIG_FILE}.new"
+mv "${SNMP_CONFIG_FILE}.new" "$SNMP_CONFIG_FILE"
+
+hup_and_wait
+
+CHECKVALUEIS "$($SNMPGET $ARGS .1.3.6.1.2.1.1.1.0)" "$DEFAULT_SYSDESCR" "sysDescr.0 reverts to default after SIGHUP"
+CHECKVALUEIS "$($SNMPGET $ARGS .1.3.6.1.2.1.1.2.0)" "$DEFAULT_SYSOBJECTID" "sysObjectID.0 reverts to default after SIGHUP"
+CHECKVALUEIS "$($SNMPGET $ARGS .1.3.6.1.2.1.1.4.0)" "$DEFAULT_SYSCONTACT" "sysContact.0 reverts to default after SIGHUP"
+CHECKVALUEIS "$($SNMPGET $ARGS .1.3.6.1.2.1.1.5.0)" "$DEFAULT_SYSNAME" "sysName.0 reverts to default after SIGHUP"
+CHECKVALUEIS "$($SNMPGET $ARGS .1.3.6.1.2.1.1.6.0)" "$DEFAULT_SYSLOCATION" "sysLocation.0 reverts to default after SIGHUP"
+CHECKVALUEIS "$($SNMPGET $ARGS .1.3.6.1.2.1.1.7.0)" "$DEFAULT_SYSSERVICES" "sysServices.0 reverts to default after SIGHUP"
+
+# 4. Verify SNMP SET writability is restored and persistent psys* survives SIGHUP
+if ! ISDEFINED NETSNMP_NO_WRITE_SUPPORT &&
+   ! ISDEFINED NETSNMP_DISABLE_SET_SUPPORT && [ -x "$SNMPSET" ]; then
+    CAPTURE "$SNMPSET $ARGS .1.3.6.1.2.1.1.4.0 s SetContact1212 .1.3.6.1.2.1.1.5.0 s SetName1212 .1.3.6.1.2.1.1.6.0 s SetLoc1212"
+    CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING: SetContact1212$'
+    CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.5\.0 = STRING: SetName1212$'
+    CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.6\.0 = STRING: SetLoc1212$'
+
+    WAITFOR 'psyslocation' "$SNMP_TMP_PERSISTENTDIR/snmpd.conf"
+
+    hup_and_wait
+
+    CAPTURE "$SNMPGET $ARGS .1.3.6.1.2.1.1.4.0 .1.3.6.1.2.1.1.5.0 .1.3.6.1.2.1.1.6.0"
+    CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING: SetContact1212$'
+    CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.5\.0 = STRING: SetName1212$'
+    CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.6\.0 = STRING: SetLoc1212$'
+
+    # 5. Adding static syslocation overrides persisted value and restores read-only status
+    CONFIGAGENT "syslocation OverrideLoc1212"
+    hup_and_wait
+    CAPTURE "$SNMPGET $ARGS .1.3.6.1.2.1.1.6.0"
+    CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.6\.0 = STRING: OverrideLoc1212$'
+    CAPTURE "$SNMPSET $ARGS .1.3.6.1.2.1.1.6.0 s AttemptBlockedAgain"
+    CHECKORDIE 'notWritable'
+
+    # 6. Removing static syslocation restores the persisted SET value and writability
+    grep -v -E '^syslocation[[:space:]]' "$SNMP_CONFIG_FILE" > "${SNMP_CONFIG_FILE}.new"
+    mv "${SNMP_CONFIG_FILE}.new" "$SNMP_CONFIG_FILE"
+    hup_and_wait
+    CAPTURE "$SNMPGET $ARGS .1.3.6.1.2.1.1.6.0"
+    CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.6\.0 = STRING: SetLoc1212$'
+
+    # 7. Oversized static directive on reload must not overwrite or lock out SNMP SET
+    long_loc="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    CONFIGAGENT "syslocation $long_loc"
+    hup_and_wait
+    CAPTURE "$SNMPGET $ARGS .1.3.6.1.2.1.1.6.0"
+    CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.6\.0 = STRING: SetLoc1212$'
+    CAPTURE "$SNMPSET $ARGS .1.3.6.1.2.1.1.6.0 s SetLocAfterLong1212"
+    CHECKORDIE '\.1\.3\.6\.1\.2\.1\.1\.6\.0 = STRING: SetLocAfterLong1212$'
+    grep -v -E '^syslocation[[:space:]]' "$SNMP_CONFIG_FILE" > "${SNMP_CONFIG_FILE}.new"
+    mv "${SNMP_CONFIG_FILE}.new" "$SNMP_CONFIG_FILE"
+fi
+
+STOPAGENT
+
+CAPTURE "cat $SNMP_SNMPD_LOG_FILE.stdout"
+CHECKCOUNT 0 "AddressSanitizer"
+CHECKCOUNT 0 "runtime error"
+
+FINISHED
