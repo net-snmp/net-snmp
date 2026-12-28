@@ -72,6 +72,16 @@ static int      sysServicesConfiged = 0;
 
 static int      sysContactSet = 0, sysLocationSet = 0, sysNameSet = 0;
 
+/*
+ * Values in effect when snmpd.conf does not set them, saved by
+ * init_system_mib().
+ */
+static char     version_descr_default[SYS_STRING_LEN];
+static char     sysContactDefault[SYS_STRING_LEN];
+static char     sysNameDefault[SYS_STRING_LEN];
+static char     sysLocationDefault[SYS_STRING_LEN];
+static int      sysServicesDefault;
+
 #if (defined (WIN32) && defined (HAVE_WIN32_PLATFORM_SDK)) || defined (mingw32)
 static void     windowsOSVersionString(char [], size_t);
 #endif
@@ -198,6 +208,58 @@ system_parse_config_sysObjectID(const char *token, char *cptr)
 		sysObjectIDByteLength = sysObjectIDLength * sizeof(oid);
 }
 
+/*
+ * Go back to the defaults before snmpd.conf is read again. A value that was
+ * set through SNMP or read from the persistent file (guard > 0) does not come
+ * from snmpd.conf, so it is kept.
+ */
+static void
+system_free_config_string(char *value, const char *dflt, int *guard)
+{
+    if (*guard < 0) {
+        strlcpy(value, dflt, SYS_STRING_LEN);
+        *guard = 0;
+    }
+}
+
+static void
+system_free_config_sysdescr(void)
+{
+    strlcpy(version_descr, version_descr_default, sizeof(version_descr));
+}
+
+static void
+system_free_config_sysloc(void)
+{
+    system_free_config_string(sysLocation, sysLocationDefault,
+                              &sysLocationSet);
+}
+
+static void
+system_free_config_syscon(void)
+{
+    system_free_config_string(sysContact, sysContactDefault, &sysContactSet);
+}
+
+static void
+system_free_config_sysname(void)
+{
+    system_free_config_string(sysName, sysNameDefault, &sysNameSet);
+}
+
+static void
+system_free_config_sysServices(void)
+{
+    sysServices = sysServicesDefault;
+    sysServicesConfiged = 0;
+}
+
+static void
+system_free_config_sysObjectID(void)
+{
+    sysObjectIDByteLength = version_sysoid_len * sizeof(oid);
+    memcpy(sysObjectID, version_sysoid, sysObjectIDByteLength);
+}
 
         /*********************
 	 *
@@ -470,19 +532,28 @@ init_system_mib(void)
 
     sysContactSet = sysLocationSet = sysNameSet = 0;
 
+    strlcpy(version_descr_default, version_descr,
+            sizeof(version_descr_default));
+    strlcpy(sysContactDefault, sysContact, sizeof(sysContactDefault));
+    strlcpy(sysNameDefault, sysName, sizeof(sysNameDefault));
+    strlcpy(sysLocationDefault, sysLocation, sizeof(sysLocationDefault));
+    sysServicesDefault = sysServices;
+
     /*
      * register our config handlers 
      */
     snmpd_register_config_handler("sysdescr",
-                                  system_parse_config_sysdescr, NULL,
+                                  system_parse_config_sysdescr,
+                                  system_free_config_sysdescr,
                                   "description");
     snmpd_register_config_handler("syslocation",
-                                  system_parse_config_sysloc, NULL,
+                                  system_parse_config_sysloc,
+                                  system_free_config_sysloc,
                                   "location");
     snmpd_register_config_handler("syscontact", system_parse_config_syscon,
-                                  NULL, "contact-name");
+                                  system_free_config_syscon, "contact-name");
     snmpd_register_config_handler("sysname", system_parse_config_sysname,
-                                  NULL, "node-name");
+                                  system_free_config_sysname, "node-name");
     snmpd_register_config_handler("psyslocation",
                                   system_parse_config_sysloc, NULL, NULL);
     snmpd_register_config_handler("psyscontact",
@@ -490,10 +561,12 @@ init_system_mib(void)
     snmpd_register_config_handler("psysname", system_parse_config_sysname,
                                   NULL, NULL);
     snmpd_register_config_handler("sysservices",
-                                  system_parse_config_sysServices, NULL,
+                                  system_parse_config_sysServices,
+                                  system_free_config_sysServices,
                                   "NUMBER");
     snmpd_register_config_handler("sysobjectid",
-                                  system_parse_config_sysObjectID, NULL,
+                                  system_parse_config_sysObjectID,
+                                  system_free_config_sysObjectID,
                                   "OID");
     snmp_register_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA,
                            system_store, NULL);
