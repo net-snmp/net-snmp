@@ -1150,14 +1150,24 @@ write_expExpressionEntryStatus(int action,
                     StorageTmp->pdu_community = NULL;
                     StorageTmp->pdu_community_len = 0;
                 }
-                if (pdu->securityName) {
-                    StorageTmp->pdu_securityName =
-                        netsnmp_memdup(pdu->securityName,
-                                       pdu->securityNameLen + 1);
-                    StorageTmp->pdu_securityNameLen = pdu->securityNameLen;
-                } else {
-                    StorageTmp->pdu_securityName = NULL;
-                    StorageTmp->pdu_securityNameLen = 0;
+                {
+                    const char *sec_name = pdu->securityName;
+                    size_t      sec_name_len = pdu->securityNameLen;
+
+                    if (!sec_name && asp->pdu && asp->pdu->securityName) {
+                        sec_name = asp->pdu->securityName;
+                        sec_name_len = asp->pdu->securityNameLen;
+                    }
+                    if (sec_name) {
+                        if (sec_name_len == 0 && sec_name[0] != '\0')
+                            sec_name_len = strlen(sec_name);
+                        StorageTmp->pdu_securityName =
+                            netsnmp_memdup_nt(sec_name, sec_name_len,
+                                              &StorageTmp->pdu_securityNameLen);
+                    } else {
+                        StorageTmp->pdu_securityName = NULL;
+                        StorageTmp->pdu_securityNameLen = 0;
+                    }
                 }
                 StorageTmp->have_copied_auth_info = 1;
             }
