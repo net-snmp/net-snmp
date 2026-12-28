@@ -2,6 +2,7 @@
 #define _SNMPUNIXDOMAIN_H
 
 config_require(SocketBase);
+config_require(TCPBase);
 
 #ifdef NETSNMP_TRANSPORT_UNIX_DOMAIN
 

@@ -32,6 +32,7 @@
 #include <net-snmp/library/snmp_impl.h>
 #include <net-snmp/library/snmp_transport.h>
 #include <net-snmp/library/snmpSocketBaseDomain.h>
+#include <net-snmp/library/snmpTCPBaseDomain.h>
 #include <net-snmp/library/system.h> /* mkdirhier */
 #include <net-snmp/library/tools.h>
 
@@ -151,6 +152,15 @@ netsnmp_unix_recv(netsnmp_transport *t, void *buf, int size,
 #else
             rc = recvfrom(t->sock, buf, size, 0, NULL, NULL);
 #endif
+            if (rc < 0 && errno == EAGAIN &&
+                (t->flags & NETSNMP_TRANSPORT_FLAG_ACCEPTED)) {
+                /* No data yet, which is not an end-of-file. */
+                t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+                free(to);
+                *opaque = NULL;
+                *olength = 0;
+                return 0;
+            }
             if (rc < 0 && errno != EINTR) {
                 DEBUGMSGTL(("netsnmp_unix",
                             "recv fd %" NETSNMP_FMT_SKT " err %d (\"%s\")\n",
@@ -182,6 +192,24 @@ _netsnmp_unix_disable_sigpipe(NETSNMP_SOCKET sock)
 #endif
 }
 
+/*
+ * Whether the send buffer of the sender or the receive buffer of the receiver
+ * limits how much data can be queued depends on the operating system. Hence,
+ * also increase the receive buffer size of client sockets. See also
+ * netsnmp_tcpbase_set_min_sndbuf().
+ */
+static void
+_netsnmp_unix_set_min_rcvbuf(NETSNMP_SOCKET sock)
+{
+    const int min_size = 4 * 65536;
+    int cur = 0;
+    socklen_t len = sizeof(cur);
+
+    if (getsockopt(sock, SOL_SOCKET, SO_RCVBUF, (void *)&cur, &len) == 0 &&
+        cur < min_size)
+        netsnmp_sock_buffer_set(sock, SO_RCVBUF, 0, min_size);
+}
+
 static int
 netsnmp_unix_send(netsnmp_transport *t, const void *buf, int size,
                   void **opaque, int *olength)
@@ -197,6 +225,9 @@ netsnmp_unix_send(netsnmp_transport *t, const void *buf, int size,
         DEBUGMSGTL(("netsnmp_unix",
                     "send %d bytes to %p on fd %" NETSNMP_FMT_SKT "\n",
                     size, buf, t->sock));
+        /* Do not wait for a peer that does not read what it is sent. */
+        if (t->flags & NETSNMP_TRANSPORT_FLAG_ACCEPTED)
+            return netsnmp_tcpbase_send(t, buf, size, opaque, olength);
         while (rc < 0) {
             rc = sendto(t->sock, buf, size, flags, NULL, 0);
             if (rc < 0 && errno != EINTR) {
@@ -278,6 +309,10 @@ netsnmp_unix_accept(netsnmp_transport *t)
         }
         _netsnmp_unix_disable_sigpipe(newsock);
 
+        if (netsnmp_tcpbase_set_accepted_nonblocking(newsock, sup,
+                                                     "netsnmp_unix") < 0)
+            return NETSNMP_INVALID_SOCKET;
+
         if (t->data != NULL) {
             free(t->data);
         }
@@ -296,6 +331,7 @@ netsnmp_unix_accept(netsnmp_transport *t)
         t->data = sup;
         t->data_length = sizeof(*sup);
        netsnmp_sock_buffer_set(newsock, SO_SNDBUF, 1, 0);
+       netsnmp_tcpbase_set_min_sndbuf(newsock);
        netsnmp_sock_buffer_set(newsock, SO_RCVBUF, 1, 0);
         return newsock;
     } else {
@@ -490,6 +526,7 @@ netsnmp_unix_transport(const struct sockaddr_un *addr, int local)
         strcpy(sup->server.sun_path, addr->sun_path);
         sup->local = 0;
         netsnmp_sock_buffer_set(t->sock, SO_SNDBUF, local, 0);
+        _netsnmp_unix_set_min_rcvbuf(t->sock);
         netsnmp_sock_buffer_set(t->sock, SO_RCVBUF, local, 0);
     }
 
