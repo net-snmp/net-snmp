@@ -171,6 +171,9 @@ vacm_parse_group(const char *token, char *param)
     struct vacm_groupEntry *gp = NULL;
     char           *st;
 
+    group[0] = '\0';
+    model[0] = '\0';
+    security[0] = '\0';
     st = copy_nword(param, group, sizeof(group)-1);
     st = copy_nword(st, model, sizeof(model)-1);
     st = copy_nword(st, security, sizeof(security)-1);
