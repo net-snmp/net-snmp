@@ -154,5 +154,43 @@
         netsnmp_cleanup_session(&session);
     }
 
+    /*
+     * Test 6: the discovery packet from test 4 with another msgVersion is
+     * rejected and counted in snmpInBadVersions (issue 1250).
+     */
+    {
+        static const u_char versions[] = { 0x00, 0x01, 0x02, 0x04, 0xff };
+        size_t i;
+
+        for (i = 0; i < sizeof(versions); i++) {
+            u_char pkt[] = {
+                0x30, 0x46, 0x02, 0x01, 0x03, 0x30, 0x0e, 0x02, 0x01, 0x01,
+                0x02, 0x03, 0x00, 0xff, 0xe3, 0x04, 0x01, 0x04, 0x02, 0x01,
+                0x03, 0x04, 0x10, 0x30, 0x0e, 0x04, 0x00, 0x02, 0x01, 0x00,
+                0x02, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x30,
+                0x1f, 0x04, 0x00, 0x04, 0x00, 0xa0, 0x19, 0x02, 0x01, 0x01,
+                0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x30, 0x0e, 0x30, 0x0c,
+                0x06, 0x08, 0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00,
+                0x05, 0x00
+            };
+            u_int before = snmp_get_statistic(STAT_SNMPINBADVERSIONS);
+
+            pkt[4] = versions[i];
+            bytes_remaining = sizeof(pkt);
+            memset(&session, 0, sizeof(session));
+            snmp_sess_init(&session);
+            pdu = SNMP_MALLOC_TYPEDEF(netsnmp_pdu);
+            rc = snmpv3_parse(pdu, pkt, &bytes_remaining, NULL, &session);
+            OKF(rc == SNMPERR_BAD_VERSION,
+                ("snmpv3_parse rejects msgVersion 0x%02x: rc=%d", versions[i],
+                 rc));
+            OKF(snmp_get_statistic(STAT_SNMPINBADVERSIONS) == before + 1,
+                ("snmpInBadVersions is incremented for msgVersion 0x%02x",
+                 versions[i]));
+            snmp_free_pdu(pdu);
+            netsnmp_cleanup_session(&session);
+        }
+    }
+
     snmp_shutdown("T109snmpv3_parse");
 }

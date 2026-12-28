@@ -4237,6 +4237,12 @@ snmpv3_parse(netsnmp_pdu *pdu,
         DEBUGINDENTLESS();
         return SNMPERR_ASN_PARSE_ERR;
     }
+    if (ver != SNMP_VERSION_3) {
+        ERROR_MSG("unsupported snmp message version");
+        snmp_increment_statistic(STAT_SNMPINBADVERSIONS);
+        DEBUGINDENTLESS();
+        return SNMPERR_BAD_VERSION;
+    }
     pdu->version = ver;
 
     /*
