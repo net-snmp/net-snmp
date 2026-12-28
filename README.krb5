@@ -74,9 +74,10 @@ To actually USE the Kerberos Security Model, do the following:
    any Kerberos experience at all, can be daunting (to say the least).  If you
    already have a Kerberos infrastructure at your site, then all of the hard
    work has been done.  If you do NOT, but you still want to tackle it,
-   you might be interested in the Kerberos FAQ, which can be found at:
+   you might be interested in the MIT Kerberos documentation, which can be
+   found at:
 
-   http://www.nrl.navy.mil/CCS/people/kenh/kerberos-faq.html
+   https://web.mit.edu/kerberos/
 
    Currently the code in net-snmp only supports using MIT Kerberos
    libraries to link against (you should be able to use any kind of Kerberos

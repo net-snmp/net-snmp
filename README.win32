@@ -130,8 +130,7 @@ Limitations
 
 - When using winExtDLL, hrSystemUptime.0 reports the system uptime in thousands
   of a second instead of hundreds of a second. This is well known behavior of
-  the Microsoft DLL that implements this MIB object. For more information,
-  see also https://connect.microsoft.com/onecare/feedback/ViewFeedback.aspx?FeedbackID=504908.
+  the Microsoft DLL that implements this MIB object.
 
 
 Installing the Windows SNMP Service
@@ -468,9 +467,8 @@ steps to build using build.bat:
 3.  Initialize the Visual Studio build environment by running vcvarsall.bat
     which can be found in the bin folder of your Visual Studio install folder.
     If you want to generate 64-bit binaries instead of 32-bit binaries, run
-    vcvarsall.bat with the amd64 argument. See also "How to: Enable a 64-Bit
-    Visual C++ Toolset at the Command Line" for more information
-    (http://msdn.microsoft.com/en-us/library/x4d2c09s%28v=vs.80%29.aspx).
+    vcvarsall.bat with the amd64 argument. For more information, see also
+    https://learn.microsoft.com/en-us/cpp/build/building-on-the-command-line.
 
 4.  Run win32\build.bat
 
@@ -714,9 +712,9 @@ supports both 32-bit and 64-bit environments.
 MSYS + MinGW
 ============
 
-The MinGW and MSYS tools and documentation can be found at:
-
-http://www.mingw.org
+The web site of the original MinGW project (mingw.org) is no longer available.
+Use MSYS2 and Mingw-w64 instead unless MinGW and MSYS have already been
+installed. See also the section 'Mingw-w64 - Building'.
 
 
 ***************************************************************************
@@ -725,8 +723,8 @@ http://www.mingw.org
 *
 ***************************************************************************
 
-MinGW, MSyS and the associated documentation can be downloaded from
-http://www.mingw.org.
+These instructions apply to existing MinGW and MSYS installations. For new
+installations, see the section 'Mingw-w64 - Building'.
 
 Compiling net-snmp with MinGW requires GNU regex and libintl. Binaries and
 developer header files for these libraries can be installed by running the
