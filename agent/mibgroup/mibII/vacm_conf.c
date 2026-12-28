@@ -163,8 +163,53 @@ init_vacm_conf(void)
 
 
 
-void
-vacm_parse_group(const char *token, char *param)
+struct vacm_simple_group {
+    char            securityName[VACMSTRINGLEN];
+    char            groupName[VACMSTRINGLEN];
+    struct vacm_simple_group *next;
+};
+
+static struct vacm_simple_group *vacm_simple_groups;
+
+static void
+_vacm_record_simple_group(const char *secname, const char *grpname)
+{
+    struct vacm_simple_group *sg;
+
+    for (sg = vacm_simple_groups; sg != NULL; sg = sg->next) {
+        if (strcmp(sg->securityName, secname) == 0 &&
+            strcmp(sg->groupName, grpname) == 0)
+            return;
+    }
+
+    sg = calloc(1, sizeof(*sg));
+    if (!sg)
+        return;
+    strlcpy(sg->securityName, secname, sizeof(sg->securityName));
+    strlcpy(sg->groupName, grpname, sizeof(sg->groupName));
+    sg->next = vacm_simple_groups;
+    vacm_simple_groups = sg;
+}
+
+static void
+_vacm_unmark_simple_group(const char *grpname)
+{
+    struct vacm_simple_group **pp = &vacm_simple_groups;
+
+    while (*pp != NULL) {
+        struct vacm_simple_group *sg = *pp;
+
+        if (strcmp(sg->groupName, grpname) == 0) {
+            *pp = sg->next;
+            free(sg);
+        } else {
+            pp = &sg->next;
+        }
+    }
+}
+
+static struct vacm_groupEntry *
+_vacm_parse_group(const char *token, char *param)
 {
     char            group[VACMSTRINGLEN], model[VACMSTRINGLEN], security[VACMSTRINGLEN];
     int             imodel;
@@ -180,15 +225,15 @@ vacm_parse_group(const char *token, char *param)
 
     if (group[0] == 0) {
         config_perror("missing GROUP parameter");
-        return;
+        return NULL;
     }
     if (model[0] == 0) {
         config_perror("missing MODEL parameter");
-        return;
+        return NULL;
     }
     if (security[0] == 0) {
         config_perror("missing SECURITY parameter");
-        return;
+        return NULL;
     }
     if (strcasecmp(model, "v1") == 0)
         imodel = SNMP_SEC_MODEL_SNMPv1;
@@ -203,28 +248,45 @@ vacm_parse_group(const char *token, char *param)
             SE_DNE) {
             config_perror
                 ("bad security model, should be: v1, v2c or usm or a registered security plugin name");
-            return;
+            return NULL;
         }
     }
     if (strlen(security) + 1 > sizeof(gp->groupName)) {
         config_perror("security name too long");
-        return;
+        return NULL;
     }
     gp = vacm_createGroupEntry(imodel, security);
     if (!gp) {
         config_perror("failed to create group entry");
-        return;
+        return NULL;
     }
     strlcpy(gp->groupName, group, sizeof(gp->groupName));
     gp->storageType = SNMP_STORAGE_PERMANENT;
     gp->status = SNMP_ROW_ACTIVE;
     free(gp->reserved);
     gp->reserved = NULL;
+    return gp;
+}
+
+void
+vacm_parse_group(const char *token, char *param)
+{
+    struct vacm_groupEntry *gp;
+
+    gp = _vacm_parse_group(token, param);
+    if (gp)
+        _vacm_unmark_simple_group(gp->groupName);
 }
 
 void
 vacm_free_group(void)
 {
+    struct vacm_simple_group *sg;
+
+    while ((sg = vacm_simple_groups) != NULL) {
+        vacm_simple_groups = sg->next;
+        free(sg);
+    }
     vacm_destroyAllGroupEntries();
 }
 
@@ -907,7 +969,8 @@ _vacm_find_group_for_sec(int imodel, const char *secname,
 
     vacm_scanGroupInit();
     while ((ge = vacm_scanGroupNext()) != NULL) {
-        if (ge->securityModel == imodel &&
+        if ((ge->securityModel == imodel ||
+             ge->securityModel == SNMP_SEC_MODEL_ANY) &&
             (size_t)(unsigned char)ge->securityName[0] == sec_len &&
             memcmp(ge->securityName + 1, secname, sec_len) == 0) {
             strlcpy(grpname, ge->groupName, grpname_size);
@@ -917,16 +980,61 @@ _vacm_find_group_for_sec(int imodel, const char *secname,
     return 0;
 }
 
+/*
+ * Check whether grpname was created by vacm_create_simple() exclusively for
+ * secname. Groups defined via "group" directives or shared with other users
+ * must not be reused by single-user directives such as rouser/rwuser/authuser,
+ * as adding access entries would affect all members. The security model does
+ * not matter here because access entries have a security model of their own.
+ */
 static int
-_vacm_select_simple_group(const char *model, const char *secname,
+_vacm_is_simple_group(const char *secname, const char *grpname)
+{
+    const struct vacm_simple_group *sg;
+    struct vacm_groupEntry *ge;
+    const size_t sec_len = strlen(secname);
+
+    for (sg = vacm_simple_groups; sg != NULL; sg = sg->next) {
+        if (strcmp(sg->groupName, grpname) == 0 &&
+            strcmp(sg->securityName, secname) == 0)
+            break;
+    }
+    if (sg == NULL)
+        return 0;
+
+    vacm_scanGroupInit();
+    while ((ge = vacm_scanGroupNext()) != NULL) {
+        if (strcmp(ge->groupName, grpname) == 0 &&
+            ((size_t)(unsigned char)ge->securityName[0] != sec_len ||
+             memcmp(ge->securityName + 1, secname, sec_len) != 0))
+            return 0;
+    }
+    return 1;
+}
+
+/*
+ * Returns:
+ *   1: secname has already been mapped to simple group grpname
+ *   0: a mapping from secname to grpname must be added
+ *  -1: the directive must be ignored; a warning has been reported
+ */
+static int
+_vacm_select_simple_group(const char *token, const char *model,
+                          const char *secname,
                           char *grpname, size_t grpname_size)
 {
+    const int imodel = _vacm_model_id(model);
     char base[VACMSTRINGLEN];
     unsigned int idx;
 
-    if (_vacm_find_group_for_sec(_vacm_model_id(model), secname,
-                                 grpname, grpname_size))
-        return 1;
+    if (_vacm_find_group_for_sec(imodel, secname, grpname, grpname_size)) {
+        if (_vacm_is_simple_group(secname, grpname))
+            return 1;
+        netsnmp_config_warn(
+            "user \"%s\" is already a member of group \"%s\"; ignoring %s directive (group access rights apply)",
+            secname, grpname, token);
+        return -1;
+    }
 
     _vacm_sanitize_group_name(grpname, grpname_size, secname);
     if (!_vacm_group_name_in_use(grpname))
@@ -1140,19 +1248,28 @@ vacm_create_simple(const char *token, char *confline,
             strlcpy(grpname, community, sizeof(grpname));
         } else {
             char escaped_sec[SPRINT_MAX_LEN];
+            int sel;
 
             strlcpy(secname, community, sizeof(secname));
 
             /*
              * sec->group mapping
              */
-            if (!_vacm_select_simple_group(model, secname,
-                                           grpname, sizeof(grpname))) {
+            sel = _vacm_select_simple_group(token, model, secname,
+                                            grpname, sizeof(grpname));
+            if (sel < 0)
+                return;
+            if (sel == 0) {
+                struct vacm_groupEntry *gp;
+
                 _vacm_escape_quoted(escaped_sec, sizeof(escaped_sec), secname);
                 snprintf(line, sizeof(line),
                          "%s %s \"%s\"", grpname, model, escaped_sec);
                 DEBUGMSGTL((token, "passing: %s %s\n", "group", line));
-                vacm_parse_group("group", line);
+                gp = _vacm_parse_group("group", line);
+                if (!gp)
+                    return;
+                _vacm_record_simple_group(gp->securityName + 1, gp->groupName);
             }
         }
     } else {
