@@ -117,6 +117,14 @@ netsnmp_tcp6_accept(netsnmp_transport *t)
             return newsock;
         }
 
+        /*
+         * Make the new socket non-blocking such that a peer that does not
+         * read its replies cannot suspend this process.
+         */
+        if (netsnmp_tcpbase_set_accepted_nonblocking(newsock, addr_pair,
+                                                     "netsnmp_tcp6") < 0)
+            return NETSNMP_INVALID_SOCKET;
+
         free(t->data);
         t->data = addr_pair;
         t->data_length = sizeof(netsnmp_udp_addr_pair);
@@ -128,15 +136,6 @@ netsnmp_tcp6_accept(netsnmp_transport *t)
             free(str);
         }
 
-        /*
-         * Try to make the new socket blocking.  
-         */
-
-        if (netsnmp_set_non_blocking_mode(newsock, FALSE) < 0)
-            DEBUGMSGTL(("netsnmp_tcp6",
-                        "accept: couldn't f_getfl of fd %" NETSNMP_FMT_SKT "\n",
-                        newsock));
-
         netsnmp_set_tcp_nodelay(newsock, 1);
 
         /*
@@ -145,6 +144,7 @@ netsnmp_tcp6_accept(netsnmp_transport *t)
          * just plough on regardless.  
          */
         netsnmp_sock_buffer_set(newsock, SO_SNDBUF, 1, 0);
+        netsnmp_tcpbase_set_min_sndbuf(newsock);
         netsnmp_sock_buffer_set(newsock, SO_RCVBUF, 1, 0);
 
         return newsock;

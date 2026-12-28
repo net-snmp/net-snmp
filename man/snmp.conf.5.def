@@ -321,6 +321,11 @@ This directive will be ignored if the platforms does not support
 is similar to \fIserverRecvBuf\fR, but applies to the size
 of the buffer used when sending SNMP responses.
 .IP
+For incoming TCP connections, values below 262144 are increased to 262144.
+An incoming TCP connection is closed if a response does not fit in the send
+buffer, e.g. because the peer sends many requests without reading the
+responses.
+.IP
 .IP "sourceFilterType none|whitelist|blacklist"
 specifies whether or not addresses added with \fIsourceFilterAddress\fR are
 whitelisted or blacklisted. The default is none, indicating that incoming

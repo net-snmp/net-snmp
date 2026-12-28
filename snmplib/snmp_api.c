@@ -7488,6 +7488,7 @@ _sess_read_accept(struct session_list *slp)
     new_transport->sock = data_sock;
     new_transport->flags &= ~(NETSNMP_TRANSPORT_FLAG_LISTEN |
                               NETSNMP_TRANSPORT_FLAG_AUTHENTICATED);
+    new_transport->flags |= NETSNMP_TRANSPORT_FLAG_ACCEPTED;
 
     nslp = snmp_sess_add_ex(sp, new_transport, isp->hook_pre, isp->hook_parse,
                          isp->hook_post, isp->hook_build,
