@@ -14,13 +14,12 @@
 #ifdef USING_MIBII_VACM_CONF_MODULE
 #include "mibII/vacm_conf.h"
 #endif
+#if defined(USING_UTILITIES_IQUERY_MODULE) && !defined(NETSNMP_FEATURE_REMOVE_IQUERY)
+#include "utilities/iquery.h"
+#endif
 
 extern netsnmp_stash_cache_info *netsnmp_get_new_stash_cache(void);
 extern Netsnmp_Node_Handler override_handler;
-extern netsnmp_session *netsnmp_iquery_session(char *secName, int version,
-                                               int secModel, int secLevel,
-                                               u_char *engineID,
-                                               size_t engIDLen);
 
 int
 test_main(void)
@@ -368,7 +367,7 @@ init_snmp("snmpd");
 
 /*
  * 4b. vacm_check_view_contents() rejects empty/embedded-NUL/oversized
- *     callback secName.
+ *     callback secName and authorizes iquery sessions end to end.
  */
 #if defined(USING_MIBII_VACM_CONF_MODULE) &&                                  \
     !defined(NETSNMP_DISABLE_SNMPV2C) &&                                      \
@@ -447,6 +446,99 @@ init_snmp("snmpd");
             free(non_nt_sn);
         }
     }
+
+#if defined(USING_UTILITIES_IQUERY_MODULE) &&                                \
+    !defined(NETSNMP_FEATURE_REMOVE_IQUERY) &&                                \
+    !defined(NETSNMP_FEATURE_REMOVE_IQUERY_PDU_SESSION)
+    {
+        struct vacm_viewEntry *ve;
+        struct vacm_groupEntry *ge;
+        struct vacm_accessEntry *ae;
+        netsnmp_session *iq_ss;
+        netsnmp_pdu orig_pdu;
+        oid sys_oid[] = { 1, 3, 6, 1, 2, 1, 1, 1, 0 };
+        u_char mask_val = 0xff;
+        u_char pub_comm[] = "public_comm";
+
+        ve = vacm_createViewEntry("v_cb", sys_oid, 6);
+        if (ve) {
+            ve->viewType = SNMP_VIEW_INCLUDED;
+            ve->viewMaskLen = 1;
+            memcpy(ve->viewMask, &mask_val, 1);
+            ve->viewStorageType = ST_VOLATILE;
+            ve->viewStatus = RS_ACTIVE;
+        }
+        ge = vacm_createGroupEntry(SNMP_SEC_MODEL_SNMPv2c, "cb_sec");
+        if (ge) {
+            strlcpy(ge->groupName, "g_cb", sizeof(ge->groupName));
+            ge->storageType = ST_VOLATILE;
+            ge->status = RS_ACTIVE;
+        }
+        ae = vacm_createAccessEntry("g_cb", "", SNMP_SEC_MODEL_SNMPv2c,
+                                    SNMP_SEC_LEVEL_NOAUTH);
+        if (ae) {
+            ae->contextMatch = CONTEXT_MATCH_EXACT;
+            strlcpy(ae->views[VACM_VIEW_READ], "v_cb",
+                    sizeof(ae->views[VACM_VIEW_READ]));
+            ae->storageType = ST_VOLATILE;
+            ae->status = RS_ACTIVE;
+        }
+
+        memset(&orig_pdu, 0, sizeof(orig_pdu));
+        orig_pdu.version = SNMP_VERSION_2c;
+        orig_pdu.community = pub_comm;
+        orig_pdu.community_len = sizeof(pub_comm) - 1;
+        orig_pdu.securityName = NETSNMP_REMOVE_CONST(char *, "cb_sec");
+        orig_pdu.securityNameLen = 6;
+        iq_ss = netsnmp_iquery_pdu_session(&orig_pdu);
+        OK(iq_ss != NULL && iq_ss->securityName != NULL &&
+           strcmp(iq_ss->securityName, "cb_sec") == 0,
+           "netsnmp_iquery_pdu_session preserves v2c cached securityName");
+        if (iq_ss) {
+            netsnmp_transport *iq_tr =
+                snmp_sess_transport(snmp_sess_pointer(iq_ss));
+            netsnmp_pdu check_pdu;
+
+            memset(&check_pdu, 0, sizeof(check_pdu));
+            check_pdu.version = iq_ss->version;
+            check_pdu.securityModel = iq_ss->securityModel;
+            check_pdu.securityLevel = iq_ss->securityLevel;
+            check_pdu.securityName = iq_ss->securityName;
+            check_pdu.securityNameLen = iq_ss->securityNameLen;
+            check_pdu.tDomain = netsnmp_CallbackDomain;
+            check_pdu.tDomainLen = iq_tr ? iq_tr->domain_length : 0;
+            OK(vacm_check_view_contents(
+                   &check_pdu, sys_oid, OID_LENGTH(sys_oid), 0, VACM_VIEW_READ,
+                   VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) == VACM_SUCCESS,
+               "v2c iquery session securityName passes CallbackDomain VACM check");
+            snmp_close(iq_ss);
+        }
+
+        {
+            char *non_nt = malloc(6);
+
+            OK(non_nt != NULL,
+               "allocated non-NUL-terminated iquery securityName");
+            if (non_nt) {
+                memcpy(non_nt, "cb_sec", 6);
+                orig_pdu.securityName = non_nt;
+                orig_pdu.securityNameLen = 6;
+                iq_ss = netsnmp_iquery_pdu_session(&orig_pdu);
+                OK(iq_ss != NULL && iq_ss->securityName != NULL &&
+                   iq_ss->securityNameLen == 6 &&
+                   strcmp(iq_ss->securityName, "cb_sec") == 0,
+                   "netsnmp_iquery_pdu_session NUL-terminates explicit-len securityName");
+                if (iq_ss)
+                    snmp_close(iq_ss);
+                free(non_nt);
+            }
+        }
+
+        vacm_destroyAllAccessEntries();
+        vacm_destroyAllGroupEntries();
+        vacm_destroyAllViewEntries();
+    }
+#endif
 }
 #endif
 
