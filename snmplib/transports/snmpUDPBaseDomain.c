@@ -120,6 +120,23 @@ _udpbase_should_log_send_err(NETSNMP_SOCKET sock, int site)
     return should_log;
 }
 
+/*
+ * Make sure that the largest possible UDP packet can be sent and received. On
+ * BSD systems the default send buffer size limits the size of UDP packets, e.g.
+ * to 9216 bytes on FreeBSD.
+ */
+static void
+_netsnmp_udpbase_set_min_buf(NETSNMP_SOCKET sock, int optname, int local)
+{
+    const int min_size = 2 * 65536;
+    int cur = 0;
+    socklen_t len = sizeof(cur);
+
+    if (getsockopt(sock, SOL_SOCKET, optname, (void *)&cur, &len) == 0 &&
+        cur < min_size)
+        netsnmp_sock_buffer_set(sock, optname, local, min_size);
+}
+
 void
 _netsnmp_udp_sockopt_set(NETSNMP_SOCKET sock, int local)
 {
@@ -162,6 +179,8 @@ _netsnmp_udp_sockopt_set(NETSNMP_SOCKET sock, int local)
      * Solaris, for instance).  Don't worry too much about errors -- just
      * plough on regardless.  
      */
+    _netsnmp_udpbase_set_min_buf(sock, SO_SNDBUF, local);
+    _netsnmp_udpbase_set_min_buf(sock, SO_RCVBUF, local);
     netsnmp_sock_buffer_set(sock, SO_SNDBUF, local, 0);
     netsnmp_sock_buffer_set(sock, SO_RCVBUF, local, 0);
 }
