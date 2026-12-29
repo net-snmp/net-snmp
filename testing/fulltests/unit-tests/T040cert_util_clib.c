@@ -494,6 +494,412 @@ run_t040(void)
         rmdir(priv_dir);
     }
 
+    /* 6. Test multi-label wildcard, BMPString CN, CN fallback, and quoted email */
+    {
+        static const unsigned char bmp_test[] = {
+            0x00, 't', 0x00, 'e', 0x00, 's', 0x00, 't'
+        };
+        static const unsigned char bmp_nul[] = {
+            0x00, 'a', 0x00, 0x00, 0x00, 'b'
+        };
+        static const char quoted_email[] = "\"A@B\"@Example.COM";
+        X509 *cert = NULL;
+        X509_NAME *subj = NULL;
+        X509_NAME_ENTRY *ne = NULL;
+        ASN1_STRING *astr = NULL;
+        GENERAL_NAMES *sans = NULL;
+        GENERAL_NAME *gn = NULL;
+        ASN1_IA5STRING *ia5 = NULL;
+        netsnmp_cert_map map, peer;
+        char *extracted = NULL;
+
+        /* 6a. BMPString CN converts to UTF-8 and still rejects embedded NUL */
+        cert = X509_new();
+        subj = X509_NAME_new();
+        astr = ASN1_STRING_type_new(V_ASN1_BMPSTRING);
+        OK(cert && subj && astr &&
+           _t040_set_octet_str(astr, bmp_test, sizeof(bmp_test)),
+           "prepared BMPString CN test certificate");
+        if (cert && subj && astr) {
+            ne = X509_NAME_ENTRY_create_by_NID(NULL, NID_commonName,
+                                               ASN1_STRING_type(astr),
+                                               ASN1_STRING_get0_data(astr),
+                                               ASN1_STRING_length(astr));
+            if (ne) {
+                X509_NAME_add_entry(subj, ne, -1, 0);
+                X509_NAME_ENTRY_free(ne);
+            }
+            X509_set_subject_name(cert, subj);
+            extracted = netsnmp_openssl_cert_get_commonName(cert, NULL, NULL);
+            OK(extracted && strcmp(extracted, "test") == 0,
+               "netsnmp_openssl_cert_get_commonName converts BMPString to UTF-8");
+            free(extracted);
+        }
+        ASN1_STRING_free(astr);
+        X509_NAME_free(subj);
+        X509_free(cert);
+
+        cert = X509_new();
+        subj = X509_NAME_new();
+        astr = ASN1_STRING_type_new(V_ASN1_BMPSTRING);
+        {
+            int added = 0;
+
+            if (cert && subj && astr &&
+                _t040_set_octet_str(astr, bmp_nul, sizeof(bmp_nul))) {
+                ne = X509_NAME_ENTRY_create_by_NID(NULL, NID_commonName,
+                                                   ASN1_STRING_type(astr),
+                                                   ASN1_STRING_get0_data(astr),
+                                                   ASN1_STRING_length(astr));
+                if (ne) {
+                    added = X509_NAME_add_entry(subj, ne, -1, 0) == 1 &&
+                            X509_set_subject_name(cert, subj) == 1;
+                    X509_NAME_ENTRY_free(ne);
+                }
+            }
+            OK(added == 1, "added BMPString CN with embedded NUL");
+            if (added) {
+                extracted = netsnmp_openssl_cert_get_commonName(cert, NULL,
+                                                                NULL);
+                OK(extracted == NULL,
+                   "netsnmp_openssl_cert_get_commonName rejects BMPString embedded NUL");
+                free(extracted);
+            }
+        }
+        ASN1_STRING_free(astr);
+        X509_NAME_free(subj);
+        X509_free(cert);
+
+        /* UniversalString CN converts to UTF-8. */
+        cert = X509_new();
+        subj = X509_NAME_new();
+        astr = ASN1_STRING_type_new(V_ASN1_UNIVERSALSTRING);
+        {
+            static const unsigned char univ_utf[] = {
+                0x00, 0x00, 0x00, 'u',
+                0x00, 0x00, 0x00, 't',
+                0x00, 0x00, 0x00, 'f',
+            };
+            int added = 0;
+
+            if (cert && subj && astr &&
+                _t040_set_octet_str(astr, univ_utf, sizeof(univ_utf))) {
+                ne = X509_NAME_ENTRY_create_by_NID(NULL, NID_commonName,
+                                                   ASN1_STRING_type(astr),
+                                                   ASN1_STRING_get0_data(astr),
+                                                   ASN1_STRING_length(astr));
+                if (ne) {
+                    added = X509_NAME_add_entry(subj, ne, -1, 0) == 1 &&
+                            X509_set_subject_name(cert, subj) == 1;
+                    X509_NAME_ENTRY_free(ne);
+                }
+            }
+            OK(added == 1, "added UniversalString CN");
+            if (added) {
+                extracted = netsnmp_openssl_cert_get_commonName(cert, NULL,
+                                                                NULL);
+                OK(extracted && strcmp(extracted, "utf") == 0,
+                   "netsnmp_openssl_cert_get_commonName converts UniversalString to UTF-8");
+                free(extracted);
+            }
+        }
+        ASN1_STRING_free(astr);
+        X509_NAME_free(subj);
+        X509_free(cert);
+
+        /* 6b. netsnmp_openssl_cert_check_host(): no CN fallback with DNS SAN, no empty label */
+        cert = X509_new();
+        subj = X509_NAME_new();
+        if (cert && subj) {
+            X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC,
+                                       (const unsigned char *)".b.example.com",
+                                       -1, -1, 0);
+            X509_set_subject_name(cert, subj);
+            OK(netsnmp_openssl_cert_check_host(cert, "*.b.example.com") == 0,
+               "netsnmp_openssl_cert_check_host rejects empty leftmost label in CN");
+        }
+        X509_NAME_free(subj);
+        X509_free(cert);
+
+        cert = X509_new();
+        subj = X509_NAME_new();
+        if (cert && subj) {
+            X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC,
+                                       (const unsigned char *)"a.b.example.com",
+                                       -1, -1, 0);
+            X509_set_subject_name(cert, subj);
+            OK(netsnmp_openssl_cert_check_host(cert, "*.b.example.com") == 1,
+               "netsnmp_openssl_cert_check_host matches CN when no DNS SAN exists");
+            OK(netsnmp_openssl_cert_check_host(cert, "*.") == 0,
+               "netsnmp_openssl_cert_check_host rejects bare wildcard pattern");
+
+            sans = sk_GENERAL_NAME_new_null();
+            if (sans) {
+                gn = GENERAL_NAME_new();
+                ia5 = ASN1_IA5STRING_new();
+                if (gn && ia5 && _t040_set_octet_str(ia5, "evil.example.com", 16)) {
+                    gn->type = GEN_DNS;
+                    gn->d.dNSName = ia5;
+                    sk_GENERAL_NAME_push(sans, gn);
+                } else {
+                    GENERAL_NAME_free(gn);
+                    ASN1_IA5STRING_free(ia5);
+                }
+                gn = GENERAL_NAME_new();
+                ia5 = ASN1_IA5STRING_new();
+                if (gn && ia5 && _t040_set_octet_str(ia5, ".b.example.com", 14)) {
+                    gn->type = GEN_DNS;
+                    gn->d.dNSName = ia5;
+                    sk_GENERAL_NAME_push(sans, gn);
+                } else {
+                    GENERAL_NAME_free(gn);
+                    ASN1_IA5STRING_free(ia5);
+                }
+                X509_add1_ext_i2d(cert, NID_subject_alt_name, sans, 0,
+                                  X509V3_ADD_DEFAULT);
+                sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+            }
+            OK(netsnmp_openssl_cert_check_host(cert, "*.b.example.com") == 0,
+               "netsnmp_openssl_cert_check_host skips CN fallback with DNS SAN and rejects empty label");
+        }
+        X509_NAME_free(subj);
+        X509_free(cert);
+
+        cert = X509_new();
+        subj = X509_NAME_new();
+        if (cert && subj) {
+            X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC,
+                                       (const unsigned char *)"a..example.com",
+                                       -1, -1, 0);
+            X509_set_subject_name(cert, subj);
+            OK(netsnmp_openssl_cert_check_host(cert, "*..example.com") == 0,
+               "netsnmp_openssl_cert_check_host rejects leading dot after wildcard");
+        }
+        X509_NAME_free(subj);
+        X509_free(cert);
+
+        cert = X509_new();
+        subj = X509_NAME_new();
+        if (cert && subj) {
+            static const char nul_san[] = "bad.example.com\0.evil.com";
+            int added = 0;
+
+            X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC,
+                                       (const unsigned char *)"a.b.example.com",
+                                       -1, -1, 0);
+            X509_set_subject_name(cert, subj);
+            sans = sk_GENERAL_NAME_new_null();
+            if (sans) {
+                gn = GENERAL_NAME_new();
+                ia5 = ASN1_IA5STRING_new();
+                if (gn && ia5 &&
+                    _t040_set_octet_str(ia5, nul_san, sizeof(nul_san) - 1)) {
+                    gn->type = GEN_DNS;
+                    gn->d.dNSName = ia5;
+                    sk_GENERAL_NAME_push(sans, gn);
+                } else {
+                    GENERAL_NAME_free(gn);
+                    ASN1_IA5STRING_free(ia5);
+                }
+                added = X509_add1_ext_i2d(cert, NID_subject_alt_name, sans, 0,
+                                          X509V3_ADD_DEFAULT) == 1;
+                sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+            }
+            OK(added == 1, "added embedded-NUL GEN_DNS SAN");
+            OK(netsnmp_openssl_cert_check_host(cert, "*.b.example.com") == 0,
+               "netsnmp_openssl_cert_check_host skips CN fallback on malformed GEN_DNS");
+        }
+        X509_NAME_free(subj);
+        X509_free(cert);
+
+        cert = X509_new();
+        sans = sk_GENERAL_NAME_new_null();
+        if (cert && sans) {
+            gn = GENERAL_NAME_new();
+            ia5 = ASN1_IA5STRING_new();
+            if (gn && ia5 && _t040_set_octet_str(ia5, "a.b.example.com", 15)) {
+                gn->type = GEN_DNS;
+                gn->d.dNSName = ia5;
+                sk_GENERAL_NAME_push(sans, gn);
+            } else {
+                GENERAL_NAME_free(gn);
+                ASN1_IA5STRING_free(ia5);
+            }
+            X509_add1_ext_i2d(cert, NID_subject_alt_name, sans, 0,
+                              X509V3_ADD_DEFAULT);
+            sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+            OK(netsnmp_openssl_cert_check_host(cert, "*.b.example.com") == 1,
+               "netsnmp_openssl_cert_check_host matches valid GEN_DNS wildcard");
+        } else if (sans) {
+            sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+        }
+        X509_free(cert);
+
+        /* 6c. Quoted rfc822Name local-part containing '@' uses last '@',
+         * and empty local-part/domain entries are skipped.
+         */
+        cert = X509_new();
+        sans = sk_GENERAL_NAME_new_null();
+        if (cert && sans) {
+            static const char *const bad_emails[] = {
+                "@Example.COM", "alice@"
+            };
+            size_t j;
+
+            for (j = 0; j < sizeof(bad_emails) / sizeof(bad_emails[0]); j++) {
+                gn = GENERAL_NAME_new();
+                ia5 = ASN1_IA5STRING_new();
+                if (gn && ia5 &&
+                    _t040_set_octet_str(ia5, bad_emails[j],
+                                        strlen(bad_emails[j]))) {
+                    gn->type = GEN_EMAIL;
+                    gn->d.rfc822Name = ia5;
+                    sk_GENERAL_NAME_push(sans, gn);
+                } else {
+                    GENERAL_NAME_free(gn);
+                    ASN1_IA5STRING_free(ia5);
+                }
+            }
+            gn = GENERAL_NAME_new();
+            ia5 = ASN1_IA5STRING_new();
+            if (gn && ia5 &&
+                _t040_set_octet_str(ia5, quoted_email,
+                                    sizeof(quoted_email) - 1)) {
+                gn->type = GEN_EMAIL;
+                gn->d.rfc822Name = ia5;
+                sk_GENERAL_NAME_push(sans, gn);
+            } else {
+                GENERAL_NAME_free(gn);
+                ASN1_IA5STRING_free(ia5);
+            }
+            X509_add1_ext_i2d(cert, NID_subject_alt_name, sans, 0,
+                              X509V3_ADD_DEFAULT);
+            sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+            memset(&map, 0, sizeof(map));
+            memset(&peer, 0, sizeof(peer));
+            peer.ocert = cert;
+            peer.fingerprint = NETSNMP_REMOVE_CONST(char *, "testfp");
+            map.fingerprint = NETSNMP_REMOVE_CONST(char *, "testfp");
+            map.mapType = TSNM_tlstmCertSANRFC822Name;
+            extracted = netsnmp_openssl_extract_secname(&map, &peer);
+            OK(extracted && strcmp(extracted, "\"A@B\"@example.com") == 0,
+               "netsnmp_openssl_extract_secname lowercases only domain after last '@'");
+            free(extracted);
+        } else if (sans) {
+            sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+        }
+        X509_free(cert);
+
+        /* 6d. netsnmp_tlsbase_verify_server_cert() rejects multi-label wildcard */
+        {
+            EVP_PKEY_CTX *pkctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
+            EVP_PKEY *pkey = NULL;
+            X509 *wc_cert = X509_new();
+            X509_NAME *wc_subj = X509_NAME_new();
+            SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
+            SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
+            SSL *sssl = NULL, *cssl = NULL;
+            BIO *sbio = NULL, *cbio = NULL;
+            int hs_ok = 0;
+
+            if (pkctx && EVP_PKEY_keygen_init(pkctx) == 1 &&
+                EVP_PKEY_CTX_set_ec_paramgen_curve_nid(
+                    pkctx, NID_X9_62_prime256v1) == 1)
+                EVP_PKEY_keygen(pkctx, &pkey);
+            EVP_PKEY_CTX_free(pkctx);
+
+            if (pkey && wc_cert && wc_subj) {
+                X509_set_version(wc_cert, 2);
+                ASN1_INTEGER_set(X509_get_serialNumber(wc_cert), 2);
+                X509_gmtime_adj(X509_getm_notBefore(wc_cert), 0);
+                X509_gmtime_adj(X509_getm_notAfter(wc_cert), 86400);
+                X509_set_pubkey(wc_cert, pkey);
+                X509_NAME_add_entry_by_txt(wc_subj, "CN", MBSTRING_ASC,
+                                           (const unsigned char *)"*.example.com",
+                                           -1, -1, 0);
+                X509_set_subject_name(wc_cert, wc_subj);
+                X509_set_issuer_name(wc_cert, wc_subj);
+                sans = sk_GENERAL_NAME_new_null();
+                if (sans) {
+                    gn = GENERAL_NAME_new();
+                    ia5 = ASN1_IA5STRING_new();
+                    if (gn && ia5 &&
+                        _t040_set_octet_str(ia5, "*.example.com", 13)) {
+                        gn->type = GEN_DNS;
+                        gn->d.dNSName = ia5;
+                        sk_GENERAL_NAME_push(sans, gn);
+                    } else {
+                        GENERAL_NAME_free(gn);
+                        ASN1_IA5STRING_free(ia5);
+                    }
+                    X509_add1_ext_i2d(wc_cert, NID_subject_alt_name, sans, 0,
+                                      X509V3_ADD_DEFAULT);
+                    sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+                }
+                if (X509_sign(wc_cert, pkey, EVP_sha256()) > 0 && sctx && cctx &&
+                    SSL_CTX_use_certificate(sctx, wc_cert) == 1 &&
+                    SSL_CTX_use_PrivateKey(sctx, pkey) == 1) {
+                    SSL_CTX_set_verify(cctx, SSL_VERIFY_NONE, NULL);
+                    sssl = SSL_new(sctx);
+                    cssl = SSL_new(cctx);
+                    if (sssl && cssl && BIO_new_bio_pair(&cbio, 0, &sbio, 0) == 1) {
+                        int k;
+
+                        SSL_set_bio(cssl, cbio, cbio);
+                        SSL_set_bio(sssl, sbio, sbio);
+                        cbio = sbio = NULL;
+                        SSL_set_connect_state(cssl);
+                        SSL_set_accept_state(sssl);
+                        for (k = 0; k < 20; k++) {
+                            int cr = SSL_do_handshake(cssl);
+                            int sr = SSL_do_handshake(sssl);
+                            int ce, se;
+
+                            if (cr == 1 && sr == 1) {
+                                hs_ok = 1;
+                                break;
+                            }
+                            ce = cr <= 0 ? SSL_get_error(cssl, cr) : 0;
+                            se = sr <= 0 ? SSL_get_error(sssl, sr) : 0;
+                            if ((ce && ce != SSL_ERROR_WANT_READ &&
+                                 ce != SSL_ERROR_WANT_WRITE) ||
+                                (se && se != SSL_ERROR_WANT_READ &&
+                                 se != SSL_ERROR_WANT_WRITE))
+                                break;
+                        }
+                    }
+                }
+            }
+            OK(hs_ok == 1, "completed loopback TLS handshake with *.example.com cert");
+            if (hs_ok) {
+                _netsnmpTLSBaseData tlsdata;
+
+                memset(&tlsdata, 0, sizeof(tlsdata));
+                tlsdata.flags = NETSNMP_TLSBASE_IS_CLIENT;
+                tlsdata.their_hostname =
+                    NETSNMP_REMOVE_CONST(char *, "a.example.com");
+                OK(netsnmp_tlsbase_verify_server_cert(cssl, &tlsdata) ==
+                       SNMPERR_SUCCESS,
+                   "netsnmp_tlsbase_verify_server_cert accepts single-label wildcard");
+
+                tlsdata.their_hostname =
+                    NETSNMP_REMOVE_CONST(char *, "a.b.example.com");
+                OK(netsnmp_tlsbase_verify_server_cert(cssl, &tlsdata) !=
+                       SNMPERR_SUCCESS,
+                   "netsnmp_tlsbase_verify_server_cert rejects multi-label wildcard");
+            }
+            BIO_free(cbio);
+            BIO_free(sbio);
+            SSL_free(cssl);
+            SSL_free(sssl);
+            SSL_CTX_free(cctx);
+            SSL_CTX_free(sctx);
+            X509_NAME_free(wc_subj);
+            X509_free(wc_cert);
+            EVP_PKEY_free(pkey);
+        }
+    }
+
     snmp_shutdown("T040cert_util");
 
     unlink(idx_file);
