@@ -30,6 +30,17 @@ _t040_set_octet_str(ASN1_STRING *str, const void *data, size_t len)
     return ASN1_STRING_set(str, data, (int)len);
 #endif
 }
+
+static int
+_t040_str_len(const ASN1_STRING *str)
+{
+#if defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x40100000L && \
+    !defined(LIBRESSL_VERSION_NUMBER) && !defined(LIBWOLFSSL_VERSION_HEX)
+    return (int)ASN1_STRING_get_length(str);
+#else
+    return ASN1_STRING_length(str);
+#endif
+}
 #endif
 
 int
@@ -524,7 +535,7 @@ run_t040(void)
             ne = X509_NAME_ENTRY_create_by_NID(NULL, NID_commonName,
                                                ASN1_STRING_type(astr),
                                                ASN1_STRING_get0_data(astr),
-                                               ASN1_STRING_length(astr));
+                                               _t040_str_len(astr));
             if (ne) {
                 X509_NAME_add_entry(subj, ne, -1, 0);
                 X509_NAME_ENTRY_free(ne);
@@ -550,7 +561,7 @@ run_t040(void)
                 ne = X509_NAME_ENTRY_create_by_NID(NULL, NID_commonName,
                                                    ASN1_STRING_type(astr),
                                                    ASN1_STRING_get0_data(astr),
-                                                   ASN1_STRING_length(astr));
+                                                   _t040_str_len(astr));
                 if (ne) {
                     added = X509_NAME_add_entry(subj, ne, -1, 0) == 1 &&
                             X509_set_subject_name(cert, subj) == 1;
@@ -587,7 +598,7 @@ run_t040(void)
                 ne = X509_NAME_ENTRY_create_by_NID(NULL, NID_commonName,
                                                    ASN1_STRING_type(astr),
                                                    ASN1_STRING_get0_data(astr),
-                                                   ASN1_STRING_length(astr));
+                                                   _t040_str_len(astr));
                 if (ne) {
                     added = X509_NAME_add_entry(subj, ne, -1, 0) == 1 &&
                             X509_set_subject_name(cert, subj) == 1;
