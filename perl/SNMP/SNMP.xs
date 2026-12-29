@@ -1430,6 +1430,10 @@ __snmp_xs_cb(int op, netsnmp_session *ss, int reqid, netsnmp_pdu *pdu,
   if (!__is_final_callback_op(op))
     return 1;
 
+  if (op == NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE &&
+      ss->s_snmp_errno == SNMPERR_USM_AUTHENTICATIONFAILURE)
+    return free_cb ? 0 : 1;
+
   if (PL_dirty || !sess_ref || !SvROK(sess_ref) ||
       SvTYPE(SvRV(sess_ref)) != SVt_PVHV) {
     if (free_cb) {
