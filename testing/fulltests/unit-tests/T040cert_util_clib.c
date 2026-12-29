@@ -404,11 +404,15 @@ run_t040(void)
             X509_gmtime_adj(X509_getm_notBefore(c_cert), 0);
             X509_gmtime_adj(X509_getm_notAfter(c_cert), 86400);
             X509_set_pubkey(c_cert, pkey);
-            c_subj = X509_get_subject_name(c_cert);
-            X509_NAME_add_entry_by_txt(c_subj, "CN", MBSTRING_ASC,
-                                       (const unsigned char *)"t040", -1,
-                                       -1, 0);
-            X509_set_issuer_name(c_cert, c_subj);
+            c_subj = X509_NAME_new();
+            if (c_subj) {
+                X509_NAME_add_entry_by_txt(c_subj, "CN", MBSTRING_ASC,
+                                           (const unsigned char *)"t040", -1,
+                                           -1, 0);
+                X509_set_subject_name(c_cert, c_subj);
+                X509_set_issuer_name(c_cert, c_subj);
+                X509_NAME_free(c_subj);
+            }
             if (X509_sign(c_cert, pkey, EVP_sha256()) > 0) {
                 cfp = fopen(crt_file, "wb");
                 kfp = fopen(key_file, "wb");
