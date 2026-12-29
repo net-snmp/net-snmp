@@ -1,0 +1,87 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER Access directives for a security level do not affect lower levels
+
+SKIPIF NETSNMP_DISABLE_SET_SUPPORT
+SKIPIF NETSNMP_NO_WRITE_SUPPORT
+SKIPIFNOT USING_SNMPV3_USMUSER_MODULE
+SKIPIFNOT USING_MIBII_VACM_CONF_MODULE
+SKIPIFNOT USING_MIBII_SYSTEM_MIB_MODULE
+SKIPIFNOT NETSNMP_CAN_DO_CRYPTO
+SKIPIFNOT NETSNMP_ENABLE_SCAPI_AUTHPRIV
+
+#
+# Begin test
+#
+
+DEFSECURITYLEVEL=authPriv
+. ./Sv3usmconfigagent
+
+for u in carol dave erin testadmin; do
+    CONFIGAGENT createUser $u $DEFAUTHTYPE ${u}_authpass $DEFPRIVTYPE ${u}_privpass
+done
+
+# carol: read without authentication, write with privacy only (authuser).
+CONFIGAGENT rouser carol noauth
+CONFIGAGENT authuser write carol priv
+
+# dave: read without authentication, write with privacy only (authaccess).
+CONFIGAGENT group davegrp usm dave
+CONFIGAGENT 'access davegrp "" usm noauth exact _all_ none none'
+CONFIGAGENT authaccess write davegrp -s usm _all_ priv
+
+# erin: exact context read must not be widened to prefix by a later write rule.
+CONFIGAGENT authaccess read erin -s usm _all_ priv ctx
+CONFIGAGENT 'authaccess write erin -s usm _all_ priv ctx*'
+
+# Verify vacmAccessWriteViewName SET on a stronger level does not alter noauth.
+CONFIGAGENT rwuser testadmin priv
+
+STARTAGENT
+
+AGENT="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+SYSNAME=.1.3.6.1.2.1.1.5.0
+
+CRED() {
+    echo "-u $1 -l authPriv -a $DEFAUTHTYPE -A ${1}_authpass -x $DEFPRIVTYPE -X ${1}_privpass"
+}
+
+CAPTURE "snmpget -On $SNMP_FLAGS -v 3 -u carol -l noAuthNoPriv $AGENT $SYSNAME"
+CHECKORDIE "$SYSNAME = STRING:"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 -u carol -l noAuthNoPriv $AGENT $SYSNAME s changed1"
+CHECKCOUNT 0 "$SYSNAME = STRING: .*changed1"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED carol` $AGENT $SYSNAME s changed2"
+CHECK "$SYSNAME = STRING: .*changed2"
+CAPTURE "snmpget -On $SNMP_FLAGS -v 3 `CRED carol` $AGENT $SYSNAME"
+CHECK "$SYSNAME = STRING: .*changed2"
+
+CAPTURE "snmpget -On $SNMP_FLAGS -v 3 -u dave -l noAuthNoPriv $AGENT $SYSNAME"
+CHECKORDIE "$SYSNAME = STRING:"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 -u dave -l noAuthNoPriv $AGENT $SYSNAME s changed3"
+CHECKCOUNT 0 "$SYSNAME = STRING: .*changed3"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED dave` $AGENT $SYSNAME s changed4"
+CHECK "$SYSNAME = STRING: .*changed4"
+
+# vacmAccessContextMatch."erin"."ctx".3.3 must remain exact(1) with no duplicate row.
+VACM_ERIN_MATCH=".1.3.6.1.6.3.16.1.4.1.4.4.101.114.105.110.3.99.116.120.3.3"
+VACM_ERIN_WRITE=".1.3.6.1.6.3.16.1.4.1.6.4.101.114.105.110.3.99.116.120.3.3"
+CAPTURE "snmpget -On -Oe $SNMP_FLAGS -v 3 `CRED testadmin` $AGENT $VACM_ERIN_MATCH"
+CHECK "$VACM_ERIN_MATCH = INTEGER: 1"
+CAPTURE "snmpwalk -On -Oe $SNMP_FLAGS -v 3 `CRED testadmin` $AGENT .1.3.6.1.6.3.16.1.4.1.4"
+CHECKCOUNT 1 "$VACM_ERIN_MATCH = INTEGER:"
+CHECKCOUNT 0 "not increasing"
+CAPTURE "snmpget -On $SNMP_FLAGS -v 3 `CRED testadmin` $AGENT $VACM_ERIN_WRITE"
+CHECKCOUNT 0 "_all_"
+
+# vacmAccessWriteViewName."davegrp"."".3.2 (usm, authNoPriv) must not edit noauth (3.1).
+VACM_DAV_AUTH_WRITE=".1.3.6.1.6.3.16.1.4.1.6.7.100.97.118.101.103.114.112.0.3.2"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED testadmin` $AGENT $VACM_DAV_AUTH_WRITE s _all_"
+CHECK "inconsistentName"
+CHECKCOUNT 0 "$VACM_DAV_AUTH_WRITE = STRING:"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 -u dave -l noAuthNoPriv $AGENT $SYSNAME s changed5"
+CHECKCOUNT 0 "$SYSNAME = STRING: .*changed5"
+
+STOPAGENT
+FINISHED
