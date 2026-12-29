@@ -90,7 +90,7 @@ netsnmp_feature_child_of(tls_fingerprint_build, cert_util_all);
  * bump this value whenever cert index format changes, so indexes
  * will be regenerated with new format.
  */
-#define CERT_INDEX_FORMAT  2
+#define CERT_INDEX_FORMAT  3
 
 static netsnmp_container *_certs = NULL;
 static netsnmp_container *_keys = NULL;
@@ -1313,6 +1313,31 @@ _add_key(EVP_PKEY *okey, const char* dirname, const char* filename, FILE *index)
     return key;
 }
 
+/*
+ * Write a quoted string that copy_nword() can read back without exceeding
+ * max_len escaped bytes. The index has one entry per line, so control
+ * characters must not be written.
+ */
+static void
+_certindex_write_string(FILE *index, const char *str, size_t max_len)
+{
+    size_t written = 0;
+
+    fputs(" '", index);
+    for (; str && *str; str++) {
+        int    esc = (*str == '\'' || *str == '\\');
+        size_t need = esc ? 2 : 1;
+
+        if (written + need > max_len)
+            break;
+        if (esc)
+            fputc('\\', index);
+        fputc(iscntrl((unsigned char)*str) ? '?' : *str, index);
+        written += need;
+    }
+    fputc('\'', index);
+}
+
 static netsnmp_cert *
 _add_cert(X509 *ocert, const char* dirname, const char* filename, int type, int offset,
           int allowed_uses, FILE *index)
@@ -1337,11 +1362,12 @@ _add_cert(X509 *ocert, const char* dirname, const char* filename, int type, int 
         /** filename = NAME_MAX = 255 */
         /** fingerprint max = 64*3=192 for sha512 */
         /** common name / CN  = 64 */
-        if (cert)
-            fprintf(index, "c:%s %d %d %d %d %s '%s' '%s'\n", filename,
-                    cert->info.type, cert->offset, cert->info.allowed_uses,
-                    cert->hash_type, cert->fingerprint,
-                    cert->common_name, cert->subject);
+        fprintf(index, "c:%s %d %d %d %d %s", filename, cert->info.type,
+                cert->offset, cert->info.allowed_uses, cert->hash_type,
+                cert->fingerprint);
+        _certindex_write_string(index, cert->common_name, 64);
+        _certindex_write_string(index, cert->subject, SNMP_MAXBUF_SMALL - 1);
+        fputc('\n', index);
     }
 
     return cert;
@@ -1483,7 +1509,8 @@ _cert_read_index(const char *dirname, struct stat *dirstat)
     FILE           *index;
     char           *idxname, *pos;
     struct stat     idx_stat;
-    char            tmpstr[SNMP_MAXPATH + 5], filename[NAME_MAX];
+    char            tmpstr[SNMP_MAXPATH + SNMP_MAXBUF_SMALL + 512];
+    char            filename[NAME_MAX];
     char            fingerprint[EVP_MAX_MD_SIZE*3], common_name[64+1], type_str[15];
     char            subject[SNMP_MAXBUF_SMALL], hash_str[15], offset_str[15];
     char            allowed_uses_str[15];
