@@ -750,8 +750,10 @@ _smux_recv_packet(NETSNMP_SOCKET sd, u_char * buf, size_t buf_size,
                              deadline, caller) < 0)
             return -1;
     } else if (frc == 0) {
-        if (_smux_recv_exact(sd, buf + 2, packet_len - 2,
-                             deadline, caller) < 0)
+        if (packet_len <= 2)
+            frc = -1;
+        else if (_smux_recv_exact(sd, buf + 2, packet_len - 2,
+                                  deadline, caller) < 0)
             return -1;
     }
 
