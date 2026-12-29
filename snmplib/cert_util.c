@@ -967,6 +967,7 @@ netsnmp_ocert_get(netsnmp_cert *cert)
     X509           *ocert = NULL;
     X509           *ncert = NULL;
     EVP_PKEY       *okey = NULL;
+    int             read_key = 0;
 
     if (NULL == cert)
         return NULL;
@@ -1007,34 +1008,9 @@ netsnmp_ocert_get(netsnmp_cert *cert)
                 DEBUGMSGT(("9:cert:read", "Changing type from DER to PEM\n"));
                 cert->info.type = NS_CERT_TYPE_PEM;
             }
-            /** check for private key too, but only if we're the first certificate */
-            if (0 == cert->offset && NULL == cert->key) {
-                okey = PEM_read_bio_PrivateKey(certbio, NULL, NULL, NULL);
-                if (NULL != okey) {
-                    netsnmp_key  *key;
-                    DEBUGMSGT(("cert:read:key", "found key with cert in %s\n",
-                               cert->info.filename));
-                    key = _new_key(cert->info.dir, cert->info.filename);
-                    if (NULL != key) {
-                        key->okey = okey;
-                        if (-1 == CONTAINER_INSERT(_keys, key)) {
-                            DEBUGMSGT(("cert:read:key:add",
-                                       "error inserting key into container\n"));
-                            netsnmp_key_free(key);
-                            key = NULL;
-                        }
-                        else {
-                            DEBUGMSGT(("cert:read:partner", "%s match found!\n",
-                                       cert->info.filename));
-                            key->cert = cert;
-                            cert->key = key;
-                            cert->info.allowed_uses |= NS_CERT_IDENTITY;
-                        }
-                    } else {
-                        EVP_PKEY_free(okey);
-                    }
-                } /* null return from read */
-            } /* null key */
+            /** defer reading private key until fingerprint is verified */
+            if (0 == cert->offset && NULL == cert->key)
+                read_key = 1;
             break;
 #ifdef CERT_PKCS12_SUPPORT_MAYBE_LATER
         case NS_CERT_TYPE_PKCS12:
@@ -1050,13 +1026,61 @@ netsnmp_ocert_get(netsnmp_cert *cert)
                      cert->info.type, cert->info.filename);
     }
 
-    BIO_vfree(certbio);
-
     if (NULL == ocert) {
+        BIO_vfree(certbio);
         snmp_log(LOG_ERR, "error parsing certificate file %s\n",
                  cert->info.filename);
         return NULL;
     }
+
+    /*
+     * If the fingerprint has been read from the certificate index, check that
+     * the index entry really describes this certificate.
+     */
+    if (cert->fingerprint) {
+        char *fp = netsnmp_openssl_cert_get_fingerprint(ocert,
+                                                        cert->hash_type);
+
+        if (NULL == fp || strcmp(fp, cert->fingerprint) != 0) {
+            snmp_log(LOG_ERR,
+                     "certificate file %s does not match its fingerprint in the certificate index\n",
+                     cert->info.filename);
+            free(fp);
+            X509_free(ocert);
+            BIO_vfree(certbio);
+            return NULL;
+        }
+        free(fp);
+    }
+
+    if (read_key) {
+        okey = PEM_read_bio_PrivateKey(certbio, NULL, NULL, NULL);
+        if (NULL != okey) {
+            netsnmp_key  *key;
+
+            DEBUGMSGT(("cert:read:key", "found key with cert in %s\n",
+                       cert->info.filename));
+            key = _new_key(cert->info.dir, cert->info.filename);
+            if (NULL != key) {
+                key->okey = okey;
+                if (-1 == CONTAINER_INSERT(_keys, key)) {
+                    DEBUGMSGT(("cert:read:key:add",
+                               "error inserting key into container\n"));
+                    netsnmp_key_free(key);
+                } else {
+                    DEBUGMSGT(("cert:read:partner", "%s match found!\n",
+                               cert->info.filename));
+                    key->cert = cert;
+                    cert->key = key;
+                    cert->info.allowed_uses |= NS_CERT_IDENTITY;
+                }
+            } else {
+                EVP_PKEY_free(okey);
+            }
+        }
+    }
+
+    BIO_vfree(certbio);
 
     netsnmp_ocert_parse(cert, ocert);
 
