@@ -452,6 +452,9 @@ setPassPersist(int action,
                                persistpassthru->miblen);
             else
                 snprint_mib_oid(buf, sizeof(buf), name, name_len);
+            if (!var_val &&
+                (var_val_type != ASN_OCTET_STR || var_val_len != 0))
+                return SNMP_ERR_GENERR;
             netsnmp_internal_pass_set_format(buf2, var_val, var_val_type,
                                              var_val_len);
             free(persistpassthru->command);
