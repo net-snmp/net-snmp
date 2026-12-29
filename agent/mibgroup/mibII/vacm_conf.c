@@ -430,6 +430,76 @@ vacm_parse_authcommunity(const char *token, char *confline)
         vacm_create_simple(token, confline, VACM_CREATE_SIMPLE_COM, viewtypes);
 }
 
+/*
+ * Look up the access entry matching the exact RFC 3415 vacmAccessTable index
+ * (groupName, contextPrefix, securityModel, securityLevel). Unlike
+ * vacm_getAccessEntry(), this never falls back to a lower security level,
+ * SNMP_SEC_MODEL_ANY, or a matching context prefix.
+ */
+struct vacm_accessEntry *
+vacm_get_access_entry_exact(const char *groupName, const char *contextPrefix,
+                            int securityModel, int securityLevel)
+{
+    struct vacm_accessEntry *ap;
+    size_t                   glen, clen;
+
+    if (!groupName || !contextPrefix)
+        return NULL;
+    glen = strlen(groupName);
+    clen = strlen(contextPrefix);
+    if (glen > VACM_MAX_STRING || clen > VACM_MAX_STRING)
+        return NULL;
+
+    vacm_scanAccessInit();
+    while ((ap = vacm_scanAccessNext()) != NULL) {
+        if (ap->securityModel == securityModel &&
+            ap->securityLevel == securityLevel &&
+            (unsigned char)ap->groupName[0] == glen &&
+            memcmp(ap->groupName + 1, groupName, glen) == 0 &&
+            (unsigned char)ap->contextPrefix[0] == clen &&
+            memcmp(ap->contextPrefix + 1, contextPrefix, clen) == 0)
+            return ap;
+    }
+    return NULL;
+}
+
+/*
+ * Look up the access entry that a configuration directive refers to, or create
+ * it. vacm_getAccessEntry() must not be used for that purpose: it returns the
+ * entry that applies to a request, which can be an entry for a lower security
+ * level, for any security model or for a context prefix. Modifying that entry
+ * would also change the access rights of less secure requests.
+ */
+static struct vacm_accessEntry *
+_vacm_get_or_create_access(const char *group, const char *context, int prefix,
+                           int model, int level)
+{
+    struct vacm_accessEntry *ap, *general;
+
+    ap = vacm_get_access_entry_exact(group, context, model, level);
+    if (ap) {
+        if (ap->contextMatch != prefix) {
+            config_perror("conflicting contextMatch for existing access entry");
+            return NULL;
+        }
+        return ap;
+    }
+
+    /*
+     * The new entry takes precedence over the entry that applied so far. Keep
+     * the views granted by that entry.
+     */
+    general = vacm_getAccessEntry(group, context, model, level);
+    ap = vacm_createAccessEntry(group, context, model, level);
+    if (!ap) {
+        config_perror("failed to create access entry");
+        return NULL;
+    }
+    if (general)
+        memcpy(ap->views, general->views, sizeof(ap->views));
+    return ap;
+}
+
 void
 vacm_parse_authaccess(const char *token, char *confline)
 {
@@ -541,19 +611,9 @@ vacm_parse_authaccess(const char *token, char *confline)
     /*
      * Now we can create the access entry
      */
-    ap = vacm_getAccessEntry(group, context, model, level);
-    if (!ap) {
-        ap = vacm_createAccessEntry(group, context, model, level);
-        DEBUGMSGTL(("vacm:conf:authaccess",
-                    "no existing access found; creating a new one\n"));
-    } else {
-        DEBUGMSGTL(("vacm:conf:authaccess",
-                    "existing access found, using it\n"));
-    }
-    if (!ap) {
-        config_perror("failed to create access entry");
+    ap = _vacm_get_or_create_access(group, context, prefix, model, level);
+    if (!ap)
         return;
-    }
 
     for (i = 0; i < VACM_MAX_VIEWS; i++) {
         if (viewtypes & (1 << i)) {
@@ -605,19 +665,9 @@ vacm_parse_setaccess(const char *token, char *param)
         return;
     }
         
-    ap = vacm_getAccessEntry(name, context, imodel, ilevel);
-    if (!ap) {
-        ap = vacm_createAccessEntry(name, context, imodel, ilevel);
-        DEBUGMSGTL(("vacm:conf:setaccess",
-                    "no existing access found; creating a new one\n"));
-    } else {
-        DEBUGMSGTL(("vacm:conf:setaccess",
-                    "existing access found, using it\n"));
-    }
-    if (!ap) {
-        config_perror("failed to create access entry");
+    ap = _vacm_get_or_create_access(name, context, iprefix, imodel, ilevel);
+    if (!ap)
         return;
-    }
 
     strlcpy(ap->views[viewnum], viewval, sizeof(ap->views[viewnum]));
     ap->contextMatch = iprefix;
