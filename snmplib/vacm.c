@@ -375,10 +375,27 @@ _vacm_parse_config_access_common(struct vacm_accessEntry **aptr,
     len  = sizeof(access.contextPrefix);
     line = read_config_read_octet_string(line, (u_char **) &cPrefix, &len);
 
-    *aptr = vacm_getAccessEntry(access.groupName,
-                                  access.contextPrefix,
-                                  access.securityModel,
-                                  access.securityLevel);
+    {
+        const char  *gnul = memchr(access.groupName, '\0',
+                                   sizeof(access.groupName));
+        const char  *cnul = memchr(access.contextPrefix, '\0',
+                                   sizeof(access.contextPrefix));
+        const size_t glen = gnul ? (size_t)(gnul - access.groupName) :
+                                   sizeof(access.groupName) - 1;
+        const size_t clen = cnul ? (size_t)(cnul - access.contextPrefix) :
+                                   sizeof(access.contextPrefix) - 1;
+
+        for (*aptr = accessList; *aptr; *aptr = (*aptr)->next) {
+            if ((*aptr)->securityModel == access.securityModel &&
+                (*aptr)->securityLevel == access.securityLevel &&
+                (unsigned char)(*aptr)->groupName[0] == glen &&
+                memcmp((*aptr)->groupName + 1, access.groupName, glen) == 0 &&
+                (unsigned char)(*aptr)->contextPrefix[0] == clen &&
+                memcmp((*aptr)->contextPrefix + 1, access.contextPrefix,
+                       clen) == 0)
+                break;
+        }
+    }
     if (!*aptr)
         *aptr = vacm_createAccessEntry(access.groupName,
                                   access.contextPrefix,
