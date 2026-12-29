@@ -3124,14 +3124,30 @@ usm_process_in_msg(int msgProcModel,    /* (UNUSED) */
     }
 
     /*
-     * Locate the engine ID record when authoritative or handling a report.
-     * Unauthenticated sessions must not allocate etimelist entries before the
-     * user lookup and message authentication have succeeded.
+     * RFC 3414 section 3.2 step 3 and RFC 3412 section 7.2 step 13a: an
+     * authoritative session (and an unknown-auth session handling a reportable
+     * message such as an inform in snmptrapd) only processes messages
+     * addressed to the local engine. Engines this process talks to as a
+     * non-authoritative client (proxy, inform destinations) are also in the
+     * engine time list and their users are in the user list, hence the
+     * explicit comparison.
      */
     if ((sess && (sess->isAuthoritative == SNMP_SESS_AUTHORITATIVE ||
                   (sess->isAuthoritative == SNMP_SESS_UNKNOWNAUTH &&
                    (msg_flags & SNMP_MSG_FLAG_RPRT_BIT)))) ||
         (!sess && (msg_flags & SNMP_MSG_FLAG_RPRT_BIT))) {
+        u_char          localEngineID[SNMP_MAX_ENG_SIZE];
+        size_t          localEngineIDLen;
+
+        localEngineIDLen = snmpv3_get_engineID(localEngineID,
+                                               sizeof(localEngineID));
+        if (localEngineIDLen == 0 || *secEngineIDLen != localEngineIDLen ||
+            memcmp(secEngineID, localEngineID, localEngineIDLen) != 0) {
+            DEBUGMSGTL(("usm", "Not addressed to the local engine ID.\n"));
+            snmp_increment_statistic(STAT_USMSTATSUNKNOWNENGINEIDS);
+            error = SNMPERR_USM_UNKNOWNENGINEID;
+            goto err;
+        }
         if (ISENGINEKNOWN(secEngineID, *secEngineIDLen) == FALSE) {
             DEBUGMSGTL(("usm", "Unknown Engine ID.\n"));
             snmp_increment_statistic(STAT_USMSTATSUNKNOWNENGINEIDS);

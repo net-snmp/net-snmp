@@ -251,6 +251,7 @@ run_t136(void)
 #endif
     user->userStatus = RS_ACTIVE;
     usm_add_user(user);
+    set_exact_engineID(engine_id, sizeof(engine_id));
     set_enginetime(engine_id, sizeof(engine_id), 1, 100, TRUE);
 
     for (i = 0; i < sizeof(synch_cases) / sizeof(synch_cases[0]); i++) {
