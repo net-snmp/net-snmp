@@ -3446,15 +3446,26 @@ usm_handle_report(struct session_list *slp,
     switch (result) {
     case SNMPERR_USM_AUTHENTICATIONFAILURE:
     {
-        int res = session->s_snmp_errno;
-        session->s_snmp_errno = result;
-        if (session->callback) {
+        /*
+         * Only notify authoritative agent sessions so they can report the
+         * authentication failure (e.g. authenticationFailure trap). Never
+         * pass unauthenticated Responses, Reports, notifications, or PDUs on
+         * non-authoritative sessions to callbacks that may accept them or
+         * abort an in-flight request without checking session->s_snmp_errno.
+         */
+        if (session->callback &&
+            session->isAuthoritative == SNMP_SESS_AUTHORITATIVE &&
+            ((SNMP_CMD_CONFIRMED(pdu->command) &&
+              pdu->command != SNMP_MSG_INFORM) ||
+             (pdu->command == 0 && (pdu->flags & SNMP_MSG_FLAG_RPRT_BIT)))) {
+            int res = session->s_snmp_errno;
+            session->s_snmp_errno = result;
             session->callback(NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE,
                               session, pdu->reqid, pdu,
                               session->callback_magic);
+            session->s_snmp_errno = res;
         }
-        session->s_snmp_errno = res;
-    }  
+    }
     NETSNMP_FALLTHROUGH;
     case SNMPERR_USM_UNKNOWNENGINEID:
     case SNMPERR_USM_UNKNOWNSECURITYNAME:
@@ -3462,9 +3473,19 @@ usm_handle_report(struct session_list *slp,
     case SNMPERR_USM_NOTINTIMEWINDOW:
     case SNMPERR_USM_DECRYPTIONERROR:
 
-        if (SNMP_CMD_CONFIRMED(pdu->command) ||
-            (pdu->command == 0
-             && (pdu->flags & SNMP_MSG_FLAG_RPRT_BIT))) {
+        /*
+         * Never send error reports from non-authoritative sessions, and keep
+         * unknown-auth sessions (such as snmptrapd) replying to engineID
+         * discovery probes while suppressing wrong-digest reports for forged
+         * GET/GETNEXT/GETBULK/SET requests on clients.
+         */
+        if ((SNMP_CMD_CONFIRMED(pdu->command) ||
+             (pdu->command == 0 && (pdu->flags & SNMP_MSG_FLAG_RPRT_BIT))) &&
+            session->isAuthoritative != SNMP_SESS_NONAUTHORITATIVE &&
+            (result != SNMPERR_USM_AUTHENTICATIONFAILURE ||
+             session->isAuthoritative == SNMP_SESS_AUTHORITATIVE ||
+             pdu->command == SNMP_MSG_INFORM ||
+             (pdu->command == 0 && (pdu->flags & SNMP_MSG_FLAG_RPRT_BIT)))) {
             netsnmp_pdu    *pdu2;
             int             flags = pdu->flags;
 
