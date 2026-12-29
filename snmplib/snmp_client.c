@@ -180,6 +180,14 @@ snmp_synch_input(int op,
     struct synch_state *state = &istate->state;
     int             rpt_type;
 
+    if (op == NETSNMP_CALLBACK_OP_RECEIVED_MESSAGE &&
+        session->s_snmp_errno == SNMPERR_USM_AUTHENTICATIONFAILURE) {
+        DEBUGMSGTL(("snmp_synch",
+                    "Ignoring unauthenticated message (ReqID: %d - Cmd %d)\n",
+                    reqid, (pdu ? pdu->command : -1)));
+        return 0;
+    }
+
     if (op != NETSNMP_CALLBACK_OP_DISCONNECT &&
         reqid != state->reqid && pdu && pdu->command != SNMP_MSG_REPORT) {
         DEBUGMSGTL(("snmp_synch", "Unexpected response (ReqID: %d,%d - Cmd %d)\n",
