@@ -5041,12 +5041,16 @@ run_traceRoute_ipv4(struct traceRouteCtlTable_data *item)
                 SNMP_FREE(current->traceRouteHopsIpTgtAddress);
                 current->traceRouteHopsIpTgtAddress =
                     strdup(inet_ntoa(from->sin_addr));
+                if (!current->traceRouteHopsIpTgtAddress) {
+                    current->traceRouteHopsIpTgtAddressType = 0;
+                    current->traceRouteHopsIpTgtAddressLen = 0;
+                    goto out;
+                }
                 current->traceRouteHopsIpTgtAddressLen =
                     strlen(current->traceRouteHopsIpTgtAddress);
                 if (count != 0 && index >= 1 &&
                     ((int)index > count ||
                      (old_HopsAddress[index - 1] &&
-                      current->traceRouteHopsIpTgtAddress &&
                       strcmp(old_HopsAddress[index - 1],
                              current->traceRouteHopsIpTgtAddress) != 0)))
                     flag = 1;
