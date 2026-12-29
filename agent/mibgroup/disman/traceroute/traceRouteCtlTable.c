@@ -5646,13 +5646,18 @@ run_traceRoute_ipv6(struct traceRouteCtlTable_data *item)
                 current->traceRouteHopsIpTgtAddressType = 2;
                 SNMP_FREE(current->traceRouteHopsIpTgtAddress);
                 current->traceRouteHopsIpTgtAddress =
-                    strdup(inet_ntop
-                           (AF_INET6, &from.sin6_addr, pa, 64));
+                    inet_ntop(AF_INET6, &from.sin6_addr, pa, sizeof(pa)) ?
+                    strdup(pa) : NULL;
+                if (!current->traceRouteHopsIpTgtAddress) {
+                    current->traceRouteHopsIpTgtAddressType = 0;
+                    current->traceRouteHopsIpTgtAddressLen = 0;
+                    snmp_free_varbind(vars_hops);
+                    goto out;
+                }
 
                 if (count != 0 && index >= 1 &&
                     ((int)index > count ||
                      (old_HopsAddress[index - 1] &&
-                      current->traceRouteHopsIpTgtAddress &&
                       strcmp(old_HopsAddress[index - 1],
                              current->traceRouteHopsIpTgtAddress) != 0)))
                     flag = 1;
