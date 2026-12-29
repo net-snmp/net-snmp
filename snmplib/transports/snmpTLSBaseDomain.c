@@ -394,18 +394,42 @@ _netsnmp_tlsbase_verify_remote_fingerprint(X509 *remote_cert,
         if (peer_cert)
             tlsdata->their_fingerprint =
                 netsnmp_openssl_cert_get_fingerprint(peer_cert->ocert, NS_HASH_SHA1);
+        else
+            /*
+             * No such certificate in the local store. Do not ignore the
+             * identity; compare it as a fingerprint so that an unexpected
+             * server certificate is rejected.
+             */
+            tlsdata->their_fingerprint = strdup(tlsdata->their_identity);
+        if (!tlsdata->their_fingerprint) {
+            free(fingerprint);
+            return FAILED_FINGERPRINT_VERIFY;
+        }
     }
 
     if (!tlsdata->their_fingerprint && try_default) {
         /* try for the default instead */
         netsnmp_cert *peer_cert;
+        const char   *peer_id;
+
         peer_cert =
             netsnmp_cert_find(NS_CERT_REMOTE_PEER, NS_CERTKEY_DEFAULT,
                               NULL);
+        peer_id = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                        NETSNMP_DS_LIB_TLS_PEER_CERT);
+        if (!peer_id)
+            peer_id = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                            NETSNMP_DS_LIB_X509_SERVER_PUB);
 
         if (peer_cert)
             tlsdata->their_fingerprint =
                 netsnmp_openssl_cert_get_fingerprint(peer_cert->ocert, NS_HASH_SHA1);
+        else if (peer_id)
+            tlsdata->their_fingerprint = strdup(peer_id);
+        if ((peer_cert || peer_id) && !tlsdata->their_fingerprint) {
+            free(fingerprint);
+            return FAILED_FINGERPRINT_VERIFY;
+        }
     }
     
     if (tlsdata->their_fingerprint) {
