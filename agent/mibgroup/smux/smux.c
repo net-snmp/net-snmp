@@ -1205,7 +1205,7 @@ smux_process(NETSNMP_SOCKET sock)
                             " did not send open: (%d)\n", sock, type));
                 return -1;
             }
-            ptr = smux_open_process(sock, ptr, &len, &fail);
+            smux_open_process(sock, ptr, &len, &fail);
             if (fail) {
                 smux_send_close(sock, SMUXC_AUTHENTICATIONFAILURE);
                 smux_peer_cleanup(sock);
