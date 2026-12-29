@@ -347,9 +347,12 @@ setPass(int action, u_char * var_val, u_char var_val_type,
                                 passthru->miblen);
             else
                 snprint_mib_oid(buf, sizeof(buf), name, name_len);
+            if (!var_val &&
+                (var_val_type != ASN_OCTET_STR || var_val_len != 0))
+                return SNMP_ERR_GENERR;
             if (var_val_type == ASN_OCTET_STR &&
                 (var_val_len == 0 ||
-                 (var_val && _pass_is_printable_str(var_val, var_val_len)))) {
+                 _pass_is_printable_str(var_val, var_val_len))) {
                 char *quoted = _pass_format_quoted_arg(var_val, var_val_len);
                 int   rc;
 
