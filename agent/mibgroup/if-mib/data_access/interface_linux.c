@@ -949,8 +949,12 @@ netsnmp_linux_interface_get_if_speed(int sock, const char *name,
         return netsnmp_linux_interface_get_if_speed_mii(sock, name, defaultspeed);
     }
     speed = nlls.speed;
-    if (speed == 0xffff || speed == 0xffffffffUL /*SPEED_UNKNOWN*/)
-        speed = defaultspeed;
+    if (speed == 0xffff || speed == 0xffffffffUL /*SPEED_UNKNOWN*/) {
+        DEBUGMSGTL(("mibII/interfaces",
+                    "ETHTOOL_GSET on %s returned unknown speed; using default %llu\n",
+                    name, defaultspeed));
+        return defaultspeed;
+    }
     /* return in bps */
     DEBUGMSGTL(("mibII/interfaces", "ETHTOOL_GSET on %s speed = %#x = %d\n",
                 name, speed, speed));
