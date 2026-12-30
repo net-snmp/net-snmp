@@ -7,6 +7,7 @@
 #include <net-snmp/net-snmp-features.h>
 #include <net-snmp/net-snmp-includes.h>
 #include <errno.h>
+#include <stdint.h>
 
 #include <net-snmp/agent/net-snmp-agent-includes.h>
 #include <net-snmp/library/snmp_enum.h>
@@ -827,6 +828,28 @@ netsnmp_access_interface_entry_copy(netsnmp_interface_entry * lhs,
     lhs->paddr_len = rhs->paddr_len;
     
     return 0;
+}
+
+/*
+ * Populate entry->speed (ifSpeed, saturated at 2^32 - 1) and
+ * entry->speed_high (ifHighSpeed, rounded to the nearest 1,000,000 bit/s and
+ * saturated at 2^32 - 1) per RFC 2863.
+ */
+void
+netsnmp_access_interface_set_speed(netsnmp_interface_entry *entry,
+                                   uint64_t speed)
+{
+    uint64_t speed_high;
+
+    if (!entry)
+        return;
+
+    entry->speed = speed > UINT32_MAX ? UINT32_MAX : (u_int)speed;
+    speed_high = speed / 1000000ULL;
+    if (speed % 1000000ULL >= 500000ULL)
+        speed_high++;
+    entry->speed_high =
+        speed_high > UINT32_MAX ? UINT32_MAX : (u_int)speed_high;
 }
 
 void
