@@ -289,6 +289,13 @@ Sets the SSH user name for logging into the remote system.
 Set the public key file to use when connecting to a remote system.
 .IP "sshprivkey FILE"
 Set the private key file to use when connecting to a remote system.
+.IP "sshknownhosts FILE"
+Set the OpenSSH \fIknown_hosts\fR file used to verify remote SSH host
+keys when connecting as a client.  If not specified,
+\fI$HOME/.ssh/known_hosts\fR is used.  Connections to hosts whose key is
+missing or does not match are refused before authentication.  Host keys
+can be added with a command such as \fBssh-keyscan [-p PORT] HOST >>
+~/.ssh/known_hosts\fR.
 .\"
 .\" XXX - are these lengths still correct ?
 .\"

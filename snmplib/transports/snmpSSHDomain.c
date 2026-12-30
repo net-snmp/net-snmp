@@ -626,6 +626,296 @@ netsnmp_ssh_accept(netsnmp_transport *t)
 
 }
 
+enum {
+    SSH_KH_ED25519   = 1 << 0,
+    SSH_KH_ECDSA_256 = 1 << 1,
+    SSH_KH_ECDSA_384 = 1 << 2,
+    SSH_KH_ECDSA_521 = 1 << 3,
+    SSH_KH_RSA       = 1 << 4,
+    SSH_KH_DSS       = 1 << 5
+};
+
+static int
+_ssh_hostkey_to_knownhost_type(int hostkey_type)
+{
+    switch (hostkey_type) {
+    case LIBSSH2_HOSTKEY_TYPE_RSA:
+        return LIBSSH2_KNOWNHOST_KEY_SSHRSA;
+    case LIBSSH2_HOSTKEY_TYPE_DSS:
+        return LIBSSH2_KNOWNHOST_KEY_SSHDSS;
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_256:
+        return LIBSSH2_KNOWNHOST_KEY_ECDSA_256;
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_384:
+        return LIBSSH2_KNOWNHOST_KEY_ECDSA_384;
+    case LIBSSH2_HOSTKEY_TYPE_ECDSA_521:
+        return LIBSSH2_KNOWNHOST_KEY_ECDSA_521;
+    case LIBSSH2_HOSTKEY_TYPE_ED25519:
+        return LIBSSH2_KNOWNHOST_KEY_ED25519;
+    default:
+        return 0;
+    }
+}
+
+static unsigned int
+_ssh_knownhost_type_to_bit(int kh_type)
+{
+    switch (kh_type) {
+    case LIBSSH2_KNOWNHOST_KEY_ED25519:
+        return SSH_KH_ED25519;
+    case LIBSSH2_KNOWNHOST_KEY_ECDSA_256:
+        return SSH_KH_ECDSA_256;
+    case LIBSSH2_KNOWNHOST_KEY_ECDSA_384:
+        return SSH_KH_ECDSA_384;
+    case LIBSSH2_KNOWNHOST_KEY_ECDSA_521:
+        return SSH_KH_ECDSA_521;
+    case LIBSSH2_KNOWNHOST_KEY_SSHRSA:
+        return SSH_KH_RSA;
+    case LIBSSH2_KNOWNHOST_KEY_SSHDSS:
+        return SSH_KH_DSS;
+    default:
+        return 0;
+    }
+}
+
+static int
+_ssh_knownhosts_path(char *buf, size_t buf_len)
+{
+    const char *path;
+    const char *home;
+
+    path = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                 NETSNMP_DS_LIB_SSH_KNOWNHOSTS);
+    if (path && *path) {
+        if (strlcpy(buf, path, buf_len) >= buf_len) {
+            snmp_log(LOG_ERR, "SSH known_hosts path is too long\n");
+            return -1;
+        }
+        return 0;
+    }
+
+    home = getenv("HOME");
+    if (!home || !*home) {
+        const struct passwd *pw = getpwuid(getuid());
+
+        if (pw)
+            home = pw->pw_dir;
+    }
+    if (!home || !*home) {
+        snmp_log(LOG_ERR,
+                 "Cannot determine home directory for SSH known_hosts; set sshknownhosts in snmp.conf\n");
+        return -1;
+    }
+    {
+        int n = snprintf(buf, buf_len, "%s/.ssh/known_hosts", home);
+
+        if (n < 0 || (size_t)n >= buf_len) {
+            snmp_log(LOG_ERR, "SSH known_hosts path is too long\n");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int
+_ssh_parse_host(const char *str, const char *default_target, char **host_out)
+{
+    struct netsnmp_ep_str ep_str;
+
+    *host_out = NULL;
+    memset(&ep_str, 0, sizeof(ep_str));
+    if (default_target && !netsnmp_parse_ep_str(&ep_str, default_target))
+        return -1;
+    if (str && *str) {
+        char *default_addr = ep_str.addr;
+
+        ep_str.addr = NULL;
+        if (!netsnmp_parse_ep_str(&ep_str, str)) {
+            free(default_addr);
+            return -1;
+        }
+        if (ep_str.addr)
+            free(default_addr);
+        else
+            ep_str.addr = default_addr;
+    }
+    *host_out = ep_str.addr;
+    return 0;
+}
+
+/*
+ * Restrict host-key algorithm negotiation to key types present in known_hosts
+ * for this host (preferring exact host+port matches over host-only entries)
+ * so servers with multiple host keys present one the client trusts.
+ */
+static void
+_ssh_set_hostkey_prefs(LIBSSH2_SESSION *session, LIBSSH2_KNOWNHOSTS *hosts,
+                       const char *host, int port)
+{
+    static const struct {
+        unsigned int bit;
+        const char  *algos;
+    } hostkey_algos[] = {
+        { SSH_KH_ED25519,   "ssh-ed25519" },
+        { SSH_KH_ECDSA_256, "ecdsa-sha2-nistp256" },
+        { SSH_KH_ECDSA_384, "ecdsa-sha2-nistp384" },
+        { SSH_KH_ECDSA_521, "ecdsa-sha2-nistp521" },
+        { SSH_KH_RSA,       "rsa-sha2-512,rsa-sha2-256,ssh-rsa" },
+        { SSH_KH_DSS,       "ssh-dss" },
+    };
+    LIBSSH2_KNOWNHOSTS *one;
+    struct libssh2_knownhost *store, *prev = NULL;
+    unsigned int matched_port = 0, matched_host = 0, matched;
+    char *line;
+    size_t line_cap = 8192;
+    char prefs[256];
+    size_t i, pos = 0;
+    int rc;
+
+    one = libssh2_knownhost_init(session);
+    if (!one)
+        return;
+    line = malloc(line_cap);
+    if (!line) {
+        libssh2_knownhost_free(one);
+        return;
+    }
+
+    while (libssh2_knownhost_get(hosts, &store, prev) == 0) {
+        int kh_type = store->typemask & LIBSSH2_KNOWNHOST_KEY_MASK;
+        int key_enc = store->typemask & LIBSSH2_KNOWNHOST_KEYENC_MASK;
+        unsigned int bit = _ssh_knownhost_type_to_bit(kh_type);
+        struct libssh2_knownhost *tmp = NULL;
+        size_t outlen = 0;
+
+        prev = store;
+        if (!bit || (matched_port & bit) || !store->key ||
+            key_enc != LIBSSH2_KNOWNHOST_KEYENC_BASE64)
+            continue;
+
+        for (;;) {
+            size_t new_cap;
+            char *new_line;
+
+            rc = libssh2_knownhost_writeline(hosts, store, line, line_cap,
+                                             &outlen,
+                                             LIBSSH2_KNOWNHOST_FILE_OPENSSH);
+            if (rc != LIBSSH2_ERROR_BUFFER_TOO_SMALL)
+                break;
+            if (line_cap >= (1U << 20)) {
+                DEBUGMSGTL(("ssh",
+                            "Skipping oversized known_hosts entry (>%zu bytes)\n",
+                            line_cap));
+                break;
+            }
+            new_cap = line_cap * 2;
+            new_line = realloc(line, new_cap);
+            if (!new_line)
+                break;
+            line = new_line;
+            line_cap = new_cap;
+        }
+        if (rc != 0)
+            continue;
+        if (libssh2_knownhost_readline(one, line, outlen,
+                                       LIBSSH2_KNOWNHOST_FILE_OPENSSH) != 0)
+            continue;
+
+        if (libssh2_knownhost_get(one, &tmp, NULL) == 0) {
+            size_t key_len = strlen(store->key);
+            int typemask = LIBSSH2_KNOWNHOST_TYPE_PLAIN | key_enc | kh_type;
+
+            if (libssh2_knownhost_checkp(one, host, port, store->key, key_len,
+                                         typemask, NULL) ==
+                LIBSSH2_KNOWNHOST_CHECK_MATCH) {
+                if (libssh2_knownhost_checkp(one, host, -1, store->key, key_len,
+                                             typemask, NULL) ==
+                    LIBSSH2_KNOWNHOST_CHECK_MATCH)
+                    matched_host |= bit;
+                else
+                    matched_port |= bit;
+            }
+            libssh2_knownhost_del(one, tmp);
+        }
+    }
+
+    free(line);
+    libssh2_knownhost_free(one);
+
+    matched = matched_port ? matched_port : matched_host;
+    if (!matched)
+        return;
+
+    prefs[0] = '\0';
+    for (i = 0; i < sizeof(hostkey_algos) / sizeof(hostkey_algos[0]); i++) {
+        int n;
+
+        if (!(matched & hostkey_algos[i].bit))
+            continue;
+        n = snprintf(prefs + pos, sizeof(prefs) - pos, "%s%s",
+                     pos ? "," : "", hostkey_algos[i].algos);
+        if (n < 0 || (size_t)n >= sizeof(prefs) - pos)
+            return;
+        pos += (size_t)n;
+    }
+
+    rc = libssh2_session_method_pref(session, LIBSSH2_METHOD_HOSTKEY, prefs);
+    if (rc != 0)
+        DEBUGMSGTL(("ssh",
+                    "Failed to set host key preferences '%s' (%d)\n",
+                    prefs, rc));
+}
+
+static int
+_ssh_verify_hostkey(LIBSSH2_SESSION *session, LIBSSH2_KNOWNHOSTS *hosts,
+                    const char *knownhosts_path, const char *host, int port)
+{
+    const char *hostkey;
+    size_t hostkey_len = 0;
+    int hostkey_type = LIBSSH2_HOSTKEY_TYPE_UNKNOWN;
+    int kh_type, rc;
+    struct libssh2_knownhost *kh = NULL;
+
+    hostkey = libssh2_session_hostkey(session, &hostkey_len, &hostkey_type);
+    if (!hostkey || hostkey_len == 0) {
+        snmp_log(LOG_ERR,
+                 "Failed to retrieve SSH host key for %s (port %d)\n",
+                 host, port);
+        return -1;
+    }
+    kh_type = _ssh_hostkey_to_knownhost_type(hostkey_type);
+    if (!kh_type) {
+        snmp_log(LOG_ERR,
+                 "Unsupported SSH host key type %d for %s (port %d)\n",
+                 hostkey_type, host, port);
+        return -1;
+    }
+
+    rc = libssh2_knownhost_checkp(hosts, host, port, hostkey, hostkey_len,
+                                  LIBSSH2_KNOWNHOST_TYPE_PLAIN |
+                                  LIBSSH2_KNOWNHOST_KEYENC_RAW | kh_type, &kh);
+    switch (rc) {
+    case LIBSSH2_KNOWNHOST_CHECK_MATCH:
+        DEBUGMSGTL(("ssh", "SSH host key verified for %s (port %d)\n",
+                    host, port));
+        return 0;
+    case LIBSSH2_KNOWNHOST_CHECK_MISMATCH:
+        snmp_log(LOG_ERR,
+                 "SSH host key mismatch for %s (port %d) against %s\n",
+                 host, port, knownhosts_path);
+        return -1;
+    case LIBSSH2_KNOWNHOST_CHECK_NOTFOUND:
+        snmp_log(LOG_ERR,
+                 "SSH host key for %s (port %d) not found in %s\n",
+                 host, port, knownhosts_path);
+        return -1;
+    default:
+        snmp_log(LOG_ERR,
+                 "SSH host key verification failed for %s (port %d) against %s (%d)\n",
+                 host, port, knownhosts_path, rc);
+        return -1;
+    }
+}
+
 /*
  * Open a SSH-based transport for SNMP.  Local is TRUE if addr is the local
  * address to bind to (i.e. this is a server-type session); otherwise addr is 
@@ -633,10 +923,12 @@ netsnmp_ssh_accept(netsnmp_transport *t)
  */
 
 static netsnmp_transport *
-netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain)
+netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain,
+                      const char *host)
 {
     netsnmp_transport *t = NULL;
     netsnmp_ssh_addr_pair *addr_pair = NULL;
+    LIBSSH2_KNOWNHOSTS *hosts = NULL;
     int rc = 0;
     int i;
     const char *fingerprint;
@@ -806,6 +1098,10 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain)
         char *username;
         char *keyfilepub;
         char *keyfilepriv;
+        char knownhosts_path[MAXPATHLEN];
+        char hostbuf[INET6_ADDRSTRLEN];
+        const char *kh_host = host;
+        int kh_port = 0;
         int agent;
 
         /* use the requested user name */
@@ -852,6 +1148,12 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain)
             return NULL;
         }
 
+        if (_ssh_knownhosts_path(knownhosts_path,
+                                 sizeof(knownhosts_path)) < 0) {
+            netsnmp_transport_free(t);
+            return NULL;
+        }
+
         /*
          * Handle both IPv4 and IPv6 connections here.
          */
@@ -871,6 +1173,10 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain)
             t->remote = netsnmp_memdup(addr, sizeof(*addr));
 
             memcpy(&(addr_pair->remote_addr), addr, t->remote_length);
+            kh_port = ntohs(addr->sin_port);
+            if (!kh_host || !*kh_host)
+                kh_host = inet_ntop(AF_INET, &addr->sin_addr, hostbuf,
+                                    sizeof(hostbuf));
         }
         else if (PF_INET6 == domain) {
             const struct sockaddr_in6 *addr = &ep->a.sin6;
@@ -879,9 +1185,13 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain)
             t->remote = netsnmp_memdup(addr, sizeof(*addr));
 
             memcpy(&(addr_pair->remote_addr), addr, t->remote_length);
+            kh_port = ntohs(addr->sin6_port);
+            if (!kh_host || !*kh_host)
+                kh_host = inet_ntop(AF_INET6, &addr->sin6_addr, hostbuf,
+                                    sizeof(hostbuf));
         }
 
-        if (!t->remote) {
+        if (!t->remote || !kh_host || !*kh_host) {
             netsnmp_ssh_close(t);
             netsnmp_transport_free(t);
             return NULL;
@@ -915,31 +1225,59 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain)
 
         /* open the SSH session and channel */
         addr_pair->session = libssh2_session_init();
+        if (!addr_pair->session) {
+            goto shutdown;
+        }
+        hosts = libssh2_knownhost_init(addr_pair->session);
+        if (!hosts) {
+            snmp_log(LOG_ERR, "Failed to initialize SSH known_hosts\n");
+            goto shutdown;
+        }
+        rc = libssh2_knownhost_readfile(hosts, knownhosts_path,
+                                        LIBSSH2_KNOWNHOST_FILE_OPENSSH);
+        if (rc < 0) {
+            snmp_log(LOG_ERR, "Failed to read SSH known_hosts file %s (%d)\n",
+                     knownhosts_path, rc);
+            goto shutdown;
+        }
+        _ssh_set_hostkey_prefs(addr_pair->session, hosts, kh_host, kh_port);
 #ifdef HAVE_LIBSSH2_SESSION_HANDSHAKE
         if (libssh2_session_handshake(addr_pair->session, t->sock)) {
 #else
         if (libssh2_session_startup(addr_pair->session, t->sock)) {
 #endif
           shutdown:
+            if (hosts) {
+                libssh2_knownhost_free(hosts);
+                hosts = NULL;
+            }
             snmp_log(LOG_ERR, "Failed to establish an SSH session\n");
             netsnmp_ssh_close(t);
             netsnmp_transport_free(t);
             return NULL;
         }
 
-        /* At this point we haven't authenticated, The first thing to
-           do is check the hostkey's fingerprint against our known
-           hosts Your app may have it hard coded, may go to a file,
-           may present it to the user, that's your call
+        /*
+         * Verify the server host key against known_hosts before sending any
+         * authentication information.
          */
         fingerprint =
             libssh2_hostkey_hash(addr_pair->session, LIBSSH2_HOSTKEY_HASH_MD5);
-        DEBUGMSGTL(("ssh", "Fingerprint: "));
-        for(i = 0; i < 16; i++) {
-            DEBUGMSG(("ssh", "%02x",
-                      (unsigned char)fingerprint[i]));
+        if (fingerprint) {
+            DEBUGMSGTL(("ssh", "Fingerprint: "));
+            for (i = 0; i < 16; i++) {
+                DEBUGMSG(("ssh", "%02x",
+                          (unsigned char)fingerprint[i]));
+            }
+            DEBUGMSG(("ssh", "\n"));
         }
-        DEBUGMSG(("ssh", "\n"));
+
+        rc = _ssh_verify_hostkey(addr_pair->session, hosts, knownhosts_path,
+                                 kh_host, kh_port);
+        libssh2_knownhost_free(hosts);
+        hosts = NULL;
+        if (rc != 0)
+            goto shutdown;
 
         /* check what authentication methods are available */
         userauthlist =
@@ -1072,11 +1410,12 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain)
     return t;
 }
 
-netsnmp_transport *
-netsnmp_ssh_transport_with_source(const struct netsnmp_ep *ep,
-                                  int flags,
-                                  const struct netsnmp_ep *src_addr,
-                                  int domain)
+static netsnmp_transport *
+_ssh_transport_with_source(const struct netsnmp_ep *ep,
+                           int flags,
+                           const struct netsnmp_ep *src_addr,
+                           int domain,
+                           const char *host)
 {
     netsnmp_transport *t = NULL;
     int                local = flags & NETSNMP_TSPEC_LOCAL;
@@ -1092,7 +1431,7 @@ netsnmp_ssh_transport_with_source(const struct netsnmp_ep *ep,
 
     /** if no cached transport found, create one */
     if (NULL == t) {
-        t = netsnmp_ssh_transport(ep, local, domain);
+        t = netsnmp_ssh_transport(ep, local, domain, host);
         if (NULL == t) {
             netsnmp_transport_free(t);
             return NULL;
@@ -1113,6 +1452,15 @@ netsnmp_ssh_transport_with_source(const struct netsnmp_ep *ep,
     return t;
 }
 
+netsnmp_transport *
+netsnmp_ssh_transport_with_source(const struct netsnmp_ep *ep,
+                                  int flags,
+                                  const struct netsnmp_ep *src_addr,
+                                  int domain)
+{
+    return _ssh_transport_with_source(ep, flags, src_addr, domain, NULL);
+}
+
 
 netsnmp_transport *
 netsnmp_ssh_create_tstring(const char *str, int local,
@@ -1120,22 +1468,26 @@ netsnmp_ssh_create_tstring(const char *str, int local,
 {
     struct netsnmp_ep ep = { 0 };
     netsnmp_transport *t;
+    char *host;
 
     DEBUGMSGTL(("ssh:create", "from tstring %s\n", str));
 
     if (local) {
-        return netsnmp_ssh_transport(NULL, local, PF_UNIX);
+        return netsnmp_ssh_transport(NULL, local, PF_UNIX, NULL);
     }
 
+    if (_ssh_parse_host(str, default_target, &host) < 0)
+        return NULL;
     if (netsnmp_sockaddr_in3(&ep, str, default_target))
-        t = netsnmp_ssh_transport(&ep, local, PF_INET);
+        t = netsnmp_ssh_transport(&ep, local, PF_INET, host);
 #ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
     else if (netsnmp_sockaddr_in6_3(&ep, str, default_target))
-        t = netsnmp_ssh_transport(&ep, local, PF_INET6);
+        t = netsnmp_ssh_transport(&ep, local, PF_INET6, host);
 #endif
     else
-        return NULL;
+        t = NULL;
 
+    free(host);
     return t;
 }
 
@@ -1143,18 +1495,29 @@ static netsnmp_transport *
 _tspec_v4(const struct netsnmp_ep *ep, netsnmp_tdomain_spec *tspec)
 {
     int local = tspec->flags & NETSNMP_TSPEC_LOCAL;
+    char *host = NULL;
+    netsnmp_transport *t;
+
+    if (_ssh_parse_host(tspec->target, tspec->default_target, &host) < 0)
+        return NULL;
 
     if (NULL != tspec->source) {
         struct netsnmp_ep src_addr;
 
         /** get sockaddr from source */
-        if (!netsnmp_sockaddr_in3(&src_addr, tspec->source, NULL))
+        if (!netsnmp_sockaddr_in3(&src_addr, tspec->source, NULL)) {
+            free(host);
             return NULL;
-        return netsnmp_ssh_transport_with_source(ep, local, &src_addr, PF_INET);
+        }
+        t = _ssh_transport_with_source(ep, local, &src_addr, PF_INET, host);
+        free(host);
+        return t;
     }
 
     /** no source and default client address ok */
-    return netsnmp_ssh_transport(ep, local, PF_INET);
+    t = netsnmp_ssh_transport(ep, local, PF_INET, host);
+    free(host);
+    return t;
 }
 
 #ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
@@ -1162,18 +1525,29 @@ static netsnmp_transport *
 _tspec_v6(const struct netsnmp_ep *ep, netsnmp_tdomain_spec *tspec)
 {
     int local = tspec->flags & NETSNMP_TSPEC_LOCAL;
+    char *host = NULL;
+    netsnmp_transport *t;
+
+    if (_ssh_parse_host(tspec->target, tspec->default_target, &host) < 0)
+        return NULL;
 
     if (NULL != tspec->source) {
         struct netsnmp_ep src_addr;
 
         /** get sockaddr from source */
-        if (!netsnmp_sockaddr_in6_3(&src_addr, tspec->source, NULL))
+        if (!netsnmp_sockaddr_in6_3(&src_addr, tspec->source, NULL)) {
+            free(host);
             return NULL;
-        return netsnmp_ssh_transport_with_source(ep, local, &src_addr, PF_INET6);
+        }
+        t = _ssh_transport_with_source(ep, local, &src_addr, PF_INET6, host);
+        free(host);
+        return t;
     }
 
     /** no source and default client address ok */
-    return netsnmp_ssh_transport(ep, local, PF_INET6);
+    t = netsnmp_ssh_transport(ep, local, PF_INET6, host);
+    free(host);
+    return t;
 }
 #endif /* NETSNMP_TRANSPORT_UDPIPV6_DOMAIN */
 
@@ -1191,7 +1565,7 @@ netsnmp_ssh_create_tspec(netsnmp_tdomain_spec *tspec)
     local = tspec->flags & NETSNMP_TSPEC_LOCAL;
 
     if (local) {
-        return netsnmp_ssh_transport(NULL, local, PF_UNIX);
+        return netsnmp_ssh_transport(NULL, local, PF_UNIX, NULL);
     }
 
     if (netsnmp_sockaddr_in3(&ep, tspec->target, tspec->default_target))
@@ -1213,15 +1587,15 @@ netsnmp_ssh_create_ostring(const void *o, size_t o_len, int local)
     DEBUGMSGTL(("ssh:create", "from ostring\n"));
 
     if (local) {
-        return netsnmp_ssh_transport(NULL, local, PF_UNIX);
+        return netsnmp_ssh_transport(NULL, local, PF_UNIX, NULL);
     }
 
     /* XX: make order of IPv4/IPv6 configurable */
     if (netsnmp_ipv4_ostring_to_sockaddr(&ep.a.sin, o, o_len))
-        return netsnmp_ssh_transport(&ep, local, PF_INET);
+        return netsnmp_ssh_transport(&ep, local, PF_INET, NULL);
 #ifdef NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
     else if (netsnmp_ipv6_ostring_to_sockaddr(&ep.a.sin6, o, o_len))
-        return netsnmp_ssh_transport(&ep, local, PF_INET6);
+        return netsnmp_ssh_transport(&ep, local, PF_INET6, NULL);
 #endif
     else
         netsnmp_assert(0);
@@ -1313,6 +1687,10 @@ netsnmp_ssh_ctor(void)
     netsnmp_ds_register_config(ASN_OCTET_STR, "snmp", "sshprivatekey",
                                NETSNMP_DS_LIBRARY_ID,
                                NETSNMP_DS_LIB_SSH_PRIVKEY);
+
+    netsnmp_ds_register_config(ASN_OCTET_STR, "snmp", "sshknownhosts",
+                               NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_SSH_KNOWNHOSTS);
 
     DEBUGMSGTL(("ssh", "registering the ssh domain\n"));
     netsnmp_tdomain_register(&sshDomain);
