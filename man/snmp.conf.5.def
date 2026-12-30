@@ -285,9 +285,9 @@ through the TSM security model).
 Should ssh attempt to obtain keys from an ssh agent in addition to local keys.
 .IP "sshusername NAME"
 Sets the SSH user name for logging into the remote system.
-.IP "sshpubkey FILE"
+.IP "sshpublickey FILE"
 Set the public key file to use when connecting to a remote system.
-.IP "sshprivkey FILE"
+.IP "sshprivatekey FILE"
 Set the private key file to use when connecting to a remote system.
 .IP "sshknownhosts FILE"
 Set the OpenSSH \fIknown_hosts\fR file used to verify remote SSH host
