@@ -222,6 +222,7 @@ snmp_build_var_op(u_char * data,
                   const void * var_val, size_t * listlength)
 {
     const size_t    headerLen = 4;
+    size_t          remaining = headerLen;
     size_t          sequenceLen;
     u_char   *const dataPtr = data;
 
@@ -313,8 +314,9 @@ snmp_build_var_op(u_char * data,
     }
 
     sequenceLen = (data - dataPtr) - headerLen;
-    asn_build_sequence(dataPtr, &sequenceLen, ASN_SEQUENCE | ASN_CONSTRUCTOR,
-                       headerLen);
+    if (asn_build_sequence(dataPtr, &remaining, ASN_SEQUENCE | ASN_CONSTRUCTOR,
+                           sequenceLen) == NULL)
+        return NULL;
     return data;
 }
 

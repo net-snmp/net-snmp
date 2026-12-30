@@ -54,9 +54,6 @@ netsnmp_feature_require(cert_util);
 #include <net-snmp/library/snmpTLSBaseDomain.h>
 #include "snmpTLSBaseDomain.h"
 
-#ifndef X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS
-#define X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS 0
-#endif
 /*
  * Since OpenSSL 4.1, X509_check_host() only matches the subject commonName
  * if this flag is set. Older OpenSSL versions match the commonName if the
@@ -100,12 +97,18 @@ _x509_store_num_objects(X509_STORE *store)
      * OpenSSL 3.3.
      */
     STACK_OF(X509_OBJECT) *objs = X509_STORE_get1_objects(store);
-    int             num;
+    int             i, num;
 
     if (!objs)
         return 0;
     num = sk_X509_OBJECT_num(objs);
-    sk_X509_OBJECT_pop_free(objs, X509_OBJECT_free);
+    for (i = 0; i < num; i++) {
+        X509_OBJECT    *obj = sk_X509_OBJECT_value(objs, i);
+
+        if (obj)
+            X509_OBJECT_free(obj);
+    }
+    sk_X509_OBJECT_free(objs);
     return num;
 #else
     return sk_X509_OBJECT_num(X509_STORE_get0_objects(store));
@@ -391,18 +394,42 @@ _netsnmp_tlsbase_verify_remote_fingerprint(X509 *remote_cert,
         if (peer_cert)
             tlsdata->their_fingerprint =
                 netsnmp_openssl_cert_get_fingerprint(peer_cert->ocert, NS_HASH_SHA1);
+        else
+            /*
+             * No such certificate in the local store. Do not ignore the
+             * identity; compare it as a fingerprint so that an unexpected
+             * server certificate is rejected.
+             */
+            tlsdata->their_fingerprint = strdup(tlsdata->their_identity);
+        if (!tlsdata->their_fingerprint) {
+            free(fingerprint);
+            return FAILED_FINGERPRINT_VERIFY;
+        }
     }
 
     if (!tlsdata->their_fingerprint && try_default) {
         /* try for the default instead */
         netsnmp_cert *peer_cert;
+        const char   *peer_id;
+
         peer_cert =
             netsnmp_cert_find(NS_CERT_REMOTE_PEER, NS_CERTKEY_DEFAULT,
                               NULL);
+        peer_id = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                        NETSNMP_DS_LIB_TLS_PEER_CERT);
+        if (!peer_id)
+            peer_id = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                            NETSNMP_DS_LIB_X509_SERVER_PUB);
 
         if (peer_cert)
             tlsdata->their_fingerprint =
                 netsnmp_openssl_cert_get_fingerprint(peer_cert->ocert, NS_HASH_SHA1);
+        else if (peer_id)
+            tlsdata->their_fingerprint = strdup(peer_id);
+        if ((peer_cert || peer_id) && !tlsdata->their_fingerprint) {
+            free(fingerprint);
+            return FAILED_FINGERPRINT_VERIFY;
+        }
     }
     
     if (tlsdata->their_fingerprint) {
@@ -483,12 +510,12 @@ netsnmp_tlsbase_verify_server_cert(SSL *ssl, _netsnmpTLSBaseData *tlsdata) {
             for (i = 0; i < their_hostname_len; ++i) {
                 lower_hostname[i] = tolower((unsigned char) their_hostname[i]);
             }
-            /* RFC 1034 section 3.5
-               Disable support for "w*.example.com" and "*w.example.com"
-               multilevel wildcards
+            /* RFC 1034 section 3.5 / RFC 6125 section 6.4.3
+               Disable support for partial wildcards ("w*.example.com" and
+               "*w.example.com") and multi-label wildcards.
             */
             if (_cert_matches_name(remote_cert, lower_hostname, 0,
-                                   X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS |
+                                   X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
                                    (_cert_has_dns_san(remote_cert) ? 0 :
                                     X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT))) {
                 DEBUGMSGTL(("tls_x509:verify", "Successful match on a subjectAltname of dns or a common name: %s\n", lower_hostname));
@@ -882,6 +909,9 @@ _sslctx_common_setup(SSL_CTX *the_ctx, _netsnmpTLSBaseData *tlsbase) {
     SSL_CTX_set_session_cache_mode(the_ctx, SSL_SESS_CACHE_OFF);
 #ifdef SSL_OP_NO_TICKET
     SSL_CTX_set_options(the_ctx, SSL_OP_NO_TICKET);
+#endif
+#ifdef SSL_OP_NO_RENEGOTIATION
+    SSL_CTX_set_options(the_ctx, SSL_OP_NO_RENEGOTIATION);
 #endif
 #if defined(HAVE_SSL_CTX_SET_NUM_TICKETS) && \
     (!defined(OPENSSL_VERSION_NUMBER) || OPENSSL_VERSION_NUMBER >= 0x10101000L)

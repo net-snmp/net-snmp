@@ -368,12 +368,17 @@ sub snmp_trap {
 # SNMP::_main_loop(......, $self->{SessPtr});
 #---------------------------------------------------------------------
 sub MainLoop {
-    my $ss = shift if(&SNMP::_api_mode() == SNMP::SNMP_API_SINGLE());
+    my $ss;
+    $ss = shift if (ref($_[0]) && UNIVERSAL::isa($_[0], 'SNMP::Session'));
     my $time = shift;
     my $callback = shift;
     my $time_sec = ($time ? int $time : 0);
     my $time_usec = ($time ? int(($time-$time_sec)*1000000) : 0);
-    SNMP::_main_loop($time_sec,$time_usec,$callback,(defined($ss) ? $ss->{SessPtr} : ()));
+    if (defined($ss)) {
+        SNMP::_main_loop($time_sec,$time_usec,$callback,$ss->{SessPtr});
+    } else {
+        SNMP::_main_loop($time_sec,$time_usec,$callback);
+    }
 }
 
 sub finish {

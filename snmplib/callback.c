@@ -139,13 +139,16 @@ _callback_lock(int major, int minor, const char* warn, int do_assert)
 	select(0, NULL, NULL, NULL, &lock_time);
     }
 
-    if(lock_holded >= 100) {
-        if (NULL != warn)
-            snmp_log(LOG_WARNING,
-                     "lock in _callback_lock sleeps more than 100 milliseconds in %s\n", warn);
-        if (do_assert)
-            netsnmp_assert(lock_holded < 100);
-        
+    if (lock_holded >= 100) {
+        if (!(major == SNMP_CALLBACK_LIBRARY &&
+              minor == SNMP_CALLBACK_LOGGING)) {
+            if (NULL != warn)
+                snmp_log(LOG_WARNING,
+                         "lock in _callback_lock sleeps more than 100 milliseconds in %s\n",
+                         warn);
+            if (do_assert)
+                netsnmp_assert(lock_holded < 100);
+        }
         return 1;
     }
 
@@ -288,7 +291,8 @@ netsnmp_register_callback(int major, int minor, SNMPCallback * new_callback,
     if (_callback_need_init)
         init_callbacks();
 
-    _callback_lock(major,minor, "netsnmp_register_callback", 1);
+    if (_callback_lock(major, minor, "netsnmp_register_callback", 1))
+        return SNMPERR_GENERR;
     
     if ((newscp = SNMP_MALLOC_STRUCT(snmp_gen_callback)) == NULL) {
         _callback_unlock(major,minor);
@@ -351,14 +355,16 @@ snmp_call_callbacks(int major, int minor, void *caller_arg)
         init_callbacks();
 
 #ifdef LOCK_PER_CALLBACK_SUBID
-    _callback_lock(major,minor,"snmp_call_callbacks", 1);
+    if (_callback_lock(major, minor, "snmp_call_callbacks", 1))
+        return SNMPERR_GENERR;
 #else
     /*
      * Notes:
      * - this gets hit the first time a trap is sent after a new trap
      *   destination has been added (session init cb during send trap cb)
      */
-    _callback_lock(major,minor, NULL, 0);
+    if (_callback_lock(major, minor, NULL, 0))
+        return SNMPERR_GENERR;
 #endif
 
     DEBUGMSGTL(("callback", "START calling callbacks for maj=%d min=%d\n",
@@ -567,7 +573,8 @@ clear_callback(void)
     DEBUGMSGTL(("callback", "clear callback\n"));
     for (i = 0; i < MAX_CALLBACK_IDS; i++) {
         for (j = 0; j < MAX_CALLBACK_SUBIDS; j++) {
-            _callback_lock(i,j, "clear_callback", 1);
+            if (_callback_lock(i, j, "clear_callback", 1))
+                continue;
             scp = thecallbacks[i][j];
             while (scp != NULL) {
                 thecallbacks[i][j] = scp->next;

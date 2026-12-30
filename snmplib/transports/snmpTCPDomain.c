@@ -78,7 +78,10 @@ netsnmp_tcp_accept(netsnmp_transport *t)
         /*
          * Indicate that the acceptance of this socket failed.  
          */
+        int err = errno;
+
         DEBUGMSGTL(("netsnmp_tcp", "accept: malloc failed\n"));
+        errno = err;
         return NETSNMP_INVALID_SOCKET;
     }
     memset(addr_pair, 0, sizeof *addr_pair);
@@ -89,11 +92,30 @@ netsnmp_tcp_accept(netsnmp_transport *t)
         newsock = accept(t->sock, farend, &farendlen);
 
         if (!NETSNMP_IS_VALID_SOCKET(newsock)) {
-            DEBUGMSGTL(("netsnmp_tcp", "accept failed with errno %d \"%s\"\n",
-			errno, strerror(errno)));
+#if defined(WIN32) && !defined(cygwin)
+            int err = WSAGetLastError();
+
+            DEBUGMSGTL(("netsnmp_tcp", "accept failed with error %d\n", err));
             free(addr_pair);
+            WSASetLastError(err);
+#else
+            int err = errno;
+
+            DEBUGMSGTL(("netsnmp_tcp", "accept failed with errno %d \"%s\"\n",
+                        err, strerror(err)));
+            free(addr_pair);
+            errno = err;
+#endif
             return newsock;
         }
+
+        /*
+         * Make the new socket non-blocking such that a peer that does not
+         * read its replies cannot suspend this process.
+         */
+        if (netsnmp_tcpbase_set_accepted_nonblocking(newsock, addr_pair,
+                                                     "netsnmp_tcp") < 0)
+            return NETSNMP_INVALID_SOCKET;
 
         if (t->data != NULL) {
             free(t->data);
@@ -107,15 +129,6 @@ netsnmp_tcp_accept(netsnmp_transport *t)
             free(str);
         }
 
-        /*
-         * Try to make the new socket blocking.  
-         */
-
-        if (netsnmp_set_non_blocking_mode(newsock, FALSE) < 0)
-            DEBUGMSGTL(("netsnmp_tcp",
-                        "couldn't f_getfl of fd %" NETSNMP_FMT_SKT "\n",
-                        newsock));
-
         netsnmp_set_tcp_nodelay(newsock, 1);
 
         /*
@@ -124,6 +137,7 @@ netsnmp_tcp_accept(netsnmp_transport *t)
          * just plough on regardless.  
          */
         netsnmp_sock_buffer_set(newsock, SO_SNDBUF, 1, 0);
+        netsnmp_tcpbase_set_min_sndbuf(newsock);
         netsnmp_sock_buffer_set(newsock, SO_RCVBUF, 1, 0);
 
         return newsock;

@@ -17,7 +17,7 @@ communicates with subagents. It even opens few netlink sockets.
 
 In other words, snmpd should run from system start to properly work.
 This can be done in two ways:
-1) either as snmpd service unit with 'Type=notification' and without a socket
+1) either as snmpd service unit with 'Type=notify' and without a socket
    unit
 2) or as snmpd service unit with 'Type=simple', appropriate socket socket unit
    and the snmpd service enabled. This way systemd creates the snmpd listening

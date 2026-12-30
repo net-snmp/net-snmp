@@ -217,7 +217,7 @@ snmp_comstr_build(u_char * data,
     data = asn_build_string(data, length,
                             (u_char) (ASN_UNIVERSAL | ASN_PRIMITIVE |
                                       ASN_OCTET_STR), psid,
-                            *(u_char *) slen);
+                            *slen);
     if (data == NULL) {
         return NULL;
     }
@@ -226,9 +226,11 @@ snmp_comstr_build(u_char * data,
     /*
      * Insert length.
      */
-    asn_build_sequence(h1, &hlength,
-                       (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
-                       data - h1e + messagelen);
+    if (asn_build_sequence(h1, &hlength,
+                           (u_char) (ASN_SEQUENCE | ASN_CONSTRUCTOR),
+                           data - h1e + messagelen) == NULL) {
+        return NULL;
+    }
 
 
     return data;

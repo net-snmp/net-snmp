@@ -1873,59 +1873,54 @@ copy_nword(char *from, char *to, int len)
     return NETSNMP_REMOVE_CONST(char *, copy_nword_const(from, to, len));
 }
 
+static const char *
+copy_nword_common(const char *from, char *to, size_t len, size_t *out_len)
+{
+    char            quote = 0;
+    size_t          decoded = 0;
+
+    if (!from || (!to && !out_len))
+        return NULL;
+    if ((*from == '\"') || (*from == '\''))
+        quote = *(from++);
+    while (*from != '\0' &&
+           (quote ? *from != quote : !isspace((unsigned char)*from))) {
+        char            ch;
+
+        if ((*from == '\\') && (*(from + 1) != '\0')) {
+            ch = *(from + 1);
+            from += 2;
+        } else {
+            ch = *from++;
+        }
+        decoded++;
+        if (to && len > 0) {    /* don't copy beyond len bytes */
+            *to++ = ch;
+            if (--len == 0)
+                *(to - 1) = '\0'; /* null protect the last spot */
+        }
+    }
+    if (quote) {
+        if (*from == '\0') {
+            if (to)
+                DEBUGMSGTL(("read_config_copy_word",
+                            "no end quote found in config string\n"));
+        } else
+            from++;
+    }
+    if (to && len > 0)
+        *to = '\0';
+    if (out_len)
+        *out_len = decoded;
+    return skip_white_const(from);
+}
+
 const char           *
 copy_nword_const(const char *from, char *to, int len)
 {
-    char            quote;
     if (!from || !to)
         return NULL;
-    if ((*from == '\"') || (*from == '\'')) {
-        quote = *(from++);
-        while ((*from != quote) && (*from != 0)) {
-            if ((*from == '\\') && (*(from + 1) != 0)) {
-                if (len > 0) {  /* don't copy beyond len bytes */
-                    *to++ = *(from + 1);
-                    if (--len == 0)
-                        *(to - 1) = '\0';       /* null protect the last spot */
-                }
-                from = from + 2;
-            } else {
-                if (len > 0) {  /* don't copy beyond len bytes */
-                    *to++ = *from++;
-                    if (--len == 0)
-                        *(to - 1) = '\0';       /* null protect the last spot */
-                } else
-                    from++;
-            }
-        }
-        if (*from == 0) {
-            DEBUGMSGTL(("read_config_copy_word",
-                        "no end quote found in config string\n"));
-        } else
-            from++;
-    } else {
-        while (*from != 0 && !isspace((unsigned char)(*from))) {
-            if ((*from == '\\') && (*(from + 1) != 0)) {
-                if (len > 0) {  /* don't copy beyond len bytes */
-                    *to++ = *(from + 1);
-                    if (--len == 0)
-                        *(to - 1) = '\0';       /* null protect the last spot */
-                }
-                from = from + 2;
-            } else {
-                if (len > 0) {  /* don't copy beyond len bytes */
-                    *to++ = *from++;
-                    if (--len == 0)
-                        *(to - 1) = '\0';       /* null protect the last spot */
-                } else
-                    from++;
-            }
-        }
-    }
-    if (len > 0)
-        *to = 0;
-    from = skip_white_const(from);
-    return (from);
+    return copy_nword_common(from, to, len > 0 ? (size_t)len : 0, NULL);
 }                               /* copy_nword */
 
 /*
@@ -1960,6 +1955,72 @@ copy_word(char *from, char *to)
  * quotation is to prepend the string 0x and then add the hex representation
  * of all characters from str (0x737472)
  *
+ * @param[in] saveto pointer to output stream.
+ * @param[in] olen length of saveto buffer.
+ * @param[in] str pointer of the data that is to be stored.
+ * @param[in] len length of the data that is to be stored.
+ * @return A pointer to the terminating '\0' byte in saveto on success, or
+ *   NULL if olen is insufficient (with saveto[0] = '\0' when olen > 0).
+ */
+char           *
+read_config_save_octet_string2(char *saveto, size_t olen,
+                               const u_char * str, size_t len)
+{
+    static const char hex[] = "0123456789abcdef";
+    char           *const start = saveto;
+    size_t          i;
+    const u_char   *cp;
+
+    if (olen == 0)
+        return NULL;
+
+    /*
+     * is everything easily printable
+     */
+    for (i = 0, cp = str;
+         i < len && cp && (isalpha(*cp) || isdigit(*cp) || *cp == ' ');
+         cp++, i++)
+        ;
+
+    if (str == NULL) {
+        if (olen < 3)
+            goto err;
+        memcpy(saveto, "\"\"", 3);
+        saveto += 2;
+    } else if (len != 0 && i == len) {
+        if (olen < 3 || len > olen - 3)
+            goto err;
+        *saveto++ = '"';
+        memcpy(saveto, str, len);
+        saveto += len;
+        *saveto++ = '"';
+        *saveto = '\0';
+    } else {
+        if (olen < 3 || len > (olen - 3) / 2)
+            goto err;
+        *saveto++ = '0';
+        *saveto++ = 'x';
+        for (i = 0; i < len; i++) {
+            *saveto++ = hex[str[i] >> 4];
+            *saveto++ = hex[str[i] & 0x0f];
+        }
+        *saveto = '\0';
+    }
+    return saveto;
+
+err:
+    start[0] = '\0';
+    return NULL;
+}
+
+/**
+ * Stores an quoted version of the first len bytes from str into saveto.
+ *
+ * If all octets in str are in the set [[:alnum:] ] then the quotation
+ * is to enclose the string in quotation marks ("str") otherwise the
+ * quotation is to prepend the string 0x and then add the hex representation
+ * of all characters from str (0x737472)
+ *
  * @param[in] saveto pointer to output stream, is assumed to be big enough.
  * @param[in] str pointer of the data that is to be stored.
  * @param[in] len length of the data that is to be stored.
@@ -1968,35 +2029,7 @@ copy_word(char *from, char *to)
 char           *
 read_config_save_octet_string(char *saveto, const u_char * str, size_t len)
 {
-    size_t          i;
-    const u_char   *cp;
-
-    /*
-     * is everything easily printable
-     */
-    for (i = 0, cp = str; i < len && cp &&
-         (isalpha(*cp) || isdigit(*cp) || *cp == ' '); cp++, i++);
-
-    if (len != 0 && i == len) {
-        *saveto++ = '"';
-        memcpy(saveto, str, len);
-        saveto += len;
-        *saveto++ = '"';
-        *saveto = '\0';
-    } else {
-        if (str != NULL) {
-            sprintf(saveto, "0x");
-            saveto += 2;
-            for (i = 0; i < len; i++) {
-                sprintf(saveto, "%02x", str[i]);
-                saveto = saveto + 2;
-            }
-        } else {
-            sprintf(saveto, "\"\"");
-            saveto += 2;
-        }
-    }
-    return saveto;
+    return read_config_save_octet_string2(saveto, 65536, str, len);
 }
 
 /**
@@ -2113,16 +2146,17 @@ read_config_read_octet_string_const(const char *readfrom, u_char ** str,
          * malloc string space if needed (including NULL terminator) 
          */
         if (*str == NULL) {
-            char            buf[SNMP_MAXBUF];
-            readfrom = copy_nword_const(readfrom, buf, sizeof(buf));
+            size_t          decoded_len = 0;
 
-            *len = strlen(buf);
+            (void)copy_nword_common(readfrom, NULL, 0, &decoded_len);
+            *len = decoded_len;
             *str = malloc(*len + 1);
             if (*str == NULL)
                 goto err;
-            memcpy(*str, buf, *len + 1);
+            readfrom = copy_nword_common(readfrom, (char *)*str, *len + 1,
+                                         NULL);
         } else {
-            readfrom = copy_nword_const(readfrom, (char *) *str, *len);
+            readfrom = copy_nword_common(readfrom, (char *)*str, *len, NULL);
             if (*len)
                 *len = strlen((char *) *str);
         }
@@ -2138,26 +2172,59 @@ err:
 }
 
 /*
- * read_config_save_objid(): saves an objid as a numerical string 
+ * read_config_save_objid2(): saves an objid as a numerical string into a
+ * buffer of olen bytes. Returns a pointer to the terminating '\0' byte on
+ * success, or NULL if olen is insufficient (with saveto[0] = '\0' when
+ * olen > 0).
+ */
+char           *
+read_config_save_objid2(char *saveto, size_t olen, const oid *objid,
+                        size_t len)
+{
+    char           *const start = saveto;
+    size_t          i;
+
+    if (olen == 0)
+        return NULL;
+
+    if (len == 0) {
+        if (olen < sizeof("NULL")) {
+            start[0] = '\0';
+            return NULL;
+        }
+        memcpy(saveto, "NULL", sizeof("NULL"));
+        return saveto + sizeof("NULL") - 1;
+    }
+
+    if (objid == NULL) {
+        start[0] = '\0';
+        return NULL;
+    }
+
+    for (i = 0; i < len; i++) {
+        char            sub[32];
+        int             n;
+
+        n = snprintf(sub, sizeof(sub), ".%" NETSNMP_PRIo "u", objid[i]);
+        if (n <= 0 || (size_t)n >= sizeof(sub) || (size_t)n >= olen) {
+            start[0] = '\0';
+            return NULL;
+        }
+        memcpy(saveto, sub, (size_t)n + 1);
+        saveto += n;
+        olen -= n;
+    }
+
+    return saveto;
+}
+
+/*
+ * read_config_save_objid(): saves an objid as a numerical string
  */
 char           *
 read_config_save_objid(char *saveto, const oid *objid, size_t len)
 {
-    int             i;
-
-    if (len == 0) {
-        strcat(saveto, "NULL");
-        saveto += strlen(saveto);
-        return saveto;
-    }
-
-    /*
-     * in case len=0, this makes it easier to read it back in 
-     */
-    for (i = 0; i < len; i++)
-        saveto += sprintf(saveto, ".%" NETSNMP_PRIo "d", objid[i]);
-
-    return saveto;
+    return read_config_save_objid2(saveto, 65536, objid, len);
 }
 
 /*
@@ -2394,54 +2461,139 @@ read_config_read_memory(int type, char *readfrom,
 char           *
 read_config_store_data(int type, char *storeto, void *dataptr, size_t * len)
 {
-    return read_config_store_data_prefix(' ', type, storeto, dataptr,
-                                                         (len ? *len : 0));
+    return read_config_store_data_prefix2(' ', type, storeto, 65537, dataptr,
+                                          (len ? *len : 0));
+}
+
+char           *
+read_config_store_data2(int type, char *storeto, size_t olen, void *dataptr,
+                        size_t * len)
+{
+    return read_config_store_data_prefix2(' ', type, storeto, olen, dataptr,
+                                          (len ? *len : 0));
+}
+
+char           *
+read_config_read_data_long(char *readfrom, long *val)
+{
+    int             tmp = 0;
+
+    if (!val || !readfrom)
+        return NULL;
+    readfrom = read_config_read_data(ASN_INTEGER, readfrom, &tmp, NULL);
+    *val = tmp;
+    return readfrom;
+}
+
+char           *
+read_config_read_data_ulong(int type, char *readfrom, u_long * val)
+{
+    unsigned int    tmp = 0;
+
+    if (!val || !readfrom ||
+        (type != ASN_UNSIGNED && type != ASN_TIMETICKS))
+        return NULL;
+    readfrom = read_config_read_data(type, readfrom, &tmp, NULL);
+    *val = tmp;
+    return readfrom;
+}
+
+char           *
+read_config_store_data2_long(char *storeto, size_t olen, long val)
+{
+    int             tmp = (int) val;
+
+    return read_config_store_data2(ASN_INTEGER, storeto, olen, &tmp, NULL);
+}
+
+char           *
+read_config_store_data2_ulong(int type, char *storeto, size_t olen,
+                              u_long val)
+{
+    unsigned int    tmp = (unsigned int) val;
+
+    if (type != ASN_UNSIGNED && type != ASN_TIMETICKS)
+        return NULL;
+    return read_config_store_data2(type, storeto, olen, &tmp, NULL);
 }
 
 char           *
 read_config_store_data_prefix(char prefix, int type, char *storeto,
                               void *dataptr, size_t len)
 {
+    return read_config_store_data_prefix2(prefix, type, storeto, 65537,
+                                          dataptr, len);
+}
+
+char           *
+read_config_store_data_prefix2(char prefix, int type, char *storeto,
+                               size_t olen, void *dataptr, size_t len)
+{
     int            *intp;
-    u_char        **charpp;
+    const u_char *const *charpp;
     unsigned int   *uintp;
     struct in_addr  in;
-    oid           **oidpp;
+    const oid *const *oidpp;
+    char           *const start = storeto;
+    char            sub[32];
+    int             n;
 
-    if (dataptr && storeto)
-        switch (type) {
-        case ASN_INTEGER:
-            intp = (int *) dataptr;
-            sprintf(storeto, "%c%d", prefix, *intp);
-            return (storeto + strlen(storeto));
+    if (!dataptr || !storeto || olen == 0)
+        return NULL;
 
-        case ASN_TIMETICKS:
-        case ASN_UNSIGNED:
-            uintp = (unsigned int *) dataptr;
-            sprintf(storeto, "%c%u", prefix, *uintp);
-            return (storeto + strlen(storeto));
+    switch (type) {
+    case ASN_INTEGER:
+        intp = (int *) dataptr;
+        n = snprintf(sub, sizeof(sub), "%c%d", prefix, *intp);
+        break;
 
-        case ASN_IPADDRESS:
-            in.s_addr = *(unsigned int *) dataptr; 
-            sprintf(storeto, "%c%s", prefix, inet_ntoa(in));
-            return (storeto + strlen(storeto));
+    case ASN_TIMETICKS:
+    case ASN_UNSIGNED:
+        uintp = (unsigned int *) dataptr;
+        n = snprintf(sub, sizeof(sub), "%c%u", prefix, *uintp);
+        break;
 
-        case ASN_OCTET_STR:
-        case ASN_BIT_STR:
-            *storeto++ = prefix;
-            charpp = (u_char **) dataptr;
-            return read_config_save_octet_string(storeto, *charpp, len);
+    case ASN_IPADDRESS:
+        in.s_addr = *(unsigned int *) dataptr;
+        n = snprintf(sub, sizeof(sub), "%c%s", prefix, inet_ntoa(in));
+        break;
 
-        case ASN_OBJECT_ID:
-            *storeto++ = prefix;
-            oidpp = (oid **) dataptr;
-            return read_config_save_objid(storeto, *oidpp, len);
+    case ASN_OCTET_STR:
+    case ASN_BIT_STR:
+        if (olen < 2)
+            goto err;
+        *storeto++ = prefix;
+        olen--;
+        charpp = (const u_char *const *) dataptr;
+        storeto = read_config_save_octet_string2(storeto, olen, *charpp, len);
+        if (!storeto)
+            goto err;
+        return storeto;
 
-        default:
-            DEBUGMSGTL(("read_config_store_data_prefix",
-                        "Fail: Unknown type: %d\n", type));
-            return NULL;
-        }
+    case ASN_OBJECT_ID:
+        if (olen < 2)
+            goto err;
+        *storeto++ = prefix;
+        olen--;
+        oidpp = (const oid *const *) dataptr;
+        storeto = read_config_save_objid2(storeto, olen, *oidpp, len);
+        if (!storeto)
+            goto err;
+        return storeto;
+
+    default:
+        DEBUGMSGTL(("read_config_store_data_prefix",
+                    "Fail: Unknown type: %d\n", type));
+        return NULL;
+    }
+
+    if (n <= 0 || (size_t)n >= sizeof(sub) || (size_t)n >= olen)
+        goto err;
+    memcpy(storeto, sub, (size_t)n + 1);
+    return storeto + n;
+
+err:
+    start[0] = '\0';
     return NULL;
 }
 

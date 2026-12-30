@@ -144,6 +144,12 @@ actually used for internal housekeeping.
 .IP
 This directive will be ignored if the platforms does not support
 \fIsetsockopt()\fR.
+.IP
+If this directive has not been specified, a buffer size of at least 262144
+is requested for Unix domain sockets.
+.IP
+If this directive has not been specified, a buffer size of at least 131072
+is requested for UDP sockets.
 .IP "clientSendBuf INTEGER"
 is similar to \fIclientRecvBuf\fR, but applies to the size
 of the buffer used when sending SNMP requests.
@@ -317,9 +323,18 @@ actually used for internal housekeeping.
 .IP
 This directive will be ignored if the platforms does not support
 \fIsetsockopt()\fR.
+.IP
+If this directive has not been specified, a buffer size of at least 131072
+is requested for UDP sockets.
 .IP "serverSendBuf INTEGER"
 is similar to \fIserverRecvBuf\fR, but applies to the size
 of the buffer used when sending SNMP responses.
+.IP
+For incoming TCP connections, values below 262144 are increased to 262144.
+An incoming TCP connection is closed if a response does not fit in the send
+buffer, e.g. because the peer sends many requests without reading the
+responses.
+The same applies to incoming Unix domain socket connections.
 .IP
 .IP "sourceFilterType none|whitelist|blacklist"
 specifies whether or not addresses added with \fIsourceFilterAddress\fR are

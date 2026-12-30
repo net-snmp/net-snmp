@@ -8,6 +8,7 @@ Note: SHA authentication and DES/AES encryption support is only available
 if you have OpenSSL installed or if you've compiled using
 --with-openssl=internal.  If you use --with-openssl=internal please
 read the documentation in snmplib/openssl/README for important details.
+The SHA-256 algorithm used in the examples below requires OpenSSL.
 
 Note: encryption support now *is* enabled in the binary releases downloadable
 from the net-snmp web site.
@@ -22,14 +23,15 @@ CREATING THE FIRST USER:
   First, you need to create a new snmpv3 user and give them rights to
   do things:
 
-    net-snmp-config --create-snmpv3-user -a "my_password" myuser
+    net-snmp-config --create-snmpv3-user -a SHA-256 -A "my_password" \
+                                          -x AES myuser
 
   WARNING: SNMPv3 pass phrases must be at least 8 characters long!
 
   The above line creates the user "myuser" with a password of
-  "my_password" (and uses MD5 and DES for protection).  (Note that
-  encryption support isn't enabled in the binary releases downloadable
-  from the net-snmp web site.)  net-snmp-config will also add a line
+  "my_password" (and uses SHA-256 and AES for protection).  Without the
+  -a and -x options, MD5 and DES are used.  These algorithms are weak and
+  should be avoided.  net-snmp-config will also add a line
   to your snmpd.conf file to let that user have read/write access to
   your agent.  You may want to change this in your snmpd.conf file
   (see the snmpd.conf manual page).  Run net-snmp-config --help for
@@ -40,11 +42,11 @@ CREATING THE FIRST USER:
        [...wait a few seconds...  It will run in the background and
         return you to your shell immediately.]
 
-    snmpget -v 3 -u myuser -l authNoPriv -a MD5 -A my_password localhost sysUpTime.0
+    snmpget -v 3 -u myuser -l authNoPriv -a SHA-256 -A my_password localhost sysUpTime.0
        [ this should return information about how long your agent has been up]
   
-    snmpget -v 3 -u myuser -l authPriv   -a MD5 -A my_password
-                                         -x DES -X my_password localhost sysUpTime.0
+    snmpget -v 3 -u myuser -l authPriv   -a SHA-256 -A my_password \
+                                         -x AES -X my_password localhost sysUpTime.0
        [ this should return similar information, but encrypts the transmission ]
 
 CREATING A SECOND USER:
@@ -59,12 +61,15 @@ CREATING A SECOND USER:
   for both authentication purposes and as a template (or "cloning
   source"):
 
-    snmpusm -v 3 -u myuser -l authNoPriv -a MD5 -A my_password localhost create wes myuser
+    snmpusm -v 3 -u myuser -l authNoPriv -a SHA-256 -A my_password localhost create wes myuser
 
   The above should have created the user "wes" with the same password as
   the "myuser" user.  So then, you need to change his password using:
 
-    snmpusm -v 3 -u wes -l authNoPriv -a MD5 -A my_password localhost passwd my_password new_passphrase
+    snmpusm -v 3 -u wes -l authPriv -a SHA-256 -A my_password \
+            -x AES -X my_password localhost passwd my_password new_passphrase
+
+  This changes both the authentication and the encryption pass phrase.
 
   See, wasn't that easy?  You can now create users.  Wheeee....
 
@@ -80,7 +85,7 @@ CREATING A SECOND USER:
 
   Now, test your new user:
 
-    snmpget -v 3 -u wes -l authNoPriv -a MD5 -A new_passphrase localhost sysUpTime.0
+    snmpget -v 3 -u wes -l authNoPriv -a SHA-256 -A new_passphrase localhost sysUpTime.0
 
 
 FURTHER STUDIES:
@@ -93,7 +98,7 @@ readable only by you!!!):
 
   defSecurityName wes
   defContext ""
-  defAuthType MD5
+  defAuthType SHA-256
   defSecurityLevel authNoPriv
   defAuthPassphrase new_passphrase
   defVersion 3

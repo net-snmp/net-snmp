@@ -179,7 +179,11 @@ Error return status from
 and
 .B snmp_sess_send()
 is indicated by a return value of 0.  A successful status will return
-1.
+1.  If
+.B snmp_sess_close()
+returns 0 because closing the transport failed, e.g. because queued data could
+not be sent, the session has been freed nevertheless and must not be used
+anymore.
 .PP
 Further information can be obtained by using
 .B snmp_sess_error()

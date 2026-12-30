@@ -122,6 +122,10 @@ subagent_init_callback_session(void)
         agentx_callback_sess = netsnmp_callback_open(callback_master_num,
                                                      handle_subagent_response,
                                                      NULL, NULL);
+        if (agentx_callback_sess) {
+            agentx_callback_sess->rcvMsgMaxSize = SNMP_MAX_PACKET_LEN;
+            agentx_callback_sess->sndMsgMaxSize = SNMP_MAX_PACKET_LEN;
+        }
         DEBUGMSGTL(("agentx/subagent", "subagent_init sess %p\n",
                     agentx_callback_sess));
     }
@@ -639,6 +643,8 @@ handle_agentx_packet(int operation, netsnmp_session * session, int reqid,
 #endif
         return 1;
     }
+    if (internal_pdu->msgMaxSize == 0)
+        internal_pdu->msgMaxSize = SNMP_MAX_PACKET_LEN;
     free(internal_pdu->contextName);
     internal_pdu->contextName = (char *) internal_pdu->community;
     internal_pdu->contextNameLen = internal_pdu->community_len;
@@ -1018,6 +1024,8 @@ subagent_open_master_session(void)
 
     snmp_sess_init(&sess);
     sess.version = AGENTX_VERSION_1;
+    sess.rcvMsgMaxSize = SNMP_MAX_PACKET_LEN;
+    sess.sndMsgMaxSize = SNMP_MAX_PACKET_LEN;
     sess.retries = SNMP_DEFAULT_RETRIES;
     sess.timeout = SNMP_DEFAULT_TIMEOUT;
     sess.flags |= SNMP_FLAGS_STREAM_SOCKET;

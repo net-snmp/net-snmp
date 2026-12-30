@@ -60,6 +60,13 @@ _unregister_notification_cb(int major, int minor,
 static struct header_complex_index *snmpNotifyTableStorage = NULL;
 static int _active = 0;
 
+struct snmpNotifyTable_iter {
+    struct header_complex_index *next;
+    struct snmpNotifyTable_iter *prev;
+};
+
+static struct snmpNotifyTable_iter *_active_notify_iters = NULL;
+
 static int
 _checkFilter(const char* paramName, netsnmp_pdu *pdu)
 {
@@ -123,13 +130,9 @@ _checkFilter(const char* paramName, netsnmp_pdu *pdu)
    variable-bindings of the notification are specifically excluded by
    the matching entries.
      */
-    if (NULL != pdu->variables) {
-        trap_var = find_varbind_in_list( pdu->variables,
-                                         snmptrap_oid, snmptrap_oid_len);
-    }
 #if !defined(NETSNMP_DISABLE_SNMPV1)
-    else {
-        /** snmpv1 pdus have no varbinds. build trapoid */
+    if (pdu->command == SNMP_MSG_TRAP) {
+        /** snmpv1 pdus may carry payload varbinds. build trapoid from header */
         oid                    enterprise[MAX_OID_LEN];
         size_t                 enterprise_len;
         enterprise_len = OID_LENGTH(enterprise);
@@ -143,8 +146,12 @@ _checkFilter(const char* paramName, netsnmp_pdu *pdu)
                      "checkFilter: failed to build snmpTrapOID varbind\n");
         } else
             free_trapvar = 1;
-    }
+    } else
 #endif /* NETSNMP_DISABLE_SNMPV1 */
+    {
+        trap_var = find_varbind_in_list( pdu->variables,
+                                         snmptrap_oid, snmptrap_oid_len);
+    }
 
     if (NULL != trap_var) {
         /*
@@ -152,6 +159,15 @@ _checkFilter(const char* paramName, netsnmp_pdu *pdu)
    then the notification name is considered excluded, and the
    notification should not be sent to this management target.
          */
+        if (trap_var->type != ASN_OBJECT_ID || trap_var->val.objid == NULL) {
+            DEBUGMSGTL(("send_notifications",
+                        "  filtered (invalid snmpTrapOID.0 type %d)\n",
+                        trap_var->type));
+            free(head);
+            if (free_trapvar)
+                snmp_free_varbind(trap_var);
+            return 1;
+        }
         vp = netsnmp_view_get(head, profileName, trap_var->val.objid,
                               trap_var->val_len / sizeof(oid), VACM_MODE_FIND);
         if ((NULL == vp) || (SNMP_VIEW_INCLUDED != vp->viewType)) {
@@ -204,56 +220,61 @@ int
 send_notifications(int major, int minor, void *serverarg, void *clientarg)
 {
     struct header_complex_index *hptr;
+    struct snmpNotifyTable_iter iter;
     struct snmpNotifyTable_data *nptr;
-    netsnmp_session *sess, *sptr;
+    netsnmp_session *sess, *sptr, *next_sptr;
     netsnmp_pdu    *template_pdu = (netsnmp_pdu *) serverarg;
     int             count = 0;
 
     DEBUGMSGTL(("send_notifications", "starting: pdu=%p, vars=%p\n",
                 template_pdu, template_pdu->variables));
 
-    for (hptr = snmpNotifyTableStorage; hptr; hptr = hptr->next) {
+    iter.prev = _active_notify_iters;
+    _active_notify_iters = &iter;
+    for (hptr = snmpNotifyTableStorage; hptr; hptr = iter.next) {
+        int notify_type;
+
+        iter.next = hptr->next;
         nptr = (struct snmpNotifyTable_data *) hptr->data;
-        if (nptr->snmpNotifyRowStatus != RS_ACTIVE)
-            continue;
-        if (!nptr->snmpNotifyTag)
-            continue;
+        if (nptr->snmpNotifyRowStatus == RS_ACTIVE && nptr->snmpNotifyTag) {
+            notify_type = nptr->snmpNotifyType;
+            sess = get_target_sessions(nptr->snmpNotifyTag, NULL, NULL);
 
-        sess = get_target_sessions(nptr->snmpNotifyTag, NULL, NULL);
-
-        /*
-         * filter appropriately, per section 6 of RFC 3413
-         */
-
-        for (sptr = sess; sptr; sptr = sptr->next) {
+            /*
+             * filter appropriately, per section 6 of RFC 3413
+             */
+            for (sptr = sess; sptr; sptr = next_sptr) {
+                next_sptr = sptr->next;
 #ifndef NETSNMP_DISABLE_SNMPV1
-            if (sptr->version == SNMP_VERSION_1 &&
-                minor != SNMPD_CALLBACK_SEND_TRAP1) {
-                continue;
-            } else
+                if (sptr->version == SNMP_VERSION_1 &&
+                    minor != SNMPD_CALLBACK_SEND_TRAP1) {
+                    continue;
+                } else
 #endif
-            if (sptr->version == SNMP_VERSION_3
+                if (sptr->version == SNMP_VERSION_3
 #ifndef NETSNMP_DISABLE_SNMPV2C
-                 || sptr->version == SNMP_VERSION_2c
+                     || sptr->version == SNMP_VERSION_2c
 #endif
-                    ) {
-                if(minor != SNMPD_CALLBACK_SEND_TRAP2)
-                    continue;
-                if (nptr->snmpNotifyType == SNMPNOTIFYTYPE_INFORM) {
-                    template_pdu->command = SNMP_MSG_INFORM;
-                } else {
-                    template_pdu->command = SNMP_MSG_TRAP2;
+                        ) {
+                    if (minor != SNMPD_CALLBACK_SEND_TRAP2)
+                        continue;
+                    if (notify_type == SNMPNOTIFYTYPE_INFORM) {
+                        template_pdu->command = SNMP_MSG_INFORM;
+                    } else {
+                        template_pdu->command = SNMP_MSG_TRAP2;
+                    }
                 }
-            }
-            if (sess->paramName) {
-                int filter = _checkFilter(sess->paramName, template_pdu);
-                if (filter)
-                    continue;
-            }
-            send_trap_to_sess(sptr, template_pdu);
-            ++count;
-        } /* for(sptr) */
+                if (sptr->paramName) {
+                    int filter = _checkFilter(sptr->paramName, template_pdu);
+                    if (filter)
+                        continue;
+                }
+                send_trap_to_sess(sptr, template_pdu);
+                ++count;
+            } /* for(sptr) */
+        }
     } /* for(hptr) */
+    _active_notify_iters = iter.prev;
 
     DEBUGMSGTL(("send_notifications", "sent %d notifications\n", count));
 
@@ -275,6 +296,8 @@ notifyTable_register_notifications(int major, int minor,
     struct targetParamTable_struct *pptr = NULL;
     struct snmpNotifyTable_data *nptr = NULL;
     int             confirm, close_sess, i;
+    int             added_ptr = 0, added_pptr = 0, added_nptr = 0;
+    int             set_param_name = 0;
     char            buf[SNMP_MAXBUF_SMALL];
     netsnmp_transport *t = NULL;
     struct agent_add_trap_args *args =
@@ -306,14 +329,16 @@ notifyTable_register_notifications(int major, int minor,
             snprintf(buf, sizeof(buf), "internal%d", i);
             len = strlen(buf);
             if ((get_addrForName2(buf,len) == NULL) &&
-                (get_paramEntry2(buf,len) == NULL))
+                (get_paramEntry2(buf,len) == NULL) &&
+                (get_notifyTable2(buf, len) == NULL))
                 break;
         }
         if (i == MAX_ENTRIES) {
             snmp_log(LOG_ERR,
                      "Can't register new trap destination: max limit reached: %d",
                      MAX_ENTRIES);
-            snmp_close(ss);
+            if (close_sess && snmp_sess_pointer(ss) != NULL)
+                snmp_close(ss);
             return (0);
         }
         name = buf;
@@ -323,6 +348,16 @@ notifyTable_register_notifications(int major, int minor,
             tagLen = len;
         }
     } else {
+        if (get_addrForName2(name, nameLen) != NULL ||
+            get_paramEntry2(name, nameLen) != NULL ||
+            get_notifyTable2(name, nameLen) != NULL) {
+            snmp_log(LOG_ERR,
+                     "Cannot add new trap destination %s: already exists\n",
+                     name);
+            if (close_sess && snmp_sess_pointer(ss) != NULL)
+                snmp_close(ss);
+            return 0;
+        }
         if (NULL == tag) {
             tag = name;
             tagLen = nameLen;
@@ -336,7 +371,8 @@ notifyTable_register_notifications(int major, int minor,
     if (!t) {
         snmp_log(LOG_ERR,
                 "Cannot add new trap destination, transport is closed.");
-        snmp_close(ss);
+        if (close_sess && snmp_sess_pointer(ss) != NULL)
+            snmp_close(ss);
         return 0;
     }
     ptr = snmpTargetAddrTable_create();
@@ -358,12 +394,20 @@ notifyTable_register_notifications(int major, int minor,
     ptr->paramsData = netsnmp_memdup_nt(name, nameLen, &ptr->paramsLen);
     if (!ptr->paramsData || !ptr->tagListData || !ptr->nameData)
         goto bail;
+    if (!ss->paramName) {
+        ss->paramName = netsnmp_memdup_nt(ptr->paramsData, ptr->paramsLen,
+                                          NULL);
+        if (!ss->paramName)
+            goto bail;
+        set_param_name = 1;
+    }
     ptr->storageType = ST_READONLY;
     ptr->rowStatus = RS_ACTIVE;
     ptr->sess = ss;
     ptr->close_sess = close_sess;
     DEBUGMSGTL(("trapsess", "adding %s to trap table\n", ptr->nameData));
     snmpTargetAddrTable_add(ptr);
+    added_ptr = 1;
 
     /*
      * param
@@ -398,12 +442,21 @@ notifyTable_register_notifications(int major, int minor,
 #endif
                                              SNMP_SEC_MODEL_SNMPv2c;
         pptr->secLevel = SNMP_SEC_LEVEL_NOAUTH;
-        pptr->secNameData = NULL;
+        pptr->secNameData = netsnmp_memdup_nt(ptr->paramsData, ptr->paramsLen,
+                                              &pptr->secNameLen);
+        if (pptr->secNameData == NULL)
+            goto bail;
+        /*
+         * Mark communitySet unconditionally for v1/v2c targets so even empty
+         * communities do not fall back to secNameData ("internal...") in
+         * get_target_sessions(), where param->communityData is NULL-guarded.
+         */
+        pptr->communitySet = 1;
         if (ss->community && (ss->community_len > 0)) {
-            pptr->secNameData = netsnmp_memdup_nt(ss->community,
-                                                  ss->community_len,
-                                                  &pptr->secNameLen);
-            if (pptr->secNameData == NULL)
+            pptr->communityData = netsnmp_memdup_nt(ss->community,
+                                                    ss->community_len,
+                                                    &pptr->communityLen);
+            if (pptr->communityData == NULL)
                 goto bail;
         }
     }
@@ -411,6 +464,7 @@ notifyTable_register_notifications(int major, int minor,
     pptr->storageType = ST_READONLY;
     pptr->rowStatus = RS_ACTIVE;
     snmpTargetParamTable_add(pptr);
+    added_pptr = 1;
     /*
      * XXX: END move target creation to target code
      */
@@ -438,6 +492,7 @@ notifyTable_register_notifications(int major, int minor,
         nptr = NULL;
         goto bail;
     }
+    added_nptr = 1;
 
     /*
      * filter profile
@@ -468,17 +523,29 @@ notifyTable_register_notifications(int major, int minor,
   bail:
     snmp_log(LOG_ERR, "Cannot add new trap destination %s\n", name);
 
-    if (NULL != nptr)
+    if (added_nptr)
         snmpNotifyTable_remove(nptr);
-    free(nptr);
+    else
+        snmpNotifyTable_free(nptr);
 
-    if (NULL != pptr)
+    if (added_pptr)
         snmpTargetParamTable_remove(pptr);
+    else if (NULL != pptr)
+        snmpTargetParamTable_dispose(pptr);
 
-    if (NULL != ptr)
+    if (added_ptr) {
+        ptr->close_sess = 0;
         snmpTargetAddrTable_remove(ptr);
+    } else {
+        snmpTargetAddrTable_dispose(ptr);
+    }
 
-    snmp_close(ss);
+    if (close_sess) {
+        if (snmp_sess_pointer(ss) != NULL)
+            snmp_close(ss);
+    } else if (set_param_name) {
+        SNMP_FREE(ss->paramName);
+    }
 
     return 0;
 }
@@ -647,10 +714,16 @@ struct snmpNotifyTable_data *
 snmpNotifyTable_extract(struct snmpNotifyTable_data *thedata)
 {
     struct header_complex_index *hptr;
+    struct snmpNotifyTable_iter *it;
 
     hptr = header_complex_find_entry(snmpNotifyTableStorage, thedata);
     if (NULL == hptr)
         return NULL;
+
+    for (it = _active_notify_iters; it; it = it->prev) {
+        if (it->next == hptr)
+            it->next = hptr->next;
+    }
 
     return header_complex_extract_entry((struct header_complex_index**)
                                         &snmpNotifyTableStorage, hptr);
@@ -739,6 +812,14 @@ _unregister_notification_cb(int major, int minor,
     if (!args || !(args->nameData))
         return 0;
 
+    if (args->ss != NULL) {
+        struct targetAddrTable_struct *ta =
+            get_addrForName2(args->nameData, args->nameLen);
+
+        if (!ta || ta->sess != args->ss)
+            return 1;
+    }
+
     snmpNotifyTable_unregister_notification(args->nameData, args->nameLen);
     return 1;
 }
@@ -752,6 +833,7 @@ store_snmpNotifyTable(int majorID, int minorID, void *serverarg,
                       void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
     struct snmpNotifyTable_data *StorageTmp;
     struct header_complex_index *hcindex;
@@ -776,27 +858,29 @@ store_snmpNotifyTable(int majorID, int minorID, void *serverarg,
             cptr = line + strlen(line);
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->snmpNotifyName,
-                                       &StorageTmp->snmpNotifyNameLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                        &StorageTmp->snmpNotifyName,
+                                        &StorageTmp->snmpNotifyNameLen);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->snmpNotifyTag,
-                                       &StorageTmp->snmpNotifyTagLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->snmpNotifyTag,
+                                        &StorageTmp->snmpNotifyTagLen);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->snmpNotifyType,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->snmpNotifyType);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->snmpNotifyStorageType,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->snmpNotifyStorageType);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->snmpNotifyRowStatus,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->snmpNotifyRowStatus);
 
-            snmpd_store_config(line);
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR,
+                         "store_snmpNotifyTable: line buffer too small\n");
         }
     }
     DEBUGMSGTL(("snmpNotifyTable", "done.\n"));

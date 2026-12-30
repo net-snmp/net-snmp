@@ -1372,6 +1372,12 @@ inetCidrRouteTable_undo(inetCidrRouteTable_rowreq_ctx * rowreq_ctx)
     rc = netsnmp_access_route_entry_copy(rowreq_ctx->data,
                                          rowreq_ctx->undo);
 
+    /*
+     * Clear MFD_ROW_DELETED on rollback so _post_request() does not release
+     * an existing row that was never removed from the container.
+     */
+    rowreq_ctx->rowreq_flags &= ~MFD_ROW_DELETED;
+
     return rc;
 }                               /* inetCidrRouteTable_undo_setup */
 

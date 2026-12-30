@@ -275,7 +275,8 @@ write_snmpTargetAddrTDomain(int action,
                         "write to snmpTargetAddrTDomain not ASN_OBJECT_ID\n"));
             return SNMP_ERR_WRONGTYPE;
         }
-        if ((var_val_len > (MAX_OID_LEN * sizeof(oid))) ||
+        if ((var_val_len == 0) ||
+            (var_val_len > (MAX_OID_LEN * sizeof(oid))) ||
             (var_val_len % sizeof(oid) != 0)) {
             DEBUGMSGTL(("snmpTargetAddrEntry",
                         "write to snmpTargetAddrTDomain: bad length\n"));

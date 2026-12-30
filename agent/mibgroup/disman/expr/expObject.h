@@ -53,6 +53,8 @@ struct expObject {
     netsnmp_variable_list *cvars, *old_cvars;
 
     long            flags;
+    int             in_use;
+    int             deleted;
 };
 
   /*

@@ -191,10 +191,10 @@ Where can I get it?
     - http://www.net-snmp.org/download/
   Web page:
     - http://www.net-snmp.org/
+  GitHub Project:
+    - https://github.com/net-snmp/net-snmp/
   Sourceforge Project page:
-    - http://www.net-snmp.org/project/
-  Mirrors (note that sourceforge download servers are mirrored themselves):
-    - Greece:      ftp://ftp.ntua.gr/pub/net/snmp/net-snmp/
+    - https://sourceforge.net/projects/net-snmp
 
 
 What documentation is available?
@@ -208,9 +208,8 @@ What documentation is available?
 	EXAMPLE.conf
 	man pages for the individual tools, files and the API
 	A guide for extending the agent
-	Tutorials for both ucd-snmp v4 and net-snmp v5
-           at  http://www.net-snmp.org/tutorial/
-           and http://www.net-snmp.org/tutorial-5/ respectively
+	Tutorials at
+           http://www.net-snmp.org/wiki/index.php/Tutorials
 
       Most of this documentation (plus archives of the mailing lists)
 	 is also available on our web page:
@@ -276,14 +275,14 @@ What operating systems does it run on?
   Both the applications and the agent have been reported as running
   (at least in part) on the following operating systems:
 
-	* Linux (kernels 2.6 to 1.3)
+	* Linux (kernels 1.3 and later)
 	* Solaris/SPARC (11 to 2.3), Solaris/Intel (10, 9) -- see 
 	  README.solaris
 	* HP-UX (11.31 to 9.01) -- see README.hpux11
-	* Mac OS X (10.5 to 10.1) -- see README.osX
+	* macOS (12 to 10.1) -- see README.osX
 	* NetBSD (2.0 to 1.0)
-	* FreeBSD (7.0 to 2.2)
-	* OpenBSD (4.0 to 2.6)
+	* FreeBSD (15.1 to 2.2)
+	* OpenBSD (7.9 to 2.6)
 	* BSDi (4.0.1 to 2.1)
 	* AIX (6.1, 5.3, 5.2, 5.1, 4.3.3, 4.1.5, 3.2.5) -- see README.aix
 	* IRIX (6.5 to 5.1)
@@ -386,9 +385,10 @@ How do I find out about new releases?
   lists are the most reliable way to keep in touch with the
   status of the package.
 
-  Patches to fix known problems are also made available via the web site:
+  Fixes for known problems are available from the project's Git repository
+  before they are included in a release:
 
-        http://www.net-snmp.org/patches/
+        https://github.com/net-snmp/net-snmp
 
 
 
@@ -408,21 +408,13 @@ How can I find out what other people are doing?
   To find out what the developers are doing, and to help them
   out, please read the PORTING file enclosed with the package.
 
-  There is also a #net-snmp IRC channel set up on the freenode.net
-  chat system.  You can connect to this via chat.freenode.net.
-  See http://www.freenode.net/ for more information on getting
-  started with IRC.
-    Several core developers hang out on this channel on a fairly
-  regular basis.
-
 
 
 How do I submit a patch or bug report?
 -------------------------------------
 
-  The best way to submit a bug report is via the bug database through
-  the interface found at
-         http://www.net-snmp.org/bugs/
+  The best way to submit a bug report is via the GitHub issue tracker at
+         https://github.com/net-snmp/net-snmp/issues
   Be sure to include the version of the package that you've been working
   with, the output of the command 'uname -a', the precise configuration
   or command that triggers the problem and a copy of any output produced.
@@ -447,21 +439,14 @@ How do I submit a patch or bug report?
   unsupported package.  It's Open Source, so if you need something
   fixing badly enough,  fundamentally it's up to you to do the work.
 
-    All patches should be submitted to the patch manager at
-         http://www.net-snmp.org/patches/
-  If possible, submit a bug report describing the patch as well
-  (referencing it by its patch number) since the patch manager
-  doesn't contain a decent description field.
-
-  The best way to submit patch (diff) information is by checking out
-  the current code from the development git trunk, making your changes
-  and then running "git diff" or "git format-patch" after you're done.
+    All patches should be submitted as a GitHub pull request at
+         https://github.com/net-snmp/net-snmp/pulls
+  Please base your changes on the current version of the master branch
+  and explain in the commit message what the patch changes and why.
+  See the PORTING file for further information.
 
   (Please see http://www.net-snmp.org/wiki/index.php/Git for further
   information on using git with the Net-SNMP project)
-
-  If you're working from a source code distribution, and comparing old
-  and new versions of a code file, use "diff -u OLDFILE NEWFILE" 
 
 
 
@@ -1450,7 +1435,7 @@ How can I monitor my systems (disk, memory, etc)?
 
      We have also set up a page that describes in detail how MRTG
   can be set up to monitor disk, memory and cpu activity at
-  http://www.net-snmp.org/tutorial-5/mrtg/index.html
+  http://www.net-snmp.org/wiki/index.php/TUT:MRTG
 
     There is also a web-based network configuration system "Net-Policy",
   based upon SNMP.  This is not strictly connected to the Net-SNMP project,
@@ -1731,8 +1716,8 @@ Where can I find a MIB compiler?
 
   Note that the parser is fairly forgiving (see 'What ASN.1 parser is used'
   below), so this should not be regarded as a stamp of approval.  For a
-  more rigorous validation, use a tool such as 'smilint', or the on-line
-  interface at http://wwwsnmp.cs.utwente.nl/ietf/mibs/validate/
+  more rigorous validation, use a tool such as 'smilint', which is part of
+  libsmi (https://www.ibr.cs.tu-bs.de/projects/libsmi/).
 
     The second type of "MIB compiler" is one to turn a MIB specification
   into C code, specifically one designed to aid agent implementation.  The
@@ -1911,10 +1896,10 @@ How can I get more information about problems with MIB files?
   There are other '-P' options to control various aspects of MIB parsing.
   See the 'snmptranslate(1)' and 'snmpcmd(1)' man pages for more details,
   or the tutorial at
-	http://www.net-snmp.org/tutorial-5/commands/snmptranslate.html
+	http://www.net-snmp.org/wiki/index.php/TUT:snmptranslate
 
-  For a more rigorous validation, use a tool such as 'smilint', or the
-  on-line interface at http://wwwsnmp.cs.utwente.nl/ietf/mibs/validate/
+  For a more rigorous validation, use a tool such as 'smilint', which is
+  part of libsmi (https://www.ibr.cs.tu-bs.de/projects/libsmi/).
 
 
 
@@ -2238,7 +2223,8 @@ What is the purpose of 'dlmod'?
   module(s) to load are specified in the configuration file, and the agent
   locates the files listed, and merges them in at run time.
 
-  See http://www.net-snmp.org/tutorial-5/toolkit/dlmod/ for more information.
+  For more information, see
+  http://www.net-snmp.org/wiki/index.php/TUT:Writing_a_Dynamically_Loadable_Object
 
 
 
@@ -3318,7 +3304,7 @@ How can I compile the project to use static linking?
   debugging), and to link to a non-installed build directory, try the
   following Makefile fragment:
                                                                                 
-     NETSNMPDIR=/usr/local/build/snmp/full-clean-cvs-V5-1-patches
+     NETSNMPDIR=/usr/local/build/snmp/net-snmp
      NETSNMPCONFIG=$(NETSNMPDIR)/net-snmp-config
 
      NETSNMPBASECFLAGS := $(shell $(NETSNMPCONFIG) --base-cflags)
@@ -3495,8 +3481,8 @@ Why doesn't mib2c like the MIB file I'm giving it?
 
     Another possibility is that the MIB may contain syntax errors.
   Try running it through 'snmptranslate' or a dedicated SMI
-  validation tool (such as 'smilint' or the on-line interface at
-  http://wwwsnmp.cs.utwente.nl/ietf/mibs/validate/)
+  validation tool such as 'smilint', which is part of libsmi
+  (https://www.ibr.cs.tu-bs.de/projects/libsmi/).
 
 
 

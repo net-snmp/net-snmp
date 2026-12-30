@@ -23,6 +23,8 @@ netsnmp_feature_require(table_tdata);
 netsnmp_feature_require(check_vb_type_and_max_size);
 netsnmp_feature_require(check_vb_oid);
 netsnmp_feature_require(table_tdata_extract_table);
+netsnmp_feature_require(table_tdata_remove_row);
+netsnmp_feature_require(tdata_unregister);
 #ifndef NETSNMP_NO_WRITE_SUPPORT
 netsnmp_feature_require(table_tdata_insert_row);
 netsnmp_feature_require(iquery_pdu_session);
@@ -73,10 +75,29 @@ initialize_table_alarmTable(void)
 }
 
 
+void            alarmTable_removeEntry(netsnmp_tdata *table_data,
+                                       netsnmp_tdata_row *row);
+
 void shutdown_alarmTable(void)
 {
-    netsnmp_tdata_unregister(alarm_reg);
-    netsnmp_table_registration_info_free(alarm_info);
+    if (alarm_data) {
+        netsnmp_tdata_row *row;
+
+        while ((row = netsnmp_tdata_row_first(alarm_data)) != NULL)
+            alarmTable_removeEntry(alarm_data, row);
+    }
+    if (alarm_reg) {
+        netsnmp_tdata_unregister(alarm_reg);
+        alarm_reg = NULL;
+    }
+    if (alarm_info) {
+        netsnmp_table_registration_info_free(alarm_info);
+        alarm_info = NULL;
+    }
+    if (alarm_data) {
+        SNMP_FREE(alarm_data->name);
+        SNMP_FREE(alarm_data);
+    }
 }
 
 
@@ -141,18 +162,33 @@ struct alarmTable_entry {
     long            old_alarmStatus;
 
     int             valid;
+    int             in_use;
+    int             deleted;
+    unsigned int    oneshot_reg;
     unsigned int    alarm_reg;
     netsnmp_session *session;
     u_long          last_abs_value;
     ALARM_TYPE_T    prev_alarm;        /* NOTHING | RISING | FALLING */
 };
 
+void            alarmTable_enable(struct alarmTable_entry *entry);
+void            alarmTable_disable(struct alarmTable_entry *entry);
+
+static void
+alarmTable_freeEntry(struct alarmTable_entry *entry)
+{
+    if (!entry)
+        return;
+
+    alarmTable_disable(entry);
+    SNMP_FREE(entry);       /* XXX - release any other internal resources */
+}
 
 void
 alarmTable_run( unsigned int reg, void *clientarg)
 {
     struct alarmTable_entry *entry = (struct alarmTable_entry *)clientarg;
-    netsnmp_variable_list *var;
+    netsnmp_variable_list *var = NULL;
     u_long new_value;
     int rc;
 
@@ -160,6 +196,13 @@ alarmTable_run( unsigned int reg, void *clientarg)
         snmp_alarm_unregister( reg );
         return;
     }
+    if (reg == entry->oneshot_reg)
+        entry->oneshot_reg = 0;
+    if (entry->deleted)
+        return;
+
+    entry->in_use++;
+
     /*
      * Retrieve the requested MIB value(s)...
      */
@@ -167,7 +210,7 @@ alarmTable_run( unsigned int reg, void *clientarg)
     var = (netsnmp_variable_list *)SNMP_MALLOC_TYPEDEF( netsnmp_variable_list );
     if (!var) {
         snmp_log(LOG_ERR,"failed to create alarmTable query varbind");
-        return;
+        goto out;
     }
     snmp_set_var_objid( var, entry->alarmVariable,
                              entry->alarmVariable_len );
@@ -175,11 +218,12 @@ alarmTable_run( unsigned int reg, void *clientarg)
     rc = netsnmp_query_get(  var, entry->session );
     if ( rc != SNMP_ERR_NOERROR ) {
         DEBUGMSGTL(( "rmon:alarmTable", "alarmVariable query failed (%d)\n", rc));
-        snmp_free_varbind(var);
-        return;
+        goto out;
     }
+    if (entry->deleted)
+        goto out;
 
-	switch (var->type) {
+    switch (var->type) {
     case ASN_INTEGER:
     case ASN_COUNTER:
     case ASN_TIMETICKS:
@@ -189,8 +233,7 @@ alarmTable_run( unsigned int reg, void *clientarg)
         break;
     default:
         DEBUGMSGTL(("rmon:alarmTable", "invalid type (%d)\n", var->type));
-        snmp_free_varbind(var);
-        return ;
+        goto out;
     }
 
     DEBUGMSGTL(("rmon:alarmTable", "alarmIndex.%ld last value (%ld)\n", entry->alarmIndex, entry->last_abs_value));
@@ -209,10 +252,12 @@ alarmTable_run( unsigned int reg, void *clientarg)
                                                  entry->alarmSampleType, 
                                                  entry->alarmValue,
                                                  entry->alarmRisingThreshold,
-                                                 "Rising"))
-            entry->prev_alarm = ALARM_RISING;
-        else 
+                                                 "Rising")) {
+            if (!entry->deleted)
+                entry->prev_alarm = ALARM_RISING;
+        } else {
             snmp_log(LOG_ERR,"failed to send rising alarm\n");
+        }
     }
     else if (ALARM_FALLING != entry->prev_alarm &&
              entry->alarmValue <= entry->alarmFallingThreshold) {
@@ -223,35 +268,37 @@ alarmTable_run( unsigned int reg, void *clientarg)
                                                       entry->alarmSampleType,
                                                       entry->alarmValue,
                                                       entry->alarmFallingThreshold,
-                                                      "Falling"))
-            entry->prev_alarm = ALARM_FALLING;
-        else 
+                                                      "Falling")) {
+            if (!entry->deleted)
+                entry->prev_alarm = ALARM_FALLING;
+        } else {
             snmp_log(LOG_ERR,"failed to send falling alarm\n");
+        }
     }
     else
         DEBUGMSGTL(("rmon:alarmTable", "no alarm sent\n"));
 
+out:
     snmp_free_varbind(var);
+    if (--entry->in_use == 0 && entry->deleted)
+        alarmTable_freeEntry(entry);
 }
 
 void
 alarmTable_enable( struct alarmTable_entry *entry )
 {
-    if (!entry)
+    if (!entry || entry->deleted)
         return;
 
     DEBUGMSGTL(( "rmon:alarmTable", "alarmTable_enable called.\n"));
-    if (entry->alarm_reg) {
-        snmp_alarm_unregister( entry->alarm_reg );
-        entry->alarm_reg = 0;
-    }
+    alarmTable_disable(entry);
 
     if (entry->alarmInterval) {
         /*
          * register once to run ASAP, and another to run
          * at the trigger frequency
          */
-        snmp_alarm_register(0, 0, alarmTable_run, entry );
+        entry->oneshot_reg = snmp_alarm_register(0, 0, alarmTable_run, entry);
         entry->alarm_reg = snmp_alarm_register(
                            entry->alarmInterval, SA_REPEAT,
                            alarmTable_run, entry );
@@ -265,6 +312,10 @@ alarmTable_disable( struct alarmTable_entry *entry )
         return;
 
     DEBUGMSGTL(( "rmon:alarmTable", "alarmTable_disable called.\n"));
+    if (entry->oneshot_reg) {
+        snmp_alarm_unregister(entry->oneshot_reg);
+        entry->oneshot_reg = 0;
+    }
     if (entry->alarm_reg) {
         snmp_alarm_unregister( entry->alarm_reg );
         entry->alarm_reg = 0;
@@ -323,7 +374,10 @@ alarmTable_removeEntry(netsnmp_tdata * table_data, netsnmp_tdata_row * row)
         netsnmp_tdata_remove_and_delete_row(table_data, row);
     if (entry) {
         alarmTable_disable(entry);
-        SNMP_FREE(entry);       /* XXX - release any other internal resources */
+        if (entry->in_use > 0)
+            entry->deleted = 1;
+        else
+            alarmTable_freeEntry(entry);
     }
 }
 
@@ -351,9 +405,14 @@ alarmTable_handler(netsnmp_mib_handler *handler,
          */
     case MODE_GET:
         for (request = requests; request; request = request->next) {
+            if (request->processed)
+                continue;
+
             table_entry = (struct alarmTable_entry *)
                 netsnmp_tdata_extract_entry(request);
             table_info = netsnmp_extract_table_info(request);
+            if (!table_entry || !table_info)
+                continue;
 
             switch (table_info->colnum) {
             case COLUMN_ALARMINDEX:
@@ -422,9 +481,14 @@ alarmTable_handler(netsnmp_mib_handler *handler,
          */
     case MODE_SET_RESERVE1:
         for (request = requests; request; request = request->next) {
+            if (request->processed)
+                continue;
+
             table_entry = (struct alarmTable_entry *)
                 netsnmp_tdata_extract_entry(request);
             table_info = netsnmp_extract_table_info(request);
+            if (!table_info)
+                continue;
 
             switch (table_info->colnum) {
             case COLUMN_ALARMINTERVAL:
@@ -533,9 +597,14 @@ alarmTable_handler(netsnmp_mib_handler *handler,
 
     case MODE_SET_RESERVE2:
         for (request = requests; request; request = request->next) {
+            if (request->processed)
+                continue;
+
             table_row = netsnmp_tdata_extract_row(request);
             table_data = netsnmp_tdata_extract_table(request);
             table_info = netsnmp_extract_table_info(request);
+            if (!table_info || !table_info->indexes)
+                continue;
 
             switch (table_info->colnum) {
             case COLUMN_ALARMINTERVAL:
@@ -568,11 +637,16 @@ alarmTable_handler(netsnmp_mib_handler *handler,
 
     case MODE_SET_FREE:
         for (request = requests; request; request = request->next) {
+            if (request->processed)
+                continue;
+
             table_entry = (struct alarmTable_entry *)
                 netsnmp_tdata_extract_entry(request);
             table_row = netsnmp_tdata_extract_row(request);
             table_data = netsnmp_tdata_extract_table(request);
             table_info = netsnmp_extract_table_info(request);
+            if (!table_info)
+                continue;
 
             switch (table_info->colnum) {
             case COLUMN_ALARMINTERVAL:
@@ -586,6 +660,7 @@ alarmTable_handler(netsnmp_mib_handler *handler,
             case COLUMN_ALARMOWNER:
             case COLUMN_ALARMSTATUS:
                 if (table_entry && !table_entry->valid) {
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
                 }
                 break;
@@ -595,9 +670,14 @@ alarmTable_handler(netsnmp_mib_handler *handler,
 
     case MODE_SET_ACTION:
         for (request = requests; request; request = request->next) {
+            if (request->processed)
+                continue;
+
             table_entry = (struct alarmTable_entry *)
                 netsnmp_tdata_extract_entry(request);
             table_info = netsnmp_extract_table_info(request);
+            if (!table_entry || !table_info)
+                continue;
 
             switch (table_info->colnum) {
             case COLUMN_ALARMINTERVAL:
@@ -607,6 +687,11 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                     *request->requestvb->val.integer;
                 break;
             case COLUMN_ALARMVARIABLE:
+                memcpy(table_entry->old_alarmVariable,
+                       table_entry->alarmVariable,
+                       sizeof(table_entry->old_alarmVariable));
+                table_entry->old_alarmVariable_len =
+                    table_entry->alarmVariable_len;
                 table_entry->alarmVariable_len =
                     request->requestvb->val_len / sizeof(oid);
                 memset(table_entry->alarmVariable, 0,
@@ -675,17 +760,23 @@ alarmTable_handler(netsnmp_mib_handler *handler,
 
     case MODE_SET_UNDO:
         for (request = requests; request; request = request->next) {
+            if (request->processed)
+                continue;
+
             table_entry = (struct alarmTable_entry *)
                 netsnmp_tdata_extract_entry(request);
             table_row = netsnmp_tdata_extract_row(request);
             table_data = netsnmp_tdata_extract_table(request);
             table_info = netsnmp_extract_table_info(request);
+            if (!table_info)
+                continue;
 
             switch (table_info->colnum) {
             case COLUMN_ALARMINTERVAL:
                 if (table_entry && !table_entry->valid) {
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
-                } else {
+                } else if (table_entry) {
                     table_entry->alarmInterval =
                         table_entry->old_alarmInterval;
                     table_entry->old_alarmInterval = 0;
@@ -693,8 +784,9 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                 break;
             case COLUMN_ALARMVARIABLE:
                 if (table_entry && !table_entry->valid) {
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
-                } else {
+                } else if (table_entry) {
                     memcpy(table_entry->alarmVariable,
                            table_entry->old_alarmVariable,
                            sizeof(table_entry->alarmVariable));
@@ -706,8 +798,9 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                 break;
             case COLUMN_ALARMSAMPLETYPE:
                 if (table_entry && !table_entry->valid) {
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
-                } else {
+                } else if (table_entry) {
                     table_entry->alarmSampleType =
                         table_entry->old_alarmSampleType;
                     table_entry->old_alarmSampleType = 0;
@@ -715,8 +808,9 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                 break;
             case COLUMN_ALARMSTARTUPALARM:
                 if (table_entry && !table_entry->valid) {
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
-                } else {
+                } else if (table_entry) {
                     table_entry->alarmStartupAlarm =
                         table_entry->old_alarmStartupAlarm;
                     table_entry->old_alarmStartupAlarm = 0;
@@ -724,8 +818,9 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                 break;
             case COLUMN_ALARMRISINGTHRESHOLD:
                 if (table_entry && !table_entry->valid) {
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
-                } else {
+                } else if (table_entry) {
                     table_entry->alarmRisingThreshold =
                         table_entry->old_alarmRisingThreshold;
                     table_entry->old_alarmRisingThreshold = 0;
@@ -733,8 +828,9 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                 break;
             case COLUMN_ALARMFALLINGTHRESHOLD:
                 if (table_entry && !table_entry->valid) {
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
-                } else {
+                } else if (table_entry) {
                     table_entry->alarmFallingThreshold =
                         table_entry->old_alarmFallingThreshold;
                     table_entry->old_alarmFallingThreshold = 0;
@@ -742,8 +838,9 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                 break;
             case COLUMN_ALARMRISINGEVENTINDEX:
                 if (table_entry && !table_entry->valid) {
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
-                } else {
+                } else if (table_entry) {
                     table_entry->alarmRisingEventIndex =
                         table_entry->old_alarmRisingEventIndex;
                     table_entry->old_alarmRisingEventIndex = 0;
@@ -751,8 +848,9 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                 break;
             case COLUMN_ALARMFALLINGEVENTINDEX:
                 if (table_entry && !table_entry->valid) {
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
-                } else {
+                } else if (table_entry) {
                     table_entry->alarmFallingEventIndex =
                         table_entry->old_alarmFallingEventIndex;
                     table_entry->old_alarmFallingEventIndex = 0;
@@ -760,8 +858,9 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                 break;
             case COLUMN_ALARMOWNER:
                 if (table_entry && !table_entry->valid) {
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
-                } else {
+                } else if (table_entry) {
                     memcpy(table_entry->alarmOwner,
                            table_entry->old_alarmOwner,
                            sizeof(table_entry->alarmOwner));
@@ -773,8 +872,9 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                 break;
             case COLUMN_ALARMSTATUS:
                 if (table_entry && !table_entry->valid) {
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
-                } else {
+                } else if (table_entry) {
                     table_entry->alarmStatus =
                         table_entry->old_alarmStatus;
                     table_entry->old_alarmStatus = 0;
@@ -786,9 +886,14 @@ alarmTable_handler(netsnmp_mib_handler *handler,
 
     case MODE_SET_COMMIT:
         for (request = requests; request; request = request->next) {
+            if (request->processed)
+                continue;
+
             table_entry = (struct alarmTable_entry *)
                 netsnmp_tdata_extract_entry(request);
             table_info = netsnmp_extract_table_info(request);
+            if (!table_entry || !table_info)
+                continue;
 
             switch (table_info->colnum) {
             case COLUMN_ALARMINTERVAL:
@@ -807,9 +912,11 @@ alarmTable_handler(netsnmp_mib_handler *handler,
             case COLUMN_ALARMSTATUS:
                 switch (*request->requestvb->val.integer) {
                 case RMON1_ENTRY_VALID:
+                    table_entry->valid = 1;
                     alarmTable_enable( table_entry );
                     break;
                 case RMON1_ENTRY_UNDER_CREATION:
+                    table_entry->valid = 1;
                     alarmTable_disable( table_entry );
 #if 0
                     table_entry->session = (netsnmp_session *)
@@ -831,7 +938,7 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                         if (NULL == sess) {
                             config_perror
                                 ("You must specify a default user name using the agentSecName token\n");
-                            return SNMP_ERR_NOERROR;
+                            break;
                         }
                     }
 #endif
@@ -839,7 +946,12 @@ alarmTable_handler(netsnmp_mib_handler *handler,
                 case RMON1_ENTRY_INVALID:
                     table_row = netsnmp_tdata_extract_row(request);
                     table_data = netsnmp_tdata_extract_table(request);
+                    netsnmp_remove_tdata_row(request, table_row);
                     alarmTable_removeEntry(table_data, table_row);
+                    break;
+                default:
+                    table_entry->valid = 1;
+                    break;
                 }
                 break;
             }

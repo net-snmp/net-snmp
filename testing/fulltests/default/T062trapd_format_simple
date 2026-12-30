@@ -73,7 +73,19 @@ CHECKTRAPD "first_var\|------------------------------[^-].*second_var"
 CHECKFILE $TRAPHANDLE_LOGFILE "EXEC:\[.*\]\[.*\]"
 CHECKFILE $TRAPHANDLE_LOGFILE "first_var;.*second_var"
 
-# 2) Send an SNMPv1 enterprise-specific trap to exercise realloc_format_plain_trap()
+# Verify that newlines in string values are not copied into the log file or into
+# the trap handler input, neither with nor without a display hint.
+NEWLINE_VAL="multi_start
+injected_line"
+# CAPTURE does not preserve newlines in arguments.
+snmptrap -Ci -t $SNMP_SLEEP -v 2c -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPTRAPD_PORT 42 .1.3.6.1.6.3.1.1.5.1 .1.3.6.1.2.1.1.4.0 s "$NEWLINE_VAL" .1.3.6.1.4.1.8072.9999.1.0 s "$NEWLINE_VAL" .1.3.6.1.2.1.1.6.0 s newline_test_end >/dev/null 2>&1
+
+WAITFOR "newline_test_end" $SNMP_SNMPTRAPD_LOG_FILE
+WAITFOR "newline_test_end" $TRAPHANDLE_LOGFILE
+CHECKTRAPD "multi_start.injected_line.*multi_start.injected_line"
+CHECKFILE $TRAPHANDLE_LOGFILE "multi_start.injected_line.*multi_start.injected_line"
+
+# 3) Send an SNMPv1 enterprise-specific trap to exercise realloc_format_plain_trap()
 # and convert_agent_addr()
 CAPTURE "snmptrap -v 1 -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPTRAPD_PORT .1.3.6.1.4.1.8072.3.2.10 127.0.0.1 6 99 12345 .1.3.6.1.2.1.1.4.0 s v1_plain_trap_val"
 
@@ -82,5 +94,21 @@ CHECKTRAPD "Enterprise Specific Trap \(.99\)"
 CHECKTRAPD "v1_plain_trap_val"
 
 STOPTRAPD
+
+# 4) Restart snmptrapd with -OX and verify formatting of a table OID
+#    containing an unknown nested OID index followed by a trailing varbind.
+if ! ISDEFINED NETSNMP_DISABLE_MIB_LOADING; then
+  TRAPD_FLAGS="-OX"
+  SNMP_SNMPTRAPD_LOG_FILE="${SNMP_TMPDIR}/snmptrapd_ox.log"
+  STARTTRAPD
+
+  CAPTURE "snmptrap -Ci -t $SNMP_SLEEP -v 2c -c $TESTCOMMUNITY $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPTRAPD_PORT 42 .1.3.6.1.6.3.1.1.5.1 .1.3.6.1.6.3.16.1.5.2.1.6.1.118.3.7.1.2 i 1 .1.3.6.1.2.1.1.4.0 s after_ox_var"
+
+  WAITFOR "after_ox_var" $SNMP_SNMPTRAPD_LOG_FILE
+  CHECKTRAPD "vacmViewTreeFamilyStatus.*\[\.7\.1\.2\]"
+  CHECKTRAPD "sysContact\.0 = STRING: after_ox_var"
+
+  STOPTRAPD
+fi
 
 FINISHED

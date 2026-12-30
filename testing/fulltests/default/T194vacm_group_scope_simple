@@ -1,0 +1,145 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER Access directives for a user do not affect other group members
+
+SKIPIF NETSNMP_DISABLE_SET_SUPPORT
+SKIPIF NETSNMP_NO_WRITE_SUPPORT
+SKIPIFNOT USING_SNMPV3_USMUSER_MODULE
+SKIPIFNOT USING_MIBII_VACM_CONF_MODULE
+SKIPIFNOT USING_MIBII_SYSTEM_MIB_MODULE
+SKIPIFNOT NETSNMP_CAN_DO_CRYPTO
+SKIPIFNOT NETSNMP_ENABLE_SCAPI_AUTHPRIV
+
+SNMPGET="${SNMP_UPDIR}/apps/snmpget"
+SNMPSET="${SNMP_UPDIR}/apps/snmpset"
+[ -x "$SNMPGET" ] && [ -x "$SNMPSET" ] || SKIP "snmpget/snmpset not compiled"
+
+#
+# Begin test
+#
+
+DEFSECURITYLEVEL=authPriv
+. ./Sv3usmconfigagent
+
+for u in dave erin fay gus hank ivy jane karl lena; do
+    CONFIGAGENT createUser $u $DEFAUTHTYPE ${u}_authpass $DEFPRIVTYPE ${u}_privpass
+done
+
+# 1) dave and erin share an admin-defined group; rwuser dave must not grant
+#    write access to erin (nor bypass group "staff" for dave).
+CONFIGAGENT view sysdescr included .1.3.6.1.2.1.1.1
+CONFIGAGENT group staff usm dave
+CONFIGAGENT group staff usm erin
+CONFIGAGENT 'access staff "" usm auth exact sysdescr none none'
+CONFIGAGENT rwuser dave priv
+
+# 2) Admin-defined group literally named grpfay must not be hijacked by rwuser.
+CONFIGAGENT group grpfay usm fay
+CONFIGAGENT 'access grpfay "" usm auth exact sysdescr none none'
+CONFIGAGENT rwuser fay priv
+CONFIGAGENT group grpfay usm gus
+
+# 3) Simple group grphank shared via subsequent "group" must not be reused.
+CONFIGAGENT rouser hank auth .1.3.6.1.2.1.1.1
+CONFIGAGENT group grphank usm ivy
+CONFIGAGENT rwuser hank priv
+
+# 4) Multiple simple directives for the same user without "group" reuse one group.
+CONFIGAGENT rouser jane auth .1.3.6.1.2.1.1.1
+CONFIGAGENT rwuser jane priv .1.3.6.1.2.1.1.5
+
+# 5) authuser must also not hijack an admin-defined group.
+CONFIGAGENT group staff2 usm karl
+CONFIGAGENT group staff2 usm lena
+CONFIGAGENT 'access staff2 "" usm auth exact sysdescr none none'
+CONFIGAGENT authuser read,write karl priv
+
+STARTAGENT
+
+AGENT="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+SYSDESCR=.1.3.6.1.2.1.1.1.0
+SYSNAME=.1.3.6.1.2.1.1.5.0
+
+CRED() {
+    echo "-u $1 -l ${2:-authPriv} -a $DEFAUTHTYPE -A ${1}_authpass -x $DEFPRIVTYPE -X ${1}_privpass"
+}
+
+# Verify expected config warnings without config errors
+CHECKAGENT 'user "dave" is already a member of group "staff"'
+CHECKAGENT 'user "fay" is already a member of group "grpfay"'
+CHECKAGENT 'user "hank" is already a member of group "grphank"'
+CHECKAGENT 'user "karl" is already a member of group "staff2"'
+CHECKAGENTCOUNT 0 'user "jane" is already a member'
+CHECKAGENTCOUNT 0 ": Error:"
+
+# 1) staff group isolation (rwuser)
+CAPTURE "snmpget -On $SNMP_FLAGS -v 3 `CRED erin` $AGENT $SYSDESCR"
+CHECK "$SYSDESCR = STRING:"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED erin` $AGENT $SYSNAME s changed_erin"
+CHECK "Error in packet"
+CHECK "noAccess"
+CAPTURE "snmpget -On $SNMP_FLAGS -v 3 `CRED dave` $AGENT $SYSDESCR"
+CHECK "$SYSDESCR = STRING:"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED dave` $AGENT $SYSNAME s changed_dave"
+CHECK "Error in packet"
+CHECK "noAccess"
+
+# 2) grpfay literal group name isolation
+CAPTURE "snmpget -On $SNMP_FLAGS -v 3 `CRED gus` $AGENT $SYSDESCR"
+CHECK "$SYSDESCR = STRING:"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED gus` $AGENT $SYSNAME s changed_gus"
+CHECK "Error in packet"
+CHECK "noAccess"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED fay` $AGENT $SYSNAME s changed_fay"
+CHECK "Error in packet"
+CHECK "noAccess"
+
+# 3) rouser hank + group grphank ivy + rwuser hank isolation
+CAPTURE "snmpget -On $SNMP_FLAGS -v 3 `CRED ivy` $AGENT $SYSDESCR"
+CHECK "$SYSDESCR = STRING:"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED ivy` $AGENT $SYSNAME s changed_ivy"
+CHECK "Error in packet"
+CHECK "noAccess"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED hank` $AGENT $SYSNAME s changed_hank"
+CHECK "Error in packet"
+CHECK "noAccess"
+
+# 4) rouser + rwuser reuse for jane (auth read sysDescr, priv write sysName)
+CAPTURE "snmpget -On $SNMP_FLAGS -v 3 `CRED jane authNoPriv` $AGENT $SYSDESCR"
+CHECK "$SYSDESCR = STRING:"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED jane authNoPriv` $AGENT $SYSNAME s changed_jane_auth"
+CHECK "Error in packet"
+CHECK "noAccess"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED jane authPriv` $AGENT $SYSNAME s changed_jane_priv"
+CHECK "$SYSNAME = STRING: .*changed_jane_priv"
+
+# 5) staff2 group isolation (authuser)
+CAPTURE "snmpget -On $SNMP_FLAGS -v 3 `CRED lena` $AGENT $SYSDESCR"
+CHECK "$SYSDESCR = STRING:"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED lena` $AGENT $SYSNAME s changed_lena"
+CHECK "Error in packet"
+CHECK "noAccess"
+CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED karl` $AGENT $SYSNAME s changed_karl"
+CHECK "Error in packet"
+CHECK "noAccess"
+
+# 6) SIGHUP reload after removing dave from staff activates rwuser dave without affecting erin
+if ISDEFINED HAVE_SIGHUP; then
+    grep -v '^group staff usm dave$' "$SNMP_CONFIG_FILE" > "$SNMP_TMPDIR/snmpd.conf.new"
+    mv "$SNMP_TMPDIR/snmpd.conf.new" "$SNMP_CONFIG_FILE"
+    HUPAGENT
+    CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED dave` $AGENT $SYSNAME s changed_dave_hup"
+    CHECK "$SYSNAME = STRING: .*changed_dave_hup"
+    CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED erin` $AGENT $SYSNAME s changed_erin_hup"
+    CHECK "Error in packet"
+    CHECK "noAccess"
+fi
+
+STOPAGENT
+
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "Sanitizer"
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "runtime error"
+
+FINISHED

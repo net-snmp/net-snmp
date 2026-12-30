@@ -127,7 +127,6 @@ init_pingResultsTable(void)
 void
 parse_pingResultsTable(const char *token, char *line)
 {
-    size_t          tmpint;
     struct pingResultsTable_data *StorageTmp =
         SNMP_MALLOC_STRUCT(pingResultsTable_data);
 
@@ -160,12 +159,11 @@ parse_pingResultsTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->pingResultsOperStatus, &tmpint);
+        read_config_read_data_long(line, &StorageTmp->pingResultsOperStatus);
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->pingResultsIpTargetAddressType,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->
+                                   pingResultsIpTargetAddressType);
     line =
         read_config_read_data(ASN_OCTET_STR, line,
                               &StorageTmp->pingResultsIpTargetAddress,
@@ -178,25 +176,23 @@ parse_pingResultsTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingResultsMinRtt, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingResultsMinRtt);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingResultsMaxRtt, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingResultsMaxRtt);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingResultsAverageRtt, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingResultsAverageRtt);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingResultsProbeResponses,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingResultsProbeResponses);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingResultsSendProbes, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingResultsSendProbes);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingResultsRttSumOfSquares,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingResultsRttSumOfSquares);
     line =
         read_config_read_data(ASN_OCTET_STR, line,
                               &StorageTmp->pingResultsLastGoodProbe,
@@ -229,6 +225,7 @@ store_pingResultsTable(int majorID, int minorID, void *serverarg,
                        void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
     struct pingResultsTable_data *StorageTmp;
     struct header_complex_index *hcindex;
@@ -248,63 +245,71 @@ store_pingResultsTable(int majorID, int minorID, void *serverarg,
 
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingCtlOwnerIndex,
-                                       &StorageTmp->pingCtlOwnerIndexLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                        &StorageTmp->pingCtlOwnerIndex,
+                                        &StorageTmp->pingCtlOwnerIndexLen);
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingCtlTestName,
-                                       &StorageTmp->pingCtlTestNameLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->pingCtlTestName,
+                                        &StorageTmp->pingCtlTestNameLen);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->pingResultsOperStatus,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->pingResultsOperStatus);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       pingResultsIpTargetAddressType,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             pingResultsIpTargetAddressType);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       pingResultsIpTargetAddress,
-                                       &StorageTmp->
-                                       pingResultsIpTargetAddressLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->
+                                        pingResultsIpTargetAddress,
+                                        &StorageTmp->
+                                        pingResultsIpTargetAddressLen);
 
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->pingResultsMinRtt,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->pingResultsMinRtt);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->pingResultsMaxRtt,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->pingResultsMaxRtt);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->pingResultsAverageRtt,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              pingResultsAverageRtt);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       pingResultsProbeResponses, NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              pingResultsProbeResponses);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->pingResultsSendProbes,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              pingResultsSendProbes);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       pingResultsRttSumOfSquares,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              pingResultsRttSumOfSquares);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       pingResultsLastGoodProbe,
-                                       &StorageTmp->
-                                       pingResultsLastGoodProbeLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->
+                                        pingResultsLastGoodProbe,
+                                        &StorageTmp->
+                                        pingResultsLastGoodProbeLen);
 
-            snmpd_store_config(line);
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR,
+                         "store_pingResultsTable: line buffer too small\n");
         }
     }
     DEBUGMSGTL(("pingResultsTable", "done.\n"));

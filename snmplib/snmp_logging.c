@@ -1078,6 +1078,8 @@ netsnmp_remove_loghandler( netsnmp_log_handler *logh )
     if (!logh)
         return 0;
 
+    netsnmp_disable_this_loghandler(logh);
+
     if (logh->prev)
         logh->prev->next = logh->next;
     else

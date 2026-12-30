@@ -58,7 +58,8 @@ netsnmp_arch_swrun_container_load( netsnmp_container *container, u_int flags)
     FILE                *fp;
     int                  pid, i, ret;
     unsigned long long   cpu;
-    char                 buf[BUFSIZ], buf2[BUFSIZ], *cp, *cp1;
+    char                 buf[BUFSIZ], buf2[BUFSIZ], *cp;
+    size_t               nread;
     netsnmp_swrun_entry *entry;
     
     procdir = opendir("/proc");
@@ -166,20 +167,18 @@ netsnmp_arch_swrun_container_load( netsnmp_container *container, u_int flags)
             netsnmp_swrun_entry_free(entry);
             continue; /* file (process) probably went away */
 	}
-        if (fgets( buf, BUFSIZ-1, fp ) == NULL) {
-            fclose(fp);
+        nread = fread( buf, 1, sizeof(buf) - 1, fp );
+        fclose(fp);
+        if (nread == 0) {
             netsnmp_swrun_entry_free(entry);
             continue;
         }
-        fclose(fp);
+        buf[nread] = '\0';
 
-        cp = buf;
-        while ( ' ' != *(cp++))    /* Skip first field */
-            ;
-        cp1 = cp;                  /* Skip second field */
-        while (*cp1) {
-            if (*cp1 == ')') cp = cp1;
-            cp1++;
+        cp = strrchr( buf, ')' );
+        if (!cp || cp[1] != ' ' || cp[2] == '\0') {
+            netsnmp_swrun_entry_free(entry);
+            continue;
         }
         cp += 2;
         
@@ -196,23 +195,41 @@ netsnmp_arch_swrun_container_load( netsnmp_container *container, u_int flags)
                    break;
         }
         for (i=11; i; i--) {   /* Skip STATUS + 10 fields */
-            while (' ' != *(++cp))
-                ;
+            cp = strchr(cp, ' ');
+            if (!cp || cp[1] == '\0') {
+                cp = NULL;
+                break;
+            }
             cp++;
         }
+        if (!cp) {
+            netsnmp_swrun_entry_free(entry);
+            continue;
+        }
         cpu  = atol( cp );                     /*  utime */
-        while ( ' ' != *(++cp))
-            ;
+        cp = strchr(cp, ' ');
+        if (!cp || cp[1] == '\0') {
+            netsnmp_swrun_entry_free(entry);
+            continue;
+        }
+        cp++;
         cpu += atol( cp );                     /* +stime */
         entry->hrSWRunPerfCPU  = cpu * 100 / sc_clk_tck;
 
         for (i=9; i; i--) {   /* Skip stime + 8 fields */
-            while (' ' != *(++cp))
-                ;
+            cp = strchr(cp, ' ');
+            if (!cp || cp[1] == '\0') {
+                cp = NULL;
+                break;
+            }
             cp++;
         }
-        entry->hrSWRunPerfMem  = atol( cp );       /* rss   */
-        entry->hrSWRunPerfMem *= (pagesize/1024);  /* in kB */
+        if (!cp) {
+            netsnmp_swrun_entry_free(entry);
+            continue;
+        }
+        entry->hrSWRunPerfMem =
+            netsnmp_swrun_pages_to_kb(strtoll(cp, NULL, 10), pagesize); /* kB */
         CONTAINER_INSERT(container, entry);
     }
     closedir( procdir );

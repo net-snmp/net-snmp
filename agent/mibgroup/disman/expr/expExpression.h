@@ -10,6 +10,7 @@
 #define EXP_FLAG_FIXED   0x02    /* for snmpd.conf persistence   */
 #define EXP_FLAG_VALID   0x04    /* for row creation/undo        */
 #define EXP_FLAG_SYSUT   0x08    /* sysUpTime.0 discontinuity    */
+#define EXP_FLAG_DEFER   0x10    /* defer enable past read_conf  */
 
     /*
      * Standard lengths for various Expression-MIB OCTET STRING objects:
@@ -52,7 +53,10 @@ struct expExpression {
     oid             expErrorInstance[ MAX_OID_LEN ];
     size_t          expErrorInst_len;
 
+    unsigned int    oneshot_reg;
     unsigned int    alarm;
+    int             in_use;
+    int             deleted;
     netsnmp_session *session;
     netsnmp_variable_list *pvars;  /* expPrefix values */
     long            sysUpTime;
@@ -82,7 +86,9 @@ struct expExpression *expExpression_getFirstEntry( void );
 struct expExpression *expExpression_getNextEntry(const char *, const char *);
 
 void                  expExpression_enable(  struct expExpression *);
+void                  expExpression_enable_deferred(struct expExpression *);
 void                  expExpression_disable( struct expExpression *);
+void                  expExpression_release( struct expExpression *);
 
 void                  expExpression_getData(   unsigned int, void *);
 void                  expExpression_evaluate(struct expExpression *);

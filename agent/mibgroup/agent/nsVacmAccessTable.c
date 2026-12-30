@@ -4,6 +4,9 @@
  */
 
 #include <net-snmp/net-snmp-config.h>
+#ifdef HAVE_LIMITS_H
+#include <limits.h>
+#endif
 #include <net-snmp/net-snmp-features.h>
 #include <net-snmp/net-snmp-includes.h>
 #include <net-snmp/library/vacm.h>
@@ -11,9 +14,96 @@
 #include "nsVacmAccessTable.h"
 
 netsnmp_feature_require(check_vb_storagetype);
+
+static int
+_nsVacm_parse_auth_type(const netsnmp_table_request_info *table_info)
+{
+    const netsnmp_variable_list *idx;
+    char atype[20];
+
+    if (!table_info || !table_info->indexes ||
+        !(idx = table_info->indexes->next_variable) ||
+        !(idx = idx->next_variable) || !(idx = idx->next_variable) ||
+        !(idx = idx->next_variable))
+        return -1;
+    if (idx->val_len == 0 || idx->val_len >= sizeof(atype) ||
+        !idx->val.string || memchr(idx->val.string, '\0', idx->val_len) != NULL)
+        return -1;
+
+    memset(atype, 0, sizeof(atype));
+    memcpy(atype, idx->val.string, idx->val_len);
+    return se_find_value_in_slist(VACM_VIEW_ENUM_NAME, atype);
+}
+
 #ifndef NETSNMP_NO_WRITE_SUPPORT
 netsnmp_feature_require(check_vb_type_and_max_size);
-netsnmp_feature_require(table_iterator_insert_context);
+
+static int
+_nsVacm_parse_indexes(const netsnmp_table_request_info *table_info,
+                      char *gName, size_t gName_sz,
+                      char *cPrefix, size_t cPrefix_sz,
+                      int *model, int *level)
+{
+    const netsnmp_variable_list *idx;
+
+    if (!table_info || !table_info->indexes)
+        return -1;
+
+    idx = table_info->indexes;
+    if (idx->val_len == 0 || idx->val_len > VACM_MAX_STRING ||
+        idx->val_len >= gName_sz || !idx->val.string ||
+        memchr(idx->val.string, '\0', idx->val_len) != NULL ||
+        !idx->next_variable)
+        return -1;
+    memcpy(gName, idx->val.string, idx->val_len);
+    gName[idx->val_len] = '\0';
+
+    idx = idx->next_variable;
+    if (idx->val_len > VACM_MAX_STRING || idx->val_len >= cPrefix_sz ||
+        (idx->val_len > 0 &&
+         (!idx->val.string ||
+          memchr(idx->val.string, '\0', idx->val_len) != NULL)) ||
+        !idx->next_variable)
+        return -1;
+    if (idx->val_len > 0)
+        memcpy(cPrefix, idx->val.string, idx->val_len);
+    cPrefix[idx->val_len] = '\0';
+
+    idx = idx->next_variable;
+    if (!idx->val.integer || *idx->val.integer < 0 ||
+        *idx->val.integer > INT_MAX || !idx->next_variable)
+        return -1;
+    *model = (int)*idx->val.integer;
+
+    idx = idx->next_variable;
+    if (!idx->val.integer || *idx->val.integer < 1 ||
+        *idx->val.integer > 3 || !idx->next_variable)
+        return -1;
+    *level = (int)*idx->val.integer;
+
+    return 0;
+}
+
+static struct vacm_accessEntry *
+_nsVacm_find_access_entry(const char *gName, const char *cPrefix,
+                          int model, int level)
+{
+    struct vacm_accessEntry *vp;
+    size_t glen, clen;
+
+    glen = strlen(gName);
+    clen = strlen(cPrefix);
+    vacm_scanAccessInit();
+    while ((vp = vacm_scanAccessNext()) != NULL) {
+        if (vp->securityModel == model && vp->securityLevel == level &&
+            (size_t)(unsigned char)vp->groupName[0] == glen &&
+            memcmp(vp->groupName + 1, gName, glen) == 0 &&
+            (size_t)(unsigned char)vp->contextPrefix[0] == clen &&
+            memcmp(vp->contextPrefix + 1, cPrefix, clen) == 0)
+            return vp;
+    }
+    return NULL;
+}
 #endif /* NETSNMP_NO_WRITE_SUPPORT */
 
 /** Initializes the nsVacmAccessTable module */
@@ -154,13 +244,12 @@ nsVacmAccessTable_handler(netsnmp_mib_handler *handler,
 
     netsnmp_request_info *request;
     netsnmp_table_request_info *table_info;
-    netsnmp_variable_list      *idx;
     struct vacm_accessEntry    *entry;
-    char atype[20];
     int  viewIdx;
 #ifndef NETSNMP_NO_WRITE_SUPPORT
     int  ret;
-    char *gName, *cPrefix;
+    char gName[VACMSTRINGLEN];
+    char cPrefix[VACMSTRINGLEN];
     int  model, level;
 #endif
 
@@ -173,17 +262,8 @@ nsVacmAccessTable_handler(netsnmp_mib_handler *handler,
             entry = (struct vacm_accessEntry *)
                 netsnmp_extract_iterator_context(request);
             table_info = netsnmp_extract_table_info(request);
-            if (!table_info || !table_info->indexes)
-                continue;
-
-            /* Extract the authType token from the list of indexes */
-            idx = table_info->indexes->next_variable->next_variable->next_variable->next_variable;
-            if (idx->val_len >= sizeof(atype))
-                continue;
-            memset(atype, 0, sizeof(atype));
-            memcpy(atype, (char *)idx->val.string, idx->val_len);
-            viewIdx = se_find_value_in_slist(VACM_VIEW_ENUM_NAME, atype);
-            DEBUGMSGTL(("nsVacm", "GET %s (%d)\n", idx->val.string, viewIdx));
+            viewIdx = _nsVacm_parse_auth_type(table_info);
+            DEBUGMSGTL(("nsVacm", "GET (%d)\n", viewIdx));
 
             if (!entry || viewIdx < 0)
                 continue;
@@ -216,11 +296,18 @@ nsVacmAccessTable_handler(netsnmp_mib_handler *handler,
          */
     case MODE_SET_RESERVE1:
         for (request = requests; request; request = request->next) {
-            entry = (struct vacm_accessEntry *)
-                netsnmp_extract_iterator_context(request);
-            table_info = netsnmp_extract_table_info(request);
-            if (!table_info || !table_info->indexes)
+            if (request->processed)
                 continue;
+            table_info = netsnmp_extract_table_info(request);
+            if (_nsVacm_parse_indexes(table_info, gName, sizeof(gName),
+                                      cPrefix, sizeof(cPrefix),
+                                      &model, &level) != 0 ||
+                (viewIdx = _nsVacm_parse_auth_type(table_info)) < 0) {
+                netsnmp_set_request_error(reqinfo, request,
+                                          SNMP_ERR_NOCREATION);
+                return SNMP_ERR_NOERROR;
+            }
+            entry = _nsVacm_find_access_entry(gName, cPrefix, model, level);
             ret = SNMP_ERR_NOERROR;
 
             switch (table_info->colnum) {
@@ -252,19 +339,6 @@ nsVacmAccessTable_handler(netsnmp_mib_handler *handler,
                 if ( ret != SNMP_ERR_NOERROR )
                     break;
 
-                /*
-                 * Extract the authType token from the list of indexes
-                 */
-                idx = table_info->indexes->next_variable->next_variable->next_variable->next_variable;
-                if (idx->val_len >= sizeof(atype))
-                    continue;
-                memset(atype, 0, sizeof(atype));
-                memcpy(atype, (char *)idx->val.string, idx->val_len);
-                viewIdx = se_find_value_in_slist(VACM_VIEW_ENUM_NAME, atype);
-                if ( viewIdx < 0 ) {
-                    ret = SNMP_ERR_NOCREATION;
-                    break;
-                }
                 switch ( *request->requestvb->val.integer ) {
                 case RS_ACTIVE:
                 case RS_NOTINSERVICE:
@@ -290,26 +364,45 @@ nsVacmAccessTable_handler(netsnmp_mib_handler *handler,
 
     case MODE_SET_RESERVE2:
         for (request = requests; request; request = request->next) {
-            entry = (struct vacm_accessEntry *)
-                netsnmp_extract_iterator_context(request);
+            if (request->processed)
+                continue;
             table_info = netsnmp_extract_table_info(request);
+            if (!table_info || !table_info->indexes)
+                continue;
 
             switch (table_info->colnum) {
             case COLUMN_NSVACMACCESSSTATUS:
                 switch (*request->requestvb->val.integer) {
                 case RS_CREATEANDGO:
                 case RS_CREATEANDWAIT:
-                    if (!entry) {
-                         idx = table_info->indexes; gName = (char*)idx->val.string;
-                         idx = idx->next_variable;  cPrefix = (char*)idx->val.string;
-                         idx = idx->next_variable;  model = *idx->val.integer;
-                         idx = idx->next_variable;  level = *idx->val.integer;
-                         entry = vacm_createAccessEntry( gName, cPrefix, model, level );
-                         if (entry) {
-                             entry->storageType = ST_NONVOLATILE;
-                             netsnmp_insert_iterator_context(request, (void*)entry);
-                         }
+                    if (_nsVacm_parse_indexes(table_info,
+                                              gName, sizeof(gName),
+                                              cPrefix, sizeof(cPrefix),
+                                              &model, &level) != 0) {
+                        netsnmp_set_request_error(reqinfo, request,
+                                                  SNMP_ERR_NOCREATION);
+                        return SNMP_ERR_NOERROR;
                     }
+                    entry = _nsVacm_find_access_entry(gName, cPrefix,
+                                                      model, level);
+                    if (!entry) {
+                        entry = vacm_createAccessEntry(gName, cPrefix,
+                                                       model, level);
+                        if (!entry) {
+                            netsnmp_set_request_error(
+                                reqinfo, request,
+                                SNMP_ERR_RESOURCEUNAVAILABLE);
+                            return SNMP_ERR_NOERROR;
+                        }
+                        entry->contextMatch = CONTEXT_MATCH_EXACT;
+                        entry->storageType = ST_NONVOLATILE;
+                        entry->status = RS_NOTREADY;
+                        netsnmp_request_add_list_data(request,
+                            netsnmp_create_data_list("nsVacm:created",
+                                                     (void *)(uintptr_t)1,
+                                                     NULL));
+                    }
+                    break;
                 }
             }
         }
@@ -317,7 +410,19 @@ nsVacmAccessTable_handler(netsnmp_mib_handler *handler,
 
     case MODE_SET_FREE:
     case MODE_SET_UNDO:
-        /* XXX - TODO */
+        for (request = requests; request; request = request->next) {
+            if (request->processed)
+                continue;
+            if (!netsnmp_request_get_list_data(request, "nsVacm:created"))
+                continue;
+            table_info = netsnmp_extract_table_info(request);
+            if (_nsVacm_parse_indexes(table_info, gName, sizeof(gName),
+                                      cPrefix, sizeof(cPrefix),
+                                      &model, &level) == 0 &&
+                _nsVacm_find_access_entry(gName, cPrefix, model, level)) {
+                vacm_destroyAccessEntry(gName, cPrefix, model, level);
+            }
+        }
         break;
 
     case MODE_SET_ACTION:
@@ -326,21 +431,22 @@ nsVacmAccessTable_handler(netsnmp_mib_handler *handler,
 
     case MODE_SET_COMMIT:
         for (request = requests; request; request = request->next) {
-            entry = (struct vacm_accessEntry *)
-                netsnmp_extract_iterator_context(request);
+            if (request->processed)
+                continue;
             table_info = netsnmp_extract_table_info(request);
-            if ( !entry )
-                continue;  /* Shouldn't happen */
+            if (_nsVacm_parse_indexes(table_info, gName, sizeof(gName),
+                                      cPrefix, sizeof(cPrefix),
+                                      &model, &level) != 0)
+                continue;
+            /* Re-resolve dynamically in case vacmAccessTable destroyed it */
+            entry = _nsVacm_find_access_entry(gName, cPrefix, model, level);
+            if (!entry)
+                continue;
 
             /* Extract the authType token from the list of indexes */
-            idx = table_info->indexes->next_variable->next_variable->next_variable->next_variable;
-            if (idx->val_len >= sizeof(atype))
-                continue;
-            memset(atype, 0, sizeof(atype));
-            memcpy(atype, (char *)idx->val.string, idx->val_len);
-            viewIdx = se_find_value_in_slist(VACM_VIEW_ENUM_NAME, atype);
+            viewIdx = _nsVacm_parse_auth_type(table_info);
             if (viewIdx < 0)
-                    continue;
+                continue;
 
             switch (table_info->colnum) {
             case COLUMN_NSVACMCONTEXTMATCH:
@@ -356,6 +462,14 @@ nsVacmAccessTable_handler(netsnmp_mib_handler *handler,
                 break;
             case COLUMN_NSVACMACCESSSTATUS:
                 switch (*request->requestvb->val.integer) {
+                case RS_CREATEANDGO:
+                case RS_ACTIVE:
+                    entry->status = RS_ACTIVE;
+                    break;
+                case RS_CREATEANDWAIT:
+                    if (entry->status == RS_NOTREADY)
+                        entry->status = RS_NOTINSERVICE;
+                    break;
                 case RS_DESTROY:
                     memset( entry->views[viewIdx], 0, VACMSTRINGLEN );
                     break;

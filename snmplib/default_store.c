@@ -277,7 +277,10 @@ netsnmp_ds_get_int(int storeid, int which)
 int
 netsnmp_ds_set_string(int storeid, int which, const char *value)
 {
-    if (storeid < 0 || storeid >= NETSNMP_DS_MAX_IDS || 
+    char *old_val;
+    char *new_val = NULL;
+
+    if (storeid < 0 || storeid >= NETSNMP_DS_MAX_IDS ||
 	which   < 0 || which   >= NETSNMP_DS_MAX_SUBIDS) {
         return SNMPERR_GENERR;
     }
@@ -285,24 +288,27 @@ netsnmp_ds_set_string(int storeid, int which, const char *value)
     DEBUGMSGTL(("netsnmp_ds_set_string", "Setting %s:%d = \"%s\"\n",
                 stores[storeid], which, (value ? value : "(null)")));
 
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
     /*
      * is some silly person is calling us with our own pointer?
      */
-    if (netsnmp_ds_strings[storeid][which] == value)
+    if (netsnmp_ds_strings[storeid][which] == value) {
+        snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
         return SNMPERR_SUCCESS;
-
-    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
-    if (netsnmp_ds_strings[storeid][which] != NULL) {
-        free(netsnmp_ds_strings[storeid][which]);
-	netsnmp_ds_strings[storeid][which] = NULL;
     }
-    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
 
     if (value) {
-        netsnmp_ds_strings[storeid][which] = strdup(value);
-    } else {
-        netsnmp_ds_strings[storeid][which] = NULL;
+        new_val = strdup(value);
+        if (!new_val) {
+            snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+            return SNMPERR_GENERR;
+        }
     }
+
+    old_val = netsnmp_ds_strings[storeid][which];
+    netsnmp_ds_strings[storeid][which] = new_val;
+    free(old_val);
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
 
     return SNMPERR_SUCCESS;
 }
@@ -316,6 +322,24 @@ netsnmp_ds_get_string(int storeid, int which)
     }
 
     return netsnmp_ds_strings[storeid][which];
+}
+
+char *
+netsnmp_ds_dup_string(int storeid, int which)
+{
+    char *copy = NULL;
+
+    if (storeid < 0 || storeid >= NETSNMP_DS_MAX_IDS ||
+        which   < 0 || which   >= NETSNMP_DS_MAX_SUBIDS) {
+        return NULL;
+    }
+
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (netsnmp_ds_strings[storeid][which] != NULL)
+        copy = strdup(netsnmp_ds_strings[storeid][which]);
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+
+    return copy;
 }
 
 #ifndef NETSNMP_FEATURE_REMOVE_DEFAULT_STORE_VOID
@@ -383,24 +407,35 @@ netsnmp_ds_handle_config(const char *token, char *line)
     char           *value, *endptr;
     int             itmp;
     char           *st;
+    u_char          type = 0;
+    int             storeid = 0, which = 0;
+    int             found = 0;
 
     DEBUGMSGTL(("netsnmp_ds_handle_config", "handling %s\n", token));
 
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
     for (drsp = netsnmp_ds_configs;
-         drsp != NULL && strcasecmp(token, drsp->token) != 0;
+         drsp != NULL && (drsp->token == NULL ||
+                          strcasecmp(token, drsp->token) != 0);
          drsp = drsp->next);
 
     if (drsp != NULL) {
+        type = drsp->type;
+        storeid = drsp->storeid;
+        which = drsp->which;
+        found = 1;
         DEBUGMSGTL(("netsnmp_ds_handle_config",
                     "setting: token=%s, type=%d, id=%s, which=%d\n",
-                    drsp->token, drsp->type, stores[drsp->storeid],
-                    drsp->which));
+                    drsp->token, type, stores[storeid], which));
+    }
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
 
-        switch (drsp->type) {
+    if (found) {
+        switch (type) {
         case ASN_BOOLEAN:
             itmp = netsnmp_ds_parse_boolean(line);
             if ( itmp != -1 )
-                netsnmp_ds_set_boolean(drsp->storeid, drsp->which, itmp);
+                netsnmp_ds_set_boolean(storeid, which, itmp);
             DEBUGMSGTL(("netsnmp_ds_handle_config", "bool: %d\n", itmp));
             break;
 
@@ -413,7 +448,7 @@ netsnmp_ds_handle_config(const char *token, char *line)
                 if (*endptr != 0) {
                     config_perror("Bad integer value");
                 } else {
-                    netsnmp_ds_set_int(drsp->storeid, drsp->which, itmp);
+                    netsnmp_ds_set_int(storeid, which, itmp);
                 }
                 DEBUGMSGTL(("netsnmp_ds_handle_config", "int: %d\n", itmp));
             }
@@ -422,16 +457,16 @@ netsnmp_ds_handle_config(const char *token, char *line)
         case ASN_OCTET_STR:
             if (*line == '"') {
                 copy_nword(line, buf, sizeof(buf));
-                netsnmp_ds_set_string(drsp->storeid, drsp->which, buf);
+                netsnmp_ds_set_string(storeid, which, buf);
             } else {
-                netsnmp_ds_set_string(drsp->storeid, drsp->which, line);
+                netsnmp_ds_set_string(storeid, which, line);
             }
             DEBUGMSGTL(("netsnmp_ds_handle_config", "string: %s\n", line));
             break;
 
         default:
             snmp_log(LOG_ERR, "netsnmp_ds_handle_config: type %d (0x%02x)\n",
-                     drsp->type, drsp->type);
+                     type, type);
             break;
         }
     } else {
@@ -441,104 +476,81 @@ netsnmp_ds_handle_config(const char *token, char *line)
 }
 
 
-int
-netsnmp_ds_register_config(u_char type, const char *ftype, const char *token,
-			   int storeid, int which)
+static int
+_netsnmp_ds_register_handler(u_char type, const char *ftype,
+                             const char *token, int storeid, int which,
+                             int premib)
 {
-    netsnmp_ds_read_config *drsp;
+    netsnmp_ds_read_config *drsp, *tail;
+    struct config_line *(*reg_fn)(const char *, const char *,
+                                  void (*)(const char *, char *),
+                                  void (*)(void), const char *);
+    const char *help = NULL;
 
-    if (storeid < 0 || storeid >= NETSNMP_DS_MAX_IDS    || 
-	which   < 0 || which   >= NETSNMP_DS_MAX_SUBIDS || token == NULL) {
+    if (storeid < 0 || storeid >= NETSNMP_DS_MAX_IDS    ||
+        which   < 0 || which   >= NETSNMP_DS_MAX_SUBIDS || token == NULL) {
         return SNMPERR_GENERR;
     }
 
-    if (netsnmp_ds_configs == NULL) {
-        netsnmp_ds_configs = SNMP_MALLOC_TYPEDEF(netsnmp_ds_read_config);
-        if (netsnmp_ds_configs == NULL)
+    drsp = SNMP_MALLOC_TYPEDEF(netsnmp_ds_read_config);
+    if (drsp == NULL)
+        return SNMPERR_GENERR;
+    if (ftype != NULL) {
+        drsp->ftype = strdup(ftype);
+        if (drsp->ftype == NULL) {
+            free(drsp);
             return SNMPERR_GENERR;
-        drsp = netsnmp_ds_configs;
-    } else {
-        for (drsp = netsnmp_ds_configs; drsp->next != NULL; drsp = drsp->next);
-        drsp->next = SNMP_MALLOC_TYPEDEF(netsnmp_ds_read_config);
-        if (drsp->next == NULL)
-            return SNMPERR_GENERR;
-        drsp = drsp->next;
+        }
     }
-
+    drsp->token = strdup(token);
+    if (drsp->token == NULL) {
+        free(drsp->ftype);
+        free(drsp);
+        return SNMPERR_GENERR;
+    }
     drsp->type    = type;
-    drsp->ftype   = strdup(ftype);
-    drsp->token   = strdup(token);
     drsp->storeid = storeid;
     drsp->which   = which;
 
+    snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
+    if (netsnmp_ds_configs == NULL) {
+        netsnmp_ds_configs = drsp;
+    } else {
+        for (tail = netsnmp_ds_configs; tail->next != NULL; tail = tail->next);
+        tail->next = drsp;
+    }
+    snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_SESSION);
+
+    reg_fn = premib ? register_prenetsnmp_mib_handler : register_config_handler;
     switch (type) {
     case ASN_BOOLEAN:
-        register_config_handler(ftype, token, netsnmp_ds_handle_config, NULL,
-                                "(1|yes|true|0|no|false)");
+        help = "(1|yes|true|0|no|false)";
         break;
-
     case ASN_INTEGER:
-        register_config_handler(ftype, token, netsnmp_ds_handle_config, NULL,
-                                "integerValue");
+        help = "integerValue";
         break;
-
     case ASN_OCTET_STR:
-        register_config_handler(ftype, token, netsnmp_ds_handle_config, NULL,
-                                "string");
+        help = "string";
         break;
-
     }
+    if (help)
+        (*reg_fn)(ftype, token, netsnmp_ds_handle_config, NULL, help);
+
     return SNMPERR_SUCCESS;
 }
 
 int
-netsnmp_ds_register_premib(u_char type, const char *ftype, const char *token,
+netsnmp_ds_register_config(u_char type, const char *ftype, const char *token,
 			   int storeid, int which)
 {
-    netsnmp_ds_read_config *drsp;
+    return _netsnmp_ds_register_handler(type, ftype, token, storeid, which, 0);
+}
 
-    if (storeid < 0 || storeid >= NETSNMP_DS_MAX_IDS    || 
-	which   < 0 || which   >= NETSNMP_DS_MAX_SUBIDS || token == NULL) {
-        return SNMPERR_GENERR;
-    }
-
-    if (netsnmp_ds_configs == NULL) {
-        netsnmp_ds_configs = SNMP_MALLOC_TYPEDEF(netsnmp_ds_read_config);
-        if (netsnmp_ds_configs == NULL)
-            return SNMPERR_GENERR;
-        drsp = netsnmp_ds_configs;
-    } else {
-        for (drsp = netsnmp_ds_configs; drsp->next != NULL; drsp = drsp->next);
-        drsp->next = SNMP_MALLOC_TYPEDEF(netsnmp_ds_read_config);
-        if (drsp->next == NULL)
-            return SNMPERR_GENERR;
-        drsp = drsp->next;
-    }
-
-    drsp->type    = type;
-    drsp->ftype   = strdup(ftype);
-    drsp->token   = strdup(token);
-    drsp->storeid = storeid;
-    drsp->which   = which;
-
-    switch (type) {
-    case ASN_BOOLEAN:
-        register_prenetsnmp_mib_handler(ftype, token, netsnmp_ds_handle_config,
-                                        NULL, "(1|yes|true|0|no|false)");
-        break;
-
-    case ASN_INTEGER:
-        register_prenetsnmp_mib_handler(ftype, token, netsnmp_ds_handle_config,
-                                        NULL, "integerValue");
-        break;
-
-    case ASN_OCTET_STR:
-        register_prenetsnmp_mib_handler(ftype, token, netsnmp_ds_handle_config,
-                                        NULL, "string");
-        break;
-
-    }
-    return SNMPERR_SUCCESS;
+int
+netsnmp_ds_register_premib(u_char type, const char *ftype, const char *token,
+                           int storeid, int which)
+{
+    return _netsnmp_ds_register_handler(type, ftype, token, storeid, which, 1);
 }
 
 void

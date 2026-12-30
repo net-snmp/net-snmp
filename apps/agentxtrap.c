@@ -219,6 +219,8 @@ ConnectingEntry(tState self)
 
     snmp_sess_init(&init);
     init.version = AGENTX_VERSION_1;
+    init.rcvMsgMaxSize = SNMP_MAX_PACKET_LEN;
+    init.sndMsgMaxSize = SNMP_MAX_PACKET_LEN;
     init.retries = 0;           /* Retries are handled by the state machine */
     init.timeout = SNMP_DEFAULT_TIMEOUT;
     init.flags |= SNMP_FLAGS_STREAM_SOCKET;

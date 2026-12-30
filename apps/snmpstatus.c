@@ -199,10 +199,17 @@ main(int argc, char *argv[])
                  vars = vars->next_variable) {
                 if (vars->name_length == length_sysDescr
                     && !memcmp(objid_sysDescr, vars->name,
-                               sizeof(objid_sysDescr))) {
+                               sizeof(objid_sysDescr))
+                    && vars->type != SNMP_NOSUCHOBJECT
+                    && vars->type != SNMP_NOSUCHINSTANCE
+                    && vars->type != SNMP_ENDOFMIBVIEW
+                    && vars->val.string) {
                     sysdescr = (char *) malloc(vars->val_len + 1);
-                    memcpy(sysdescr, vars->val.string, vars->val_len);
-                    sysdescr[vars->val_len] = '\0';
+                    if (sysdescr) {
+                        if (vars->val_len > 0)
+                            memcpy(sysdescr, vars->val.string, vars->val_len);
+                        sysdescr[vars->val_len] = '\0';
+                    }
                 }
                 if (vars->name_length == length_sysUpTime &&
                     !memcmp(objid_sysUpTime, vars->name,

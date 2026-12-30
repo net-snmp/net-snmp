@@ -127,7 +127,6 @@ init_traceRouteProbeHistoryTable(void)
 void
 parse_traceRouteProbeHistoryTable(const char *token, char *line)
 {
-    size_t          tmpint;
     struct traceRouteProbeHistoryTable_data *StorageTmp =
         SNMP_MALLOC_STRUCT(traceRouteProbeHistoryTable_data);
 
@@ -160,21 +159,20 @@ parse_traceRouteProbeHistoryTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->traceRouteProbeHistoryIndex,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->traceRouteProbeHistoryIndex);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->traceRouteProbeHistoryHopIndex,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->
+                                    traceRouteProbeHistoryHopIndex);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->
-                              traceRouteProbeHistoryProbeIndex, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->
+                                    traceRouteProbeHistoryProbeIndex);
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->traceRouteProbeHistoryHAddrType,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->
+                                   traceRouteProbeHistoryHAddrType);
     line =
         read_config_read_data(ASN_OCTET_STR, line,
                               &StorageTmp->traceRouteProbeHistoryHAddr,
@@ -187,17 +185,15 @@ parse_traceRouteProbeHistoryTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->traceRouteProbeHistoryResponse,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->
+                                    traceRouteProbeHistoryResponse);
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->traceRouteProbeHistoryStatus,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->traceRouteProbeHistoryStatus);
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->traceRouteProbeHistoryLastRC,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->traceRouteProbeHistoryLastRC);
     line =
         read_config_read_data(ASN_OCTET_STR, line,
                               &StorageTmp->traceRouteProbeHistoryTime,
@@ -231,6 +227,7 @@ store_traceRouteProbeHistoryTable(int majorID, int minorID,
                                   void *serverarg, void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr = NULL;
     struct traceRouteProbeHistoryTable_data *StorageTmp = NULL;
     struct header_complex_index *hcindex = NULL;
@@ -250,66 +247,70 @@ store_traceRouteProbeHistoryTable(int majorID, int minorID,
             cptr = line + strlen(line);
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       traceRouteCtlOwnerIndex,
-                                       &StorageTmp->
-                                       traceRouteCtlOwnerIndexLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                        &StorageTmp->
+                                        traceRouteCtlOwnerIndex,
+                                        &StorageTmp->
+                                        traceRouteCtlOwnerIndexLen);
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->traceRouteCtlTestName,
-                                       &StorageTmp->
-                                       traceRouteCtlTestNameLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->traceRouteCtlTestName,
+                                        &StorageTmp->
+                                        traceRouteCtlTestNameLen);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       traceRouteProbeHistoryIndex,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              traceRouteProbeHistoryIndex);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       traceRouteProbeHistoryHopIndex,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              traceRouteProbeHistoryHopIndex);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       traceRouteProbeHistoryProbeIndex,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              traceRouteProbeHistoryProbeIndex);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       traceRouteProbeHistoryHAddrType,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             traceRouteProbeHistoryHAddrType);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       traceRouteProbeHistoryHAddr,
-                                       &StorageTmp->
-                                       traceRouteProbeHistoryHAddrLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->
+                                        traceRouteProbeHistoryHAddr,
+                                        &StorageTmp->
+                                        traceRouteProbeHistoryHAddrLen);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       traceRouteProbeHistoryResponse,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              traceRouteProbeHistoryResponse);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       traceRouteProbeHistoryStatus,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             traceRouteProbeHistoryStatus);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       traceRouteProbeHistoryLastRC,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             traceRouteProbeHistoryLastRC);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       traceRouteProbeHistoryTime,
-                                       &StorageTmp->
-                                       traceRouteProbeHistoryTimeLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->
+                                        traceRouteProbeHistoryTime,
+                                        &StorageTmp->
+                                        traceRouteProbeHistoryTimeLen);
 
-            snmpd_store_config(line);
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR,
+                         "store_traceRouteProbeHistoryTable: line buffer too small\n");
         }
     }
     DEBUGMSGTL(("traceRouteProbeHistoryTable", "done.\n"));

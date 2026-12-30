@@ -1,0 +1,117 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+SKIPIF NETSNMP_DISABLE_SNMPV1
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIFNOT NETSNMP_TRANSPORT_UDP_DOMAIN
+SKIPIFNOT USING_MIBII_VACM_CONF_MODULE
+
+case "$SNMP_TRANSPORT_SPEC" in
+    udp|udp6)
+        ;;
+    *)
+        SKIP "Requires udp or udp6 transport"
+        ;;
+esac
+
+HEADER snmptrapd auth validation of malformed and duplicate snmpTrapOID.0
+
+CONFIGTRAPD authcommunity log public default .1.3.6.1.4.1.8072.3.2.10
+CONFIGTRAPD authcommunity log publicv1 default .1.3.6.1.4.1.8072.3.2.0.10
+CONFIGTRAPD agentxsocket /dev/null
+
+TRAPD_FLAGS="$TRAPD_FLAGS -On -Dsnmptrapd:auth"
+STARTTRAPD
+
+TRAPD_HOST=$(printf '%s' "$SNMP_TEST_DEST" | sed 's/:$//' | tr -d '[]')
+[ "x$TRAPD_HOST" = "x" ] && TRAPD_HOST="127.0.0.1"
+
+send_raw_v2trap() {
+    mode="$1"
+    perl - "$TRAPD_HOST" "$SNMP_SNMPTRAPD_PORT" "$mode" <<'EOF'
+use strict;
+use warnings;
+my $sock_class = eval { require IO::Socket::IP; 'IO::Socket::IP' }
+    || do { require IO::Socket::INET; 'IO::Socket::INET' };
+
+my ($host, $port, $mode) = @ARGV;
+
+sub ber_len {
+    my ($n) = @_;
+    return chr($n) if $n < 128;
+    my $bytes = '';
+    while ($n > 0) {
+        $bytes = chr($n & 0xff) . $bytes;
+        $n >>= 8;
+    }
+    return chr(0x80 | length($bytes)) . $bytes;
+}
+
+sub tlv {
+    my ($tag, $val) = @_;
+    return chr($tag) . ber_len(length($val)) . $val;
+}
+
+sub int_ber {
+    my ($n) = @_;
+    return tlv(0x02, chr($n));
+}
+
+my $snmp_trap_oid = "\x2b\x06\x01\x06\x03\x01\x01\x04\x01\x00";
+my $allowed_oid   = "\x2b\x06\x01\x04\x01\xbf\x08\x03\x02\x0a";
+my $denied_oid    = "\x2b\x06\x01\x04\x01\xbf\x08\x03\x02\x0b";
+my $payload_oid   = "\x2b\x06\x01\x04\x01\xbf\x08\x63\x01\x00";
+
+my $vbs = '';
+if ($mode eq 'non_oid') {
+    $vbs .= tlv(0x30, tlv(0x06, $snmp_trap_oid) . tlv(0x04, 'bad'));
+    $vbs .= tlv(0x30, tlv(0x06, $payload_oid)   . tlv(0x04, 'MARKER_NONOID_DROP'));
+} elsif ($mode eq 'dup_disallow') {
+    $vbs .= tlv(0x30, tlv(0x06, $snmp_trap_oid) . tlv(0x06, $allowed_oid));
+    $vbs .= tlv(0x30, tlv(0x06, $snmp_trap_oid) . tlv(0x06, $denied_oid));
+    $vbs .= tlv(0x30, tlv(0x06, $payload_oid)   . tlv(0x04, 'MARKER_DUP_DROP'));
+} elsif ($mode eq 'dup_allow') {
+    $vbs .= tlv(0x30, tlv(0x06, $snmp_trap_oid) . tlv(0x04, 'bad'));
+    $vbs .= tlv(0x30, tlv(0x06, $snmp_trap_oid) . tlv(0x06, $allowed_oid));
+    $vbs .= tlv(0x30, tlv(0x06, $payload_oid)   . tlv(0x04, 'MARKER_DUP_ALLOW'));
+} else {
+    die "unknown mode: $mode\n";
+}
+
+my $pdu = tlv(0xa7, int_ber(1) . int_ber(0) . int_ber(0) . tlv(0x30, $vbs));
+my $msg = tlv(0x30, int_ber(1) . tlv(0x04, 'public') . $pdu);
+
+my $sock = $sock_class->new(
+    PeerHost => $host,
+    PeerPort => $port,
+    Proto    => 'udp',
+) or die "socket($host:$port): $!";
+$sock->send($msg) or die "send: $!";
+$sock->close();
+EOF
+}
+
+send_raw_v2trap non_oid
+WAITFORTRAPD "Cannot find TrapOID in TRAP2 PDU"
+
+send_raw_v2trap dup_disallow
+WAITFORTRAPD "Dropping unauthorized message"
+
+CAPTURE "snmptrap -d -v 1 -c publicv1 $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPTRAPD_PORT .1.3.6.1.4.1.8072.3.2 127.0.0.1 6 10 0 .1.3.6.1.6.3.1.1.4.1.0 o .1.3.6.1.4.1.8072.3.2.11 .1.3.6.1.4.1.8072.99.1.0 s MARKER_V1_SPOOF"
+WAITFORTRAPD "MARKER_V1_SPOOF"
+
+CAPTURE "snmptrap -d -v 1 -c publicv1 $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPTRAPD_PORT .1.3.6.1.4.1.8072.3.2 127.0.0.1 6 11 0 .1.3.6.1.6.3.1.1.4.1.0 o .1.3.6.1.4.1.8072.3.2.0.10 .1.3.6.1.4.1.8072.99.1.0 s MARKER_V1_DENY_DROP"
+send_raw_v2trap dup_allow
+WAITFORTRAPD "MARKER_DUP_ALLOW"
+
+STOPTRAPD
+
+CHECKTRAPD "Cannot find TrapOID in TRAP2 PDU"
+CHECKTRAPDCOUNT 0 "MARKER_NONOID_DROP"
+CHECKTRAPDCOUNT 0 "MARKER_DUP_DROP"
+CHECKTRAPDCOUNT 1 "MARKER_V1_SPOOF"
+CHECKTRAPDCOUNT 0 "MARKER_V1_DENY_DROP"
+CHECKTRAPDCOUNT 1 "MARKER_DUP_ALLOW"
+
+FINISHED

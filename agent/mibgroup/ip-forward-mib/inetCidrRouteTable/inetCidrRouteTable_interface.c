@@ -818,9 +818,10 @@ _mfd_inetCidrRouteTable_post_request(netsnmp_mib_handler *handler,
     DEBUGMSGTL(("internal:inetCidrRouteTable:_mfd_inetCidrRouteTable_post_request", "called\n"));
 
     /*
-     * release row context, if deleted
+     * release row context, if deleted or created without being committed
      */
-    if (rowreq_ctx && (rowreq_ctx->rowreq_flags & MFD_ROW_DELETED))
+    if (rowreq_ctx &&
+        (rowreq_ctx->rowreq_flags & (MFD_ROW_DELETED | MFD_ROW_CREATED)))
         inetCidrRouteTable_release_rowreq_ctx(rowreq_ctx);
 
     /*
@@ -2191,16 +2192,26 @@ _mfd_inetCidrRouteTable_irreversible_commit(netsnmp_mib_handler *handler, netsnm
      * and update column exist flags...
      */
     if (rowreq_ctx->rowreq_flags & MFD_ROW_DELETED) {
-        if (!(rowreq_ctx->rowreq_flags & MFD_ROW_CREATED))
-            CONTAINER_REMOVE(inetCidrRouteTable_if_ctx.container, rowreq_ctx);
+        if (!(rowreq_ctx->rowreq_flags & MFD_ROW_CREATED)) {
+            if (CONTAINER_REMOVE(inetCidrRouteTable_if_ctx.container,
+                                 rowreq_ctx) != 0) {
+                snmp_log(LOG_ERR,
+                         "error removing inetCidrRouteTable row\n");
+                rowreq_ctx->rowreq_flags &= ~MFD_ROW_DELETED;
+            }
+        }
     } else {
         if (rowreq_ctx->column_set_flags) {
             rowreq_ctx->column_set_flags = 0;
         }
         if (rowreq_ctx->rowreq_flags & MFD_ROW_CREATED) {
-            rowreq_ctx->rowreq_flags &= ~MFD_ROW_CREATED;
-            CONTAINER_INSERT(inetCidrRouteTable_if_ctx.container,
-                             rowreq_ctx);
+            if (CONTAINER_INSERT(inetCidrRouteTable_if_ctx.container,
+                                 rowreq_ctx) == 0) {
+                rowreq_ctx->rowreq_flags &= ~MFD_ROW_CREATED;
+            } else {
+                snmp_log(LOG_ERR,
+                         "error inserting inetCidrRouteTable row\n");
+            }
         }
     }
 

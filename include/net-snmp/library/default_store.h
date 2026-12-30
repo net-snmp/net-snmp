@@ -107,6 +107,7 @@ extern          "C" {
 #define NETSNMP_DS_LIB_ADD_FORWARDER_INFO  47 /* add info about forwarder to SNMP packets */
 #define NETSNMP_DS_LIB_SSH_AGENT           48 /* enable ssh agent forwarding */
 #define NETSNMP_DS_LIB_NO_BLOCKING_CLOSE   49 /* don't wait for the peer while closing a transport (overridden during SNMP_CALLBACK_SHUTDOWN) */
+#define NETSNMP_DS_LIB_ESCAPE_WHITESPACE   50 /* print whitespace other than space in strings as '.' */
 #define NETSNMP_DS_LIB_MAX_BOOL_ID         64 /* match NETSNMP_DS_MAX_SUBIDS */
 
     /*
@@ -274,6 +275,8 @@ extern          "C" {
                                   const char *value);
     NETSNMP_IMPORT
     char           *netsnmp_ds_get_string(int storeid, int which);
+    NETSNMP_IMPORT
+    char           *netsnmp_ds_dup_string(int storeid, int which);
     NETSNMP_IMPORT
     int             netsnmp_ds_set_void(int storeid, int which, void *value);
     NETSNMP_IMPORT

@@ -66,6 +66,7 @@
 #include <net-snmp/library/snmpIPv4BaseDomain.h>
 #include <net-snmp/library/snmpSocketBaseDomain.h>
 #include <net-snmp/library/tools.h>
+#include <net-snmp/library/large_fd_set.h>
 
 #include "smux.h"
 #include "snmpd.h"
@@ -80,7 +81,18 @@ oid             smux_objid[MAX_OID_LEN];
 u_char          smux_str[SMUXMAXSTRLEN];
 NETSNMP_SOCKET  smux_listen_sd = NETSNMP_INVALID_SOCKET;
 
-static struct timeval smux_rcv_timeout;
+#ifndef SHUT_RDWR
+#ifdef SD_BOTH
+#define SHUT_RDWR SD_BOTH
+#else
+#define SHUT_RDWR 2
+#endif
+#endif
+
+#define SMUX_DEFAULT_RCV_TIMEOUT_MS 500
+#define SMUX_MAX_RCV_TIMEOUT_MS     60000
+
+static long   smux_rcv_timeout_ms = SMUX_DEFAULT_RCV_TIMEOUT_MS;
 static long   smux_reqid;
 
 static u_char  *smux_open_process(NETSNMP_SOCKET, u_char *, size_t *, int *);
@@ -102,6 +114,21 @@ static int      smux_build(u_char, long, oid *,
                            size_t *, u_char, u_char *, size_t, u_char *,
                            size_t *);
 static int      smux_list_add(smux_reg **, smux_reg *);
+static int      _smux_deadline_remaining(const struct timeval *,
+                                         struct timeval *);
+static void     _smux_init_deadline(struct timeval *);
+static void     _smux_mark_peer_down(NETSNMP_SOCKET);
+static int      _smux_is_peer_down(NETSNMP_SOCKET);
+static int      _smux_active_peer_is_down(const oid *, size_t);
+static void     _smux_shutdown(NETSNMP_SOCKET);
+static int      _smux_ber_frame_len(const u_char *, size_t, size_t, size_t *);
+static int      _smux_last_sock_err(void);
+static int      _smux_is_intr(int);
+static int      _smux_is_wouldblock(int);
+
+static int      _smux_wait_readable(NETSNMP_SOCKET, const struct timeval *);
+static int      _smux_recv_packet(NETSNMP_SOCKET, u_char *, size_t, size_t *,
+                                  const struct timeval *, const char *);
 static int      smux_pdu_process(NETSNMP_SOCKET, u_char *, size_t);
 static int      smux_send_rrsp(NETSNMP_SOCKET, int);
 static smux_reg *smux_find_match(smux_reg *, NETSNMP_SOCKET, oid *, size_t,
@@ -189,6 +216,28 @@ smux_free_peer_auth(void)
     nauths = 0;
 }
 
+static void
+smux_parse_timeout(const char *token, char *cptr)
+{
+    char *end;
+    long  timeout_ms;
+
+    timeout_ms = strtol(cptr, &end, 10);
+    if (end == cptr || skip_white_const(end) != NULL || timeout_ms < 1 ||
+        timeout_ms > SMUX_MAX_RCV_TIMEOUT_MS) {
+        netsnmp_config_error("%s must be between 1 and %d milliseconds", token,
+                             SMUX_MAX_RCV_TIMEOUT_MS);
+        return;
+    }
+    smux_rcv_timeout_ms = timeout_ms;
+}
+
+static void
+smux_free_timeout(void)
+{
+    smux_rcv_timeout_ms = SMUX_DEFAULT_RCV_TIMEOUT_MS;
+}
+
 void
 init_smux(void)
 {
@@ -198,6 +247,8 @@ init_smux(void)
     snmpd_register_config_handler("smuxsocket",
                                   smux_parse_smux_socket, NULL,
                                   "SMUX bind address");
+    snmpd_register_config_handler("smuxtimeout", smux_parse_timeout,
+                                  smux_free_timeout, "MILLISECONDS");
 }
 
 void
@@ -217,12 +268,6 @@ real_init_smux(void)
      */
     smux_reqid = 0;
     smux_listen_sd = NETSNMP_INVALID_SOCKET;
-
-    /*
-     * Receive timeout 
-     */
-    smux_rcv_timeout.tv_sec = 0;
-    smux_rcv_timeout.tv_usec = 500000;
 
     /*
      * Get ready to listen on the SMUX port
@@ -336,6 +381,11 @@ smux_handler(netsnmp_mib_handler *handler,
                             var_type, access, var_len);
             if (reqinfo->mode != MODE_SET_RESERVE1)
                 break;
+            if (!access && _smux_active_peer_is_down(reginfo->rootoid,
+                                                     reginfo->rootoid_len)) {
+                netsnmp_set_request_error(reqinfo, requests, SNMP_ERR_GENERR);
+                break;
+            }
             /* fall through if MODE_SET_RESERVE1 */
 	    NETSNMP_FALLTHROUGH;
 
@@ -394,6 +444,332 @@ var_smux_get(oid *root, size_t root_len,
     }
 }
 
+#define NUM_SOCKETS 32
+
+struct smux_peer_state {
+    NETSNMP_SOCKET fd;
+    int            in_use;
+    int            closing;
+    size_t         rxlen;
+    u_char         rxbuf[SMUXMAXPKTSIZE];
+};
+
+static struct smux_peer_state peer_states[NUM_SOCKETS];
+
+static struct smux_peer_state *
+_smux_peer_state_get(NETSNMP_SOCKET sd, int create)
+{
+    int i, free_slot = -1;
+
+    for (i = 0; i < NUM_SOCKETS; i++) {
+        if (peer_states[i].in_use) {
+            if (peer_states[i].fd == sd)
+                return &peer_states[i];
+        } else if (free_slot < 0) {
+            free_slot = i;
+        }
+    }
+    if (!create || free_slot < 0)
+        return NULL;
+
+    peer_states[free_slot].in_use = 1;
+    peer_states[free_slot].fd = sd;
+    peer_states[free_slot].closing = 0;
+    peer_states[free_slot].rxlen = 0;
+    return &peer_states[free_slot];
+}
+
+static void
+_smux_peer_state_clear(NETSNMP_SOCKET sd)
+{
+    int i;
+
+    for (i = 0; i < NUM_SOCKETS; i++) {
+        if (peer_states[i].in_use && peer_states[i].fd == sd) {
+            peer_states[i].in_use = 0;
+            peer_states[i].fd = NETSNMP_INVALID_SOCKET;
+            peer_states[i].closing = 0;
+            peer_states[i].rxlen = 0;
+        }
+    }
+}
+
+static void
+_smux_mark_peer_down(NETSNMP_SOCKET sd)
+{
+    struct smux_peer_state *st = _smux_peer_state_get(sd, 1);
+
+    if (st)
+        st->closing = 1;
+}
+
+static int
+_smux_is_peer_down(NETSNMP_SOCKET sd)
+{
+    struct smux_peer_state *st = _smux_peer_state_get(sd, 0);
+
+    return st ? st->closing : 0;
+}
+
+static int
+_smux_active_peer_is_down(const oid *root, size_t root_len)
+{
+    smux_reg *rptr;
+
+    for (rptr = ActiveRegs; rptr; rptr = rptr->sr_next) {
+        if (0 >= snmp_oidtree_compare(root, root_len, rptr->sr_name,
+                                      rptr->sr_name_len))
+            break;
+    }
+    return rptr ? _smux_is_peer_down(rptr->sr_fd) : 0;
+}
+
+static int
+_smux_last_sock_err(void)
+{
+#if defined(WIN32) && !defined(cygwin)
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+static int
+_smux_is_intr(int err)
+{
+#if defined(WIN32) && !defined(cygwin)
+    return err == WSAEINTR;
+#else
+    return err == EINTR;
+#endif
+}
+
+static int
+_smux_is_wouldblock(int err)
+{
+#if defined(WIN32) && !defined(cygwin)
+    return err == WSAEWOULDBLOCK;
+#else
+    return err == EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+        || err == EWOULDBLOCK
+#endif
+        ;
+#endif
+}
+
+static void
+_smux_shutdown(NETSNMP_SOCKET sd)
+{
+    _smux_mark_peer_down(sd);
+#if defined(WIN32) && !defined(cygwin)
+    shutdown(sd, SD_BOTH);
+#else
+    shutdown(sd, SHUT_RDWR);
+#endif
+}
+
+static int
+_smux_ber_frame_len(const u_char *buf, size_t avail, size_t max_buf,
+                    size_t *frame_len)
+{
+    size_t hdr_len, len_octets;
+    u_long data_len = 0;
+
+    if (max_buf < 2)
+        return -1;
+    if (avail < 2)
+        return 0;
+
+    if (IS_EXTENSION_ID(buf[0]))
+        return -1;
+
+    if (buf[1] & ASN_LONG_LEN) {
+        len_octets = (size_t) (buf[1] & ~ASN_LONG_LEN);
+        if (len_octets == 0 || len_octets > sizeof(long) ||
+            len_octets > max_buf - 2)
+            return -1;
+        if (avail < 2 + len_octets)
+            return 0;
+        hdr_len = 2 + len_octets;
+        if (asn_parse_length(NETSNMP_REMOVE_CONST(u_char *, buf) + 1,
+                             &data_len) == NULL)
+            return -1;
+    } else {
+        hdr_len = 2;
+        data_len = buf[1];
+    }
+
+    if ((size_t) data_len > max_buf - hdr_len)
+        return -1;
+    *frame_len = hdr_len + (size_t) data_len;
+    return avail >= *frame_len ? 1 : 0;
+}
+
+static void
+_smux_init_deadline(struct timeval *deadline)
+{
+    struct timeval now, timeout;
+
+    timeout.tv_sec = smux_rcv_timeout_ms / 1000;
+    timeout.tv_usec = (smux_rcv_timeout_ms % 1000) * 1000;
+    netsnmp_get_monotonic_clock(&now);
+    NETSNMP_TIMERADD(&now, &timeout, deadline);
+}
+
+static int
+_smux_deadline_remaining(const struct timeval *deadline, struct timeval *rem)
+{
+    struct timeval now;
+
+    netsnmp_get_monotonic_clock(&now);
+    if (now.tv_sec > deadline->tv_sec ||
+        (now.tv_sec == deadline->tv_sec &&
+         now.tv_usec >= deadline->tv_usec)) {
+        rem->tv_sec = 0;
+        rem->tv_usec = 0;
+        return 0;
+    }
+    NETSNMP_TIMERSUB(deadline, &now, rem);
+    return 1;
+}
+
+static int
+_smux_wait_readable(NETSNMP_SOCKET sd, const struct timeval *deadline)
+{
+    netsnmp_large_fd_set readfds;
+    int                  rc;
+
+    if (!NETSNMP_IS_VALID_SOCKET(sd))
+        return -1;
+
+    netsnmp_large_fd_set_init(&readfds, FD_SETSIZE);
+    do {
+        struct timeval rem;
+#if defined(WIN32) && !defined(cygwin)
+        int            nfds = 0;
+#else
+        int            nfds = (int) sd + 1;
+#endif
+
+        if (!_smux_deadline_remaining(deadline, &rem)) {
+            rc = 0;
+            break;
+        }
+        NETSNMP_LARGE_FD_ZERO(&readfds);
+        NETSNMP_LARGE_FD_SET(sd, &readfds);
+        rc = netsnmp_large_fd_set_select(nfds, &readfds, NULL, NULL, &rem);
+    } while (rc < 0 && _smux_is_intr(_smux_last_sock_err()));
+    netsnmp_large_fd_set_cleanup(&readfds);
+    return rc;
+}
+
+/*
+ * Receive exactly @len bytes. Data that smux_process() has already read from
+ * @sd but that did not yet form a complete packet is consumed first.
+ */
+static int
+_smux_recv_exact(NETSNMP_SOCKET sd, u_char *buf, size_t len,
+                 const struct timeval *deadline, const char *caller)
+{
+    struct smux_peer_state *st = _smux_peer_state_get(sd, 0);
+    size_t          got = 0;
+    ssize_t         rcvlen;
+    int             wait_rc;
+
+    if (st && st->rxlen > 0) {
+        got = SNMP_MIN(st->rxlen, len);
+        memcpy(buf, st->rxbuf, got);
+        st->rxlen -= got;
+        memmove(st->rxbuf, st->rxbuf + got, st->rxlen);
+    }
+
+    while (got < len) {
+        int err;
+
+        wait_rc = _smux_wait_readable(sd, deadline);
+        if (wait_rc == 0) {
+            DEBUGMSGTL(("smux", "[%s] recv timed out\n", caller));
+            /*
+             * Shut down the unresponsive peer so select() wakes up and
+             * smux_process() cleans it up outside smux_handler().
+             */
+            _smux_shutdown(sd);
+            return -1;
+        }
+        if (wait_rc < 0) {
+            snmp_log_perror(caller);
+            _smux_shutdown(sd);
+            return -1;
+        }
+
+        rcvlen = recvfrom(sd, (void *) (buf + got), len - got, 0, NULL, NULL);
+        if (rcvlen > 0) {
+            got += (size_t) rcvlen;
+            continue;
+        }
+        if (rcvlen == 0) {
+            DEBUGMSGTL(("smux", "[%s] peer closed connection\n", caller));
+            _smux_mark_peer_down(sd);
+            return -1;
+        }
+        err = _smux_last_sock_err();
+        if (_smux_is_intr(err) || _smux_is_wouldblock(err))
+            continue;
+        snmp_log_perror(caller);
+        _smux_shutdown(sd);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int
+_smux_recv_packet(NETSNMP_SOCKET sd, u_char * buf, size_t buf_size,
+                  size_t * pkt_len, const struct timeval *deadline,
+                  const char *caller)
+{
+    size_t          packet_len = 0, len_octets;
+    int             frc;
+
+    if (buf_size < 2)
+        return -1;
+
+    if (_smux_recv_exact(sd, buf, 2, deadline, caller) < 0)
+        return -1;
+
+    frc = _smux_ber_frame_len(buf, 2, buf_size, &packet_len);
+    if (frc == 0 && (buf[1] & ASN_LONG_LEN)) {
+        len_octets = (size_t) (buf[1] & ~ASN_LONG_LEN);
+        if (_smux_recv_exact(sd, buf + 2, len_octets, deadline, caller) < 0)
+            return -1;
+        frc = _smux_ber_frame_len(buf, 2 + len_octets, buf_size, &packet_len);
+        if (frc >= 0 && packet_len > 2 + len_octets &&
+            _smux_recv_exact(sd, buf + 2 + len_octets,
+                             packet_len - (2 + len_octets),
+                             deadline, caller) < 0)
+            return -1;
+    } else if (frc == 0) {
+        if (packet_len <= 2)
+            frc = -1;
+        else if (_smux_recv_exact(sd, buf + 2, packet_len - 2,
+                                  deadline, caller) < 0)
+            return -1;
+    }
+
+    if (frc < 0) {
+        DEBUGMSGTL(("smux", "[%s] invalid BER packet header\n", caller));
+        _smux_shutdown(sd);
+        return -1;
+    }
+
+    DEBUGMSGTL(("smux", "[%s] Received %" NETSNMP_PRIz "u bytes\n",
+                caller, packet_len));
+    DEBUGDUMPSETUP("smux", buf, packet_len);
+    *pkt_len = packet_len;
+    return 0;
+}
+
 int
 var_smux_write(int action,
                u_char * var_val,
@@ -404,11 +780,11 @@ var_smux_write(int action,
     smux_reg       *rptr;
     u_char          buf[SMUXMAXPKTSIZE], *ptr, sout[3], type;
     int             reterr;
-    size_t          datalen, name_length, packet_len;
+    size_t          datalen, name_length;
     size_t          len;
-    ssize_t         tmp_len, rcvlen;
     long            reqid, errsts, erridx;
     u_char          *dataptr;
+    struct timeval  deadline;
 
     DEBUGMSGTL(("smux", "[var_smux_write] entering var_smux_write\n"));
 
@@ -427,6 +803,10 @@ var_smux_write(int action,
 
     if (!rptr) {
         DEBUGMSGTL(("smux", "[var_smux_write] unknown registration\n"));
+        return SNMP_ERR_GENERR;
+    }
+    if (_smux_is_peer_down(rptr->sr_fd)) {
+        DEBUGMSGTL(("smux", "[var_smux_write] peer is shutting down\n"));
         return SNMP_ERR_GENERR;
     }
 
@@ -470,77 +850,26 @@ var_smux_write(int action,
 
         if (sendto(rptr->sr_fd, (void *) buf, len, 0, NULL, 0) < 0) {
             DEBUGMSGTL(("smux", "[var_smux_write] send failed\n"));
+            _smux_shutdown(rptr->sr_fd);
             return SNMP_ERR_GENERR;
         }
 
+        _smux_init_deadline(&deadline);
         while (1) {
-            /*
-             * peek at what's received 
-             */
-            rcvlen = recvfrom(rptr->sr_fd, (void *) buf,
-                              SMUXMAXPKTSIZE, MSG_PEEK, NULL, NULL);
-            if (rcvlen <= 0) {
-                if ((rcvlen == -1) && ((errno == EINTR) || (errno == EAGAIN)))
-                {
-                   continue;
-                }
-                DEBUGMSGTL(("smux",
-                            "[var_smux_write] peek failed or timed out\n"));
-                /*
-                 * The peer is cleaned up by smux_process(); see
-                 * smux_peer_cleanup().
-                 */
+            if (_smux_recv_packet(rptr->sr_fd, buf, SMUXMAXPKTSIZE, &len,
+                                  &deadline, "var_smux_write") < 0) {
                 return SNMP_ERR_GENERR;
             }
-            len = (size_t)rcvlen;
-
-            DEBUGMSGTL(("smux", "[var_smux_write] Peeked at %" NETSNMP_PRIz
-                        "d bytes\n", len));
-            DEBUGDUMPSETUP("var_smux_write", buf, len);
-
-            /*
-             * determine if we received more than one packet 
-             */
-            packet_len = len;
-            ptr = asn_parse_header(buf, &packet_len, &type);
-            if (ptr == NULL)
-                return SNMP_ERR_GENERR;
-            packet_len += (ptr - buf);
-            if (len > packet_len) {
-                /*
-                 * set length to receive only the first packet 
-                 */
-                len = packet_len;
-            }
-
-            /*
-             * receive the first packet 
-             */
-            tmp_len = len;
-            do
-            {
-               rcvlen = recvfrom(rptr->sr_fd, (void *) buf, tmp_len, 0, NULL,
-                                 NULL);
-            }
-            while((rcvlen == -1) && ((errno == EINTR) || (errno == EAGAIN)));
-
-            if (rcvlen <= 0) {
-                DEBUGMSGTL(("smux",
-                            "[var_smux_write] recv failed or timed out\n"));
-                return SNMP_ERR_GENERR;
-            }
-            len = (size_t)rcvlen;
-
-            DEBUGMSGTL(("smux", "[var_smux_write] Received %" NETSNMP_PRIz
-                        "d bytes\n", len));
 
             if (buf[0] == SMUX_TRAP) {
                 DEBUGMSGTL(("smux", "[var_smux_write] Received trap\n"));
                 DEBUGMSGTL(("smux", "Got trap from peer on fd %" NETSNMP_FMT_SKT "\n",
                          rptr->sr_fd));
                 ptr = asn_parse_header(buf, &len, &type);
-                if (ptr == NULL)
+                if (ptr == NULL) {
+                    _smux_shutdown(rptr->sr_fd);
                     return SNMP_ERR_GENERR;
+                }
                 smux_trap_process(ptr, &len);
 
 
@@ -553,19 +882,25 @@ var_smux_write(int action,
             } else {
                 ptr = buf;
                 ptr = asn_parse_header(ptr, &len, &type);
-                if ((ptr == NULL) || type != SNMP_MSG_RESPONSE)
+                if ((ptr == NULL) || type != SNMP_MSG_RESPONSE) {
+                    _smux_shutdown(rptr->sr_fd);
                     return SNMP_ERR_GENERR;
+                }
 
                 ptr =
                     asn_parse_int(ptr, &len, &type, &reqid, sizeof(reqid));
-                if ((ptr == NULL) || type != ASN_INTEGER)
+                if ((ptr == NULL) || type != ASN_INTEGER) {
+                    _smux_shutdown(rptr->sr_fd);
                     return SNMP_ERR_GENERR;
+                }
 
                 ptr =
                     asn_parse_int(ptr, &len, &type, &errsts,
                                   sizeof(errsts));
-                if ((ptr == NULL) || type != ASN_INTEGER)
+                if ((ptr == NULL) || type != ASN_INTEGER) {
+                    _smux_shutdown(rptr->sr_fd);
                     return SNMP_ERR_GENERR;
+                }
 
                 if (errsts) {
                     DEBUGMSGTL(("smux",
@@ -576,8 +911,10 @@ var_smux_write(int action,
                 ptr =
                     asn_parse_int(ptr, &len, &type, &erridx,
                                   sizeof(erridx));
-                if ((ptr == NULL) || type != ASN_INTEGER)
+                if ((ptr == NULL) || type != ASN_INTEGER) {
+                    _smux_shutdown(rptr->sr_fd);
                     return SNMP_ERR_GENERR;
+                }
 
                 reterr = SNMP_ERR_NOERROR;
                 break;
@@ -608,6 +945,7 @@ var_smux_write(int action,
         if ((sendto(rptr->sr_fd, (void *) sout, 3, 0, NULL, 0)) < 0) {
             DEBUGMSGTL(("smux",
                         "[var_smux_write] send rollback/commit failed\n"));
+            _smux_shutdown(rptr->sr_fd);
             return SNMP_ERR_GENERR;
         }
 
@@ -650,11 +988,69 @@ smux_count_peers(void)
     return n;
 }
 
+NETSNMP_IMPORT struct snmp_alarm *sa_find_specific(unsigned int clientreg);
+
+struct smux_auth_alarm {
+    NETSNMP_SOCKET fd;
+    unsigned int   alarm_id;
+};
+
+static struct smux_auth_alarm auth_alarms[NUM_SOCKETS];
+
+static void
+smux_auth_alarm_cancel(NETSNMP_SOCKET fd)
+{
+    int i;
+
+    for (i = 0; i < NUM_SOCKETS; i++) {
+        if (auth_alarms[i].alarm_id && auth_alarms[i].fd == fd) {
+            unsigned int alarm_id = auth_alarms[i].alarm_id;
+
+            auth_alarms[i].alarm_id = 0;
+            auth_alarms[i].fd = NETSNMP_INVALID_SOCKET;
+            snmp_alarm_unregister(alarm_id);
+        }
+    }
+}
+
+static void
+smux_auth_alarm_set(NETSNMP_SOCKET fd, unsigned int alarm_id)
+{
+    int i, slot = -1;
+
+    smux_auth_alarm_cancel(fd);
+    if (!alarm_id)
+        return;
+
+    for (i = 0; i < NUM_SOCKETS; i++) {
+        if (!auth_alarms[i].alarm_id) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && !sa_find_specific(auth_alarms[i].alarm_id))
+            slot = i;
+    }
+    if (slot >= 0) {
+        auth_alarms[slot].fd = fd;
+        auth_alarms[slot].alarm_id = alarm_id;
+    } else {
+        snmp_alarm_unregister(alarm_id);
+    }
+}
+
 static void
 smux_auth_timeout_cb(unsigned int clientreg, void *clientarg)
 {
     NETSNMP_SOCKET fd = (NETSNMP_SOCKET)(uintptr_t)clientarg;
     int i, found = 0;
+
+    for (i = 0; i < NUM_SOCKETS; i++) {
+        if (auth_alarms[i].alarm_id == clientreg) {
+            auth_alarms[i].alarm_id = 0;
+            auth_alarms[i].fd = NETSNMP_INVALID_SOCKET;
+            break;
+        }
+    }
 
     for (i = 0; i < smux_snmp_select_list_get_length(); i++) {
         if (smux_snmp_select_list_get_SD_from_List(i) == fd) {
@@ -666,12 +1062,10 @@ smux_auth_timeout_cb(unsigned int clientreg, void *clientarg)
         DEBUGMSGTL(("smux",
                     "[smux_auth_timeout] closing idle unauthenticated fd %"
                     NETSNMP_FMT_SKT "\n", fd));
-        close(fd);
+        smux_peer_cleanup(fd);
         smux_snmp_select_list_del(fd);
     }
 }
-
-#define NUM_SOCKETS	32
 
 NETSNMP_SOCKET
 smux_accept(NETSNMP_SOCKET sd)
@@ -689,7 +1083,10 @@ smux_accept(NETSNMP_SOCKET sd)
     errno = 0;
     fd = accept(sd, (struct sockaddr *) &in_socket, &alen);
     if (!NETSNMP_IS_VALID_SOCKET(fd)) {
+        int err = errno;
+
         snmp_log_perror("[smux_accept] accept failed");
+        errno = err;
         return NETSNMP_INVALID_SOCKET;
     }
 
@@ -707,7 +1104,19 @@ smux_accept(NETSNMP_SOCKET sd)
         return NETSNMP_INVALID_SOCKET;
     }
 
-    snmp_alarm_register(5, 0, smux_auth_timeout_cb, (void *)(intptr_t)fd);
+    {
+        unsigned int alarm_id;
+
+        alarm_id = snmp_alarm_register(5, 0, smux_auth_timeout_cb,
+                                       (void *)(uintptr_t)fd);
+        if (alarm_id == 0)
+            snmp_log(LOG_ERR,
+                     "[smux_accept] failed to register auth timeout alarm for "
+                     "fd %" NETSNMP_FMT_SKT "\n",
+                     fd);
+        else
+            smux_auth_alarm_set(fd, alarm_id);
+    }
 
     return fd;
 }
@@ -715,145 +1124,110 @@ smux_accept(NETSNMP_SOCKET sd)
 int
 smux_process(NETSNMP_SOCKET sock)
 {
-    int             length, tmp_length;
-    u_char          data[SMUXMAXPKTSIZE];
-    u_char          type, *ptr;
-    size_t          packet_len, len;
-    int             fail;
+    struct smux_peer_state *st;
+    ssize_t                 length;
+    u_char                  frame[SMUXMAXPKTSIZE];
+    u_char                  type, *ptr;
+    size_t                  frame_len, len;
+    int                     fail;
 
-    if (!smux_peer_is_authenticated(sock)) {
-        /*
-         * Unauthenticated peer: read OpenPDU non-blockingly.
-         * A configuration reload forgets which peers are authenticated,
-         * so on failure use smux_peer_cleanup() to also remove the
-         * registrations of a peer that was authenticated before.
-         */
+    st = _smux_peer_state_get(sock, 1);
+    if (!st || st->closing) {
+        smux_peer_cleanup(sock);
+        return -1;
+    }
+
+    if (st->rxlen < sizeof(st->rxbuf)) {
+        int err;
+
         do {
-            length = recvfrom(sock, (char *) data, SMUXMAXPKTSIZE, 0, NULL, NULL);
-        } while (length == -1 && errno == EINTR);
+            length = recvfrom(sock, (char *) (st->rxbuf + st->rxlen),
+                              sizeof(st->rxbuf) - st->rxlen, 0, NULL, NULL);
+            err = _smux_last_sock_err();
+        } while (length < 0 && _smux_is_intr(err));
 
         if (length < 0) {
-            if (errno == EAGAIN ||
-                (EAGAIN != EWOULDBLOCK && errno == EWOULDBLOCK))
-                return 0;
-            DEBUGMSGTL(("smux",
-                        "[smux_process] recvfrom failed on unauthenticated fd %"
-                        NETSNMP_FMT_SKT "\n", sock));
-            smux_peer_cleanup(sock);
-            return -1;
-        }
-        if (length == 0) {
-            DEBUGMSGTL(("smux",
-                        "[smux_process] peer on fd %" NETSNMP_FMT_SKT
-                        " closed connection before auth\n", sock));
-            smux_peer_cleanup(sock);
-            return -1;
-        }
-
-        /*
-         * Try to authorize peer.
-         */
-        ptr = data;
-        len = length;
-        if ((ptr = asn_parse_header(ptr, &len, &type)) == NULL) {
-            smux_send_close(sock, SMUXC_PACKETFORMAT);
-            smux_peer_cleanup(sock);
-            DEBUGMSGTL(("smux",
-                        "[smux_process] peer on %" NETSNMP_FMT_SKT " sent bad open\n",
-                        sock));
-            return -1;
-        } else if (type != (u_char) SMUX_OPEN) {
-            smux_send_close(sock, SMUXC_PROTOCOLERROR);
-            smux_peer_cleanup(sock);
-            DEBUGMSGTL(("smux",
-                        "[smux_process] peer on %" NETSNMP_FMT_SKT " did not send open: (%d)\n",
-                        sock, type));
-            return -1;
-        }
-        ptr = smux_open_process(sock, ptr, &len, &fail);
-        if (fail) {
-            smux_send_close(sock, SMUXC_AUTHENTICATIONFAILURE);
-            smux_peer_cleanup(sock);
-            DEBUGMSGTL(("smux",
-                        "[smux_process] peer on %" NETSNMP_FMT_SKT " failed authentication\n",
-                        sock));
-            return -1;
-        }
-
-        DEBUGMSGTL(("smux", "[smux_process] authenticated peer on fd %" NETSNMP_FMT_SKT "\n", sock));
-
-        /*
-         * Process other PDUs already read, e.g. a registerRequest.
-         */
-        len = length - (ptr - data);
-        if (len > 0) {
-            if (smux_pdu_process(sock, ptr, len) < 0) {
+            if (!_smux_is_wouldblock(err)) {
+                snmp_log_perror("[smux_process] recvfrom failed");
+                smux_peer_cleanup(sock);
                 return -1;
             }
+            if (st->rxlen == 0)
+                return 0;
+        } else if (length == 0) {
+            DEBUGMSGTL(("smux",
+                        "[smux_process] peer on fd %" NETSNMP_FMT_SKT
+                        " closed connection\n", sock));
+            smux_peer_cleanup(sock);
+            return -1;
+        } else {
+            st->rxlen += (size_t) length;
         }
-        return 0;
     }
 
-    /*
-     * Authenticated peer: process incoming data.
-     */
-    do {
-       length = recvfrom(sock, (char *) data, SMUXMAXPKTSIZE, MSG_PEEK, NULL,
-                         NULL);
-    } while (length == -1 && errno == EINTR);
+    while (st->rxlen > 0) {
+        int frc = _smux_ber_frame_len(st->rxbuf, st->rxlen,
+                                      sizeof(st->rxbuf), &frame_len);
 
-    if (length < 0) {
-        if (errno == EAGAIN ||
-            (EAGAIN != EWOULDBLOCK && errno == EWOULDBLOCK))
+        if (frc == 0)
             return 0;
-        snmp_log_perror("[smux_process] peek failed");
-        smux_peer_cleanup(sock);
-        return -1;
-    }
-    if (length == 0) {
-        DEBUGMSGTL(("smux",
-                    "[smux_process] peer on fd %" NETSNMP_FMT_SKT " died or disconnected\n",
-                    sock));
-        smux_peer_cleanup(sock);
-        return -1;
+        if (frc < 0) {
+            if (!smux_peer_is_authenticated(sock))
+                smux_send_close(sock, SMUXC_PACKETFORMAT);
+            smux_peer_cleanup(sock);
+            return -1;
+        }
+
+        memcpy(frame, st->rxbuf, frame_len);
+        st->rxlen -= frame_len;
+        if (st->rxlen > 0)
+            memmove(st->rxbuf, st->rxbuf + frame_len, st->rxlen);
+
+        if (!smux_peer_is_authenticated(sock)) {
+            /*
+             * Unauthenticated peer: parse OpenPDU.
+             * A configuration reload forgets which peers are authenticated,
+             * so on failure use smux_peer_cleanup() to also remove the
+             * registrations of a peer that was authenticated before.
+             */
+            ptr = frame;
+            len = frame_len;
+            if ((ptr = asn_parse_header(ptr, &len, &type)) == NULL) {
+                smux_send_close(sock, SMUXC_PACKETFORMAT);
+                smux_peer_cleanup(sock);
+                DEBUGMSGTL(("smux",
+                            "[smux_process] peer on %" NETSNMP_FMT_SKT
+                            " sent bad open\n", sock));
+                return -1;
+            } else if (type != (u_char) SMUX_OPEN) {
+                smux_send_close(sock, SMUXC_PROTOCOLERROR);
+                smux_peer_cleanup(sock);
+                DEBUGMSGTL(("smux",
+                            "[smux_process] peer on %" NETSNMP_FMT_SKT
+                            " did not send open: (%d)\n", sock, type));
+                return -1;
+            }
+            smux_open_process(sock, ptr, &len, &fail);
+            if (fail) {
+                smux_send_close(sock, SMUXC_AUTHENTICATIONFAILURE);
+                smux_peer_cleanup(sock);
+                DEBUGMSGTL(("smux",
+                            "[smux_process] peer on %" NETSNMP_FMT_SKT
+                            " failed authentication\n", sock));
+                return -1;
+            }
+
+            smux_auth_alarm_cancel(sock);
+            DEBUGMSGTL(("smux",
+                        "[smux_process] authenticated peer on fd %"
+                        NETSNMP_FMT_SKT "\n", sock));
+        } else {
+            if (smux_pdu_process(sock, frame, frame_len) < 0)
+                return -1;
+        }
     }
 
-    /*
-     * determine if we received more than one packet 
-     */
-    packet_len = length;
-    ptr = asn_parse_header(data, &packet_len, &type);
-    if (ptr == NULL) {
-        smux_peer_cleanup(sock);
-        return -1;
-    }
-    packet_len += (ptr - data);
-    if ((size_t)length > packet_len) {
-        /*
-         * set length to receive only the first packet 
-         */
-        length = packet_len;
-    }
-
-    tmp_length = length;
-    do {
-       length = tmp_length;
-       length = recvfrom(sock, (char *) data, length, 0, NULL, NULL);
-    } while (length == -1 && errno == EINTR);
-
-    if (length <= 0) {
-        if (length < 0 &&
-            (errno == EAGAIN ||
-             (EAGAIN != EWOULDBLOCK && errno == EWOULDBLOCK)))
-            return 0;
-        DEBUGMSGTL(("smux",
-                    "[smux_process] peer on fd %" NETSNMP_FMT_SKT " died or timed out\n",
-                    sock));
-        smux_peer_cleanup(sock);
-        return -1;
-    }
-
-    return smux_pdu_process(sock, data, length);
+    return 0;
 }
 
 static int
@@ -1529,13 +1903,16 @@ smux_snmp_process(int exact,
 {
     u_char          packet[SMUXMAXPKTSIZE], *ptr, result[SMUXMAXPKTSIZE];
     ssize_t         length = SMUXMAXPKTSIZE;
-    int             tmp_length;
+    size_t          pkt_len;
     u_char          type;
-    size_t          packet_len;
+    struct timeval  deadline;
 
     /*
      * Send the query to the peer
      */
+    if (_smux_is_peer_down(sd))
+        return NULL;
+
     if (exact)
         type = SMUX_GET;
     else
@@ -1552,81 +1929,32 @@ smux_snmp_process(int exact,
 
     if (sendto(sd, (char *) packet, length, 0, NULL, 0) < 0) {
         snmp_log_perror("[smux_snmp_process] send failed");
+        _smux_shutdown(sd);
+        return NULL;
     }
 
     DEBUGMSGTL(("smux",
                 "[smux_snmp_process] Sent %d request to peer; %" NETSNMP_PRIz "d bytes\n",
                 (int) type, length));
 
+    _smux_init_deadline(&deadline);
     while (1) {
-        /*
-         * peek at what's received 
-         */
-        length = recvfrom(sd, (char *) result, SMUXMAXPKTSIZE, MSG_PEEK, NULL,
-                          NULL);
-        if (length <= 0) {
-            if ((length == -1) && ((errno == EINTR) || (errno == EAGAIN)))
-            {
-               continue;
-            }
-            else
-            {
-               snmp_log_perror("[smux_snmp_process] peek failed");
-               /*
-                * The peer is cleaned up by smux_process(); see
-                * smux_peer_cleanup().
-                */
-               return NULL;
-            }
-        }
-
-        DEBUGMSGTL(("smux", "[smux_snmp_process] Peeked at %" NETSNMP_PRIz "d bytes\n",
-                    length));
-        DEBUGDUMPSETUP("smux_snmp_process", result, length);
-
-        /*
-         * determine if we received more than one packet 
-         */
-        packet_len = length;
-        ptr = asn_parse_header(result, &packet_len, &type);
-        if (ptr == NULL)
+        if (_smux_recv_packet(sd, result, SMUXMAXPKTSIZE, &pkt_len,
+                              &deadline, "smux_snmp_process") < 0) {
             return NULL;
-        packet_len += (ptr - result);
-        if (length > packet_len) {
-            /*
-             * set length to receive only the first packet 
-             */
-            length = packet_len;
         }
-
-        /*
-         * receive the first packet 
-         */
-        tmp_length = length;
-        do
-        {
-           length = tmp_length;
-           length = recvfrom(sd, (char *) result, length, 0, NULL, NULL);
-        }
-        while((length == -1) && ((errno == EINTR) || (errno == EAGAIN)));
-
-        if (length <= 0) {
-           snmp_log_perror("[smux_snmp_process] recv failed");
-           return NULL;
-        }
-
-        DEBUGMSGTL(("smux", "[smux_snmp_process] Received %" NETSNMP_PRIz "d bytes\n",
-                    length));
 
         if (result[0] == SMUX_TRAP) {
             DEBUGMSGTL(("smux", "[smux_snmp_process] Received trap\n"));
             DEBUGMSGTL(("smux",
                         "Got trap from peer on fd %" NETSNMP_FMT_SKT "\n",
                         sd));
-            ptr = asn_parse_header(result, (size_t *) &length, &type);
-            if (ptr == NULL)
+            ptr = asn_parse_header(result, &pkt_len, &type);
+            if (ptr == NULL) {
+                _smux_shutdown(sd);
                 return NULL;
-            smux_trap_process(ptr, (size_t *) &length);
+            }
+            smux_trap_process(ptr, &pkt_len);
 
             /*
              * go and peek at received data again 
@@ -1638,7 +1966,8 @@ smux_snmp_process(int exact,
             /*
              * Interpret reply 
              */
-            ptr = smux_parse(result, length, objid, len, return_len, return_type);
+            ptr = smux_parse(result, pkt_len, objid, len, return_len,
+                             return_type);
             /*
              * ptr will point to query result or NULL if error 
              */
@@ -1942,8 +2271,10 @@ smux_peer_cleanup(NETSNMP_SOCKET sd)
     netsnmp_handler_registration *reg;
 
     /*
-     * close the descriptor 
+     * cancel any pending authentication timeout, clear rx state, and close
      */
+    smux_auth_alarm_cancel(sd);
+    _smux_peer_state_clear(sd);
     close(sd);
 
     /*
@@ -2278,6 +2609,7 @@ int smux_snmp_select_list_add(NETSNMP_SOCKET sd)
       sdlist[sdlen++] = sd;
       return(1);
    }
+   smux_auth_alarm_cancel(sd);
    return(0);
 }
 
@@ -2296,6 +2628,7 @@ int smux_snmp_select_list_del(NETSNMP_SOCKET sd)
    }
    if (found)
    {
+      smux_auth_alarm_cancel(sd);
       sdlen--;
       return(1);
    }

@@ -227,8 +227,8 @@ netsnmp_udpshared_transport_with_source(const struct netsnmp_ep *ep,
     if (!local && src_addr) {
         /** check for existing base transport */
         b = netsnmp_transport_cache_get(PF_INET, SOCK_DGRAM, local,
-                                        (const void *)src_addr,
-                                        sizeof(*src_addr));
+                                        (const void *)&src_addr->a.sin,
+                                        sizeof(src_addr->a.sin));
         if (NULL != b && NULL != b->local) {
             /*
              * uh-oh. we've assumed sharedudp is just for clients, and we're
@@ -263,8 +263,8 @@ netsnmp_udpshared_transport_with_source(const struct netsnmp_ep *ep,
     /** cache base transport for future use */
     if (!local && src_addr && 1 == b->local_length) {
         netsnmp_transport_cache_save(PF_INET, SOCK_DGRAM, local,
-                                     (const void *)src_addr, sizeof(*src_addr),
-                                     b);
+                                     (const void *)&src_addr->a.sin,
+                                     sizeof(src_addr->a.sin), b);
     }
 
     return t;
@@ -310,8 +310,8 @@ netsnmp_udpshared6_transport_with_source(const struct netsnmp_ep *ep,
     if (!local && src_addr6) {
         /** check for existing base transport */
         b = netsnmp_transport_cache_get(PF_INET6, SOCK_DGRAM, local,
-                                        (const void *)src_addr6,
-                                        sizeof(*src_addr6));
+                                        (const void *)&src_addr6->a.sin6,
+                                        sizeof(src_addr6->a.sin6));
         if (NULL != b && NULL != b->local) {
             /*
              * uh-oh. we've assumed sharedudp is just for clients, and we're
@@ -345,8 +345,8 @@ netsnmp_udpshared6_transport_with_source(const struct netsnmp_ep *ep,
     /** cache base transport for future use */
     if (!local && src_addr6 && 1 == b->local_length) {
         netsnmp_transport_cache_save(PF_INET6, SOCK_DGRAM, local,
-                                     (const void *)src_addr6,
-                                     sizeof(*src_addr6), b);
+                                     (const void *)&src_addr6->a.sin6,
+                                     sizeof(src_addr6->a.sin6), b);
     }
 
     return t;

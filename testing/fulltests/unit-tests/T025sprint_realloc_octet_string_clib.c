@@ -17,6 +17,16 @@ static const unsigned char data_ipv6_addr[] = {
 static const unsigned char data_repeat[] = {3, 0xAA, 0xBB, 0xCC};
 static const unsigned char data_repeat_zero[] = {0, 42};
 static const unsigned char data_repeat_exhaust[] = {5, 10, 20};
+static const unsigned char data_ctrl_chars[] = {
+    'x', 0x1b, '[', '3', '1', 'm', 'R', 'E', 'D', 0x1b, '[', '0', 'm',
+    0x0d, 0x0a, 'F', 0x7f, 0x00, 0x9b, 'Y'
+};
+static const unsigned char data_utf8_ctrl[] = {
+    0xc3, 0xa9, 0x1b, 0xe2, 0x82, 0xac, 0x0a, 0xf0, 0x9f, 0x98, 0x80, 0x00, '!'
+};
+static const unsigned char data_utf8_c1[] = {
+    0xc2, 0x80, 0xc2, 0x9b, '[', '3', '1', 'm', 0xc2, 0x9f, 0xc2, 0xa0, 'Z'
+};
 
 static const struct {
     const char *name;
@@ -241,6 +251,41 @@ static const struct {
         data_two,
         2,
         "10.20"
+    },
+    {
+        "ascii hint escapes C0, DEL, NUL, and C1 control characters",
+        "255a",
+        data_ctrl_chars,
+        sizeof(data_ctrl_chars),
+        "x.[31mRED.[0m\r\nF...Y"
+    },
+    {
+        "utf-8 hint preserves valid UTF-8 and escapes control characters",
+        "255t",
+        data_utf8_ctrl,
+        sizeof(data_utf8_ctrl),
+        "\xc3\xa9.\xe2\x82\xac\n\xf0\x9f\x98\x80.!"
+    },
+    {
+        "ascii hint escapes non-ASCII UTF-8 bytes",
+        "255a",
+        data_utf8_ctrl,
+        sizeof(data_utf8_ctrl),
+        "......\n.....!"
+    },
+    {
+        "utf-8 hint escapes UTF-8 C1 controls and preserves U+00A0",
+        "255t",
+        data_utf8_c1,
+        sizeof(data_utf8_c1),
+        "....[31m..\xc2\xa0Z"
+    },
+    {
+        "ascii hint escapes UTF-8 C1 controls and NBSP",
+        "255a",
+        data_utf8_c1,
+        sizeof(data_utf8_c1),
+        "....[31m....Z"
     }
 };
 
@@ -275,6 +320,33 @@ for (i = 0; i < (int)(sizeof(tests) / sizeof(tests[0])); i++) {
             ("[%d] %s: got \"%s\", expected \"%s\"",
              i, tests[i].name, buf, tests[i].expected));
     }
+}
+
+/* Whitespace handling, with and without display hint. */
+{
+    static const char text[] = "a\tb\r\nc\v\fd e";
+    static const char *const hints[] = { "255a", "255t", NULL };
+    static const char *const expected[2][2] = {
+        { "a\tb\r\nc\v\fd e", "\"a\tb\r\nc\v\fd e\"" },
+        { "a.b..c..d e", "\"a.b..c..d e\"" }
+    };
+    int escape;
+
+    variable.val.string = (unsigned char *)NETSNMP_REMOVE_CONST(char *, text);
+    variable.val_len = sizeof(text) - 1;
+    for (escape = 0; escape < 2; escape++) {
+        netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                               NETSNMP_DS_LIB_ESCAPE_WHITESPACE, escape);
+        for (i = 0; i < 3; i++) {
+            ret = snprint_octet_string(buf, buf_len, &variable, NULL,
+                                       hints[i], NULL);
+            OKF(ret > 0 && strcmp(buf, expected[escape][!hints[i]]) == 0,
+                ("whitespace with hint %s, escape %d",
+                 hints[i] ? hints[i] : "(none)", escape));
+        }
+    }
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_ESCAPE_WHITESPACE, 0);
 }
 
 /* Edge cases: verify they complete without hanging or crashing. */

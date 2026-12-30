@@ -11,6 +11,7 @@ extern struct _conf_mount_list *ignoremount_list;
 
 void init_hw_fsys(void);
 void shutdown_hw_fsys( void );
+int  netsnmp_fsys_ignore_mount_point(const char *name);
 
 typedef struct _conf_mount_list {
 #if defined(HAVE_PCRE_H)

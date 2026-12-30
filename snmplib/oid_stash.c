@@ -358,6 +358,7 @@ netsnmp_oid_stash_store(netsnmp_oid_stash_node *root,
                         oid *curoid, size_t curoid_len) {
 
     char buf[SNMP_MAXBUF];
+    const char *const end = buf + sizeof(buf);
     netsnmp_oid_stash_node *tmpp;
     char *cp;
     char *appname = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID, 
@@ -373,14 +374,24 @@ netsnmp_oid_stash_store(netsnmp_oid_stash_node *root,
             for (tmpp = root->children[i]; tmpp; tmpp = tmpp->next_sibling) {
                 curoid[curoid_len] = tmpp->value;
                 if (tmpp->thedata) {
-                    snprintf(buf, sizeof(buf), "%s ", tokenname);
-                    cp = read_config_save_objid(buf+strlen(buf), curoid,
-                                                curoid_len+1);
-                    *cp++ = ' ';
-                    *cp = '\0';
-                    if ((*dumpfn)(cp, sizeof(buf) - strlen(buf),
-                                  tmpp->thedata, tmpp))
-                        read_config_store(appname, buf);
+                    int len = snprintf(buf, sizeof(buf), "%s ", tokenname);
+                    if (len > 0 && (size_t)len < sizeof(buf)) {
+                        cp = read_config_save_objid2(buf + len,
+                                                     sizeof(buf) - len,
+                                                     curoid, curoid_len + 1);
+                        if (cp && cp < end - 1) {
+                            *cp++ = ' ';
+                            *cp = '\0';
+                            if ((*dumpfn)(cp, end - cp, tmpp->thedata, tmpp))
+                                read_config_store(appname, buf);
+                        } else {
+                            snmp_log(LOG_ERR,
+                                     "netsnmp_oid_stash_store: line buffer too small\n");
+                        }
+                    } else {
+                        snmp_log(LOG_ERR,
+                                 "netsnmp_oid_stash_store: line buffer too small\n");
+                    }
                 }
                 netsnmp_oid_stash_store(tmpp, tokenname, dumpfn,
                                         curoid, curoid_len+1);

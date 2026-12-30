@@ -40,6 +40,10 @@ config_belongs_in(agent_module);
      SNMPCallback    vacm_warn_if_not_configured;
      SNMPCallback    vacm_standard_views;
 
+     struct vacm_accessEntry *vacm_get_access_entry_exact(const char *groupName,
+                                                          const char *contextPrefix,
+                                                          int securityModel,
+                                                          int securityLevel);
      int             vacm_in_view(netsnmp_pdu *, oid *, size_t, int);
      int             vacm_check_view(netsnmp_pdu *, oid *, size_t, int, int);
      int             vacm_check_view_contents(netsnmp_pdu *, oid *, size_t,

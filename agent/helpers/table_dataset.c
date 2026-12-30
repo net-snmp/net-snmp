@@ -24,6 +24,8 @@
 #include <strings.h>
 #endif
 
+#include <ctype.h>
+
 netsnmp_feature_child_of(table_dataset_all, mib_helpers);
 netsnmp_feature_child_of(table_dataset, table_dataset_all);
 netsnmp_feature_child_of(table_dataset_remove_row, table_dataset_all);
@@ -218,20 +220,21 @@ netsnmp_create_table_data_set(const char *table_name)
 #ifndef NETSNMP_FEATURE_REMOVE_DELETE_TABLE_DATA_SET
 void netsnmp_delete_table_data_set(netsnmp_table_data_set *table_set)
 {
-    netsnmp_table_data_set_storage *ptr, *next;
     netsnmp_table_row *prow, *pnextrow;
 
-    for (ptr = table_set->default_row; ptr; ptr = next) {
-        next = ptr->next;
-        free(ptr);
-    }
+    if (!table_set)
+        return;
+
+    netsnmp_table_dataset_delete_all_data(table_set->default_row);
     table_set->default_row = NULL;
-    for (prow = table_set->table->first_row; prow; prow = pnextrow) {
-        pnextrow = prow->next;
-        netsnmp_table_dataset_remove_and_delete_row(table_set, prow);
+    if (table_set->table) {
+        for (prow = table_set->table->first_row; prow; prow = pnextrow) {
+            pnextrow = prow->next;
+            netsnmp_table_dataset_remove_and_delete_row(table_set, prow);
+        }
+        table_set->table->first_row = NULL;
+        netsnmp_table_data_delete_table(table_set->table);
     }
-    table_set->table->first_row = NULL;
-    netsnmp_table_data_delete_table(table_set->table);
     free(table_set);
 }
 #endif /* NETSNMP_FEATURE_REMOVE_DELETE_TABLE_DATA_SET */
@@ -250,6 +253,7 @@ netsnmp_table_data_set_clone_row(netsnmp_table_row *row)
     if (!newrow)
         return NULL;
 
+    newrow->data = NULL;
     data = (netsnmp_table_data_set_storage *) row->data;
 
     if (data) {
@@ -257,14 +261,16 @@ netsnmp_table_data_set_clone_row(netsnmp_table_row *row)
              (netsnmp_table_data_set_storage **) &(newrow->data); data;
              newrowdata = &((*newrowdata)->next), data = data->next) {
 
-            *newrowdata = netsnmp_memdup(data,
-                sizeof(netsnmp_table_data_set_storage));
+            *newrowdata = (netsnmp_table_data_set_storage *)
+                netsnmp_memdup(data, sizeof(netsnmp_table_data_set_storage));
             if (!*newrowdata) {
                 netsnmp_table_dataset_delete_row(newrow);
                 return NULL;
             }
+            (*newrowdata)->next = NULL;
+            (*newrowdata)->data.voidp = NULL;
 
-            if (data->data.voidp) {
+            if (data->data.voidp && data->data_len > 0) {
                 (*newrowdata)->data.voidp =
                     netsnmp_memdup(data->data.voidp, data->data_len);
                 if (!(*newrowdata)->data.voidp) {
@@ -321,7 +327,7 @@ netsnmp_table_set_add_default_row(netsnmp_table_data_set *table_set,
 {
     netsnmp_table_data_set_storage *new_col, *ptr, *pptr;
 
-    if (!table_set)
+    if (!table_set || (!default_value && default_value_len > 0))
         return SNMPERR_GENERR;
 
     /*
@@ -330,7 +336,12 @@ netsnmp_table_set_add_default_row(netsnmp_table_data_set *table_set,
     new_col =
         netsnmp_table_data_set_find_column(table_set->default_row, column);
     if (new_col != NULL) {
-        if (new_col->type == type && new_col->writable == writable)
+        if (new_col->type == type && new_col->writable == writable
+            && new_col->data_len == default_value_len
+            && (default_value_len == 0
+                || (new_col->data.voidp != NULL
+                    && memcmp(new_col->data.voidp, default_value,
+                              default_value_len) == 0)))
             return SNMPERR_SUCCESS;
         return SNMPERR_GENERR;
     }
@@ -341,8 +352,12 @@ netsnmp_table_set_add_default_row(netsnmp_table_data_set *table_set,
     new_col->type = type;
     new_col->writable = writable;
     new_col->column = column;
-    if (default_value) {
+    if (default_value && default_value_len > 0) {
         new_col->data.voidp = netsnmp_memdup(default_value, default_value_len);
+        if (new_col->data.voidp == NULL) {
+            free(new_col);
+            return SNMPERR_MALLOC;
+        }
         new_col->data_len = default_value_len;
     }
     if (table_set->default_row == NULL)
@@ -829,18 +844,22 @@ netsnmp_table_data_set_helper_handler(netsnmp_mib_handler *handler,
             }
 
             /*
-             * modify row and set new value 
+             * modify row and set new value
              */
-            SNMP_FREE(data->data.string);
-            data->data.string = (u_char *)
-                netsnmp_strdup_and_null(request->requestvb->val.string,
-                                        request->requestvb->val_len);
-            if (!data->data.string) {
-                netsnmp_set_request_error(reqinfo, request,
-                                          SNMP_ERR_RESOURCEUNAVAILABLE);
-                continue;
+            {
+                u_char *new_str = (u_char *)
+                    netsnmp_strdup_and_null(request->requestvb->val.string,
+                                            request->requestvb->val_len);
+
+                if (!new_str) {
+                    netsnmp_set_request_error(reqinfo, request,
+                                              SNMP_ERR_RESOURCEUNAVAILABLE);
+                    continue;
+                }
+                SNMP_FREE(data->data.string);
+                data->data.string = new_str;
+                data->data_len = request->requestvb->val_len;
             }
-            data->data_len = request->requestvb->val_len;
 
             if (datatable->rowstatus_column == table_info->colnum) {
                 switch (*(request->requestvb->val.integer)) {
@@ -1228,12 +1247,36 @@ netsnmp_config_parse_table_set(const char *token, char *line)
 }
 #endif /* NETSNMP_DISABLE_MIB_LOADING */
 
+static int
+_add_row_parse_failed(int type, const char *tok, const char *next,
+                      size_t buf_size, size_t max_size)
+{
+    if (!next && buf_size == max_size)
+        return 1;
+    if ((type == ASN_OBJECT_ID || type == ASN_PRIV_IMPLIED_OBJECT_ID)
+        && buf_size == 0 && strncmp(tok, "NULL", 4) != 0)
+        return 1;
+    if ((type == ASN_OCTET_STR || type == ASN_BIT_STR
+         || type == ASN_PRIV_IMPLIED_OCTET_STR)
+        && buf_size == 0 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')
+        && tok[2] != '\0' && !isspace((unsigned char)tok[2]))
+        return 1;
+    return 0;
+}
+
 /** @internal */
 void
 netsnmp_config_parse_add_row(const char *token, char *line)
 {
-    char            buf[SNMP_MAXBUF_MEDIUM];
+    union {
+        char             chars[SNMP_MAXBUF_MEDIUM + 1];
+        int              i;
+        unsigned int     ui;
+        oid              oid_val;
+        struct counter64 c64;
+    } buf;
     char            tname[SNMP_MAXBUF_MEDIUM];
+    const char     *tok;
     size_t          buf_size;
     int             rc;
 
@@ -1254,41 +1297,55 @@ netsnmp_config_parse_add_row(const char *token, char *line)
      * do the indexes first 
      */
     row = netsnmp_create_table_data_row();
+    if (!row)
+        return;
 
     for (vb = tables->table_set->table->indexes_template; vb;
          vb = vb->next_variable) {
-        if (!line) {
+        if (!line || !(tok = skip_white_const(line))) {
             config_pwarn("missing an index value");
-            SNMP_FREE (row);
+            netsnmp_table_dataset_delete_row(row);
             return;
         }
 
         DEBUGMSGTL(("table_set_add_row", "adding index of type %d\n",
                     vb->type));
-        buf_size = sizeof(buf);
-        line = read_config_read_memory(vb->type, line, buf, &buf_size);
-        netsnmp_table_row_add_index(row, vb->type, buf, buf_size);
+        buf_size = sizeof(buf.chars);
+        line = read_config_read_memory(vb->type, line, buf.chars, &buf_size);
+        if (_add_row_parse_failed(vb->type, tok, line, buf_size,
+                                  sizeof(buf.chars))) {
+            config_pwarn("invalid index value");
+            netsnmp_table_dataset_delete_row(row);
+            return;
+        }
+        netsnmp_table_row_add_index(row, vb->type, buf.chars, buf_size);
     }
 
     /*
      * then do the data 
      */
     for (dr = tables->table_set->default_row; dr; dr = dr->next) {
-        if (!line) {
+        if (!line || !(tok = skip_white_const(line))) {
             config_pwarn("missing a data value. "
                          "All columns must be specified.");
             snmp_log(LOG_WARNING,"  can't find value for column %d\n",
                      dr->column - 1);
-            SNMP_FREE (row);
+            netsnmp_table_dataset_delete_row(row);
             return;
         }
 
-        buf_size = sizeof(buf);
-        line = read_config_read_memory(dr->type, line, buf, &buf_size);
+        buf_size = sizeof(buf.chars);
+        line = read_config_read_memory(dr->type, line, buf.chars, &buf_size);
+        if (_add_row_parse_failed(dr->type, tok, line, buf_size,
+                                  sizeof(buf.chars))) {
+            config_pwarn("invalid data value");
+            netsnmp_table_dataset_delete_row(row);
+            return;
+        }
         DEBUGMSGTL(("table_set_add_row",
                     "adding data at column %d of type %d\n", dr->column,
                     dr->type));
-        netsnmp_set_row_column(row, dr->column, dr->type, buf, buf_size);
+        netsnmp_set_row_column(row, dr->column, dr->type, buf.chars, buf_size);
 #ifndef NETSNMP_NO_WRITE_SUPPORT
         if (dr->writable)
             netsnmp_mark_row_column_writable(row, dr->column, 1);       /* make writable */
@@ -1297,6 +1354,7 @@ netsnmp_config_parse_add_row(const char *token, char *line)
     rc = netsnmp_table_data_add_row(tables->table_set->table, row);
     if (SNMPERR_SUCCESS != rc) {
         config_pwarn("error adding table row");
+        netsnmp_table_dataset_delete_row(row);
     }
     if (NULL != line) {
         config_pwarn("extra data value. Too many columns specified.");
@@ -1432,10 +1490,11 @@ netsnmp_mark_row_column_writable(netsnmp_table_row *row, int column,
          */
         data = SNMP_MALLOC_TYPEDEF(netsnmp_table_data_set_storage);
         if (!data) {
-            snmp_log(LOG_CRIT, "no memory in netsnmp_set_row_column");
+            snmp_log(LOG_CRIT, "no memory in netsnmp_mark_row_column_writable");
             return SNMPERR_MALLOC;
         }
         data->column = column;
+        data->type = SNMP_NOSUCHINSTANCE;
         data->writable = writable;
         data->next = (struct netsnmp_table_data_set_storage_s*)row->data;
         row->data = data;
@@ -1462,8 +1521,9 @@ netsnmp_mark_row_column_writable(netsnmp_table_row *row, int column,
  *   occupied by *value. Ignored when type == SNMP_NOSUCHINSTANCE.
  *
  * @return SNMPERR_SUCCESS upon success; SNMPERR_MALLOC when out of memory;
- *   or SNMPERR_GENERR when row == 0 or when type does not match the datatype
- *   of the data stored in *row. 
+ *   or SNMPERR_GENERR when row == 0, when type != SNMP_NOSUCHINSTANCE and
+ *   value == NULL with value_len > 0, or when type does not match the
+ *   datatype of the data stored in *row.
  *
  */
 int
@@ -1471,19 +1531,62 @@ netsnmp_set_row_column(netsnmp_table_row *row, unsigned int column,
                        int type, const void *value, size_t value_len)
 {
     netsnmp_table_data_set_storage *data;
+    void           *new_data = NULL;
 
     if (!row)
         return SNMPERR_GENERR;
 
+    if (type == SNMP_NOSUCHINSTANCE) {
+        value = NULL;
+        value_len = 0;
+    } else if (!value && value_len > 0) {
+        return SNMPERR_GENERR;
+    }
+
     data = (netsnmp_table_data_set_storage *) row->data;
     data = netsnmp_table_data_set_find_column(data, column);
 
+    if (data) {
+        /*
+         * Transitions from / to SNMP_NOSUCHINSTANCE are allowed, but no
+         * other transitions.
+         */
+        if (data->type != type && data->type != SNMP_NOSUCHINSTANCE
+            && type != SNMP_NOSUCHINSTANCE)
+            return SNMPERR_GENERR;
+
+        /*
+         * Return now if neither the type nor the data itself has been
+         * modified.
+         */
+        if (data->type == type && data->data_len == value_len
+            && ((value_len == 0 && data->data.voidp == NULL)
+                || (value_len > 0 && data->data.voidp != NULL
+                    && memcmp(data->data.voidp, value, value_len) == 0)))
+            return SNMPERR_SUCCESS;
+    }
+
+    /*
+     * Allocate the new value buffer before mutating existing data or linking
+     * a newly created column so OOM leaves the row intact and pointer
+     * aliasing with data->data.voidp is handled safely.
+     */
+    if (value_len > 0 && (!data || data->data_len != value_len
+                          || !data->data.voidp)) {
+        new_data = netsnmp_memdup(value, value_len);
+        if (!new_data) {
+            snmp_log(LOG_CRIT, "no memory in netsnmp_set_row_column");
+            return SNMPERR_MALLOC;
+        }
+    }
+
     if (!data) {
         /*
-         * create it 
+         * create it
          */
         data = SNMP_MALLOC_TYPEDEF(netsnmp_table_data_set_storage);
         if (!data) {
+            free(new_data);
             snmp_log(LOG_CRIT, "no memory in netsnmp_set_row_column");
             return SNMPERR_MALLOC;
         }
@@ -1494,26 +1597,14 @@ netsnmp_set_row_column(netsnmp_table_row *row, unsigned int column,
         row->data = data;
     }
 
-    /* Transitions from / to SNMP_NOSUCHINSTANCE are allowed, but no other transitions. */
-    if (data->type != type && data->type != SNMP_NOSUCHINSTANCE
-        && type != SNMP_NOSUCHINSTANCE)
-        return SNMPERR_GENERR;
-
-    /* Return now if neither the type nor the data itself has been modified. */
-    if (data->type == type && data->data_len == value_len
-        && (value == NULL || memcmp(&data->data.string, value, value_len) == 0))
-            return SNMPERR_SUCCESS;
-
-    /* Reallocate memory and store the new value. */
-    data->data.voidp = realloc(data->data.voidp, value ? value_len : 0);
-    if (value && value_len && !data->data.voidp) {
-        data->data_len = 0;
-        data->type = SNMP_NOSUCHINSTANCE;
-        snmp_log(LOG_CRIT, "no memory in netsnmp_set_row_column");
-        return SNMPERR_MALLOC;
+    if (new_data) {
+        free(data->data.voidp);
+        data->data.voidp = new_data;
+    } else if (value_len > 0) {
+        memmove(data->data.voidp, value, value_len);
+    } else {
+        SNMP_FREE(data->data.voidp);
     }
-    if (value && value_len)
-        memcpy(data->data.string, value, value_len);
     data->type = type;
     data->data_len = value_len;
     return SNMPERR_SUCCESS;

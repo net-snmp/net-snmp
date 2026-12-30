@@ -126,7 +126,7 @@ NEXT_EXP:
          * For a GET request, check that the specified value instance
          *   is valid, and evaluate the expression using this.
          */
-        if ( !vp || !vp->val_len ) {
+        if ( !vp || vp->val_len < sizeof(oid) ) {
             DEBUGMSGTL(( "disman:expr:val", "no instance index\n"));
             return NULL;  /* No instance provided */
         }
@@ -164,7 +164,9 @@ NEXT_EXP:
          *   value instance, and evaluate the expression using
          *   that, updating the index list appropriately.
          */
-        if ( vp->val_len > 0 && vp->val.objid[0] != 0 ) {
+        if ( !vp )
+            return NULL;
+        if ( vp->val_len >= sizeof(oid) && vp->val.objid[0] != 0 ) {
             DEBUGMSGTL(( "disman:expr:val",
                          "non-zero next instance (%" NETSNMP_PRIo "d)\n", vp->val.objid[0]));
             return NULL;        /* All valid instances start with .0 */
@@ -202,12 +204,15 @@ NEXT_EXP:
              *   appropriate instance of a wildcarded expression.
              */
             if ( vp->val_len == 0 ) {
-                 if ( !exp->pvars ) {
+                 for ( vp2 = exp->pvars; vp2; vp2 = vp2->next_variable ) {
+                     if ( vp2->name_length > plen )
+                         break;
+                 }
+                 if ( !vp2 ) {
                      DEBUGMSGTL(( "disman:expr:val", "no instances\n"));
                      goto NEXT_EXP;
                  }
                  DEBUGMSGTL(( "disman:expr:val", "using first instance\n"));
-                 vp2 = exp->pvars;
             } else {
                  /*
                   * Search the list of instances for the (first) greater one
@@ -216,7 +221,8 @@ NEXT_EXP:
                   *         parameter objects.  It ain't necessarily so.
                   */
                  for ( vp2 = exp->pvars; vp2; vp2 = vp2->next_variable ) {
-                     if ( snmp_oid_compare( vp2->name        + plen,
+                     if ( vp2->name_length > plen &&
+                          snmp_oid_compare( vp2->name        + plen,
                                             vp2->name_length - plen,
                                             vp->name,
                                             vp->name_length) < 0 ) {
@@ -235,14 +241,17 @@ NEXT_EXP:
                        (u_char*)exp->expOwner, strlen(exp->expOwner));
             snmp_set_var_typed_value( indexes->next_variable, ASN_OCTET_STR,
                        (u_char*)exp->expName,  strlen(exp->expName));
-            if (vp2) {
+            if (vp2 && vp2->name_length > exp->expPrefix_len) {
                 len = vp2->name_length - exp->expPrefix_len;
                 snmp_set_var_typed_value( vp, ASN_PRIV_IMPLIED_OBJECT_ID,
-                      (u_char*)(vp2->name+exp->expPrefix_len), len);
+                      (u_char*)(vp2->name+exp->expPrefix_len),
+                      len * sizeof(oid));
             } else {
-                len = 1;
+                len = 0;
             }
-            res = expValue_evaluateExpression( exp, vp->val.objid+1, len-1);
+            res = (len > 0 && vp->val.objid)
+                ? expValue_evaluateExpression( exp, vp->val.objid, len)
+                : expValue_evaluateExpression( exp, NULL, 0);
             DEBUGMSGTL(( "disman:expr:val", "w/card next returned (%p)\n", res));
         }
     }

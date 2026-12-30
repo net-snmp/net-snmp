@@ -5,6 +5,9 @@
 #include <net-snmp/net-snmp-features.h>
 
 #include <stdio.h>
+#ifdef HAVE_LIMITS_H
+#include <limits.h>
+#endif
 #include <sys/types.h>
 #ifdef HAVE_STDLIB_H
 #include <stdlib.h>
@@ -121,13 +124,22 @@ void
 agentx_parse_agentx_timeout(const char *token, char *cptr)
 {
     int x = netsnmp_string_time_to_secs(cptr);
+    int timeout_us;
+
     DEBUGMSGTL(("agentx/config/timeout", "%s\n", cptr));
-    if (x == -1) {
+    if (x < 0) {
         config_perror("Invalid timeout value");
         return;
     }
+    if (x > INT_MAX / (1000 * 1000)) {
+        snmp_log(LOG_WARNING,
+                 "agentxTimeout %d seconds exceeds maximum, clamping\n", x);
+        timeout_us = INT_MAX;
+    } else {
+        timeout_us = x * 1000 * 1000;
+    }
     netsnmp_ds_set_int(NETSNMP_DS_APPLICATION_ID,
-                       NETSNMP_DS_AGENT_AGENTX_TIMEOUT, x * 1000L * 1000L);
+                       NETSNMP_DS_AGENT_AGENTX_TIMEOUT, timeout_us);
 }
 
 void

@@ -563,10 +563,13 @@ netsnmp_ssh_accept(netsnmp_transport *t)
         addr_pair = SNMP_MALLOC_TYPEDEF(netsnmp_ssh_addr_pair);
 
         if (addr_pair == NULL) {
+            int err = errno;
+
             /*
              * Indicate that the acceptance of this socket failed.
              */
             DEBUGMSGTL(("ssh", "accept: malloc failed\n"));
+            errno = err;
             return -1;
         }
 
@@ -575,9 +578,12 @@ netsnmp_ssh_accept(netsnmp_transport *t)
         newsock = accept(t->sock, farend, &farendlen);
 
         if (!NETSNMP_IS_VALID_SOCKET(newsock)) {
-            DEBUGMSGTL(("ssh","accept failed rc %d errno %d \"%s\"\n",
-                        newsock, errno, strerror(errno)));
+            int err = errno;
+
+            DEBUGMSGTL(("ssh", "accept failed rc %d errno %d \"%s\"\n",
+                        newsock, err, strerror(err)));
             free(addr_pair);
+            errno = err;
             return newsock;
         }
 
@@ -939,6 +945,11 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain)
         userauthlist =
             libssh2_userauth_list(addr_pair->session,
                                   username, strlen(username));
+        if (!userauthlist) {
+            snmp_log(LOG_ERR,
+                     "Failed to retrieve SSH authentication methods\n");
+            goto shutdown;
+        }
         DEBUGMSG(("ssh", "Authentication methods: %s\n", userauthlist));
 
         /* XXX: allow other types */
@@ -1075,8 +1086,8 @@ netsnmp_ssh_transport_with_source(const struct netsnmp_ep *ep,
     if (!local && src_addr) {
         /** check for existing cached transport */
         t = netsnmp_transport_cache_get(domain, SOCK_DGRAM, local,
-                                        (const void *)src_addr,
-                                        sizeof(*src_addr));
+                                        (const void *)&src_addr->a,
+                                        sizeof(src_addr->a));
     }
 
     /** if no cached transport found, create one */
@@ -1088,8 +1099,8 @@ netsnmp_ssh_transport_with_source(const struct netsnmp_ep *ep,
         }
 
         netsnmp_transport_cache_save(domain, SOCK_DGRAM, local,
-                                     (const void *)src_addr,
-                                     sizeof(*src_addr), t);
+                                     src_addr ? (const void *)&src_addr->a : NULL,
+                                     src_addr ? sizeof(src_addr->a) : 0, t);
     }
 
     /** get local socket address */

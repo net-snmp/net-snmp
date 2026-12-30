@@ -187,7 +187,18 @@ extensible_parse_config(const char *token, char *cptr)
 {
     struct extensible *ptmp, **pp;
     char           *tcptr;
-    int            scount;
+    int            scount, miblen = 0;
+    oid            miboid[MAX_OID_LEN];
+
+    if (*cptr == '.')
+        cptr++;
+    if (isdigit((unsigned char) *cptr)) {
+        miblen = parse_miboid(cptr, miboid);
+        if (miblen == 0 || miblen >= MAX_OID_LEN - 1) {
+            config_perror("invalid OID");
+            return;
+        }
+    }
 
     /*
      * allocate and clear memory structure 
@@ -196,8 +207,6 @@ extensible_parse_config(const char *token, char *cptr)
     if (ptmp == NULL)
         return;                 /* XXX memory alloc error */
 
-    if (*cptr == '.')
-        cptr++;
     if (isdigit((unsigned char) *cptr)) {
         /*
          * its a relocatable extensible mib 
@@ -224,7 +233,8 @@ extensible_parse_config(const char *token, char *cptr)
     else
         ptmp->type = EXECPROC;
     if (isdigit((unsigned char) *cptr)) {
-        ptmp->miblen = parse_miboid(cptr, ptmp->miboid);
+        memcpy(ptmp->miboid, miboid, miblen * sizeof(oid));
+        ptmp->miblen = miblen;
         while (isdigit((unsigned char) *cptr) || *cptr == '.')
             cptr++;
     }

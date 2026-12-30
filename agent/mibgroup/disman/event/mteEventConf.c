@@ -342,7 +342,7 @@ parse_mteETable(const char *token, char *line )
     char   owner[MTE_STR1_LEN+1];
     char   ename[MTE_STR1_LEN+1];
     void  *vp;
-    size_t tmp;
+    unsigned int tmp = 0;
     size_t len;
     struct mteEvent  *entry;
 
@@ -359,6 +359,8 @@ parse_mteETable(const char *token, char *line )
     len   = MTE_STR1_LEN; vp = ename;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteEvent_entry( owner, ename );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, ename));
     
@@ -371,9 +373,11 @@ parse_mteETable(const char *token, char *line )
      * Skip the mteEventAction field, and note that the
      *   boolean values are combined into a single field.
      */
-    line  = read_config_read_data(ASN_UNSIGNED,  line, &tmp, NULL);
-    entry->flags |= (tmp &
-        (MTE_EVENT_FLAG_ENABLED|MTE_EVENT_FLAG_ACTIVE));
+    if (line) {
+        line = read_config_read_data(ASN_UNSIGNED, line, &tmp, NULL);
+        entry->flags |= (tmp &
+            (MTE_EVENT_FLAG_ENABLED|MTE_EVENT_FLAG_ACTIVE));
+    }
     /*
      * XXX - Will need to read in the 'iquery' access information
      */
@@ -405,15 +409,20 @@ parse_mteENotTable(const char *token, char *line)
     len   = MTE_STR1_LEN; vp = ename;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteEvent_entry( owner, ename );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, ename));
 
     /*
      * Read in the accessible column values.
      */
-    vp = entry->mteNotification;
-    line  = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                 &entry->mteNotification_len);
+    if (line) {
+        entry->mteNotification_len = MAX_OID_LEN;
+        vp = entry->mteNotification;
+        line  = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                     &entry->mteNotification_len);
+    }
     len   = MTE_STR1_LEN; vp = entry->mteNotifyOwner;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     len   = MTE_STR1_LEN; vp = entry->mteNotifyObjects;
@@ -448,17 +457,21 @@ parse_mteESetTable(const char *token, char *line)
     len   = MTE_STR1_LEN; vp = ename;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     entry = _find_mteEvent_entry( owner, ename );
+    if (!entry)
+        return;
 
     DEBUGMSG(("disman:event:conf", "(%s, %s) ", owner, ename));
 
     /*
      * Read in the accessible column values.
      */
-    vp = entry->mteSetOID;
-    line  = read_config_read_data(ASN_OBJECT_ID, line, &vp,
-                                 &entry->mteSetOID_len);
-    line  = read_config_read_data(ASN_UNSIGNED,  line,
-                                 &entry->mteSetValue, &len);
+    if (line) {
+        entry->mteSetOID_len = MAX_OID_LEN;
+        vp = entry->mteSetOID;
+        line  = read_config_read_data(ASN_OBJECT_ID, line, &vp,
+                                     &entry->mteSetOID_len);
+    }
+    line  = read_config_read_data_long(line, &entry->mteSetValue);
     len   = MTE_STR2_LEN; vp = entry->mteSetTarget;
     line  = read_config_read_data(ASN_OCTET_STR, line, &vp,  &len);
     len   = MTE_STR2_LEN; vp = entry->mteSetContext;
@@ -476,6 +489,7 @@ int
 store_mteETable(int majorID, int minorID, void *serverarg, void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr, *cp;
     void           *vp;
     size_t          tint;
@@ -507,16 +521,25 @@ store_mteETable(int majorID, int minorID, void *serverarg, void *clientarg)
         cptr = line + strlen(line);
 
         cp   = entry->mteOwner;        tint = strlen( cp );
-        cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                       &cp, &tint);
         cp   = entry->mteEName;        tint = strlen( cp );
-        cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                       cptr ? end - cptr : 0, &cp, &tint);
         cp   = entry->mteEventComment; tint = strlen( cp );
-        cptr = read_config_store_data( ASN_OCTET_STR, cptr, &cp,  &tint );
+        cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                       cptr ? end - cptr : 0, &cp, &tint);
         /* ... (but skip the mteEventAction field)... */
-        tint = entry->flags & (MTE_EVENT_FLAG_ENABLED|MTE_EVENT_FLAG_ACTIVE); 
-        cptr = read_config_store_data( ASN_UNSIGNED,  cptr, &tint, NULL );
+        cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                             cptr ? end - cptr : 0,
+                                             entry->flags &
+                                             (MTE_EVENT_FLAG_ENABLED |
+                                              MTE_EVENT_FLAG_ACTIVE));
         /* XXX - Need to store the 'iquery' access information */
-        snmpd_store_config(line);
+        if (cptr)
+            snmpd_store_config(line);
+        else
+            snmp_log(LOG_ERR, "store_mteETable: line buffer too small\n");
 
         /*
          * ... then save Notify and/or Set entries separately
@@ -528,17 +551,25 @@ store_mteETable(int majorID, int minorID, void *serverarg, void *clientarg)
             cptr = line + strlen(line);
     
             cp = entry->mteOwner;         tint = strlen( cp );
-            cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
+            cptr = read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                           &cp, &tint);
             cp = entry->mteEName;         tint = strlen( cp );
-            cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
+            cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                           cptr ? end - cptr : 0, &cp, &tint);
             vp   = entry->mteNotification;
-            cptr = read_config_store_data(ASN_OBJECT_ID, cptr, &vp,
-                                          &entry->mteNotification_len);
+            cptr = read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                           cptr ? end - cptr : 0, &vp,
+                                           &entry->mteNotification_len);
             cp = entry->mteNotifyOwner;   tint = strlen( cp );
-            cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
+            cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                           cptr ? end - cptr : 0, &cp, &tint);
             cp = entry->mteNotifyObjects; tint = strlen( cp );
-            cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
-            snmpd_store_config(line);
+            cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                           cptr ? end - cptr : 0, &cp, &tint);
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR, "store_mteETable: line buffer too small\n");
         }
 
         if ( entry->mteEventActions & MTE_EVENT_SET ) {
@@ -547,21 +578,32 @@ store_mteETable(int majorID, int minorID, void *serverarg, void *clientarg)
             cptr = line + strlen(line);
     
             cp = entry->mteOwner;         tint = strlen( cp );
-            cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
+            cptr = read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                           &cp, &tint);
             cp = entry->mteEName;         tint = strlen( cp );
-            cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
+            cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                           cptr ? end - cptr : 0, &cp, &tint);
             vp   = entry->mteSetOID;
-            cptr = read_config_store_data(ASN_OBJECT_ID, cptr, &vp,
-                                          &entry->mteSetOID_len);
-            tint = entry->mteSetValue;
-            cptr = read_config_store_data(ASN_INTEGER,   cptr, &tint, NULL);
+            cptr = read_config_store_data2(ASN_OBJECT_ID, cptr,
+                                           cptr ? end - cptr : 0, &vp,
+                                           &entry->mteSetOID_len);
+            cptr = read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                                entry->mteSetValue);
             cp = entry->mteSetTarget;     tint = strlen( cp );
-            cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
+            cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                           cptr ? end - cptr : 0, &cp, &tint);
             cp = entry->mteSetContext;    tint = strlen( cp );
-            cptr = read_config_store_data(ASN_OCTET_STR, cptr, &cp, &tint );
-            tint = entry->flags & (MTE_SET_FLAG_OBJWILD|MTE_SET_FLAG_CTXWILD); 
-            cptr = read_config_store_data(ASN_UNSIGNED,  cptr, &tint, NULL);
-            snmpd_store_config(line);
+            cptr = read_config_store_data2(ASN_OCTET_STR, cptr,
+                                           cptr ? end - cptr : 0, &cp, &tint);
+            cptr = read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                                 cptr ? end - cptr : 0,
+                                                 entry->flags &
+                                                 (MTE_SET_FLAG_OBJWILD |
+                                                  MTE_SET_FLAG_CTXWILD));
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR, "store_mteETable: line buffer too small\n");
         }
     }
 

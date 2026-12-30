@@ -425,7 +425,14 @@ case x${host_cpu}-${host_vendor}-${host_os} in
       long)
         netsnmp_PRIz="l";;
       "long long")
-        netsnmp_PRIz="I64";;
+        AC_COMPILE_IFELSE(
+          [AC_LANG_PROGRAM([[#include <stdio.h>]], [[
+#if !(defined(_UCRT) || (defined(__USE_MINGW_ANSI_STDIO) && __USE_MINGW_ANSI_STDIO))
+#error legacy msvcrt stdio
+#endif
+          ]])],
+          [netsnmp_PRIz="ll"],
+          [netsnmp_PRIz="I64"]);;
       *)
         AC_MSG_ERROR([underlying type of size_t not known]);;
     esac

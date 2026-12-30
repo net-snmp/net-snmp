@@ -42,12 +42,15 @@
 #include <net-snmp/library/snmp_transport.h>
 #include <net-snmp/library/snmp_api.h>
 #include <net-snmp/library/snmp_client.h>
+#include <net-snmp/library/snmp_secmod.h>
 
 #ifndef NETSNMP_STREAM_QUEUE_LEN
 #define NETSNMP_STREAM_QUEUE_LEN  5
 #endif
 
 #ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+
+const oid netsnmp_CallbackDomain[] = { 1, 3, 6, 1, 4, 1, 8072, 3, 3, 6 };
 
 typedef struct netsnmp_callback_info_s {
     int             linkedto;
@@ -340,19 +343,25 @@ netsnmp_callback_send(netsnmp_transport *t, const void *buf, int size,
 int
 netsnmp_callback_close(netsnmp_transport *t)
 {
-    int             rc;
+    int             rc = 0, i;
     netsnmp_callback_info *mystuff = t->data;
     DEBUGMSGTL(("transport_callback", "hook_close enter\n"));
 
+    if (mystuff) {
+        for (i = 0; i < 2; i++) {
+            if (NETSNMP_IS_VALID_SOCKET(mystuff->pipefds[i])) {
 #ifdef HAVE_CLOSESOCKET
-    rc  = closesocket(mystuff->pipefds[0]);
-    rc |= closesocket(mystuff->pipefds[1]);
+                rc |= closesocket(mystuff->pipefds[i]);
 #else
-    rc  = close(mystuff->pipefds[0]);
-    rc |= close(mystuff->pipefds[1]);
+                rc |= close(mystuff->pipefds[i]);
 #endif
+                mystuff->pipefds[i] = NETSNMP_INVALID_SOCKET;
+            }
+        }
+    }
+    t->sock = NETSNMP_INVALID_SOCKET;
 
-    rc |= netsnmp_transport_remove_from_list(&trlist, t);
+    netsnmp_transport_remove_from_list(&trlist, t);
 
     DEBUGMSGTL(("transport_callback", "hook_close exit\n"));
     return rc;
@@ -422,6 +431,8 @@ netsnmp_callback_transport(int to)
      */
 
     t->msgMaxSize = SNMP_MAX_PACKET_LEN;
+    t->domain = netsnmp_CallbackDomain;
+    t->domain_length = OID_LENGTH(netsnmp_CallbackDomain);
     t->f_recv    = netsnmp_callback_recv;
     t->f_send    = netsnmp_callback_send;
     t->f_close   = netsnmp_callback_close;
@@ -452,6 +463,38 @@ netsnmp_callback_hook_parse(netsnmp_session * sp,
         pdu->flags &= (~UCD_MSG_FLAG_RESPONSE_PDU);
 
     return SNMP_ERR_NOERROR;
+}
+
+/*
+ * Populate a NUL-terminated PDU string/length pair when dst_len is 0: compute
+ * dst_len for an already non-empty dst, or replace an unset/empty dst from src.
+ */
+static int
+_callback_copy_str_field(netsnmp_session * sp, char **dst, size_t * dst_len,
+                         const char *src, size_t src_len)
+{
+    size_t          copy_len;
+    char           *copy;
+
+    if (*dst_len != 0)
+        return 0;
+    if (*dst != NULL && (*dst)[0] != '\0') {
+        *dst_len = strlen(*dst);
+        return 0;
+    }
+    if (src == NULL)
+        return 0;
+
+    copy_len = src_len ? src_len : strlen(src);
+    copy = netsnmp_memdup_nt(src, copy_len, NULL);
+    if (copy == NULL) {
+        sp->s_snmp_errno = SNMPERR_MALLOC;
+        return -1;
+    }
+    free(*dst);
+    *dst = copy;
+    *dst_len = copy_len;
+    return 0;
 }
 
 int
@@ -501,38 +544,103 @@ netsnmp_callback_hook_build(netsnmp_session * sp,
 #endif
 #if !defined(NETSNMP_DISABLE_SNMPV1) || !defined(NETSNMP_DISABLE_SNMPV2C)
         if (pdu->community_len == 0) {
+            u_char *community;
+
             if (sp->community_len == 0) {
-                sp->s_snmp_errno = SNMPERR_BAD_COMMUNITY;
-                return -1;
+                if (!sp->community && !sp->securityName) {
+                    sp->s_snmp_errno = SNMPERR_BAD_COMMUNITY;
+                    return -1;
+                }
+                if (sp->community) {
+                    community = netsnmp_memdup_nt("", 0, NULL);
+                    if (community == NULL) {
+                        sp->s_snmp_errno = SNMPERR_MALLOC;
+                        return -1;
+                    }
+                    free(pdu->community);
+                    pdu->community = community;
+                    pdu->community_len = 0;
+                }
+            } else {
+                community = netsnmp_memdup(sp->community, sp->community_len);
+                if (community == NULL) {
+                    sp->s_snmp_errno = SNMPERR_MALLOC;
+                    return -1;
+                }
+                free(pdu->community);
+                pdu->community = community;
+                pdu->community_len = sp->community_len;
             }
-            pdu->community = netsnmp_memdup(sp->community, sp->community_len);
-            if (pdu->community == NULL) {
-                sp->s_snmp_errno = SNMPERR_MALLOC;
-                return -1;
-            }
-            pdu->community_len = sp->community_len;
         }
+        if (pdu->securityModel == -1) {
+            if (sp->securityModel == SNMP_SEC_MODEL_SNMPv1 ||
+                sp->securityModel == SNMP_SEC_MODEL_SNMPv2c)
+                pdu->securityModel = sp->securityModel;
+            else
+                pdu->securityModel =
+#ifndef NETSNMP_DISABLE_SNMPV1
+                    (pdu->version == SNMP_VERSION_1) ? SNMP_SEC_MODEL_SNMPv1 :
+#endif
+                                                       SNMP_SEC_MODEL_SNMPv2c;
+        }
+        if (pdu->securityLevel == 0) {
+            pdu->securityLevel = sp->securityLevel;
+            if (pdu->securityLevel == 0)
+                pdu->securityLevel = SNMP_SEC_LEVEL_NOAUTH;
+        }
+        if (_callback_copy_str_field(sp, &pdu->securityName,
+                                     &pdu->securityNameLen,
+                                     sp->securityName,
+                                     sp->securityNameLen) < 0)
+            return -1;
         break;
 #endif
     case SNMP_VERSION_3:
-        if (pdu->securityNameLen == 0) {
-            pdu->securityName = netsnmp_memdup(sp->securityName,
-                                               sp->securityNameLen + 1);
+        if (pdu->securityModel == -1) {
+            pdu->securityModel = sp->securityModel;
+            if (pdu->securityModel == SNMP_DEFAULT_SECMODEL)
+                pdu->securityModel = netsnmp_default_secmodel();
+        }
+        if (pdu->securityLevel == 0)
+            pdu->securityLevel = sp->securityLevel;
+        if (_callback_copy_str_field(sp, &pdu->securityName,
+                                     &pdu->securityNameLen,
+                                     sp->securityName,
+                                     sp->securityNameLen) < 0)
+            return -1;
+        if (pdu->securityName == NULL) {
+            if (pdu->securityModel != SNMP_SEC_MODEL_TSM) {
+                sp->s_snmp_errno = SNMPERR_BAD_SEC_NAME;
+                return -1;
+            }
+            pdu->securityName = strdup("");
             if (pdu->securityName == NULL) {
                 sp->s_snmp_errno = SNMPERR_MALLOC;
                 return -1;
             }
-            pdu->securityNameLen = sp->securityNameLen;
         }
-        if (pdu->securityModel == -1)
-            pdu->securityModel = sp->securityModel;
-        if (pdu->securityLevel == 0)
-            pdu->securityLevel = sp->securityLevel;
         /* WHAT ELSE ?? */
     }
+    switch (pdu->version) {
+#ifndef NETSNMP_DISABLE_SNMPV1
+    case SNMP_VERSION_1:
+#endif
+#ifndef NETSNMP_DISABLE_SNMPV2C
+    case SNMP_VERSION_2c:
+#endif
+    case SNMP_VERSION_3:
+        if (_callback_copy_str_field(sp, &pdu->contextName,
+                                     &pdu->contextNameLen,
+                                     sp->contextName,
+                                     sp->contextNameLen) < 0)
+            return -1;
+        break;
+    }
     ch = SNMP_MALLOC_TYPEDEF(callback_hack);
-    if (ch == NULL)
+    if (ch == NULL) {
+        sp->s_snmp_errno = SNMPERR_MALLOC;
         return -1;
+    }
     ch->pdu = pdu;
     ch->orig_transport_data = pdu->transport_data;
     pdu->transport_data = ch;
@@ -561,6 +669,8 @@ netsnmp_callback_create_pdu(netsnmp_transport *transport,
     pdu = cp->pdu;
     pdu->transport_data = opaque;
     pdu->transport_data_length = olength;
+    pdu->tDomain = transport->domain;
+    pdu->tDomainLen = transport->domain_length;
     if (opaque)                 /* if created, we're the server */
         *((int *) opaque) = cp->return_transport_num;
     SNMP_FREE(cp);

@@ -116,7 +116,6 @@ init_pingProbeHistoryTable(void)
 void
 parse_pingProbeHistoryTable(const char *token, char *line)
 {
-    size_t          tmpint;
     struct pingProbeHistoryTable_data *StorageTmp =
         SNMP_MALLOC_STRUCT(pingProbeHistoryTable_data);
 
@@ -149,20 +148,17 @@ parse_pingProbeHistoryTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingProbeHistoryIndex, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingProbeHistoryIndex);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->pingProbeHistoryResponse,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->pingProbeHistoryResponse);
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->pingProbeHistoryStatus,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->pingProbeHistoryStatus);
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->pingProbeHistoryLastRC,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->pingProbeHistoryLastRC);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -196,6 +192,7 @@ store_pingProbeHistoryTable(int majorID, int minorID, void *serverarg,
                             void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr;
     struct pingProbeHistoryTable_data *StorageTmp;
     struct header_complex_index *hcindex;
@@ -214,36 +211,44 @@ store_pingProbeHistoryTable(int majorID, int minorID, void *serverarg,
             cptr = line + strlen(line);
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingCtlOwnerIndex,
-                                       &StorageTmp->pingCtlOwnerIndexLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                        &StorageTmp->pingCtlOwnerIndex,
+                                        &StorageTmp->pingCtlOwnerIndexLen);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingCtlTestName,
-                                       &StorageTmp->pingCtlTestNameLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->pingCtlTestName,
+                                        &StorageTmp->pingCtlTestNameLen);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->pingProbeHistoryIndex,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              pingProbeHistoryIndex);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       pingProbeHistoryResponse, NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              pingProbeHistoryResponse);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->pingProbeHistoryStatus,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             pingProbeHistoryStatus);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->pingProbeHistoryLastRC,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             pingProbeHistoryLastRC);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->pingProbeHistoryTime,
-                                       &StorageTmp->
-                                       pingProbeHistoryTimeLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->pingProbeHistoryTime,
+                                        &StorageTmp->
+                                        pingProbeHistoryTimeLen);
 
-            snmpd_store_config(line);
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR,
+                         "store_pingProbeHistoryTable: line buffer too small\n");
         }
     }
     DEBUGMSGTL(("pingProbeHistoryTable", "done.\n"));

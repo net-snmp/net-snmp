@@ -1323,28 +1323,48 @@ _save_entry(tlstmAddrTable_entry *entry, void *type)
                        entry->snmpTargetAddrName_len]);
     netsnmp_assert(0 == entry->tlstmAddrServerFingerprint[
                        entry->tlstmAddrServerFingerprint_len]);
-    cptr = line + snprintf(line, sizeof(line), "%s ", mib_token);
-    cptr = read_config_save_octet_string(cptr,
-                                         (const u_char *)entry->snmpTargetAddrName,
-                                         entry->snmpTargetAddrName_len);
-    cptr += snprintf(cptr, line + sizeof(line) - cptr, " --%s %s ",
-                     hashType, entry->tlstmAddrServerFingerprint);
-    cptr = read_config_save_octet_string(cptr,
-                                         (const u_char *)entry->tlstmAddrServerIdentity,
-                                         entry->tlstmAddrServerIdentity_len);
-    snprintf(cptr, line + sizeof(line) - cptr, " %d",
-             entry->tlstmAddrRowStatus);
+    {
+        const char *const end = line + sizeof(line);
+        int len = snprintf(line, sizeof(line), "%s ", mib_token);
+
+        if (len < 0 || (size_t)len >= sizeof(line))
+            goto too_long;
+        cptr = read_config_save_octet_string2(line + len, sizeof(line) - len,
+                                             (const u_char *)entry->snmpTargetAddrName,
+                                             entry->snmpTargetAddrName_len);
+        if (!cptr)
+            goto too_long;
+        len = snprintf(cptr, end - cptr, " --%s %s ",
+                       hashType, entry->tlstmAddrServerFingerprint);
+        if (len < 0 || len >= end - cptr)
+            goto too_long;
+        cptr += len;
+        cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                             (const u_char *)entry->tlstmAddrServerIdentity,
+                                             entry->tlstmAddrServerIdentity_len);
+        if (!cptr)
+            goto too_long;
+        len = snprintf(cptr, end - cptr, " %d", entry->tlstmAddrRowStatus);
+        if (len < 0 || len >= end - cptr)
+            goto too_long;
+    }
 
     read_config_store(type, line);
     DEBUGMSGTL(("tlstmAddrTable:row:save", "saving entry '%s'\n", line));
 
     return SNMP_ERR_NOERROR;
+
+too_long:
+    snmp_log(LOG_ERR, "tlstmAddrTable _save_entry: line buffer too small\n");
+    return SNMP_ERR_GENERR;
 }
 
 static int
 _save_addrs(snmpTlstmAddr *addrs, void *app_type)
 {
     char            line[SNMP_MAXBUF], *cptr, *hashType;
+    const char     *const end = line + sizeof(line);
+    int             len;
 
     if (NULL == addrs)
         return SNMP_ERR_GENERR;
@@ -1355,22 +1375,37 @@ _save_addrs(snmpTlstmAddr *addrs, void *app_type)
                  addrs->hashType);
         return SNMP_ERR_GENERR;
     }
-    cptr = line + snprintf(line, sizeof(line), "%s ", mib_token);
-    cptr = read_config_save_octet_string(cptr,
+    len = snprintf(line, sizeof(line), "%s ", mib_token);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = read_config_save_octet_string2(line + len, sizeof(line) - len,
                                          (const u_char *)addrs->name,
                                          strlen(addrs->name));
-    cptr += snprintf(cptr, line + sizeof(line) - cptr, " --%s %s ",
-                     hashType, addrs->fingerprint ? addrs->fingerprint : "");
-    cptr = read_config_save_octet_string(cptr,
+    if (!cptr)
+        goto too_long;
+    len = snprintf(cptr, end - cptr, " --%s %s ",
+                   hashType, addrs->fingerprint ? addrs->fingerprint : "");
+    if (len < 0 || len >= end - cptr)
+        goto too_long;
+    cptr += len;
+    cptr = read_config_save_octet_string2(cptr, end - cptr,
                                          (const u_char *)(addrs->identity ? addrs->identity : ""),
                                          addrs->identity ? strlen(addrs->identity) : 0);
-    snprintf(cptr, line + sizeof(line) - cptr, " %d", RS_ACTIVE);
+    if (!cptr)
+        goto too_long;
+    len = snprintf(cptr, end - cptr, " %d", RS_ACTIVE);
+    if (len < 0 || len >= end - cptr)
+        goto too_long;
 
     DEBUGMSGTL(("tlstmAddrTable:addrs:save", "saving addrs '%s'\n",
                 line));
     read_config_store(app_type, line);
 
     return SNMP_ERR_NOERROR;
+
+too_long:
+    snmp_log(LOG_ERR, "tlstmAddrTable _save_addrs: line buffer too small\n");
+    return SNMP_ERR_GENERR;
 }
 
 static int

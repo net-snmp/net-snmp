@@ -202,6 +202,12 @@ mteEvent_createEntry(const char *mteOwner, const char *mteEName, int fixed)
 }
 
 
+static void
+_mteEvent_freeEntry(struct mteEvent *entry)
+{
+    SNMP_FREE(entry);
+}
+
 #ifndef NETSNMP_FEATURE_REMOVE_MTEEVENT_REMOVEENTRY
 /*
  * Remove a row from the event table 
@@ -215,7 +221,12 @@ mteEvent_removeEntry(netsnmp_tdata_row *row)
         return;                 /* Nothing to remove */
     entry = (struct mteEvent *)
         netsnmp_tdata_remove_and_delete_row(event_table_data, row);
-    SNMP_FREE(entry);
+    if (entry) {
+        if (entry->in_use > 0)
+            entry->deleted = 1;
+        else
+            _mteEvent_freeEntry(entry);
+    }
 }
 #endif /* NETSNMP_FEATURE_REMOVE_MTEEVENT_REMOVEENTRY */
 
@@ -260,10 +271,12 @@ mteEvent_fire( char *owner, char *event,      /* Event to invoke    */
     entry = (struct mteEvent *)
                 netsnmp_tdata_row_entry(
                     netsnmp_tdata_row_get_byidx( event_table_data, &owner_var ));
-    if (!entry) {
+    if (!entry || entry->deleted) {
         DEBUGMSGTL(("disman:event:fire", "No matching event\n"));
         return -1;
     }
+
+    entry->in_use++;
 
     if (entry->mteEventActions & MTE_EVENT_NOTIFICATION) {
         DEBUGMSGTL(("disman:event:fire", "Firing notification event\n"));
@@ -271,12 +284,16 @@ mteEvent_fire( char *owner, char *event,      /* Event to invoke    */
         fired = 1;
     }
 #ifndef NETSNMP_NO_WRITE_SUPPORT
-    if (entry->mteEventActions & MTE_EVENT_SET) {
+    if (!entry->deleted && (!trigger || !trigger->deleted) &&
+        (entry->mteEventActions & MTE_EVENT_SET)) {
         DEBUGMSGTL(("disman:event:fire", "Firing set event\n"));
         _mteEvent_fire_set( entry, trigger, suffix, s_len );
         fired = 1;
     }
 #endif /* NETSNMP_NO_WRITE_SUPPORT */
+
+    if (--entry->in_use == 0 && entry->deleted)
+        _mteEvent_freeEntry(entry);
 
     if (!fired)
         DEBUGMSGTL(("disman:event:fire", "Matched event is empty\n"));
@@ -391,14 +408,16 @@ _mteEvent_fire_notify( struct mteEvent   *entry,     /* The event to fire  */
                                      suffix, sfx_len );
     }
 
-    DEBUGMSGTL(("disman:event:fire", "Adding trigger objects (general)\n"));
-    mteObjects_vblist( var, trigger->mteTriggerOOwner,
-                             trigger->mteTriggerObjects,
-                             suffix, sfx_len );
-    DEBUGMSGTL(("disman:event:fire", "Adding trigger objects (specific)\n"));
-    mteObjects_vblist( var, trigger->mteTriggerXOwner,
-                             trigger->mteTriggerXObjects,
-                             suffix, sfx_len );
+    if (trigger) {
+        DEBUGMSGTL(("disman:event:fire", "Adding trigger objects (general)\n"));
+        mteObjects_vblist( var, trigger->mteTriggerOOwner,
+                                 trigger->mteTriggerObjects,
+                                 suffix, sfx_len );
+        DEBUGMSGTL(("disman:event:fire", "Adding trigger objects (specific)\n"));
+        mteObjects_vblist( var, trigger->mteTriggerXOwner,
+                                 trigger->mteTriggerXObjects,
+                                 suffix, sfx_len );
+    }
 
     if (strictOrdering) {
         DEBUGMSGTL(("disman:event:fire", "Adding event objects (last)\n"));
@@ -415,15 +434,21 @@ _mteEvent_fire_notify( struct mteEvent   *entry,     /* The event to fire  */
     v2 = var->next_variable;
     if (entry->session)
         s = entry->session;
-    else
+    else if (trigger)
         s = trigger->session;
+    else
+        s = NULL;
     netsnmp_query_get( v2, s );
+    if (entry->deleted || (trigger && trigger->deleted)) {
+        snmp_free_varbind(var);
+        return 0;
+    }
 
     /*
      * ... add any "internal" objects...
      * (skipped by the processing above, and best handled directly)
      */
-    if (strcmp(entry->mteNotifyOwner, "_snmpd") == 0) {
+    if (trigger && strcmp(entry->mteNotifyOwner, "_snmpd") == 0) {
         DEBUGMSGTL(("disman:event:fire", "Adding event objects (internal)\n"));
         if ( !strictOrdering ) {
             mteObjects_internal_vblist(var, entry->mteNotifyObjects, trigger, s);
@@ -431,6 +456,10 @@ _mteEvent_fire_notify( struct mteEvent   *entry,     /* The event to fire  */
             for (v2 = var; v2 && v2->next_variable; v2=v2->next_variable)
                 ;
             mteObjects_internal_vblist(v2, entry->mteNotifyObjects, trigger, s);
+        }
+        if (entry->deleted || trigger->deleted) {
+            snmp_free_varbind(var);
+            return 0;
         }
     }
 
@@ -456,8 +485,11 @@ _mteEvent_fire_set( struct mteEvent   *entry,      /* The event to fire */
     /*
      * Set the basic assignment OID...
      */
+    if (entry->mteSetOID_len > MAX_OID_LEN)
+        return -1;
     memset(set_oid, 0, sizeof(set_oid));
-    memcpy(set_oid, entry->mteSetOID, entry->mteSetOID_len*sizeof(oid));
+    if (entry->mteSetOID_len > 0)
+        memcpy(set_oid, entry->mteSetOID, entry->mteSetOID_len*sizeof(oid));
     set_len = entry->mteSetOID_len;
 
     /*
@@ -467,6 +499,8 @@ _mteEvent_fire_set( struct mteEvent   *entry,      /* The event to fire */
      */
     if (sfx_len &&
         entry->flags & MTE_SET_FLAG_OBJWILD) {
+        if (set_len >= MAX_OID_LEN || sfx_len > MAX_OID_LEN - set_len)
+            return -1;
         memcpy( &set_oid[set_len], suffix, sfx_len*sizeof(oid));
         set_len += sfx_len;
     }
@@ -483,7 +517,7 @@ _mteEvent_fire_set( struct mteEvent   *entry,      /* The event to fire */
     if (entry->session)
         return netsnmp_query_set( &var, entry->session );
     else
-        return netsnmp_query_set( &var, trigger->session );
+        return netsnmp_query_set( &var, trigger ? trigger->session : NULL );
 
     /* XXX - Need to check result */
 }

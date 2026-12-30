@@ -330,6 +330,14 @@ netsnmp_old_api_helper(netsnmp_mib_handler *handler,
 
     for (; requests; requests = requests->next) {
 
+        if (requests->requestvb->name_length > MAX_OID_LEN) {
+            DEBUGMSGTL(("old_api",
+                        "request OID length %" NETSNMP_PRIz "u > MAX_OID_LEN (%d)\n",
+                        requests->requestvb->name_length, MAX_OID_LEN));
+            return netsnmp_set_request_error(reqinfo, requests,
+                                             SNMP_ERR_GENERR);
+        }
+
 #ifdef MIB_CLIENTS_ARE_EVIL
         savelen = requests->requestvb->name_length;
         memcpy(save, requests->requestvb->name, savelen * sizeof(oid));
@@ -345,14 +353,22 @@ netsnmp_old_api_helper(netsnmp_mib_handler *handler,
              * Actually call the old mib-module function 
              */
             if (vp->findVar) {
-                tmp_len = requests->requestvb->name_length*sizeof(oid);
-                memcpy(tmp_name, requests->requestvb->name, tmp_len);
-                /** clear the rest of tmp_name to keep valgrind happy */
-                memset(&tmp_name[requests->requestvb->name_length], 0x0,
-                       sizeof(tmp_name)-tmp_len);
                 tmp_len = requests->requestvb->name_length;
+                memcpy(tmp_name, requests->requestvb->name,
+                       tmp_len * sizeof(oid));
+                /** clear the rest of tmp_name to keep valgrind happy */
+                if (tmp_len < MAX_OID_LEN)
+                    memset(&tmp_name[tmp_len], 0x0,
+                           sizeof(tmp_name) - tmp_len * sizeof(oid));
                 access = (*(vp->findVar)) (cvp, tmp_name, &tmp_len,
                                            exact, &len, &write_method);
+                if (tmp_len > MAX_OID_LEN) {
+                    DEBUGMSGTL(("old_api",
+                                "findVar returned OID length %" NETSNMP_PRIz "u > MAX_OID_LEN (%d)\n",
+                                tmp_len, MAX_OID_LEN));
+                    return netsnmp_set_request_error(reqinfo, requests,
+                                                     SNMP_ERR_GENERR);
+                }
                 snmp_set_var_objid( requests->requestvb, tmp_name, tmp_len );
             }
             else

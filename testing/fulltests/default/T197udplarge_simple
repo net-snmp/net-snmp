@@ -1,0 +1,43 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER Responses that nearly fill a UDP packet
+
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIFNOT USING_AGENT_EXTEND_MODULE
+
+case "x$SNMP_TRANSPORT_SPEC" in
+    x|xudp|xudp6)
+        ;;
+    *)
+        SKIP "This test applies to UDP only"
+        ;;
+esac
+
+#
+# Begin test
+#
+
+. ./Sv2cconfig
+
+# Generate 60000 bytes of output on a single line.
+cat >"$SNMP_TMPDIR/a" <<'EOF'
+#!/bin/sh
+awk 'BEGIN { for (i = 0; i < 6000; i++) printf "0123456789" }' </dev/null
+EOF
+chmod a+x "$SNMP_TMPDIR/a"
+CONFIGAGENT "extend a $SNMP_TMPDIR/a"
+
+STARTAGENT
+
+AGENT="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+# NET-SNMP-EXTEND-MIB::nsExtendOutputFull."a"
+FULL=.1.3.6.1.4.1.8072.1.3.2.3.1.2.1.97
+
+CAPTURE "snmpget -On -r 0 -t 5 $SNMP_FLAGS -c testcommunity -v 2c $AGENT $FULL"
+CHECK "$FULL = STRING: "
+
+STOPAGENT
+
+FINISHED

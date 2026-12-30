@@ -931,6 +931,7 @@ main(int argc, char *argv[])
             cptr += strlen(argv[i]) + 1;
             ret -= strlen(argv[i]) + 1;
         }
+        *argvptr = NULL;
     }
 #endif /* USING_UTIL_FUNCS_RESTART_MODULE */
 

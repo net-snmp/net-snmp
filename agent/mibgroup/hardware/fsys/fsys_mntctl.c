@@ -2,6 +2,7 @@
 #include <net-snmp/net-snmp-includes.h>
 #include <net-snmp/agent/net-snmp-agent-includes.h>
 #include "hardware/fsys/fsys.h"
+#include "hardware/fsys/hw_fsys.h"
 
 #include <stdio.h>
 #ifdef HAVE_SYS_MNTCTL_H
@@ -92,6 +93,7 @@ netsnmp_fsys_arch_load( void )
     char          *path;
     struct statfs  stat_buf;
     netsnmp_fsys_info *entry;
+    int                type;
     char               tmpbuf[1024];
 
     /*
@@ -127,6 +129,11 @@ netsnmp_fsys_arch_load( void )
          i++, aixcurr = (struct vmount *) ((char*)aixcurr + aixcurr->vmt_length) ) {
 
         path = vmt2dataptr( aixcurr, VMT_STUB );
+        type = _fsys_type( aixcurr->vmt_gfstype );
+        if ((type & _NETSNMP_FS_TYPE_SKIP_BIT) ||
+            netsnmp_fsys_ignore_mount_point(path))
+            continue;
+
         entry = netsnmp_fsys_by_path( path, NETSNMP_FS_FIND_CREATE );
         if (!entry) {
             continue;
@@ -135,10 +142,8 @@ netsnmp_fsys_arch_load( void )
         strlcpy(entry->path, path, sizeof(entry->path));
         strlcpy(entry->device, vmt2dataptr(aixcurr, VMT_OBJECT),
                 sizeof(entry->device));
-        entry->type   = _fsys_type( aixcurr->vmt_gfstype );
-
-        if (!(entry->type & _NETSNMP_FS_TYPE_SKIP_BIT))
-            entry->flags |= NETSNMP_FS_FLAG_ACTIVE;
+        entry->type   = type;
+        entry->flags |= NETSNMP_FS_FLAG_ACTIVE;
 
         if ( _fsys_remote( entry->device, entry->type, vmt2dataptr( aixcurr, VMT_HOST) ))
             entry->flags |= NETSNMP_FS_FLAG_REMOTE;
@@ -162,8 +167,6 @@ netsnmp_fsys_arch_load( void )
         if ( (entry->flags & NETSNMP_FS_FLAG_REMOTE) &&
             netsnmp_ds_get_boolean(NETSNMP_DS_APPLICATION_ID,
                                    NETSNMP_DS_AGENT_SKIPNFSINHOSTRESOURCES))
-            continue;
-        if (entry->type == NETSNMP_FS_TYPE_AUTOFS)
             continue;
 
         if ( statfs( entry->path, &stat_buf ) < 0 ) {

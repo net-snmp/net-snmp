@@ -461,8 +461,9 @@ agentx_notify(netsnmp_session * session, netsnmp_pdu *pdu)
         var = var->next_variable;
     }
 
-    if (!var || snmp_oid_compare(var->name, var->name_length,
-                                 snmptrap_oid, snmptrap_oid_len) != 0)
+    if (!var || var->type != ASN_OBJECT_ID || !var->val.objid ||
+        snmp_oid_compare(var->name, var->name_length,
+                         snmptrap_oid, snmptrap_oid_len) != 0)
         return AGENTX_ERR_PROCESSING_ERROR;
 
     /*

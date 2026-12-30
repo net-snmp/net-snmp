@@ -470,4 +470,58 @@ debug_register_tokens("dumpv_recv,dumpv_send,asn");
         OK(asn_check_packet(huge_pkt, sizeof(huge_pkt)) <= 0,
            "asn_check_packet rejects BER length >= 2^31");
     }
+
+    {
+        u_char *short_zero = malloc(2);
+        u_char *long_zero = malloc(3);
+        u_char *one_byte = malloc(1);
+        u_char encoded[16], decoded[16], type = 0;
+        u_char sample[2] = { 0x04, 0xa0 };
+        size_t data_len, out_len;
+        u_char *res;
+
+        OK(short_zero && long_zero && one_byte,
+           "allocate bitstring regression buffers");
+        if (short_zero && long_zero && one_byte) {
+            short_zero[0] = ASN_BIT_STR;
+            short_zero[1] = 0x00;
+            data_len = 2;
+            out_len = sizeof(decoded);
+            OK(asn_parse_bitstring(short_zero, &data_len, &type, decoded,
+                                   &out_len) == NULL,
+               "asn_parse_bitstring rejects short zero-length bitstring");
+
+            long_zero[0] = ASN_BIT_STR;
+            long_zero[1] = 0x81;
+            long_zero[2] = 0x00;
+            data_len = 3;
+            out_len = sizeof(decoded);
+            OK(asn_parse_bitstring(long_zero, &data_len, &type, decoded,
+                                   &out_len) == NULL,
+               "asn_parse_bitstring rejects long zero-length bitstring");
+
+            data_len = sizeof(encoded);
+            OK(asn_build_bitstring(encoded, &data_len, ASN_BIT_STR,
+                                   one_byte + 1, 0) == NULL,
+               "asn_build_bitstring rejects zero-length bitstring");
+
+            data_len = sizeof(encoded);
+            res = asn_build_bitstring(encoded, &data_len, ASN_BIT_STR,
+                                      sample, sizeof(sample));
+            OK(res != NULL, "asn_build_bitstring encodes non-empty bitstring");
+            if (res) {
+                data_len = sizeof(encoded) - data_len;
+                out_len = sizeof(decoded);
+                res = asn_parse_bitstring(encoded, &data_len, &type, decoded,
+                                          &out_len);
+                OK(res != NULL && type == ASN_BIT_STR &&
+                   out_len == sizeof(sample) &&
+                   memcmp(decoded, sample, sizeof(sample)) == 0,
+                   "asn_parse_bitstring round-trips non-empty bitstring");
+            }
+        }
+        free(short_zero);
+        free(long_zero);
+        free(one_byte);
+    }
 }

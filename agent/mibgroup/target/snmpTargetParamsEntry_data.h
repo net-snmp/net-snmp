@@ -42,6 +42,9 @@ struct targetParamTable_struct {
     int             rowStatus;
     struct targetParamTable_struct *next;
     time_t          updateTime;
+    char           *communityData;
+    size_t          communityLen;
+    unsigned char   communitySet;
 };
 
 /*

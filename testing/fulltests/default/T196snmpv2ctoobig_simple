@@ -1,0 +1,50 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER tooBig response if a response does not fit in a UDP packet
+
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIFNOT USING_AGENT_EXTEND_MODULE
+
+case "x$SNMP_TRANSPORT_SPEC" in
+    x|xudp|xudp6)
+        ;;
+    *)
+        SKIP "This test applies to UDP only"
+        ;;
+esac
+
+#
+# Begin test
+#
+
+. ./Sv2cconfig
+
+# "a" generates 5000 bytes of output and "b" 70000 bytes, on a single line.
+for i in "a 5000" "b 70000"; do
+    name=${i% *}
+    n=${i#* }
+    cat >"$SNMP_TMPDIR/$name" <<EOF
+#!/bin/sh
+awk 'BEGIN { for (i = 0; i < $n / 10; i++) printf "0123456789" }' </dev/null
+EOF
+    chmod a+x "$SNMP_TMPDIR/$name"
+    CONFIGAGENT "extend $name $SNMP_TMPDIR/$name"
+done
+
+STARTAGENT
+
+AGENT="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+# NET-SNMP-EXTEND-MIB::nsExtendOutputFull."a" and "b"
+FULL=.1.3.6.1.4.1.8072.1.3.2.3.1.2
+
+CAPTURE "snmpget -On -r 0 -t 5 $SNMP_FLAGS -c testcommunity -v 2c $AGENT $FULL.1.97"
+CHECK "$FULL.1.97 = STRING: "
+
+CAPTURE "snmpget -On -r 0 -t 5 $SNMP_FLAGS -c testcommunity -v 2c $AGENT $FULL.1.98"
+CHECK "(tooBig)"
+
+STOPAGENT
+
+FINISHED

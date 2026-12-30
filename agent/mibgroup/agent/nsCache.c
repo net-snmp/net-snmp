@@ -23,6 +23,7 @@ netsnmp_feature_require(cache_get_head);
 extern netsnmp_cache *netsnmp_cache_get_head(void);
 
 
+#ifndef NETSNMP_NO_WRITE_SUPPORT
 #define NSCACHE_DEFERRED_FREE "nsCache:deferred-free"
 
 /* Cache rows can be referenced by later SET handlers in the same PDU. */
@@ -85,6 +86,7 @@ nsCache_defer_free(netsnmp_agent_request_info *reqinfo,
     netsnmp_agent_add_list_data(reqinfo, data_list);
     return SNMP_ERR_NOERROR;
 }
+#endif /* !NETSNMP_NO_WRITE_SUPPORT */
 
 #define nsCache 1, 3, 6, 1, 4, 1, 8072, 1, 5
 

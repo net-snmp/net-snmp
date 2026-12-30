@@ -51,6 +51,7 @@
 
 #include <net-snmp/agent/agent_callbacks.h>
 #include <net-snmp/agent/sysORTable.h>
+#include "vacm_conf.h"
 #include "vacm_vars.h"
 #include "util_funcs/header_generic.h"
 
@@ -361,10 +362,8 @@ var_vacm_access(struct variable * vp,
             return NULL;
         }
 
-        gp = vacm_getAccessEntry(groupName, contextPrefix, secmodel,
-                                 seclevel);
-        if ( gp && gp->securityLevel != seclevel )
-            return NULL;     /* This isn't strictly what was asked for */
+        gp = vacm_get_access_entry_exact(groupName, contextPrefix, secmodel,
+                                         seclevel);
 
     } else {
         secmodel = seclevel = 0;
@@ -1100,7 +1099,8 @@ access_parse_accessEntry(oid * name, size_t name_len)
      * Now see if a user exists with these index values 
      */
     aptr =
-        vacm_getAccessEntry(newGroupName, newContextPrefix, model, level);
+        vacm_get_access_entry_exact(newGroupName, newContextPrefix, model,
+                                    level);
     SNMP_FREE(newContextPrefix);
     SNMP_FREE(newGroupName);
 
@@ -1158,8 +1158,8 @@ write_vacmAccessStatus(int action,
          * Now see if a group already exists with these index values.  
          */
         aptr =
-            vacm_getAccessEntry(newGroupName, newContextPrefix, model,
-                                level);
+            vacm_get_access_entry_exact(newGroupName, newContextPrefix, model,
+                                        level);
 
         if (aptr != NULL) {
             if (long_ret == RS_CREATEANDGO || long_ret == RS_CREATEANDWAIT) {
@@ -1210,7 +1210,8 @@ write_vacmAccessStatus(int action,
             return SNMP_ERR_INCONSISTENTNAME;
         }
 
-        aptr = vacm_getAccessEntry(newGroupName, newContextPrefix, model, level);
+        aptr = vacm_get_access_entry_exact(newGroupName, newContextPrefix,
+                                           model, level);
 
         if (aptr != NULL) {
             if (long_ret == RS_CREATEANDGO || long_ret == RS_ACTIVE) {
@@ -1240,7 +1241,8 @@ write_vacmAccessStatus(int action,
             return SNMP_ERR_INCONSISTENTNAME;
         }
 
-        aptr = vacm_getAccessEntry(newGroupName, newContextPrefix, model, level);
+        aptr = vacm_get_access_entry_exact(newGroupName, newContextPrefix,
+                                           model, level);
 
         if (aptr) {
             if (long_ret == RS_DESTROY) {
@@ -1261,7 +1263,8 @@ write_vacmAccessStatus(int action,
             return SNMP_ERR_INCONSISTENTNAME;
         }
 
-        aptr = vacm_getAccessEntry(newGroupName, newContextPrefix, model, level);
+        aptr = vacm_get_access_entry_exact(newGroupName, newContextPrefix,
+                                           model, level);
         if (aptr != NULL) {
             vacm_destroyAccessEntry(newGroupName, newContextPrefix,
                                     model, level);

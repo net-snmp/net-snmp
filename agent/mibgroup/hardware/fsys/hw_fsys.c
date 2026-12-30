@@ -35,21 +35,13 @@ conf_mount_list *ignoremount_list;
 /*
  * Architecture-independent processing of loading filesystem statistics
  */
-static int
-_fsys_load(void)
-{
-    netsnmp_fsys_arch_load();
-    /* XXX - update cache timestamp */
-    return 0;
-}
-
-/*
- * Architecture-independent release of filesystem statistics
- */
 static void
 _fsys_free(void)
 {
     netsnmp_fsys_info *sp;
+
+    if (!_fsys_container)
+        return;
 
     for (sp = CONTAINER_FIRST(_fsys_container); sp;
          sp = CONTAINER_NEXT(_fsys_container, sp)) {
@@ -58,12 +50,68 @@ _fsys_free(void)
 }
 
 /*
+ * Remove and free stale filesystem entries (all entries when include_ucd is
+ * non-zero during shutdown, or only entries that have not been configured with
+ * the "disk" directive on reload). Entries added by includeAllDisks can be
+ * removed because the ucd-snmp/disk module rebuilds its list of these entries
+ * before using it.
+ */
+static void
+_fsys_prune_entries(int include_ucd)
+{
+    netsnmp_fsys_info  *sp;
+    netsnmp_fsys_info **stale = NULL;
+    size_t              count = 0, cap = 0, i;
+
+    if (!_fsys_container)
+        return;
+
+    for (sp = CONTAINER_FIRST(_fsys_container); sp;
+         sp = CONTAINER_NEXT(_fsys_container, sp)) {
+        if (!include_ucd &&
+            ((sp->flags & NETSNMP_FS_FLAG_ACTIVE) ||
+             (sp->flags & (NETSNMP_FS_FLAG_UCD | NETSNMP_FS_FLAG_UCD_AUTO)) ==
+             NETSNMP_FS_FLAG_UCD))
+            continue;
+        if (count == cap) {
+            netsnmp_fsys_info **tmp;
+            size_t              new_cap = cap ? cap * 2 : 16;
+
+            tmp = realloc(stale, new_cap * sizeof(*stale));
+            if (!tmp)
+                break;
+            stale = tmp;
+            cap = new_cap;
+        }
+        stale[count++] = sp;
+    }
+
+    for (i = 0; i < count; i++) {
+        CONTAINER_REMOVE(_fsys_container, stale[i]);
+        free(stale[i]);
+    }
+    free(stale);
+}
+
+/*
+ * Architecture-independent processing of loading filesystem statistics
+ */
+static int
+_fsys_load(void)
+{
+    _fsys_free();
+    netsnmp_fsys_arch_load();
+    _fsys_prune_entries(0);
+    /* XXX - update cache timestamp */
+    return 0;
+}
+
+/*
  * Wrapper routine for automatically updating fsys information
  */
 void
 _fsys_update_stats(unsigned int clientreg, void *data)
 {
-    _fsys_free();
     _fsys_load();
 }
 
@@ -110,6 +158,15 @@ void init_hw_fsys( void ) {
 
 void shutdown_hw_fsys( void ) {
     _fsys_free();
+    _fsys_prune_entries(1);
+    if (_fsys_cache) {
+        netsnmp_cache_free(_fsys_cache);
+        _fsys_cache = NULL;
+    }
+    if (_fsys_container) {
+        CONTAINER_FREE(_fsys_container);
+        _fsys_container = NULL;
+    }
 }
 
 /*
@@ -139,17 +196,20 @@ netsnmp_fsys_free( netsnmp_cache *cache, void *data )
 
 
 netsnmp_fsys_info *netsnmp_fsys_get_first(void) {
-    return CONTAINER_FIRST(_fsys_container);
+    return _fsys_container ? CONTAINER_FIRST(_fsys_container) : NULL;
 }
 
 netsnmp_fsys_info *netsnmp_fsys_get_next(const netsnmp_fsys_info *this_ptr) {
-    return CONTAINER_NEXT(_fsys_container, this_ptr);
+    return _fsys_container ? CONTAINER_NEXT(_fsys_container, this_ptr) : NULL;
 }
 
 netsnmp_fsys_info *
 _fsys_create_entry(void)
 {
     netsnmp_fsys_info *sp;
+
+    if (!_fsys_container)
+        return NULL;
 
     sp = SNMP_MALLOC_TYPEDEF(netsnmp_fsys_info);
     if (!sp)
@@ -175,6 +235,9 @@ netsnmp_fsys_info *
 netsnmp_fsys_by_path( char *path, int create_type )
 {
     netsnmp_fsys_info *sp;
+
+    if (!_fsys_container)
+        return NULL;
 
     DEBUGMSGTL(("fsys:path", "Get filesystem entry (%s)\n", path));
 
@@ -217,6 +280,9 @@ netsnmp_fsys_info *
 netsnmp_fsys_by_device( char *device, int create_type )
 {
     netsnmp_fsys_info *sp;
+
+    if (!_fsys_container)
+        return NULL;
 
     DEBUGMSGTL(("fsys:device", "Get filesystem entry (%s)\n", device));
 
@@ -448,12 +514,56 @@ _free_mount_config(void)
     conf_mount_list *m_ptr = ignoremount_list, *m_next;
     while (m_ptr) {
         m_next = m_ptr->next;
-#if defined(HAVE_PCRE_H) || defined(HAVE_REGEX_H)
-        free(m_ptr->regex_ptr);
+#if defined(HAVE_PCRE_H)
+        if (m_ptr->regex_ptr)
+            pcre_free(m_ptr->regex_ptr);
+#elif defined(HAVE_REGEX_H)
+        if (m_ptr->regex_ptr) {
+            regfree(m_ptr->regex_ptr);
+            free(m_ptr->regex_ptr);
+        }
 #endif
         free(m_ptr->name);
         free(m_ptr);
         m_ptr = m_next;
     }
     ignoremount_list = NULL;
+}
+
+int
+netsnmp_fsys_ignore_mount_point(const char *name)
+{
+    conf_mount_list *m_ptr;
+#ifdef HAVE_PCRE_H
+    int              found_ndx[3];
+#endif
+
+    if (!name || !ignoremount_list)
+        return FALSE;
+
+    for (m_ptr = ignoremount_list; m_ptr; m_ptr = m_ptr->next) {
+#if defined(HAVE_PCRE_H)
+        if (m_ptr->regex_ptr) {
+            if (pcre_exec(m_ptr->regex_ptr, NULL, name, strlen(name), 0, 0,
+                          found_ndx, 3) >= 0)
+                return TRUE;
+        } else {
+            if (strcmp(name, m_ptr->name) == 0)
+                return TRUE;
+        }
+#elif defined(HAVE_REGEX_H)
+        if (m_ptr->regex_ptr) {
+            if (regexec(m_ptr->regex_ptr, name, 0, NULL, 0) == 0)
+                return TRUE;
+        } else {
+            if (strcmp(name, m_ptr->name) == 0)
+                return TRUE;
+        }
+#else
+        if (strcmp(name, m_ptr->name) == 0)
+            return TRUE;
+#endif
+    }
+
+    return FALSE;
 }

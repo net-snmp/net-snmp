@@ -58,6 +58,7 @@ extern          "C" {
 #define		NETSNMP_TRANSPORT_FLAG_SHARED	 0x40
 #define		NETSNMP_TRANSPORT_FLAG_HOSTNAME	 0x80  /* for fmtaddr hook */
 #define		NETSNMP_TRANSPORT_FLAG_AUTHENTICATED 0x100 /* peer authenticated */
+#define		NETSNMP_TRANSPORT_FLAG_ACCEPTED	 0x200 /* created by f_accept */
 
 /*  The standard SNMP domains.  */
 

@@ -376,10 +376,14 @@ main(int argc, char *argv[])
     } else if (inform)
         snmp_free_pdu(response);
 
-    exitval = 0;
-
 close_session:
-    snmp_close(ss);
+    if (!snmp_close(ss)) {
+        if (!status)
+            snmp_log(LOG_ERR, "%s: failed to close session\n",
+                     inform ? "snmpinform" : "snmptrap");
+    } else if (!status) {
+        exitval = 0;
+    }
     snmp_shutdown(NETSNMP_APPLICATION_CONFIG_TYPE);
 
 out:

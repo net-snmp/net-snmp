@@ -1,17 +1,36 @@
 /* HEADER Testing agent helpers (instance, stash_cache, override, iquery) */
 
+    int test_main(void);
+    return test_main();
+}
+
 #include <net-snmp/net-snmp-features.h>
 #include <net-snmp/agent/mib_module_config.h>
 #include <net-snmp/agent/agent_module_config.h>
 #include <net-snmp/agent/stash_cache.h>
+#ifdef USING_UTIL_FUNCS_RESTART_MODULE
+#include <signal.h>
+#ifndef WIN32
+#include <sys/wait.h>
+#endif
+#include "util_funcs/restart.h"
+#endif
+#ifdef NETSNMP_TRANSPORT_CALLBACK_DOMAIN
+#include <net-snmp/library/snmpCallbackDomain.h>
+#endif
+#ifdef USING_MIBII_VACM_CONF_MODULE
+#include "mibII/vacm_conf.h"
+#endif
+#if defined(USING_UTILITIES_IQUERY_MODULE) && !defined(NETSNMP_FEATURE_REMOVE_IQUERY)
+#include "utilities/iquery.h"
+#endif
 
 extern netsnmp_stash_cache_info *netsnmp_get_new_stash_cache(void);
 extern Netsnmp_Node_Handler override_handler;
-extern netsnmp_session *netsnmp_iquery_session(char *secName, int version,
-                                               int secModel, int secLevel,
-                                               u_char *engineID,
-                                               size_t engIDLen);
 
+int
+test_main(void)
+{
 SOCK_STARTUP;
 
 init_agent("snmpd");
@@ -350,6 +369,445 @@ init_snmp("snmpd");
     ss = netsnmp_iquery_session(NULL, SNMP_VERSION_3, SNMP_SEC_MODEL_USM,
                                 SNMP_SEC_LEVEL_NOAUTH, NULL, 0);
     OK(ss == NULL, "netsnmp_iquery_session(NULL, ...) returns NULL without crashing");
+}
+#endif
+
+/*
+ * 4b. vacm_check_view_contents() rejects empty/embedded-NUL/oversized
+ *     callback secName and authorizes iquery sessions end to end.
+ */
+#if defined(USING_MIBII_VACM_CONF_MODULE) &&                                  \
+    !defined(NETSNMP_DISABLE_SNMPV2C) &&                                      \
+    defined(NETSNMP_TRANSPORT_CALLBACK_DOMAIN)
+{
+    netsnmp_pdu pdu;
+    char        empty_sn[] = "";
+    char        nul_sn[] = "a\0b";
+    char        ok_sn[] = "usr_ok";
+    char        over_sn[SNMP_MAX_SEC_NAME_SIZE + 2];
+
+    memset(&pdu, 0, sizeof(pdu));
+    pdu.version = SNMP_VERSION_2c;
+    pdu.securityModel = SNMP_SEC_MODEL_SNMPv2c;
+    pdu.tDomain = netsnmp_CallbackDomain;
+
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOSECNAME,
+       "vacm_check_view_contents rejects NULL callback securityName");
+
+    pdu.securityName = empty_sn;
+    pdu.securityNameLen = 0;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOSECNAME,
+       "vacm_check_view_contents rejects empty callback securityName");
+
+    pdu.securityName = nul_sn;
+    pdu.securityNameLen = 3;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOSECNAME,
+       "vacm_check_view_contents rejects embedded-NUL callback securityName");
+
+    memset(over_sn, 'x', sizeof(over_sn) - 1);
+    over_sn[sizeof(over_sn) - 1] = '\0';
+    pdu.securityName = over_sn;
+    pdu.securityNameLen = sizeof(over_sn) - 1;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOSECNAME,
+       "vacm_check_view_contents rejects oversized callback securityName");
+
+    pdu.securityNameLen = 0;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOSECNAME,
+       "vacm_check_view_contents rejects oversized zero-len callback securityName");
+
+    pdu.securityName = ok_sn;
+    pdu.securityNameLen = 0;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOGROUP,
+       "vacm_check_view_contents accepts non-empty zero-len callback securityName");
+
+    pdu.securityNameLen = sizeof(ok_sn) - 1;
+    OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+       VACM_NOGROUP,
+       "vacm_check_view_contents accepts explicit-len callback securityName");
+
+    {
+        char *non_nt_sn = malloc(sizeof(ok_sn) - 1);
+
+        OK(non_nt_sn != NULL, "allocated non-NUL-terminated callback securityName");
+        if (non_nt_sn) {
+            memcpy(non_nt_sn, ok_sn, sizeof(ok_sn) - 1);
+            pdu.securityName = non_nt_sn;
+            pdu.securityNameLen = sizeof(ok_sn) - 1;
+            OK(vacm_check_view_contents(&pdu, NULL, 0, 0, VACM_VIEW_READ,
+                                        VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) ==
+               VACM_NOGROUP,
+               "vacm_check_view_contents copies non-NUL-terminated callback securityName safely");
+            free(non_nt_sn);
+        }
+    }
+
+#if defined(USING_UTILITIES_IQUERY_MODULE) &&                                \
+    !defined(NETSNMP_FEATURE_REMOVE_IQUERY) &&                                \
+    !defined(NETSNMP_FEATURE_REMOVE_IQUERY_PDU_SESSION)
+    {
+        struct vacm_viewEntry *ve;
+        struct vacm_groupEntry *ge;
+        struct vacm_accessEntry *ae;
+        netsnmp_session *iq_ss;
+        netsnmp_pdu orig_pdu;
+        oid sys_oid[] = { 1, 3, 6, 1, 2, 1, 1, 1, 0 };
+        u_char mask_val = 0xff;
+        u_char pub_comm[] = "public_comm";
+
+        ve = vacm_createViewEntry("v_cb", sys_oid, 6);
+        if (ve) {
+            ve->viewType = SNMP_VIEW_INCLUDED;
+            ve->viewMaskLen = 1;
+            memcpy(ve->viewMask, &mask_val, 1);
+            ve->viewStorageType = ST_VOLATILE;
+            ve->viewStatus = RS_ACTIVE;
+        }
+        ge = vacm_createGroupEntry(SNMP_SEC_MODEL_SNMPv2c, "cb_sec");
+        if (ge) {
+            strlcpy(ge->groupName, "g_cb", sizeof(ge->groupName));
+            ge->storageType = ST_VOLATILE;
+            ge->status = RS_ACTIVE;
+        }
+        ae = vacm_createAccessEntry("g_cb", "", SNMP_SEC_MODEL_SNMPv2c,
+                                    SNMP_SEC_LEVEL_NOAUTH);
+        if (ae) {
+            ae->contextMatch = CONTEXT_MATCH_EXACT;
+            strlcpy(ae->views[VACM_VIEW_READ], "v_cb",
+                    sizeof(ae->views[VACM_VIEW_READ]));
+            ae->storageType = ST_VOLATILE;
+            ae->status = RS_ACTIVE;
+        }
+
+        memset(&orig_pdu, 0, sizeof(orig_pdu));
+        orig_pdu.version = SNMP_VERSION_2c;
+        orig_pdu.community = pub_comm;
+        orig_pdu.community_len = sizeof(pub_comm) - 1;
+        orig_pdu.securityName = NETSNMP_REMOVE_CONST(char *, "cb_sec");
+        orig_pdu.securityNameLen = 6;
+        iq_ss = netsnmp_iquery_pdu_session(&orig_pdu);
+        OK(iq_ss != NULL && iq_ss->securityName != NULL &&
+           strcmp(iq_ss->securityName, "cb_sec") == 0,
+           "netsnmp_iquery_pdu_session preserves v2c cached securityName");
+        if (iq_ss) {
+            netsnmp_transport *iq_tr =
+                snmp_sess_transport(snmp_sess_pointer(iq_ss));
+            netsnmp_pdu check_pdu;
+
+            memset(&check_pdu, 0, sizeof(check_pdu));
+            check_pdu.version = iq_ss->version;
+            check_pdu.securityModel = iq_ss->securityModel;
+            check_pdu.securityLevel = iq_ss->securityLevel;
+            check_pdu.securityName = iq_ss->securityName;
+            check_pdu.securityNameLen = iq_ss->securityNameLen;
+            check_pdu.tDomain = netsnmp_CallbackDomain;
+            check_pdu.tDomainLen = iq_tr ? iq_tr->domain_length : 0;
+            OK(vacm_check_view_contents(
+                   &check_pdu, sys_oid, OID_LENGTH(sys_oid), 0, VACM_VIEW_READ,
+                   VACM_CHECK_VIEW_CONTENTS_DNE_CONTEXT_OK) == VACM_SUCCESS,
+               "v2c iquery session securityName passes CallbackDomain VACM check");
+            snmp_close(iq_ss);
+        }
+
+        {
+            char *non_nt = malloc(6);
+
+            OK(non_nt != NULL,
+               "allocated non-NUL-terminated iquery securityName");
+            if (non_nt) {
+                memcpy(non_nt, "cb_sec", 6);
+                orig_pdu.securityName = non_nt;
+                orig_pdu.securityNameLen = 6;
+                iq_ss = netsnmp_iquery_pdu_session(&orig_pdu);
+                OK(iq_ss != NULL && iq_ss->securityName != NULL &&
+                   iq_ss->securityNameLen == 6 &&
+                   strcmp(iq_ss->securityName, "cb_sec") == 0,
+                   "netsnmp_iquery_pdu_session NUL-terminates explicit-len securityName");
+                if (iq_ss)
+                    snmp_close(iq_ss);
+                free(non_nt);
+            }
+        }
+
+        vacm_destroyAllAccessEntries();
+        vacm_destroyAllGroupEntries();
+        vacm_destroyAllViewEntries();
+    }
+#endif
+}
+#endif
+
+/*
+ * 5. netsnmp_get_cache_handler() / netsnmp_cache_create() failure handling (#880)
+ */
+{
+    static const oid cache_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 9999, 2 };
+    netsnmp_mib_handler *ch;
+
+    ch = netsnmp_get_cache_handler(30, NULL, NULL, cache_oid, 0);
+    OK(ch == NULL,
+       "netsnmp_get_cache_handler rejects non-NULL rootoid with zero len");
+    ch = netsnmp_get_cache_handler(30, NULL, NULL, cache_oid, -1);
+    OK(ch == NULL,
+       "netsnmp_get_cache_handler rejects negative rootoid_len cleanly");
+    ch = netsnmp_get_cache_handler(30, NULL, NULL, cache_oid,
+                                   OID_LENGTH(cache_oid));
+    OK(ch != NULL && ch->myvoid != NULL,
+       "netsnmp_get_cache_handler succeeds with valid cache OID");
+    netsnmp_handler_free(ch);
+}
+
+/*
+ * 6. netsnmp_table_build_result() resets output OID on failure
+ */
+#ifndef NETSNMP_FEATURE_REMOVE_TABLE_BUILD_RESULT
+{
+    oid                           root_oid[] = { 1, 3, 6, 1, 4, 1, 8072, 9999, 3 };
+    netsnmp_handler_registration  reginfo;
+    netsnmp_request_info          reqinfo;
+    netsnmp_table_request_info    table_info;
+    netsnmp_variable_list         vb, idx;
+    long                          idx_val = 7;
+    long                          res_val = 42;
+    int                           rc;
+
+    memset(&reginfo, 0, sizeof(reginfo));
+    memset(&reqinfo, 0, sizeof(reqinfo));
+    memset(&table_info, 0, sizeof(table_info));
+    memset(&vb, 0, sizeof(vb));
+    memset(&idx, 0, sizeof(idx));
+
+    snmp_set_var_typed_value(&idx, ASN_INTEGER, (u_char *)&idx_val,
+                             sizeof(idx_val));
+    table_info.colnum = 2;
+    table_info.indexes = &idx;
+
+    vb.name = calloc(3, sizeof(oid));
+    OK(vb.name != NULL, "calloc allocated temporary var->name OID buffer");
+    if (vb.name) {
+        vb.name[0] = 1;
+        vb.name[1] = 3;
+        vb.name[2] = 6;
+        vb.name_length = 3;
+    }
+
+    reginfo.rootoid = root_oid;
+    reginfo.rootoid_len = OID_LENGTH(root_oid);
+    reqinfo.requestvb = &vb;
+
+    OK(netsnmp_table_build_result(NULL, &reqinfo, &table_info, ASN_INTEGER,
+                                  (u_char *)&res_val, sizeof(res_val)) ==
+       SNMPERR_GENERR,
+       "netsnmp_table_build_result rejects NULL reginfo");
+    reqinfo.requestvb = NULL;
+    OK(netsnmp_table_build_result(&reginfo, &reqinfo, &table_info, ASN_INTEGER,
+                                  (u_char *)&res_val, sizeof(res_val)) ==
+       SNMPERR_GENERR,
+       "netsnmp_table_build_result rejects NULL requestvb");
+
+    reqinfo.requestvb = &vb;
+    reginfo.rootoid_len = MAX_OID_LEN;
+    rc = netsnmp_table_build_result(&reginfo, &reqinfo, &table_info,
+                                    ASN_INTEGER, (u_char *)&res_val,
+                                    sizeof(res_val));
+    OK(rc == SNMPERR_GENERR && vb.name == vb.name_loc && vb.name_length == 0,
+       "netsnmp_table_build_result resets vb->name and length on OID failure");
+
+    reginfo.rootoid_len = OID_LENGTH(root_oid);
+    rc = netsnmp_table_build_result(&reginfo, &reqinfo, &table_info,
+                                    ASN_OCTET_STR, NULL, 4);
+    OK(rc == SNMPERR_GENERR && vb.val.string == NULL && vb.val_len == 0,
+       "netsnmp_table_build_result propagates snmp_set_var_typed_value() error");
+
+    rc = netsnmp_table_build_result(&reginfo, &reqinfo, &table_info,
+                                    ASN_INTEGER, (u_char *)&res_val,
+                                    sizeof(res_val));
+    OK(rc == SNMPERR_SUCCESS && vb.name != NULL &&
+       vb.name_length == OID_LENGTH(root_oid) + 3 &&
+       vb.name[OID_LENGTH(root_oid) + 2] == 7 &&
+       vb.val.integer && *vb.val.integer == res_val,
+       "netsnmp_table_build_result builds valid result OID and value");
+
+    snmp_free_var_internals(&vb);
+    snmp_free_var_internals(&idx);
+}
+#endif
+
+#ifdef USING_AGENTX_MASTER_MODULE
+{
+    extern void agentx_parse_agentx_timeout(const char *token, char *cptr);
+    int prev_ax_timeout =
+        netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                           NETSNMP_DS_AGENT_AGENTX_TIMEOUT);
+    char t_neg[] = "-5";
+    char t_large[] = "1h";
+    char t_valid[] = "5";
+
+    netsnmp_ds_set_int(NETSNMP_DS_APPLICATION_ID,
+                       NETSNMP_DS_AGENT_AGENTX_TIMEOUT, 12345);
+    agentx_parse_agentx_timeout("agentXTimeout", t_neg);
+    OK(netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                          NETSNMP_DS_AGENT_AGENTX_TIMEOUT) == 12345,
+       "agentx_parse_agentx_timeout rejects negative values other than -1");
+
+    agentx_parse_agentx_timeout("agentXTimeout", t_large);
+    OK(netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                          NETSNMP_DS_AGENT_AGENTX_TIMEOUT) == INT_MAX,
+       "agentx_parse_agentx_timeout clamps 1h instead of wrapping negative");
+
+    agentx_parse_agentx_timeout("agentXTimeout", t_valid);
+    OK(netsnmp_ds_get_int(NETSNMP_DS_APPLICATION_ID,
+                          NETSNMP_DS_AGENT_AGENTX_TIMEOUT) == 5000000,
+       "agentx_parse_agentx_timeout converts 5s to microseconds");
+
+    netsnmp_ds_set_int(NETSNMP_DS_APPLICATION_ID,
+                       NETSNMP_DS_AGENT_AGENTX_TIMEOUT, prev_ax_timeout);
+}
+#endif
+
+#ifdef USING_SCTP_MIB_SCTPTABLES_COMMON_MODULE
+{
+    extern void sctpAssocTable_delete_invalid(netsnmp_container *);
+    extern void sctpAssocRemAddrTable_delete_invalid(netsnmp_container *);
+    extern void sctpAssocLocalAddrTable_delete_invalid(netsnmp_container *);
+    netsnmp_container *dummy = netsnmp_container_find("binary_array");
+
+    OK(dummy != NULL, "allocated dummy binary_array container for SCTP test");
+    netsnmp_container_free_list();
+    sctpAssocTable_delete_invalid(NULL);
+    sctpAssocRemAddrTable_delete_invalid(NULL);
+    sctpAssocLocalAddrTable_delete_invalid(NULL);
+    sctpAssocTable_delete_invalid(dummy);
+    sctpAssocRemAddrTable_delete_invalid(dummy);
+    sctpAssocLocalAddrTable_delete_invalid(dummy);
+    if (dummy)
+        CONTAINER_FREE(dummy);
+    OK(1, "sctp-mib invalid-row cleanup handles NULL container and lifo alloc failure");
+}
+#endif
+
+#if defined(USING_UTIL_FUNCS_RESTART_MODULE) && defined(HAVE_EXECV) && !defined(NETSNMP_NO_WRITE_SUPPORT)
+{
+    long            val = 1;
+    struct timeval  now, next_tv;
+    int             rc;
+    unsigned int    id1, id2;
+#ifdef HAVE_SIGACTION
+    struct sigaction sa_before, sa_after;
+#endif
+
+    snmp_alarm_unregister_all();
+    rc = restart_hook(COMMIT, (u_char *)&val, ASN_OCTET_STR, sizeof(val),
+                      NULL, NULL, 0);
+    OK(rc == SNMP_ERR_WRONGTYPE,
+       "restart_hook rejects non-integer var_val_type");
+
+#ifdef HAVE_SIGACTION
+    memset(&sa_before, 0, sizeof(sa_before));
+    memset(&sa_after, 0, sizeof(sa_after));
+    sigaction(SIGALRM, NULL, &sa_before);
+#endif
+
+    rc = restart_hook(COMMIT, (u_char *)&val, ASN_INTEGER, sizeof(val),
+                      NULL, NULL, 0);
+    OK(rc == SNMP_ERR_NOERROR,
+       "restart_hook COMMIT schedules restart without error");
+
+#ifdef HAVE_SIGACTION
+    sigaction(SIGALRM, NULL, &sa_after);
+    OK(sa_before.sa_handler == sa_after.sa_handler,
+       "restart_hook schedules restart via snmp_alarm instead of SIGALRM");
+#endif
+
+    netsnmp_get_monotonic_clock(&now);
+    id1 = netsnmp_get_next_alarm_time(&next_tv, &now);
+    OK(id1 != 0, "restart_hook scheduled an snmp_alarm");
+
+    rc = restart_hook(COMMIT, (u_char *)&val, ASN_INTEGER, sizeof(val),
+                      NULL, NULL, 0);
+    id2 = netsnmp_get_next_alarm_time(&next_tv, &now);
+    OK(rc == SNMP_ERR_NOERROR && id2 != 0 && id2 == id1,
+       "repeated restart_hook COMMIT reuses existing snmp_alarm");
+
+    snmp_alarm_unregister(id1);
+
+#ifndef WIN32
+    {
+        struct snmp_alarm *a;
+        pid_t              pid;
+        int                st = 0;
+
+        /* Missing saved argv must return without execv() and clear alarm id */
+        fflush(NULL);
+        pid = fork();
+        if (pid == 0) {
+            unsigned int rid;
+
+            argvrestartname = NULL;
+            argvrestartp = NULL;
+            if (restart_hook(COMMIT, (u_char *)&val, ASN_INTEGER,
+                             sizeof(val), NULL, NULL, 0) != SNMP_ERR_NOERROR)
+                _exit(2);
+            a = sa_find_next();
+            if (!a)
+                _exit(3);
+            rid = a->clientreg;
+            a->t_nextM.tv_sec -= NETSNMP_RESTARTSLEEP + 5;
+            run_alarms();
+            if (sa_find_next() != NULL)
+                _exit(4);
+            /* Verify restart_alarm_id was cleared so another COMMIT succeeds */
+            if (restart_hook(COMMIT, (u_char *)&val, ASN_INTEGER,
+                             sizeof(val), NULL, NULL, 0) != SNMP_ERR_NOERROR)
+                _exit(5);
+            a = sa_find_next();
+            if (!a || a->clientreg == rid)
+                _exit(6);
+            _exit(7);
+        }
+        OK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+           WEXITSTATUS(st) == 7,
+           "restart_doit skips execv when argvrestartname/argvrestartp are NULL");
+
+        /* Valid NULL-terminated argvrestartp must shut down and execv() */
+        fflush(NULL);
+        pid = fork();
+        if (pid == 0) {
+            char  sh_path[] = "/bin/sh";
+            char  arg0[] = "sh";
+            char  arg1[] = "-c";
+            char  arg2[] = "exit 42";
+            char *argv_exec[] = { arg0, arg1, arg2, NULL };
+
+            argvrestartname = sh_path;
+            argvrestartp = argv_exec;
+            if (restart_hook(COMMIT, (u_char *)&val, ASN_INTEGER,
+                             sizeof(val), NULL, NULL, 0) != SNMP_ERR_NOERROR)
+                _exit(2);
+            a = sa_find_next();
+            if (!a)
+                _exit(3);
+            a->t_nextM.tv_sec -= NETSNMP_RESTARTSLEEP + 5;
+            run_alarms();
+            _exit(1);
+        }
+        OK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+           WEXITSTATUS(st) == 42,
+           "restart_doit executes NULL-terminated argvrestartp via execv");
+    }
+#endif
 }
 #endif
 

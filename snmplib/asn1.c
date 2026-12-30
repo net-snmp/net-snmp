@@ -1262,6 +1262,13 @@ asn_build_sequence(u_char * data,
         ERROR_MSG(ebuf);
         return NULL;
     }
+    if (length > 0xFFFF) {
+        snprintf(ebuf, sizeof(ebuf),
+                "%s: length %" NETSNMP_PRIz "u > 65535: PUNT", errpre,
+                length);
+        ERROR_MSG(ebuf);
+        return NULL;
+    }
     *datalength -= 4;
     *data++ = type;
     *data++ = (u_char) (0x02 | ASN_LONG_LEN);
@@ -1852,7 +1859,8 @@ asn_parse_bitstring(u_char * data,
         _asn_length_err(errpre, (size_t) asn_length, *strlength);
         return NULL;
     }
-    if (_asn_bitstring_check(errpre, asn_length, *bufp))
+    if (_asn_bitstring_check(errpre, asn_length,
+                             asn_length > 0 ? *bufp : 0))
         return NULL;
 
     DEBUGDUMPSETUP("recv", data, bufp - data);
@@ -1898,8 +1906,8 @@ asn_build_bitstring(u_char * data,
      * ASN.1 bit string ::= 0x03 asnlength unused {byte}*
      */
     static const char *errpre = "build bitstring";
-    if (_asn_bitstring_check
-        (errpre, strlength, (u_char)((str) ? *str :  0)))
+    if (_asn_bitstring_check(errpre, strlength,
+                             (u_char)((str && strlength > 0) ? *str : 0)))
         return NULL;
 
     data = asn_build_header(data, datalength, type, strlength);

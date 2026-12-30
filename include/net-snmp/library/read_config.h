@@ -90,7 +90,14 @@ extern          "C" {
     NETSNMP_IMPORT
     char           *read_config_save_octet_string(char *saveto,
                                                   const u_char * str,
-                                                  size_t len);
+                                                  size_t len)
+        NETSNMP_NONNULL(1);
+    NETSNMP_IMPORT
+    char           *read_config_save_octet_string2(char *saveto,
+                                                   size_t olen,
+                                                   const u_char * str,
+                                                   size_t len)
+        NETSNMP_NONNULL(1);
     NETSNMP_IMPORT
     char           *read_config_read_octet_string(const char *readfrom,
                                                   u_char ** str,
@@ -109,6 +116,10 @@ extern          "C" {
     char           *read_config_save_objid(char *saveto, const oid * objid,
                                            size_t len) NETSNMP_NONNULL(1);
     NETSNMP_IMPORT
+    char           *read_config_save_objid2(char *saveto, size_t olen,
+                                            const oid * objid,
+                                            size_t len) NETSNMP_NONNULL(1);
+    NETSNMP_IMPORT
     char           *read_config_read_data(int type, char *readfrom,
                                           void *dataptr, size_t * len);
     NETSNMP_IMPORT
@@ -117,9 +128,29 @@ extern          "C" {
     NETSNMP_IMPORT
     char           *read_config_store_data(int type, char *storeto,
                                            void *dataptr, size_t * len);
+    NETSNMP_IMPORT
+    char           *read_config_store_data2(int type, char *storeto,
+                                            size_t olen, void *dataptr,
+                                            size_t * len);
+    NETSNMP_IMPORT
+    char           *read_config_read_data_long(char *readfrom, long *val);
+    NETSNMP_IMPORT
+    char           *read_config_read_data_ulong(int type, char *readfrom,
+                                                u_long * val);
+    NETSNMP_IMPORT
+    char           *read_config_store_data2_long(char *storeto, size_t olen,
+                                                 long val);
+    NETSNMP_IMPORT
+    char           *read_config_store_data2_ulong(int type, char *storeto,
+                                                  size_t olen, u_long val);
     char           *read_config_store_data_prefix(char prefix, int type,
                                                   char *storeto,
                                                   void *dataptr, size_t len);
+    NETSNMP_IMPORT
+    char           *read_config_store_data_prefix2(char prefix, int type,
+                                                   char *storeto,
+                                                   size_t olen,
+                                                   void *dataptr, size_t len);
     int  read_config_files_of_type(int when, struct config_files *ctmp);
     NETSNMP_IMPORT
     void            read_config_store(const char *type, const char *line);

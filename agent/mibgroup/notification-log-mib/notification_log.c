@@ -64,6 +64,20 @@ static u_long   max_age = 1440; /* 1440 = 24 hours, which is the mib default */
 
 static netsnmp_table_data_set *nlmLogTable;
 static netsnmp_table_data_set *nlmLogVarTable;
+static netsnmp_handler_registration *nlmLogTable_reg;
+static netsnmp_handler_registration *nlmLogVarTable_reg;
+static unsigned int nlm_log_alarm_id;
+static char    *nlm_context;
+static int      nlm_scalars_registered;
+
+static oid      my_nlmStatsGlobalNotificationsLogged_oid[] =
+    { 1, 3, 6, 1, 2, 1, 92, 1, 2, 1, 0 };
+static oid      my_nlmStatsGlobalNotificationsBumped_oid[] =
+    { 1, 3, 6, 1, 2, 1, 92, 1, 2, 2, 0 };
+static oid      my_nlmConfigGlobalEntryLimit_oid[] =
+    { 1, 3, 6, 1, 2, 1, 92, 1, 1, 1, 0 };
+static oid      my_nlmConfigGlobalAgeOut_oid[] =
+    { 1, 3, 6, 1, 2, 1, 92, 1, 1, 2, 0 };
 
 static oid nlm_module_oid[] = { SNMP_OID_MIB2, 92 }; /* NOTIFICATION-LOG-MIB::notificationLogMIB */
 
@@ -171,6 +185,8 @@ check_log_size(unsigned int clientreg, void *clientarg)
 
         data = (netsnmp_table_data_set_storage *) row->data;
         data = netsnmp_table_data_set_find_column(data, COLUMN_NLMLOGTIME);
+        if (!data || !data->data.integer)
+            continue;
 
         if (uptime < ((u_long)(*(data->data.integer) + max_age * 100 * 60)))
             break;
@@ -337,9 +353,13 @@ initialize_table_nlmLogVariableTable(const char * context)
                                              nlmLogVariableTable_oid,
                                              nlmLogVariableTable_oid_len,
                                              HANDLER_CAN_RWRITE);
-    if (NULL != context)
-        reginfo->contextName = strdup(context);
-    netsnmp_register_table_data_set(reginfo, table_set, NULL);
+    if (reginfo) {
+        if (NULL != context)
+            reginfo->contextName = strdup(context);
+        if (netsnmp_register_table_data_set(reginfo, table_set, NULL)
+            == MIB_REGISTERED_OK)
+            nlmLogVarTable_reg = reginfo;
+    }
 }
 
 /** Initialize the nlmLogTable table by defining its contents and how it's structured */
@@ -452,15 +472,20 @@ initialize_table_nlmLogTable(const char * context)
                                             nlmLogTable_oid,
                                             nlmLogTable_oid_len,
                                             HANDLER_CAN_RWRITE);
-    if (NULL != context)
-        reginfo->contextName = strdup(context);
-    netsnmp_register_table_data_set(reginfo, nlmLogTable, NULL);
+    if (reginfo) {
+        if (NULL != context)
+            reginfo->contextName = strdup(context);
+        if (netsnmp_register_table_data_set(reginfo, nlmLogTable, NULL)
+            == MIB_REGISTERED_OK)
+            nlmLogTable_reg = reginfo;
+    }
 
     /*
      * hmm...  5 minutes seems like a reasonable time to check for out
      * dated notification logs right? 
      */
-    snmp_alarm_register(300, SA_REPEAT, check_log_size, NULL);
+    nlm_log_alarm_id = snmp_alarm_register(300, SA_REPEAT,
+                                           check_log_size, NULL);
 }
 
 static int
@@ -484,19 +509,14 @@ notification_log_config_handler(netsnmp_mib_handler *handler,
 void
 init_notification_log(void)
 {
-    static oid      my_nlmStatsGlobalNotificationsLogged_oid[] =
-        { 1, 3, 6, 1, 2, 1, 92, 1, 2, 1, 0 };
-    static oid      my_nlmStatsGlobalNotificationsBumped_oid[] =
-        { 1, 3, 6, 1, 2, 1, 92, 1, 2, 2, 0 };
-    static oid      my_nlmConfigGlobalEntryLimit_oid[] =
-        { 1, 3, 6, 1, 2, 1, 92, 1, 1, 1, 0 };
-    static oid      my_nlmConfigGlobalAgeOut_oid[] =
-        { 1, 3, 6, 1, 2, 1, 92, 1, 1, 2, 0 };
     char * context;
     char * apptype;
 
     context = netsnmp_ds_get_string(NETSNMP_DS_APPLICATION_ID, 
                                     NETSNMP_DS_NOTIF_LOG_CTX);
+    SNMP_FREE(nlm_context);
+    if (context)
+        nlm_context = strdup(context);
 
     DEBUGMSGTL(("notification_log", "registering with '%s' context\n",
                    SNMP_STRORNULL(context)));
@@ -531,6 +551,7 @@ init_notification_log(void)
                                             &max_age,
                                             notification_log_config_handler,
                                             context);
+    nlm_scalars_registered = 1;
 
     /*
      * tables 
@@ -566,10 +587,45 @@ init_notification_log(void)
 void
 shutdown_notification_log(void)
 {
+    u_long saved_max_logged;
+
+    if (nlm_log_alarm_id) {
+        snmp_alarm_unregister(nlm_log_alarm_id);
+        nlm_log_alarm_id = 0;
+    }
+    if (nlmLogTable_reg) {
+        netsnmp_unregister_handler(nlmLogTable_reg);
+        nlmLogTable_reg = NULL;
+    }
+    if (nlmLogVarTable_reg) {
+        netsnmp_unregister_handler(nlmLogVarTable_reg);
+        nlmLogVarTable_reg = NULL;
+    }
+    if (nlm_scalars_registered) {
+        unregister_mib_context(my_nlmStatsGlobalNotificationsLogged_oid,
+                               OID_LENGTH(my_nlmStatsGlobalNotificationsLogged_oid),
+                               DEFAULT_MIB_PRIORITY, 0, 0, nlm_context);
+        unregister_mib_context(my_nlmStatsGlobalNotificationsBumped_oid,
+                               OID_LENGTH(my_nlmStatsGlobalNotificationsBumped_oid),
+                               DEFAULT_MIB_PRIORITY, 0, 0, nlm_context);
+        unregister_mib_context(my_nlmConfigGlobalEntryLimit_oid,
+                               OID_LENGTH(my_nlmConfigGlobalEntryLimit_oid),
+                               DEFAULT_MIB_PRIORITY, 0, 0, nlm_context);
+        unregister_mib_context(my_nlmConfigGlobalAgeOut_oid,
+                               OID_LENGTH(my_nlmConfigGlobalAgeOut_oid),
+                               DEFAULT_MIB_PRIORITY, 0, 0, nlm_context);
+        nlm_scalars_registered = 0;
+    }
+    SNMP_FREE(nlm_context);
+
+    saved_max_logged = max_logged;
     max_logged = 0;
     check_log_size(0, NULL);
+    max_logged = saved_max_logged;
     netsnmp_delete_table_data_set(nlmLogTable);
     nlmLogTable = NULL;
+    netsnmp_delete_table_data_set(nlmLogVarTable);
+    nlmLogVarTable = NULL;
 
     UNREGISTER_SYSOR_ENTRY(nlm_module_oid);
 }
@@ -584,7 +640,7 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
 
     static oid      snmptrapoid[] = { 1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0 };
     size_t          snmptrapoid_len = OID_LENGTH(snmptrapoid);
-    netsnmp_variable_list *vptr;
+    netsnmp_variable_list *vptr, *trap_vb;
     u_char         *logdate;
     size_t          logdate_size;
     time_t          timetnow;
@@ -594,7 +650,7 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
     int             col;
     netsnmp_pdu    *orig_pdu = pdu;
 
-    if (!nlmLogVarTable
+    if (!nlmLogTable || !nlmLogVarTable
         || netsnmp_ds_get_boolean(NETSNMP_DS_APPLICATION_ID,
                                   NETSNMP_DS_APP_DONT_LOG)) {
         return;
@@ -608,6 +664,11 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
 
     DEBUGMSGTL(("notification_log", "logging something\n"));
     row = netsnmp_create_table_data_row();
+    if (!row) {
+        if (pdu != orig_pdu)
+            snmp_free_pdu(pdu);
+        return;
+    }
 
     ++num_received;
     default_num++;
@@ -624,8 +685,13 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
      * add the data 
      */
     tmpl = netsnmp_get_agent_uptime();
-    netsnmp_set_row_column(row, COLUMN_NLMLOGTIME, ASN_TIMETICKS,
-                           &tmpl, sizeof(tmpl));
+    if (netsnmp_set_row_column(row, COLUMN_NLMLOGTIME, ASN_TIMETICKS,
+                               &tmpl, sizeof(tmpl)) != SNMPERR_SUCCESS) {
+        netsnmp_table_dataset_delete_row(row);
+        if (pdu != orig_pdu)
+            snmp_free_pdu(pdu);
+        return;
+    }
     time(&timetnow);
     logdate = date_n_time(&timetnow, &logdate_size);
     netsnmp_set_row_column(row, COLUMN_NLMLOGDATEANDTIME, ASN_OCTET_STR,
@@ -664,33 +730,32 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
     netsnmp_set_row_column(row, COLUMN_NLMLOGCONTEXTNAME, ASN_OCTET_STR,
                            pdu->contextName, pdu->contextNameLen);
 
+    /*
+     * RFC 3416 places snmpTrapOID.0 in the second varbind; check that
+     * position first to match snmp_input(), then fall back to scanning
+     * from the start for the first OID-typed snmpTrapOID.0 with a
+     * non-NULL value.
+     */
+    trap_vb = pdu->variables ? pdu->variables->next_variable : NULL;
+    if (!trap_vb || trap_vb->type != ASN_OBJECT_ID || !trap_vb->val.objid ||
+        snmp_oid_compare(snmptrapoid, snmptrapoid_len,
+                         trap_vb->name, trap_vb->name_length) != 0) {
+        for (trap_vb = pdu->variables; trap_vb;
+             trap_vb = trap_vb->next_variable) {
+            if (trap_vb->type == ASN_OBJECT_ID && trap_vb->val.objid &&
+                snmp_oid_compare(snmptrapoid, snmptrapoid_len,
+                                 trap_vb->name, trap_vb->name_length) == 0)
+                break;
+        }
+    }
+
     for (vptr = pdu->variables; vptr; vptr = vptr->next_variable) {
-        if (snmp_oid_compare(snmptrapoid, snmptrapoid_len,
-                             vptr->name, vptr->name_length) == 0) {
+        if (vptr == trap_vb) {
             netsnmp_set_row_column(row, COLUMN_NLMLOGNOTIFICATIONID,
-                                   ASN_OBJECT_ID, vptr->val.string,
+                                   ASN_OBJECT_ID, vptr->val.objid,
                                    vptr->val_len);
         } else {
             netsnmp_table_row *myrow;
-            myrow = netsnmp_create_table_data_row();
-
-            /*
-             * indexes to the table 
-             */
-            netsnmp_table_row_add_index(myrow, ASN_OCTET_STR, "default",
-                                        strlen("default"));
-            netsnmp_table_row_add_index(myrow, ASN_UNSIGNED, &default_num,
-                                        sizeof(default_num));
-            vbcount++;
-            netsnmp_table_row_add_index(myrow, ASN_UNSIGNED, &vbcount,
-                                        sizeof(vbcount));
-
-            /*
-             * OID 
-             */
-            netsnmp_set_row_column(myrow, COLUMN_NLMLOGVARIABLEID,
-                                   ASN_OBJECT_ID, vptr->name,
-                                   vptr->name_length * sizeof(oid));
 
             /*
              * value 
@@ -747,14 +812,41 @@ log_notification(netsnmp_pdu *pdu, netsnmp_transport *transport)
                  */
                 DEBUGMSGTL(("notification_log",
                             "skipping type %d\n", vptr->type));
-                (void)netsnmp_table_dataset_delete_row(myrow);
                 continue;
             }
-            netsnmp_set_row_column(myrow, COLUMN_NLMLOGVARIABLEVALUETYPE,
-                                   ASN_INTEGER, & tmpul,
-                                   sizeof(tmpul));
-            netsnmp_set_row_column(myrow, col, vptr->type,
-                                   vptr->val.string, vptr->val_len);
+
+            myrow = netsnmp_create_table_data_row();
+            if (!myrow)
+                continue;
+
+            /*
+             * OID and value
+             */
+            if (netsnmp_set_row_column(myrow, COLUMN_NLMLOGVARIABLEID,
+                                       ASN_OBJECT_ID, vptr->name,
+                                       vptr->name_length * sizeof(oid))
+                    != SNMPERR_SUCCESS ||
+                netsnmp_set_row_column(myrow, COLUMN_NLMLOGVARIABLEVALUETYPE,
+                                       ASN_INTEGER, &tmpul,
+                                       sizeof(tmpul)) != SNMPERR_SUCCESS ||
+                netsnmp_set_row_column(myrow, col, vptr->type,
+                                       vptr->val.string, vptr->val_len)
+                    != SNMPERR_SUCCESS) {
+                netsnmp_table_dataset_delete_row(myrow);
+                continue;
+            }
+
+            /*
+             * indexes to the table
+             */
+            netsnmp_table_row_add_index(myrow, ASN_OCTET_STR, "default",
+                                        strlen("default"));
+            netsnmp_table_row_add_index(myrow, ASN_UNSIGNED, &default_num,
+                                        sizeof(default_num));
+            vbcount++;
+            netsnmp_table_row_add_index(myrow, ASN_UNSIGNED, &vbcount,
+                                        sizeof(vbcount));
+
             DEBUGMSGTL(("notification_log",
                         "adding a row to the variables table\n"));
             netsnmp_table_dataset_add_row(nlmLogVarTable, myrow);

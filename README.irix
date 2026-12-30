@@ -19,8 +19,7 @@ a successful build of net-snmp 5.4 with gcc 3.4.6 on a IP30 machine using:
 	CFLAGS="-D_PAGESZ=16384 -D_MIPS3_ADDRSPACE -DIP30 -DR10000 -DMP \
 	        -DCELL_PREPARE -DBHV_PREPARE" ./configure ...
 
-See http://techpubs.sgi.com/library/tpl/cgi-bin/getdoc.cgi/0620/bks/\
-SGI_Developer/books/DevDriver_PG/sgi_html/ch10.html and 
+See chapter 10 of the SGI "IRIX Device Driver Programmer's Guide" and
 /var/sysgen/Makefile.kernio .
 
 2. CPU stats

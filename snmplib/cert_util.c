@@ -90,7 +90,7 @@ netsnmp_feature_child_of(tls_fingerprint_build, cert_util_all);
  * bump this value whenever cert index format changes, so indexes
  * will be regenerated with new format.
  */
-#define CERT_INDEX_FORMAT  2
+#define CERT_INDEX_FORMAT  3
 
 static netsnmp_container *_certs = NULL;
 static netsnmp_container *_keys = NULL;
@@ -967,6 +967,7 @@ netsnmp_ocert_get(netsnmp_cert *cert)
     X509           *ocert = NULL;
     X509           *ncert = NULL;
     EVP_PKEY       *okey = NULL;
+    int             read_key = 0;
 
     if (NULL == cert)
         return NULL;
@@ -1007,34 +1008,9 @@ netsnmp_ocert_get(netsnmp_cert *cert)
                 DEBUGMSGT(("9:cert:read", "Changing type from DER to PEM\n"));
                 cert->info.type = NS_CERT_TYPE_PEM;
             }
-            /** check for private key too, but only if we're the first certificate */
-            if (0 == cert->offset && NULL == cert->key) {
-                okey = PEM_read_bio_PrivateKey(certbio, NULL, NULL, NULL);
-                if (NULL != okey) {
-                    netsnmp_key  *key;
-                    DEBUGMSGT(("cert:read:key", "found key with cert in %s\n",
-                               cert->info.filename));
-                    key = _new_key(cert->info.dir, cert->info.filename);
-                    if (NULL != key) {
-                        key->okey = okey;
-                        if (-1 == CONTAINER_INSERT(_keys, key)) {
-                            DEBUGMSGT(("cert:read:key:add",
-                                       "error inserting key into container\n"));
-                            netsnmp_key_free(key);
-                            key = NULL;
-                        }
-                        else {
-                            DEBUGMSGT(("cert:read:partner", "%s match found!\n",
-                                       cert->info.filename));
-                            key->cert = cert;
-                            cert->key = key;
-                            cert->info.allowed_uses |= NS_CERT_IDENTITY;
-                        }
-                    } else {
-                        EVP_PKEY_free(okey);
-                    }
-                } /* null return from read */
-            } /* null key */
+            /** defer reading private key until fingerprint is verified */
+            if (0 == cert->offset && NULL == cert->key)
+                read_key = 1;
             break;
 #ifdef CERT_PKCS12_SUPPORT_MAYBE_LATER
         case NS_CERT_TYPE_PKCS12:
@@ -1050,13 +1026,61 @@ netsnmp_ocert_get(netsnmp_cert *cert)
                      cert->info.type, cert->info.filename);
     }
 
-    BIO_vfree(certbio);
-
     if (NULL == ocert) {
+        BIO_vfree(certbio);
         snmp_log(LOG_ERR, "error parsing certificate file %s\n",
                  cert->info.filename);
         return NULL;
     }
+
+    /*
+     * If the fingerprint has been read from the certificate index, check that
+     * the index entry really describes this certificate.
+     */
+    if (cert->fingerprint) {
+        char *fp = netsnmp_openssl_cert_get_fingerprint(ocert,
+                                                        cert->hash_type);
+
+        if (NULL == fp || strcmp(fp, cert->fingerprint) != 0) {
+            snmp_log(LOG_ERR,
+                     "certificate file %s does not match its fingerprint in the certificate index\n",
+                     cert->info.filename);
+            free(fp);
+            X509_free(ocert);
+            BIO_vfree(certbio);
+            return NULL;
+        }
+        free(fp);
+    }
+
+    if (read_key) {
+        okey = PEM_read_bio_PrivateKey(certbio, NULL, NULL, NULL);
+        if (NULL != okey) {
+            netsnmp_key  *key;
+
+            DEBUGMSGT(("cert:read:key", "found key with cert in %s\n",
+                       cert->info.filename));
+            key = _new_key(cert->info.dir, cert->info.filename);
+            if (NULL != key) {
+                key->okey = okey;
+                if (-1 == CONTAINER_INSERT(_keys, key)) {
+                    DEBUGMSGT(("cert:read:key:add",
+                               "error inserting key into container\n"));
+                    netsnmp_key_free(key);
+                } else {
+                    DEBUGMSGT(("cert:read:partner", "%s match found!\n",
+                               cert->info.filename));
+                    key->cert = cert;
+                    cert->key = key;
+                    cert->info.allowed_uses |= NS_CERT_IDENTITY;
+                }
+            } else {
+                EVP_PKEY_free(okey);
+            }
+        }
+    }
+
+    BIO_vfree(certbio);
 
     netsnmp_ocert_parse(cert, ocert);
 
@@ -1289,6 +1313,31 @@ _add_key(EVP_PKEY *okey, const char* dirname, const char* filename, FILE *index)
     return key;
 }
 
+/*
+ * Write a quoted string that copy_nword() can read back without exceeding
+ * max_len escaped bytes. The index has one entry per line, so control
+ * characters must not be written.
+ */
+static void
+_certindex_write_string(FILE *index, const char *str, size_t max_len)
+{
+    size_t written = 0;
+
+    fputs(" '", index);
+    for (; str && *str; str++) {
+        int    esc = (*str == '\'' || *str == '\\');
+        size_t need = esc ? 2 : 1;
+
+        if (written + need > max_len)
+            break;
+        if (esc)
+            fputc('\\', index);
+        fputc(iscntrl((unsigned char)*str) ? '?' : *str, index);
+        written += need;
+    }
+    fputc('\'', index);
+}
+
 static netsnmp_cert *
 _add_cert(X509 *ocert, const char* dirname, const char* filename, int type, int offset,
           int allowed_uses, FILE *index)
@@ -1313,11 +1362,12 @@ _add_cert(X509 *ocert, const char* dirname, const char* filename, int type, int 
         /** filename = NAME_MAX = 255 */
         /** fingerprint max = 64*3=192 for sha512 */
         /** common name / CN  = 64 */
-        if (cert)
-            fprintf(index, "c:%s %d %d %d %d %s '%s' '%s'\n", filename,
-                    cert->info.type, cert->offset, cert->info.allowed_uses,
-                    cert->hash_type, cert->fingerprint,
-                    cert->common_name, cert->subject);
+        fprintf(index, "c:%s %d %d %d %d %s", filename, cert->info.type,
+                cert->offset, cert->info.allowed_uses, cert->hash_type,
+                cert->fingerprint);
+        _certindex_write_string(index, cert->common_name, 64);
+        _certindex_write_string(index, cert->subject, SNMP_MAXBUF_SMALL - 1);
+        fputc('\n', index);
     }
 
     return cert;
@@ -1459,7 +1509,8 @@ _cert_read_index(const char *dirname, struct stat *dirstat)
     FILE           *index;
     char           *idxname, *pos;
     struct stat     idx_stat;
-    char            tmpstr[SNMP_MAXPATH + 5], filename[NAME_MAX];
+    char            tmpstr[SNMP_MAXPATH + SNMP_MAXBUF_SMALL + 512];
+    char            filename[NAME_MAX];
     char            fingerprint[EVP_MAX_MD_SIZE*3], common_name[64+1], type_str[15];
     char            subject[SNMP_MAXBUF_SMALL], hash_str[15], offset_str[15];
     char            allowed_uses_str[15];
@@ -2809,6 +2860,19 @@ _map_free(void *map, void *context)
 }
 
 static int
+_compare_fingerprints(const char *lhs, const char *rhs)
+{
+    if (lhs == rhs)
+        return 0;
+    if (NULL == lhs)
+        return -1;
+    if (NULL == rhs)
+        return 1;
+
+    return strcmp(lhs, rhs);
+}
+
+static int
 _map_compare(const void *p, const void *q)
 {
     const netsnmp_cert_map *lhs = p, *rhs = q;
@@ -2820,7 +2884,7 @@ _map_compare(const void *p, const void *q)
     else if (lhs->priority > rhs->priority)
         return 1;
 
-    return strcmp(lhs->fingerprint, rhs->fingerprint);
+    return _compare_fingerprints(lhs->fingerprint, rhs->fingerprint);
 }
 
 static int
@@ -2831,7 +2895,7 @@ _map_fp_compare(const void *p, const void *q)
 
     netsnmp_assert((lhs != NULL) && (rhs != NULL));
 
-    if ((rc = strcmp(lhs->fingerprint, rhs->fingerprint)) != 0)
+    if ((rc = _compare_fingerprints(lhs->fingerprint, rhs->fingerprint)) != 0)
         return rc;
 
     if (lhs->priority < rhs->priority)
@@ -2848,6 +2912,11 @@ _map_fp_ncompare(const void *p, const void *q)
     const netsnmp_cert_map *lhs = p, *rhs = q;
 
     netsnmp_assert((lhs != NULL) && (rhs != NULL));
+
+    if (NULL == rhs->fingerprint)
+        return lhs->fingerprint ? 1 : 0;
+    if (NULL == lhs->fingerprint)
+        return -1;
 
     return strncmp(lhs->fingerprint, rhs->fingerprint,
                    strlen(rhs->fingerprint));
@@ -3035,6 +3104,10 @@ netsnmp_certToTSN_parse_common(char **line)
     } else {
         map->fingerprint =
             netsnmp_openssl_cert_get_fingerprint(tmpcert->ocert, NS_HASH_SHA1);
+    }
+    if (NULL == map->fingerprint) {
+        netsnmp_config_error("could not obtain certificate fingerprint");
+        goto end;
     }
     
     if (NULL == *line) {

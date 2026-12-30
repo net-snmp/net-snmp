@@ -77,6 +77,10 @@ extern          "C" {
     int             inetNetToMediaNetAddressType_check_index(inetNetToMediaTable_rowreq_ctx * rowreq_ctx);      /* internal */
     int             inetNetToMediaNetAddress_check_index(inetNetToMediaTable_rowreq_ctx * rowreq_ctx);  /* internal */
 
+    struct netsnmp_arp_access_s;
+    void            inetNetToMediaTable_arp_gc(struct netsnmp_arp_access_s
+                                               *access);
+
 
 #ifdef __cplusplus
 }

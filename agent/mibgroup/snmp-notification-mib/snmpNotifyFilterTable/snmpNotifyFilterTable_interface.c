@@ -2401,7 +2401,7 @@ _snmpNotifyFilterTable_container_col_save(snmpNotifyFilterTable_rowreq_ctx
                                           * rowreq_ctx, u_int col,
                                           char *buf, u_int buf_len)
 {
-    const char *const end = buf + buf_len;
+    const char     *end;
     int             written;
 
     if ((NULL == rowreq_ctx) || (NULL == buf) || (0 == buf_len)) {
@@ -2409,6 +2409,8 @@ _snmpNotifyFilterTable_container_col_save(snmpNotifyFilterTable_rowreq_ctx
                  "_snmpNotifyFilterTable_container_col_save\n");
         return NULL;
     }
+
+    end = buf + buf_len;
 
     DEBUGMSGTL(("internal:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_col_save", "processing column %u\n", col));
 
@@ -2433,11 +2435,11 @@ _snmpNotifyFilterTable_container_col_save(snmpNotifyFilterTable_rowreq_ctx
             2 * rowreq_ctx->data.snmpNotifyFilterMask_len + 2)
             return NULL;
         buf =
-            read_config_save_octet_string(buf,
-                                          (u_char *) rowreq_ctx->data.
-                                          snmpNotifyFilterMask,
-                                          rowreq_ctx->data.
-                                          snmpNotifyFilterMask_len);
+            read_config_save_octet_string2(buf, end - buf,
+                                           (u_char *) rowreq_ctx->data.
+                                           snmpNotifyFilterMask,
+                                           rowreq_ctx->data.
+                                           snmpNotifyFilterMask_len);
         break;
 
     case COLUMN_SNMPNOTIFYFILTERTYPE:   /** INTEGER = ASN_INTEGER */

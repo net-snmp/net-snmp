@@ -131,7 +131,6 @@ init_traceRouteHopsTable(void)
 void
 parse_traceRouteHopsTable(const char *token, char *line)
 {
-    size_t          tmpint;
     struct traceRouteHopsTable_data *StorageTmp =
         SNMP_MALLOC_STRUCT(traceRouteHopsTable_data);
 
@@ -164,13 +163,12 @@ parse_traceRouteHopsTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->traceRouteHopsHopIndex,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->traceRouteHopsHopIndex);
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->traceRouteHopsIpTgtAddressType,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->
+                                   traceRouteHopsIpTgtAddressType);
     line =
         read_config_read_data(ASN_OCTET_STR, line,
                               &StorageTmp->traceRouteHopsIpTgtAddress,
@@ -183,27 +181,24 @@ parse_traceRouteHopsTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->traceRouteHopsMinRtt, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->traceRouteHopsMinRtt);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->traceRouteHopsMaxRtt, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->traceRouteHopsMaxRtt);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->traceRouteHopsAverageRtt,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->traceRouteHopsAverageRtt);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->traceRouteHopsRttSumOfSquares,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->
+                                    traceRouteHopsRttSumOfSquares);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->traceRouteHopsSentProbes,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->traceRouteHopsSentProbes);
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->traceRouteHopsProbeResponses,
-                              &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->traceRouteHopsProbeResponses);
 
     line =
         read_config_read_data(ASN_OCTET_STR, line,
@@ -237,6 +232,7 @@ store_traceRouteHopsTable(int majorID, int minorID, void *serverarg,
                           void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr = NULL;
     struct traceRouteHopsTable_data *StorageTmp = NULL;
     struct header_complex_index *hcindex = NULL;
@@ -255,65 +251,74 @@ store_traceRouteHopsTable(int majorID, int minorID, void *serverarg,
             cptr = line + strlen(line);
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       traceRouteCtlOwnerIndex,
-                                       &StorageTmp->
-                                       traceRouteCtlOwnerIndexLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                        &StorageTmp->
+                                        traceRouteCtlOwnerIndex,
+                                        &StorageTmp->
+                                        traceRouteCtlOwnerIndexLen);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->traceRouteCtlTestName,
-                                       &StorageTmp->
-                                       traceRouteCtlTestNameLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->traceRouteCtlTestName,
+                                        &StorageTmp->
+                                        traceRouteCtlTestNameLen);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->traceRouteHopsHopIndex,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              traceRouteHopsHopIndex);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       traceRouteHopsIpTgtAddressType,
-                                       NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             traceRouteHopsIpTgtAddressType);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       traceRouteHopsIpTgtAddress,
-                                       &StorageTmp->
-                                       traceRouteHopsIpTgtAddressLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->
+                                        traceRouteHopsIpTgtAddress,
+                                        &StorageTmp->
+                                        traceRouteHopsIpTgtAddressLen);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->traceRouteHopsMinRtt,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->traceRouteHopsMinRtt);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->traceRouteHopsMaxRtt,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->traceRouteHopsMaxRtt);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       traceRouteHopsAverageRtt, NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              traceRouteHopsAverageRtt);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       traceRouteHopsRttSumOfSquares,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              traceRouteHopsRttSumOfSquares);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       traceRouteHopsSentProbes, NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              traceRouteHopsSentProbes);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->
-                                       traceRouteHopsProbeResponses,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->
+                                              traceRouteHopsProbeResponses);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->
-                                       traceRouteHopsLastGoodProbe,
-                                       &StorageTmp->
-                                       traceRouteHopsLastGoodProbeLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->
+                                        traceRouteHopsLastGoodProbe,
+                                        &StorageTmp->
+                                        traceRouteHopsLastGoodProbeLen);
 
-            snmpd_store_config(line);
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR,
+                         "store_traceRouteHopsTable: line buffer too small\n");
         }
     }
     DEBUGMSGTL(("traceRouteHopsTable", "done.\n"));

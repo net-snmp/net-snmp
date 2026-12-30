@@ -64,11 +64,22 @@ static char     version_descr[SYS_STRING_LEN] = NETSNMP_VERS_DESC;
 static char     sysContact[SYS_STRING_LEN] = NETSNMP_SYS_CONTACT;
 static char     sysName[SYS_STRING_LEN] = NETSNMP_SYS_NAME;
 static char     sysLocation[SYS_STRING_LEN] = NETSNMP_SYS_LOC;
+static char     default_version_descr[SYS_STRING_LEN] = NETSNMP_VERS_DESC;
+static char     default_sysContact[SYS_STRING_LEN] = NETSNMP_SYS_CONTACT;
+static char     default_sysName[SYS_STRING_LEN] = NETSNMP_SYS_NAME;
+static char     default_sysLocation[SYS_STRING_LEN] = NETSNMP_SYS_LOC;
 static oid      sysObjectID[MAX_OID_LEN];
 static size_t sysObjectIDByteLength;
 
 static int      sysServices = 72;
 static int      sysServicesConfiged = 0;
+
+static char     persisted_sysContact[SYS_STRING_LEN];
+static char     persisted_sysName[SYS_STRING_LEN];
+static char     persisted_sysLocation[SYS_STRING_LEN];
+static int      has_persisted_sysContact = 0;
+static int      has_persisted_sysName = 0;
+static int      has_persisted_sysLocation = 0;
 
 static int      sysContactSet = 0, sysLocationSet = 0, sysNameSet = 0;
 
@@ -82,7 +93,7 @@ static void     windowsOSVersionString(char [], size_t);
 	 *
 	 *********************/
 
-static void
+static int
 system_parse_config_string2(const char *token, char *cptr,
                             char* value, size_t size)
 {
@@ -92,22 +103,26 @@ system_parse_config_string2(const char *token, char *cptr,
 
     if (strlen(cptr) < size) {
         strcpy(value, cptr);
+        return 0;
     } else {
         netsnmp_config_error("%s token too long (must be < %lu):\n\t%s",
                              token, (unsigned long)size, cptr);
+        return -1;
     }
 }
 
 static void
 system_parse_config_string(const char *token, char *cptr,
                            const char *name, char* value, size_t size,
-                           int* guard)
+                           int* guard, char *persisted, int *has_persisted)
 {
     netsnmp_assert(token);
     netsnmp_assert(cptr);
     netsnmp_assert(name);
     netsnmp_assert(value);
     netsnmp_assert(guard);
+    netsnmp_assert(persisted);
+    netsnmp_assert(has_persisted);
 
     if (*token == 'p') {
         if (*guard < 0) {
@@ -120,6 +135,7 @@ system_parse_config_string(const char *token, char *cptr,
             return;
         } else {
             *guard = 1;
+            *has_persisted = 0;
         }
         if (*cptr == '"' || strncasecmp(cptr, "0x", 2) == 0) {
             u_char *valp = (u_char *)value;
@@ -131,7 +147,13 @@ system_parse_config_string(const char *token, char *cptr,
                                      token, cptr);
             return;
         }
+        (void)system_parse_config_string2(token, cptr, value, size);
+        return;
     } else {
+        if (strlen(cptr) >= size) {
+            (void)system_parse_config_string2(token, cptr, value, size);
+            return;
+        }
         if (*guard > 0) {
             /*
              * This is bogus (and shouldn't happen anyway) -- we already read a
@@ -139,6 +161,8 @@ system_parse_config_string(const char *token, char *cptr,
              */
             snmp_log(LOG_WARNING,
                      "ignoring attempted override of read-only %s.0\n", name);
+            strlcpy(persisted, value, size);
+            *has_persisted = 1;
             /*
              * Fall through and copy in this value.
              */
@@ -146,35 +170,40 @@ system_parse_config_string(const char *token, char *cptr,
         *guard = -1;
     }
 
-    system_parse_config_string2(token, cptr, value, size);
+    (void)system_parse_config_string2(token, cptr, value, size);
 }
 
 static void
 system_parse_config_sysdescr(const char *token, char *cptr)
 {
-    system_parse_config_string2(token, cptr, version_descr,
-                                sizeof(version_descr));
+    (void)system_parse_config_string2(token, cptr, version_descr,
+                                      sizeof(version_descr));
 }
 
 static void
 system_parse_config_sysloc(const char *token, char *cptr)
 {
     system_parse_config_string(token, cptr, "sysLocation", sysLocation,
-                               sizeof(sysLocation), &sysLocationSet);
+                               sizeof(sysLocation), &sysLocationSet,
+                               persisted_sysLocation,
+                               &has_persisted_sysLocation);
 }
 
 static void
 system_parse_config_syscon(const char *token, char *cptr)
 {
     system_parse_config_string(token, cptr, "sysContact", sysContact,
-                               sizeof(sysContact), &sysContactSet);
+                               sizeof(sysContact), &sysContactSet,
+                               persisted_sysContact,
+                               &has_persisted_sysContact);
 }
 
 static void
 system_parse_config_sysname(const char *token, char *cptr)
 {
     system_parse_config_string(token, cptr, "sysName", sysName,
-                               sizeof(sysName), &sysNameSet);
+                               sizeof(sysName), &sysNameSet,
+                               persisted_sysName, &has_persisted_sysName);
 }
 
 static void
@@ -185,14 +214,76 @@ system_parse_config_sysServices(const char *token, char *cptr)
 }
 
 static void
+system_free_config_string(char *value, size_t size, const char *def,
+                          int *guard, const char *persisted,
+                          int *has_persisted)
+{
+    if (*guard < 0) {
+        if (*has_persisted) {
+            strlcpy(value, persisted, size);
+            *has_persisted = 0;
+            *guard = 1;
+        } else {
+            strlcpy(value, def, size);
+            *guard = 0;
+        }
+    }
+}
+
+static void
+system_free_config_sysdescr(void)
+{
+    strlcpy(version_descr, default_version_descr, sizeof(version_descr));
+}
+
+static void
+system_free_config_sysloc(void)
+{
+    system_free_config_string(sysLocation, sizeof(sysLocation),
+                              default_sysLocation, &sysLocationSet,
+                              persisted_sysLocation,
+                              &has_persisted_sysLocation);
+}
+
+static void
+system_free_config_syscon(void)
+{
+    system_free_config_string(sysContact, sizeof(sysContact),
+                              default_sysContact, &sysContactSet,
+                              persisted_sysContact,
+                              &has_persisted_sysContact);
+}
+
+static void
+system_free_config_sysname(void)
+{
+    system_free_config_string(sysName, sizeof(sysName),
+                              default_sysName, &sysNameSet,
+                              persisted_sysName, &has_persisted_sysName);
+}
+
+static void
+system_free_config_sysServices(void)
+{
+    sysServices = 72;
+    sysServicesConfiged = 0;
+}
+
+static void
+system_free_config_sysObjectID(void)
+{
+    memcpy(sysObjectID, version_sysoid, version_sysoid_len * sizeof(oid));
+    sysObjectIDByteLength = version_sysoid_len * sizeof(oid);
+}
+
+static void
 system_parse_config_sysObjectID(const char *token, char *cptr)
 {
     size_t sysObjectIDLength = MAX_OID_LEN;
     if (!read_objid(cptr, sysObjectID, &sysObjectIDLength)) {
 	netsnmp_config_error("sysobjectid token not a parsable OID:\n\t%s",
 			     cptr);
-        sysObjectIDByteLength = version_sysoid_len  * sizeof(oid);
-        memcpy(sysObjectID, version_sysoid, sysObjectIDByteLength);
+        system_free_config_sysObjectID();
     } else
 
 		sysObjectIDByteLength = sysObjectIDLength * sizeof(oid);
@@ -212,26 +303,41 @@ int             system_module_count = 0;
 static int
 system_store(int a, int b, void *c, void *d)
 {
-    char            line[SNMP_MAXBUF_SMALL];
-    char           *cur;
+    char            line[SNMP_MAXBUF_MEDIUM];
+    int             len;
 
     if (sysLocationSet > 0) {
-        cur = line + snprintf(line, sizeof(line), "psyslocation ");
-        read_config_save_octet_string(cur, (const u_char *)sysLocation,
-                                      strlen(sysLocation));
-        snmpd_store_config(line);
+        len = snprintf(line, sizeof(line), "psyslocation ");
+        if (len > 0 && (size_t)len < sizeof(line) &&
+            read_config_save_octet_string2(line + len, sizeof(line) - len,
+                                           (const u_char *)sysLocation,
+                                           strlen(sysLocation)))
+            snmpd_store_config(line);
+        else
+            snmp_log(LOG_ERR,
+                     "system_store: line buffer too small for psyslocation\n");
     }
     if (sysContactSet > 0) {
-        cur = line + snprintf(line, sizeof(line), "psyscontact ");
-        read_config_save_octet_string(cur, (const u_char *)sysContact,
-                                      strlen(sysContact));
-        snmpd_store_config(line);
+        len = snprintf(line, sizeof(line), "psyscontact ");
+        if (len > 0 && (size_t)len < sizeof(line) &&
+            read_config_save_octet_string2(line + len, sizeof(line) - len,
+                                           (const u_char *)sysContact,
+                                           strlen(sysContact)))
+            snmpd_store_config(line);
+        else
+            snmp_log(LOG_ERR,
+                     "system_store: line buffer too small for psyscontact\n");
     }
     if (sysNameSet > 0) {
-        cur = line + snprintf(line, sizeof(line), "psysname ");
-        read_config_save_octet_string(cur, (const u_char *)sysName,
-                                      strlen(sysName));
-        snmpd_store_config(line);
+        len = snprintf(line, sizeof(line), "psysname ");
+        if (len > 0 && (size_t)len < sizeof(line) &&
+            read_config_save_octet_string2(line + len, sizeof(line) - len,
+                                           (const u_char *)sysName,
+                                           strlen(sysName)))
+            snmpd_store_config(line);
+        else
+            snmp_log(LOG_ERR,
+                     "system_store: line buffer too small for psysname\n");
     }
 
     return 0;
@@ -343,9 +449,18 @@ init_system_mib(void)
     }
 #endif
 
+    /*
+     * Save cold-boot defaults so config reloads can restore them.
+     */
+    sysName[sizeof(sysName) - 1] = '\0';
+    strlcpy(default_version_descr, version_descr,
+            sizeof(default_version_descr));
+    strlcpy(default_sysContact, sysContact, sizeof(default_sysContact));
+    strlcpy(default_sysName, sysName, sizeof(default_sysName));
+    strlcpy(default_sysLocation, sysLocation, sizeof(default_sysLocation));
+
     /* default sysObjectID */
-    memcpy(sysObjectID, version_sysoid, version_sysoid_len * sizeof(oid));
-    sysObjectIDByteLength = version_sysoid_len * sizeof(oid);
+    system_free_config_sysObjectID();
 
     {
         const oid sysDescr_oid[] = { 1, 3, 6, 1, 2, 1, 1, 1 };
@@ -454,20 +569,24 @@ init_system_mib(void)
                              "The MIB module for SNMPv2 entities");
 
     sysContactSet = sysLocationSet = sysNameSet = 0;
+    has_persisted_sysContact = has_persisted_sysName =
+        has_persisted_sysLocation = 0;
 
     /*
      * register our config handlers 
      */
     snmpd_register_config_handler("sysdescr",
-                                  system_parse_config_sysdescr, NULL,
+                                  system_parse_config_sysdescr,
+                                  system_free_config_sysdescr,
                                   "description");
     snmpd_register_config_handler("syslocation",
-                                  system_parse_config_sysloc, NULL,
+                                  system_parse_config_sysloc,
+                                  system_free_config_sysloc,
                                   "location");
     snmpd_register_config_handler("syscontact", system_parse_config_syscon,
-                                  NULL, "contact-name");
+                                  system_free_config_syscon, "contact-name");
     snmpd_register_config_handler("sysname", system_parse_config_sysname,
-                                  NULL, "node-name");
+                                  system_free_config_sysname, "node-name");
     snmpd_register_config_handler("psyslocation",
                                   system_parse_config_sysloc, NULL, NULL);
     snmpd_register_config_handler("psyscontact",
@@ -475,11 +594,11 @@ init_system_mib(void)
     snmpd_register_config_handler("psysname", system_parse_config_sysname,
                                   NULL, NULL);
     snmpd_register_config_handler("sysservices",
-                                  system_parse_config_sysServices, NULL,
-                                  "NUMBER");
+                                  system_parse_config_sysServices,
+                                  system_free_config_sysServices, "NUMBER");
     snmpd_register_config_handler("sysobjectid",
-                                  system_parse_config_sysObjectID, NULL,
-                                  "OID");
+                                  system_parse_config_sysObjectID,
+                                  system_free_config_sysObjectID, "OID");
     snmp_register_callback(SNMP_CALLBACK_LIBRARY, SNMP_CALLBACK_STORE_DATA,
                            system_store, NULL);
 }

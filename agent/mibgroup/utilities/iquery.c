@@ -163,23 +163,43 @@ void init_iquery(void){
 
 #ifndef NETSNMP_FEATURE_REMOVE_IQUERY_PDU_SESSION
 netsnmp_session *netsnmp_iquery_pdu_session(netsnmp_pdu* pdu) {
+    netsnmp_session *ss;
+    const char *src;
+    size_t src_len;
+    int sec_model, sec_level;
+    char *sec_name;
+
     if (!pdu || NETSNMP_RUNTIME_PROTOCOL_SKIP(pdu->version))
        return NULL;
-    if (pdu->version == SNMP_VERSION_3)
-        return netsnmp_iquery_session( pdu->securityName, 
-                           pdu->version,
-                           pdu->securityModel,
-                           pdu->securityLevel,
-                           pdu->securityEngineID,
-                           pdu->securityEngineIDLen);
-    else
-        return netsnmp_iquery_session((char *) pdu->community, 
 
-                           pdu->version,
-                           pdu->version+1,
-                           SNMP_SEC_LEVEL_NOAUTH,
-                           pdu->securityEngineID,
-                           pdu->securityEngineIDLen);
+    if (pdu->version == SNMP_VERSION_3) {
+        src = pdu->securityName;
+        src_len = pdu->securityNameLen;
+        sec_model = pdu->securityModel;
+        sec_level = pdu->securityLevel;
+    } else if (pdu->securityName && pdu->securityName[0] != '\0') {
+        src = pdu->securityName;
+        src_len = pdu->securityNameLen;
+        sec_model = pdu->version + 1;
+        sec_level = SNMP_SEC_LEVEL_NOAUTH;
+    } else {
+        src = (const char *) pdu->community;
+        src_len = pdu->community_len;
+        sec_model = pdu->version + 1;
+        sec_level = SNMP_SEC_LEVEL_NOAUTH;
+    }
+
+    if (!src)
+        return NULL;
+    if (src_len == 0 && src[0] != '\0' &&
+        (pdu->version == SNMP_VERSION_3 ||
+         (pdu->securityName && pdu->securityName[0] != '\0')))
+        src_len = strlen(src);
+    sec_name = netsnmp_memdup_nt(src, src_len, NULL);
+    ss = netsnmp_iquery_session(sec_name, pdu->version, sec_model, sec_level,
+                                pdu->securityEngineID, pdu->securityEngineIDLen);
+    free(sec_name);
+    return ss;
 }
 #endif /* NETSNMP_FEATURE_REMOVE_IQUERY_PDU_SESSION */
 
@@ -228,11 +248,10 @@ netsnmp_session *netsnmp_iquery_session(char* secName,   int   version,
         SNMP_FREE(ss->securityEngineID);
         ss->securityEngineID = netsnmp_memdup(engineID, engIDLen);
         ss->securityEngineIDLen = engIDLen;
-        if ( version == SNMP_VERSION_3 ) {
-            SNMP_FREE(ss->securityName);
-            ss->securityNameLen = strlen(secName);
-            ss->securityName = netsnmp_memdup(secName, ss->securityNameLen + 1);
-        } else {
+        SNMP_FREE(ss->securityName);
+        ss->securityNameLen = strlen(secName);
+        ss->securityName = netsnmp_memdup(secName, ss->securityNameLen + 1);
+        if ( version != SNMP_VERSION_3 ) {
             SNMP_FREE(ss->community);
             ss->community = netsnmp_memdup(secName, strlen(secName));
             ss->community_len = strlen(secName);

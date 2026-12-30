@@ -66,6 +66,7 @@ BEGIN {
                   "NETSNMP_DS_LIB_ADD_FORWARDER_INFO"      => 47,
                   "NETSNMP_DS_LIB_SSH_AGENT"               => 48,
                   "NETSNMP_DS_LIB_NO_BLOCKING_CLOSE"       => 49,
+                  "NETSNMP_DS_LIB_ESCAPE_WHITESPACE"       => 50,
                   "NETSNMP_DS_LIB_MAX_BOOL_ID"             => 64,
                   "NETSNMP_DS_LIB_MIB_WARNINGS"            => 0,
                   "NETSNMP_DS_LIB_SECLEVEL"                => 1,

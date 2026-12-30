@@ -96,7 +96,6 @@ init_lookupResultsTable(void)
 void
 parse_lookupResultsTable(const char *token, char *line)
 {
-    size_t          tmpint;
     struct lookupResultsTable_data *StorageTmp =
         SNMP_MALLOC_STRUCT(lookupResultsTable_data);
 
@@ -129,12 +128,11 @@ parse_lookupResultsTable(const char *token, char *line)
     }
 
     line =
-        read_config_read_data(ASN_UNSIGNED, line,
-                              &StorageTmp->lookupResultsIndex, &tmpint);
+        read_config_read_data_ulong(ASN_UNSIGNED, line,
+                                    &StorageTmp->lookupResultsIndex);
     line =
-        read_config_read_data(ASN_INTEGER, line,
-                              &StorageTmp->lookupResultsAddressType,
-                              &tmpint);
+        read_config_read_data_long(line,
+                                   &StorageTmp->lookupResultsAddressType);
     line =
         read_config_read_data(ASN_OCTET_STR, line,
                               &StorageTmp->lookupResultsAddress,
@@ -167,6 +165,7 @@ store_lookupResultsTable(int majorID, int minorID, void *serverarg,
                          void *clientarg)
 {
     char            line[SNMP_MAXBUF];
+    const char     *const end = line + sizeof(line);
     char           *cptr = NULL;
     struct lookupResultsTable_data *StorageTmp = NULL;
     struct header_complex_index *hcindex = NULL;
@@ -185,31 +184,37 @@ store_lookupResultsTable(int majorID, int minorID, void *serverarg,
             cptr = line + strlen(line);
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->lookupCtlOwnerIndex,
-                                       &StorageTmp->
-                                       lookupCtlOwnerIndexLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr, end - cptr,
+                                        &StorageTmp->lookupCtlOwnerIndex,
+                                        &StorageTmp->
+                                        lookupCtlOwnerIndexLen);
 
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->lookupCtlOperationName,
-                                       &StorageTmp->
-                                       lookupCtlOperationNameLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->lookupCtlOperationName,
+                                        &StorageTmp->
+                                        lookupCtlOperationNameLen);
             cptr =
-                read_config_store_data(ASN_UNSIGNED, cptr,
-                                       &StorageTmp->lookupResultsIndex,
-                                       NULL);
+                read_config_store_data2_ulong(ASN_UNSIGNED, cptr,
+                                              cptr ? end - cptr : 0,
+                                              StorageTmp->lookupResultsIndex);
             cptr =
-                read_config_store_data(ASN_INTEGER, cptr,
-                                       &StorageTmp->
-                                       lookupResultsAddressType, NULL);
+                read_config_store_data2_long(cptr, cptr ? end - cptr : 0,
+                                             StorageTmp->
+                                             lookupResultsAddressType);
             cptr =
-                read_config_store_data(ASN_OCTET_STR, cptr,
-                                       &StorageTmp->lookupResultsAddress,
-                                       &StorageTmp->
-                                       lookupResultsAddressLen);
+                read_config_store_data2(ASN_OCTET_STR, cptr,
+                                        cptr ? end - cptr : 0,
+                                        &StorageTmp->lookupResultsAddress,
+                                        &StorageTmp->
+                                        lookupResultsAddressLen);
 
-            snmpd_store_config(line);
+            if (cptr)
+                snmpd_store_config(line);
+            else
+                snmp_log(LOG_ERR,
+                         "store_lookupResultsTable: line buffer too small\n");
         }
     }
     DEBUGMSGTL(("lookupResultsTable", "done.\n"));

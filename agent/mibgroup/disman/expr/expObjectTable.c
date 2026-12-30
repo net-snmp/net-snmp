@@ -346,10 +346,20 @@ expObjectTable_handler(netsnmp_mib_handler *handler,
             if (request->processed)
                 continue;
 
-            entry = (struct expObject *) netsnmp_tdata_extract_entry(request);
+            /*
+             * Sibling varbinds in the same SET (such as versionUpdateConfig)
+             * can invoke free_expression() and delete rows before trailing
+             * expObjectTable varbinds commit, so re-resolve by index instead
+             * of dereferencing cached TABLE_TDATA_ROW pointers.
+             */
+            tinfo = netsnmp_extract_table_info(request);
+            if (!tinfo || !tinfo->indexes)
+                continue;
+            row = netsnmp_tdata_row_get_byidx(expObject_table_data,
+                                              tinfo->indexes);
+            entry = (struct expObject *)netsnmp_tdata_row_entry(row);
             if (!entry)
                 continue;
-            tinfo = netsnmp_extract_table_info(request);
 
             switch (tinfo->colnum) {
             case COLUMN_EXPOBJECTID:
@@ -452,8 +462,6 @@ expObjectTable_handler(netsnmp_mib_handler *handler,
                     break;
 
                 case RS_DESTROY:
-                    row = (netsnmp_tdata_row *)
-                               netsnmp_tdata_extract_row(request);
                     netsnmp_remove_tdata_row(request, row);
                     expObject_removeEntry(row);
                 }
@@ -466,10 +474,14 @@ expObjectTable_handler(netsnmp_mib_handler *handler,
         for (request = requests; request; request = request->next) {
             if (request->processed)
                 continue;
-            entry = (struct expObject *) netsnmp_tdata_extract_entry(request);
+            tinfo = netsnmp_extract_table_info(request);
+            if (!tinfo || !tinfo->indexes)
+                continue;
+            row = netsnmp_tdata_row_get_byidx(expObject_table_data,
+                                              tinfo->indexes);
+            entry = (struct expObject *)netsnmp_tdata_row_entry(row);
             if (!entry)
                 continue;
-            tinfo = netsnmp_extract_table_info(request);
 
             switch (tinfo->colnum) {
             case COLUMN_EXPOBJECTDISCONTINUITYIDWILDCARD:

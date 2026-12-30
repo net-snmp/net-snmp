@@ -32,6 +32,8 @@ NETSNMP_IMPORT const oid netsnmp_UDPIPv6Domain[];
 netsnmp_transport *netsnmp_udp6_transport(const struct netsnmp_ep *ep,
                                           int local);
 
+netsnmp_transport *netsnmp_udp6_create_tspec(netsnmp_tdomain_spec *tspec);
+
 netsnmp_transport *
 netsnmp_udp6_transport_with_source(const struct netsnmp_ep *ep, int local,
                                    const struct netsnmp_ep *src_addr);

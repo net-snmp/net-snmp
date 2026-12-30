@@ -67,6 +67,8 @@ struct mteEvent {
 
     netsnmp_session *session;
     long            flags;
+    int             in_use;
+    int             deleted;
 };
 
   /*

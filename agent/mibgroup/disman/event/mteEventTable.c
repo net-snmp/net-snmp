@@ -336,10 +336,14 @@ mteEventTable_handler(netsnmp_mib_handler *handler,
             if (request->processed)
                 continue;
 
-            entry = (struct mteEvent *) netsnmp_tdata_extract_entry(request);
+            tinfo = netsnmp_extract_table_info(request);
+            if (!tinfo || !tinfo->indexes)
+                continue;
+            row = netsnmp_tdata_row_get_byidx(event_table_data,
+                                              tinfo->indexes);
+            entry = (struct mteEvent *)netsnmp_tdata_row_entry(row);
             if (!entry)
                 continue;
-            tinfo = netsnmp_extract_table_info(request);
 
             switch (tinfo->colnum) {
             case COLUMN_MTEEVENTCOMMENT:
@@ -376,18 +380,6 @@ mteEventTable_handler(netsnmp_mib_handler *handler,
                     break;
 
                 case RS_DESTROY:
-                    row = (netsnmp_tdata_row *)
-                               netsnmp_tdata_extract_row(request);
-                    if (reqinfo->asp && reqinfo->asp->requests) {
-                        int i;
-                        for (i = 0; i < reqinfo->asp->vbcount; i++) {
-                            if (netsnmp_tdata_extract_row(
-                                    &reqinfo->asp->requests[i]) == row)
-                                netsnmp_request_remove_list_data(
-                                    &reqinfo->asp->requests[i],
-                                    TABLE_CONTAINER_ROW);
-                        }
-                    }
                     netsnmp_remove_tdata_row(request, row);
                     mteEvent_removeEntry(row);
                 }

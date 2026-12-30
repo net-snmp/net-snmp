@@ -1,0 +1,115 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER Access directives for a user with security model any
+
+SKIPIF NETSNMP_DISABLE_SET_SUPPORT
+SKIPIF NETSNMP_NO_WRITE_SUPPORT
+SKIPIF NETSNMP_NO_DEBUGGING
+SKIPIFNOT USING_SNMPV3_USMUSER_MODULE
+SKIPIFNOT USING_MIBII_VACM_CONF_MODULE
+SKIPIFNOT USING_MIBII_SYSTEM_MIB_MODULE
+SKIPIFNOT NETSNMP_CAN_DO_CRYPTO
+SKIPIFNOT NETSNMP_ENABLE_SCAPI_AUTHPRIV
+
+SNMPGET="${SNMP_UPDIR}/apps/snmpget"
+SNMPSET="${SNMP_UPDIR}/apps/snmpset"
+[ -x "$SNMPGET" ] && [ -x "$SNMPSET" ] || SKIP "snmpget/snmpset not compiled"
+
+#
+# Begin test
+#
+
+DEFSECURITYLEVEL=authPriv
+. ./Sv3usmconfigagent
+
+for u in mia nina omar pete quin; do
+    CONFIGAGENT createUser $u $DEFAUTHTYPE ${u}_authpass $DEFPRIVTYPE ${u}_privpass
+done
+
+# 1) Model-specific directive followed by "any" and by another model. All three
+#    must use the same group.
+CONFIGAGENT rouser mia priv .1.3.6.1.2.1.1.1
+CONFIGAGENT rwuser -s any mia auth
+CONFIGAGENT rouser -s v2c mia noauth
+
+# 2) "any" followed by a model-specific directive.
+CONFIGAGENT rwuser -s any nina auth
+CONFIGAGENT rouser nina priv .1.3.6.1.2.1.1.1
+
+# 3) "any" must not affect a group defined by the administrator.
+CONFIGAGENT view sysdescr included .1.3.6.1.2.1.1.1
+CONFIGAGENT group staff usm omar
+CONFIGAGENT group staff usm pete
+CONFIGAGENT 'access staff "" usm auth exact sysdescr none none'
+CONFIGAGENT rwuser -s any omar auth
+
+# 4) An "any" mapping would hide one of the two groups of this user.
+CONFIGAGENT rouser quin priv .1.3.6.1.2.1.1.1
+CONFIGAGENT rouser -s v2c quin noauth
+CONFIGAGENT rwuser -s any quin auth
+
+AGENT_FLAGS="$AGENT_FLAGS -Drouser,rwuser"
+STARTAGENT
+
+AGENT="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+SYSDESCR=.1.3.6.1.2.1.1.1.0
+SYSNAME=.1.3.6.1.2.1.1.5.0
+
+CRED() {
+    echo "-u $1 -l $2 -a $DEFAUTHTYPE -A ${1}_authpass -x $DEFPRIVTYPE -X ${1}_privpass"
+}
+
+GET_OK() {
+    CAPTURE "snmpget -On $SNMP_FLAGS -v 3 `CRED $1 $2` $AGENT $SYSDESCR"
+    CHECK "$SYSDESCR = STRING:"
+}
+
+SET_OK() {
+    CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED $1 $2` $AGENT $SYSNAME s changed_$1_$2"
+    CHECK "$SYSNAME = STRING: .*changed_$1_$2"
+}
+
+SET_DENIED() {
+    CAPTURE "snmpset -On $SNMP_FLAGS -v 3 `CRED $1 $2` $AGENT $SYSNAME s changed_$1_$2"
+    CHECK "noAccess"
+}
+
+# Group mappings and warnings
+CHECKAGENTCOUNT 1 'passing: group grpmia usm "mia"'
+CHECKAGENTCOUNT 1 'passing: group grpmia any "mia"'
+CHECKAGENTCOUNT 0 'passing: group grpmia_'
+CHECKAGENTCOUNT 0 'user "mia" is'
+CHECKAGENTCOUNT 1 'passing: group grpnina any "nina"'
+CHECKAGENTCOUNT 0 'passing: group grpnina_'
+CHECKAGENTCOUNT 0 'user "nina" is'
+CHECKAGENTCOUNT 1 'user "omar" is already a member of group "staff"'
+CHECKAGENTCOUNT 1 'user "quin" is a member of multiple groups'
+CHECKAGENTCOUNT 0 'passing: group .* any "quin"'
+
+# 1) and 2) The "usm" access entry requires authPriv and takes precedence over
+#    the "any" entry (RFC 3415). The "any" entry applies to authNoPriv.
+for u in mia nina; do
+    SET_OK $u authNoPriv
+    GET_OK $u authPriv
+    SET_DENIED $u authPriv
+done
+
+# 3) Administrator-defined group
+for u in omar pete; do
+    GET_OK $u authNoPriv
+    SET_DENIED $u authNoPriv
+    SET_DENIED $u authPriv
+done
+
+# 4) Multiple groups
+GET_OK quin authPriv
+SET_DENIED quin authPriv
+
+STOPAGENT
+
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "Sanitizer"
+CHECKFILECOUNT "$SNMP_SNMPD_LOG_FILE.stdout" 0 "runtime error"
+
+FINISHED

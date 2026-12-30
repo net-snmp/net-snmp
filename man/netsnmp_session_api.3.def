@@ -235,6 +235,11 @@ is indicated by return of 0.  A successful status will return a 1 for
 .I snmp_close
 and the request id of the packet for
 .I snmp_send.
+If
+.I snmp_close
+returns 0 because closing the transport failed, e.g. because queued data could
+not be sent, the session has been freed nevertheless and must not be used
+anymore.
 Upon successful return from
 .I snmp_send
 the pdu will be freed by the library.

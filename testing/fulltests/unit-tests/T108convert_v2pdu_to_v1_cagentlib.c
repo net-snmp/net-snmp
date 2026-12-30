@@ -217,3 +217,42 @@ snmp_varlist_add_variable(&trap_vars, snmptrap_name, OID_LENGTH(snmptrap_name),
 send_enterprise_trap_vars(-1, 0, custom_enterprise, OID_LENGTH(custom_enterprise), trap_vars);
 snmp_free_varbind(trap_vars);
 OK(TRUE, "send_enterprise_trap_vars with sysUptime and trap_prefix completed without crash");
+
+/* Test 16: netsnmp_send_traps() rejects non-OID snmpTrapOID.0 varbind */
+trap_vars = NULL;
+snmp_varlist_add_variable(&trap_vars, snmptrap_name, OID_LENGTH(snmptrap_name),
+                          ASN_OCTET_STR, "bad", 3);
+OK(netsnmp_send_traps(-1, 0, custom_enterprise, OID_LENGTH(custom_enterprise),
+                      trap_vars, NULL, 0) == -1,
+   "netsnmp_send_traps rejects non-OID snmpTrapOID.0");
+snmp_free_varbind(trap_vars);
+
+/* Test 17: sysUpTime.0 followed by non-OID snmpTrapOID.0 */
+trap_vars = NULL;
+snmp_varlist_add_variable(&trap_vars, sysuptime_name, OID_LENGTH(sysuptime_name),
+                          ASN_TIMETICKS, (u_char *)&uptime_val, sizeof(uptime_val));
+snmp_varlist_add_variable(&trap_vars, snmptrap_name, OID_LENGTH(snmptrap_name),
+                          ASN_OCTET_STR, "bad", 3);
+OK(netsnmp_send_traps(-1, 0, custom_enterprise, OID_LENGTH(custom_enterprise),
+                      trap_vars, NULL, 0) == -1,
+   "netsnmp_send_traps rejects non-OID snmpTrapOID.0 after sysUpTime.0");
+snmp_free_varbind(trap_vars);
+
+/* Test 18: ASN_OBJECT_ID snmpTrapOID.0 with NULL val.objid */
+trap_vars = NULL;
+{
+    netsnmp_variable_list *vb;
+
+    vb = snmp_varlist_add_variable(&trap_vars, snmptrap_name,
+                                   OID_LENGTH(snmptrap_name),
+                                   ASN_OBJECT_ID, NULL, 0);
+    if (vb) {
+        vb->val.objid = NULL;
+        vb->val_len = sizeof(cold_start_val);
+    }
+    OK(netsnmp_send_traps(-1, 0, custom_enterprise,
+                          OID_LENGTH(custom_enterprise),
+                          trap_vars, NULL, 0) == -1,
+       "netsnmp_send_traps rejects NULL val.objid snmpTrapOID.0");
+    snmp_free_varbind(trap_vars);
+}

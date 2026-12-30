@@ -337,11 +337,20 @@ expExpressionTable_handler(netsnmp_mib_handler *handler,
             if (request->processed)
                 continue;
 
-            entry = (struct expExpression *)
-                netsnmp_tdata_extract_entry(request);
+            /*
+             * expExpression_enable() runs expExpression_getData()
+             * synchronously and internal queries may delete any row in
+             * expr_table_data mid-PDU, so re-resolve by index instead of
+             * dereferencing cached TABLE_TDATA_ROW pointers.
+             */
+            tinfo = netsnmp_extract_table_info(request);
+            if (!tinfo || !tinfo->indexes)
+                continue;
+            row = netsnmp_tdata_row_get_byidx(expr_table_data,
+                                              tinfo->indexes);
+            entry = (struct expExpression *)netsnmp_tdata_row_entry(row);
             if (!entry)
                 continue;
-            tinfo = netsnmp_extract_table_info(request);
 
             switch (tinfo->colnum) {
             case COLUMN_EXPEXPRESSION:
@@ -386,8 +395,6 @@ expExpressionTable_handler(netsnmp_mib_handler *handler,
                     break;
 
                 case RS_DESTROY:
-                    row = (netsnmp_tdata_row *)
-                               netsnmp_tdata_extract_row(request);
                     netsnmp_remove_tdata_row(request, row);
                     expExpression_removeEntry(row);
                 }

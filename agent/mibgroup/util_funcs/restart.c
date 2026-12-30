@@ -13,7 +13,6 @@
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
 #endif
-#include <signal.h>
 
 #include <net-snmp/net-snmp-includes.h>
 #include <net-snmp/library/snmp_logging.h>
@@ -28,43 +27,33 @@
 
 char **argvrestartp, *argvrestartname, *argvrestart;
 
-#ifdef SIGALRM
-static RETSIGTYPE
-restart_doit(int a)
+#ifdef HAVE_EXECV
+static unsigned int restart_alarm_id;
+
+static void
+restart_doit(unsigned int clientreg, void *clientarg)
 {
-    char * name = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
-                                        NETSNMP_DS_LIB_APPTYPE);
-    snmp_shutdown(name);
+    char *name;
 
-    /*  This signal handler may run with SIGALARM blocked.
-     *  Since the signal mask is preserved accross execv(), we must
-     *  make sure that SIGALARM is unblocked prior of execv'ing.
-     *  Otherwise SIGALARM will be ignored in the next incarnation
-     *  of snmpd, because the signal is blocked. And thus, the
-     *  restart doesn't work anymore.
-     *
-     *  A quote from the sigprocmask() man page:
-     *  The use of sigprocmask() is unspecified in a multithreaded process; see
-     *  pthread_sigmask(3).
-     */
-#ifdef HAVE_SIGPROCMASK
-    {
-        sigset_t empty_set;
+    (void)clientreg;
+    (void)clientarg;
+    restart_alarm_id = 0;
 
-        sigemptyset(&empty_set);
-        sigprocmask(SIG_SETMASK, &empty_set, NULL);
+    if (!argvrestartname || !argvrestartp) {
+        snmp_log(LOG_ERR, "restart requested without saved argv\n");
+        return;
     }
-#elif defined(HAVE_SIGBLOCK)
-    sigsetmask(0);
-#endif
+
+    name = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                 NETSNMP_DS_LIB_APPTYPE);
+    snmp_shutdown(name);
 
     /*
      * do the exec
      */
-#ifdef HAVE_EXECV
     execv(argvrestartname, argvrestartp);
-    setPerrorstatus(argvrestartname);
-#endif
+    perror(argvrestartname);
+    _exit(1);
 }
 #endif
 
@@ -82,11 +71,14 @@ restart_hook(int action,
         snmp_log(LOG_NOTICE, "Wrong type != int\n");
         return SNMP_ERR_WRONGTYPE;
     }
-    tmp = *((long *) var_val);
+    if (!var_val || var_val_len != sizeof(tmp))
+        return SNMP_ERR_WRONGLENGTH;
+    memcpy(&tmp, var_val, sizeof(tmp));
     if (tmp == 1 && action == COMMIT) {
-#ifdef SIGALRM
-        signal(SIGALRM, restart_doit);
-        alarm(NETSNMP_RESTARTSLEEP);
+#ifdef HAVE_EXECV
+        if (!restart_alarm_id || snmp_alarm_reset(restart_alarm_id) != 0)
+            restart_alarm_id = snmp_alarm_register(NETSNMP_RESTARTSLEEP, 0,
+                                                   restart_doit, NULL);
 #endif
     }
     return SNMP_ERR_NOERROR;

@@ -1911,8 +1911,7 @@ static void _ifXTable_container_row_save(void *data, void *type)
 
     char            buf[MAX_ROW_SIZE], *pos = buf;
     const char* const max = &buf[MAX_ROW_SIZE - 1];
-    char           *tmp;
-    int             i;
+    int             i, written;
 
     if (ifXTable_container_should_save(rowreq_ctx) == 0) {
         return;
@@ -1921,20 +1920,22 @@ static void _ifXTable_container_row_save(void *data, void *type)
     /*
      * build the line
      */
-    pos += snprintf(pos, sizeof(buf) - (pos - buf), "%s ", row_token);
-    pos = read_config_save_objid(pos, rowreq_ctx->oid_idx.oids,
-                                 rowreq_ctx->oid_idx.len);
-    if (NULL == pos) {
+    written = snprintf(pos, max + 1 - pos, "%s ", row_token);
+    if (written < 0 || written >= max + 1 - pos) {
+        snmp_log(LOG_ERR, "error saving ifXTable row "
+                 "to persistent file\n");
+        return;
+    }
+    pos += written;
+    pos = read_config_save_objid2(pos, max + 1 - pos,
+                                  rowreq_ctx->oid_idx.oids,
+                                  rowreq_ctx->oid_idx.len);
+    if (NULL == pos || pos >= max) {
         snmp_log(LOG_ERR, "error saving ifXTable row "
                  "to persistent file\n");
         return;
     }
     *pos++ = ' ';
-    if (pos > max) {
-        snmp_log(LOG_ERR, "error saving ifXTable row "
-                 "to persistent file (too long)\n");
-        return;
-    }
 
     /*
      * add each column
@@ -1944,17 +1945,13 @@ static void _ifXTable_container_row_save(void *data, void *type)
         if ((0x1 << (i - 1)) & ~IFXTABLE_SETTABLE_COLS)
             continue;
 
-        tmp = pos;
         pos = _ifXTable_container_col_save(rowreq_ctx, i, pos, max + 1 - pos);
-        if (NULL == pos)
-            pos = tmp;
-        else
-            *pos++ = ' ';
-        if (pos > max) {
+        if (NULL == pos || pos >= max) {
             snmp_log(LOG_ERR, "error saving ifXTable row "
                      "to persistent file (too long)\n");
             return;
         }
+        *pos++ = ' ';
     }
 
     /*
@@ -1965,8 +1962,8 @@ static void _ifXTable_container_row_save(void *data, void *type)
     /*
      * store the line
      */
-    pos += snprintf(pos, sizeof(buf) - (pos - buf), "%c", LINE_TERM_CHAR);
-    if (pos > max) {
+    written = snprintf(pos, max + 1 - pos, "%c", LINE_TERM_CHAR);
+    if (written < 0 || written >= max + 1 - pos) {
         snmp_log(LOG_ERR, "error saving ifXTable row "
                  "to persistent file (too long)\n");
         return;
@@ -2078,13 +2075,16 @@ static char    *
 _ifXTable_container_col_save(ifXTable_rowreq_ctx * rowreq_ctx,
                              u_int col, char *buf, u_int buf_len)
 {
-    const char *const end = buf + buf_len;
+    const char     *end;
+    int             written;
 
-    if ((NULL == rowreq_ctx) || (NULL == buf)) {
+    if ((NULL == rowreq_ctx) || (NULL == buf) || (0 == buf_len)) {
         snmp_log(LOG_ERR, "bad parameter in "
                  "_ifXTable_container_col_save\n");
         return NULL;
     }
+
+    end = buf + buf_len;
 
     DEBUGMSGTL(("internal:ifXTable:_ifXTable_container_col_save",
                 "processing column %d\n", col));
@@ -2093,7 +2093,10 @@ _ifXTable_container_col_save(ifXTable_rowreq_ctx * rowreq_ctx,
      * prefix with column number, so we don't ever depend on
      * order saved.
      */
-    buf += snprintf(buf, end - buf, "%u:", col);
+    written = snprintf(buf, end - buf, "%u:", col);
+    if (written < 0 || written >= end - buf)
+        return NULL;
+    buf += written;
 
     /*
      * save data for the column
@@ -2101,12 +2104,15 @@ _ifXTable_container_col_save(ifXTable_rowreq_ctx * rowreq_ctx,
     switch (col) {
 
     case COLUMN_IFLINKUPDOWNTRAPENABLE:   /** INTEGER = ASN_INTEGER */
-        buf += snprintf(buf, end - buf, "%ld",
-                        rowreq_ctx->data.ifLinkUpDownTrapEnable);
+        written = snprintf(buf, end - buf, "%ld",
+                           rowreq_ctx->data.ifLinkUpDownTrapEnable);
+        if (written < 0 || written >= end - buf)
+            return NULL;
+        buf += written;
         break;
 
     case COLUMN_IFALIAS:   /** DisplayString = ASN_OCTET_STR */
-        buf = read_config_save_octet_string(buf,
+        buf = read_config_save_octet_string2(buf, end - buf,
                                             (u_char *) rowreq_ctx->data.ifAlias,
                                             rowreq_ctx->data.ifAlias_len);
         break;

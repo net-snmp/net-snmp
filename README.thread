@@ -38,10 +38,10 @@ Availability
 The Single Session API is integrated into the currently available
 versions of the CMU SNMP library and the UC-Davis SNMP package.
 
- ftp://ftp.net.cmu.edu/pub/snmp/cmu-snmp-V1.13.tar.gz and later
+ CMU SNMP V1.13 and later
   Read : snmp_sess_api.3, Changes.SingleSession
 
- ftp://ucd-snmp.ucdavis.edu/ucd-snmp-3.6.tar.gz and later
+ UCD-SNMP 3.6 and later, including all Net-SNMP versions
   Read : snmp_sess_api.3, README.thread (after version 3.6.1)
 
 Both libraries work equally well in Windows NT and various

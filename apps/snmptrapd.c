@@ -696,6 +696,13 @@ main(int argc, char *argv[])
 #endif
 
     /*
+     * Prevent notification senders from injecting lines into the log or into
+     * the input of trap handlers.
+     */
+    netsnmp_ds_set_boolean(NETSNMP_DS_LIBRARY_ID,
+                           NETSNMP_DS_LIB_ESCAPE_WHITESPACE, 1);
+
+    /*
      * register our configuration handlers now so -H properly displays them 
      */
     snmptrapd_register_configs( );

@@ -498,54 +498,62 @@ netsnmp_container_table_row_remove(netsnmp_request_info *request,
     oid      base_oid[] = {0, 0};	/* Make sure index OIDs are legal! */
     oid      this_oid[MAX_OID_LEN];
     oid      that_oid[MAX_OID_LEN];
-    size_t   this_oid_len, that_oid_len;
+    size_t   this_oid_len = 0, that_oid_len;
 
     if (!request)
         return;
 
     /*
-     * We'll add the new row information to any request
-     * structure with the same index values as the request
-     * passed in (which includes that one!).
-     *
-     * So construct an OID based on these index values.
+     * Detach row from every varbind in the agent session request array
+     * (including processed entries and sibling sub-table handlers that
+     * reference the same row pointer).
      */
+    if (row && request->agent_req_info && request->agent_req_info->asp &&
+        request->agent_req_info->asp->requests) {
+        netsnmp_agent_session *asp = request->agent_req_info->asp;
+        int i;
 
-    table_info = netsnmp_extract_table_info(request);
-    this_index = table_info->indexes;
-    build_oid_noalloc(this_oid, MAX_OID_LEN, &this_oid_len,
-                      base_oid, 2, this_index);
+        for (i = 0; i < asp->vbcount; i++) {
+            if (netsnmp_container_table_row_extract(&asp->requests[i]) == row)
+                netsnmp_request_remove_list_data(&asp->requests[i],
+                                                 TABLE_CONTAINER_ROW);
+        }
+    }
 
     /*
-     * We need to look through the whole of the request list
-     * (as received by the current handler), as there's no
-     * guarantee that this routine will be called by the first
-     * varbind that refers to this row.
-     *   In particular, a RowStatus controlled row creation
-     * may easily occur later in the variable list.
-     *
-     * So first, we rewind to the head of the list....
+     * Construct an OID based on these index values (when available) so
+     * matching entries in the current handler's list are also detached.
      */
-    for (req=request; req->prev; req=req->prev)
+    table_info = netsnmp_extract_table_info(request);
+    if (table_info && table_info->indexes) {
+        this_index = table_info->indexes;
+        build_oid_noalloc(this_oid, MAX_OID_LEN, &this_oid_len,
+                          base_oid, 2, this_index);
+    }
+
+    /*
+     * Rewind to the head of the current handler's request list and
+     * remove matching rows from every entry, regardless of processed.
+     */
+    for (req = request; req->prev; req = req->prev)
         ;
 
-    /*
-     * ... and then start looking for matching indexes
-     * (by constructing OIDs from these index values)
-     */
-    for (; req; req=req->next) {
-        if (req->processed) 
+    for (; req; req = req->next) {
+        if (row && netsnmp_container_table_row_extract(req) == row) {
+            netsnmp_request_remove_list_data(req, TABLE_CONTAINER_ROW);
             continue;
-        
+        }
+
+        if (!this_index)
+            continue;
+
         table_info = netsnmp_extract_table_info(req);
+        if (!table_info || !table_info->indexes)
+            continue;
         that_index = table_info->indexes;
         build_oid_noalloc(that_oid, MAX_OID_LEN, &that_oid_len,
                           base_oid, 2, that_index);
-      
-        /*
-         * This request has the same index values,
-         * so add the newly-created row information.
-         */
+
         if (snmp_oid_compare(this_oid, this_oid_len,
                              that_oid, that_oid_len) == 0) {
             netsnmp_request_remove_list_data(req, TABLE_CONTAINER_ROW);
@@ -629,10 +637,16 @@ _data_lookup(netsnmp_handler_registration *reginfo,
              * then update request varbind oid
              */
             if(TABLE_CONTAINER_KEY_NETSNMP_INDEX == tad->key_type) {
-                tblreq_info->index_oid_len = row->len;
-                memcpy(tblreq_info->index_oid, row->oids,
-                       row->len * sizeof(oid));
-                netsnmp_update_variable_list_from_index(tblreq_info);
+                if (row->len > OID_LENGTH(tblreq_info->index_oid)) {
+                    netsnmp_set_request_error(agtreq_info, request,
+                                              SNMP_ERR_GENERR);
+                    row = NULL;
+                } else {
+                    tblreq_info->index_oid_len = row->len;
+                    memcpy(tblreq_info->index_oid, row->oids,
+                           row->len * sizeof(oid));
+                    netsnmp_update_variable_list_from_index(tblreq_info);
+                }
             }
             else if (TABLE_CONTAINER_KEY_VARBIND_INDEX == tad->key_type) {
                 /** xxx-rks: shouldn't tblreq_info->indexes be updated
@@ -640,9 +654,14 @@ _data_lookup(netsnmp_handler_registration *reginfo,
                 netsnmp_update_indexes_from_variable_list(tblreq_info);
             }
 
-            if (TABLE_CONTAINER_KEY_VARBIND_RAW != tad->key_type) {
-                netsnmp_table_build_oid_from_index(reginfo, request,
-                                                   tblreq_info);
+            if (row && TABLE_CONTAINER_KEY_VARBIND_RAW != tad->key_type) {
+                if (netsnmp_table_build_oid_from_index(reginfo, request,
+                                                       tblreq_info) !=
+                    SNMPERR_SUCCESS) {
+                    netsnmp_set_request_error(agtreq_info, request,
+                                              SNMP_ERR_GENERR);
+                    row = NULL;
+                }
             }
         }
         else {

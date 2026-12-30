@@ -264,6 +264,7 @@ _cert_map_remove(certToTSN_entry *entry)
     if (NULL == maps)
         return;
 
+    memset(&map, 0, sizeof(map));
     map.priority = entry->tlstmCertToTSNID;
     map.fingerprint = entry->fingerprint;
 
@@ -290,7 +291,9 @@ _cert_map_tweak_storage(certToTSN_entry *entry)
     if (NULL == maps)
         return;
 
+    memset(&index, 0, sizeof(index));
     index.priority = entry->tlstmCertToTSNID;
+    index.fingerprint = entry->fingerprint;
     map = CONTAINER_FIND(maps, &index);
     if (NULL == map) {
         DEBUGMSGTL(("tlstmCertToTSNTable:map:tweak", "couldn't find map!\n"));
@@ -673,14 +676,14 @@ tlstmCertToTSNTable_handler(netsnmp_mib_handler *handler,
                                   COL_SNMPTLSTMCERTTOTSN_MAPTYPE, COL_SNMPTLSTMCERTTOTSN_DATA };
                 int i;
                 for (i=0; i < 3; ++i ) {
-                    if (!entry->undo->req[i])
+                    if (!entry->undo->req[(int)_cols[i]])
                         continue;
                     DEBUGMSGTL(("tlstmCertToTSNTable:inconsistent",
                                 "can't modify row %d while active\n",
                                 _cols[i]));
                     entry->undo->is_consistent = 0;
                     ret = SNMP_ERR_NOTWRITABLE;
-                    request= entry->undo->req[i];
+                    request= entry->undo->req[(int)_cols[i]];
                     break;
                 }
             } else if (RS_IS_GOING_ACTIVE(entry->rowStatus)) {
@@ -793,15 +796,21 @@ tlstmCertToTSNTable_handler(netsnmp_mib_handler *handler,
             table = netsnmp_tdata_extract_table(request);
             info = netsnmp_extract_table_info(request);
             entry = (certToTSN_entry *) netsnmp_tdata_extract_entry(request);
-
-            if ((RS_NOTREADY == entry->rowStatus) && entry->undo->is_consistent)
-                entry->rowStatus = RS_NOTINSERVICE;
-            else if ((RS_NOTINSERVICE == entry->rowStatus) &&
-                     (0 == entry->undo->is_consistent))
-                entry->rowStatus = RS_NOTREADY;
+            if (!entry)
+                continue;
 
             /** release undo data for requests with no rowstatus */
-            if (entry->undo && !entry->undo->req[COL_SNMPTLSTMCERTTOTSN_ROWSTATUS]) {
+            if (entry->undo &&
+                !entry->undo->req[COL_SNMPTLSTMCERTTOTSN_ROWSTATUS]) {
+                if ((RS_NOTREADY == entry->rowStatus) &&
+                    entry->undo->is_consistent)
+                    entry->rowStatus = RS_NOTINSERVICE;
+                else if ((RS_NOTINSERVICE == entry->rowStatus) &&
+                         (0 == entry->undo->is_consistent)) {
+                    entry->rowStatus = RS_NOTREADY;
+                    if (0 != entry->map_flags)
+                        _cert_map_remove(entry);
+                }
                 _freeUndo(entry);
                 if ((0 == entry->map_flags) && (entry->rowStatus == RS_ACTIVE))
                     _cert_map_add(entry);
@@ -922,11 +931,13 @@ _entry_from_map(netsnmp_cert_map  *map)
         entry->storageType = ST_VOLATILE;
     entry->map_flags = map->flags;
 
-    entry->fingerprint_len = strlen(map->fingerprint);
-    if (entry->fingerprint_len >= sizeof(entry->fingerprint))
-        entry->fingerprint_len = sizeof(entry->fingerprint) - 1;
-    memcpy(entry->fingerprint, map->fingerprint, entry->fingerprint_len);
-    entry->fingerprint[entry->fingerprint_len] = 0;
+    if (map->fingerprint) {
+        entry->fingerprint_len = strlen(map->fingerprint);
+        if (entry->fingerprint_len >= sizeof(entry->fingerprint))
+            entry->fingerprint_len = sizeof(entry->fingerprint) - 1;
+        memcpy(entry->fingerprint, map->fingerprint, entry->fingerprint_len);
+        entry->fingerprint[entry->fingerprint_len] = 0;
+    }
     entry->hashType = map->hashType;
     
     if (map->data) {
@@ -1043,7 +1054,8 @@ _parse_mib_maps(const char *token, char *line)
 {
     netsnmp_tdata_row *row;
     certToTSN_entry   *entry;
-    netsnmp_cert_map *map = netsnmp_certToTSN_parse_common(&line);
+    netsnmp_cert_map  *map = netsnmp_certToTSN_parse_common(&line);
+    int                rowStatus;
 
     if ((NULL == map) || (NULL == line)) {
         netsnmp_config_error("incomplete line");
@@ -1052,27 +1064,27 @@ _parse_mib_maps(const char *token, char *line)
     }
 
     map->flags = NSCM_FROM_MIB | NSCM_NONVOLATILE;
-    row = _entry_from_map(map);
-    if (NULL == row) {
-        netsnmp_cert_map_free(map);
-        return;
-    }
-    
-    entry = (certToTSN_entry*)row->data;
-    entry->rowStatus = atoi(line);
-    entry->storageType = ST_NONVOLATILE;
+    rowStatus = atoi(line);
 
     /*
      * if row is active, add it to the maps container so it is available
      * for use. Do not add it to the table, since it will be added
      * during cache_load.
      */
-    if (RS_ACTIVE == entry->rowStatus) {
+    if (RS_ACTIVE == rowStatus) {
         if (netsnmp_cert_map_add(map) != 0)
             netsnmp_cert_map_free(map);
     }
     else {
+        row = _entry_from_map(map);
         netsnmp_cert_map_free(map);
+        if (NULL == row)
+            return;
+
+        entry = (certToTSN_entry *)row->data;
+        entry->rowStatus = rowStatus;
+        entry->storageType = ST_NONVOLATILE;
+
         if (netsnmp_tdata_add_row(_table, row) != SNMPERR_SUCCESS)
             tlstmCertToTSNTable_removeEntry(NULL, row);
     }
@@ -1082,6 +1094,8 @@ static int
 _save_entry(certToTSN_entry *entry, void *app_type)
 {
     char line[SNMP_MAXBUF], *cptr, *hashType, *mapType, *data = NULL;
+    const char *const end = line + sizeof(line);
+    int len;
 
     if (NULL == entry)
         return SNMP_ERR_GENERR;
@@ -1096,26 +1110,43 @@ _save_entry(certToTSN_entry *entry, void *app_type)
     if (TSNM_tlstmCertSpecified == entry->mapType)
         data = entry->data;
 
-    cptr = line + snprintf(line, sizeof(line), "%s %ld --%s %s --%s",
-                           MAP_MIB_CONFIG_TOKEN, entry->tlstmCertToTSNID,
-                           hashType, entry->fingerprint, mapType);
+    len = snprintf(line, sizeof(line), "%s %ld --%s %s --%s",
+                   MAP_MIB_CONFIG_TOKEN, entry->tlstmCertToTSNID,
+                   hashType, entry->fingerprint, mapType);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = line + len;
     if (data) {
+        if (cptr >= end - 1)
+            goto too_long;
         *cptr++ = ' ';
-        cptr = read_config_save_octet_string(cptr, (const u_char *)data,
-                                             entry->data_len);
+        cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                              (const u_char *)data,
+                                              entry->data_len);
+        if (!cptr)
+            goto too_long;
     }
-    snprintf(cptr, line + sizeof(line) - cptr, " %d", entry->rowStatus);
+    len = snprintf(cptr, end - cptr, " %d", entry->rowStatus);
+    if (len < 0 || len >= end - cptr)
+        goto too_long;
 
     DEBUGMSGTL(("tlstmCertToTSNTable:save", "saving '%s'\n", line));
     read_config_store(app_type, line);
 
     return SNMP_ERR_NOERROR;
+
+too_long:
+    snmp_log(LOG_ERR,
+             "tlstmCertToTSNTable _save_entry: line buffer too small\n");
+    return SNMP_ERR_GENERR;
 }
 
 static int
 _save_map(netsnmp_cert_map *map, int row_status, void *app_type)
 {
     char line[SNMP_MAXBUF], *cptr, *hashType, *mapType, *data = NULL;
+    const char *const end = line + sizeof(line);
+    int len;
 
     if (NULL == map)
         return SNMP_ERR_GENERR;
@@ -1137,20 +1168,35 @@ _save_map(netsnmp_cert_map *map, int row_status, void *app_type)
     if (TSNM_tlstmCertSpecified == map->mapType)
         data = (char*)map->data;
 
-    cptr = line + snprintf(line, sizeof(line), "%s %d --%s %s --%s",
-                           MAP_MIB_CONFIG_TOKEN, map->priority,
-                           hashType, map->fingerprint, mapType);
+    len = snprintf(line, sizeof(line), "%s %d --%s %s --%s",
+                   MAP_MIB_CONFIG_TOKEN, map->priority,
+                   hashType, map->fingerprint, mapType);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        goto too_long;
+    cptr = line + len;
     if (data) {
+        if (cptr >= end - 1)
+            goto too_long;
         *cptr++ = ' ';
-        cptr = read_config_save_octet_string(cptr, (const u_char *)data,
-                                             strlen(data));
+        cptr = read_config_save_octet_string2(cptr, end - cptr,
+                                              (const u_char *)data,
+                                              strlen(data));
+        if (!cptr)
+            goto too_long;
     }
-    snprintf(cptr, line + sizeof(line) - cptr, " %d", row_status);
+    len = snprintf(cptr, end - cptr, " %d", row_status);
+    if (len < 0 || len >= end - cptr)
+        goto too_long;
 
     DEBUGMSGTL(("tlstmCertToTSNTable:save", "saving '%s'\n", line));
     read_config_store(app_type, line);
 
     return SNMP_ERR_NOERROR;
+
+too_long:
+    snmp_log(LOG_ERR,
+             "tlstmCertToTSNTable _save_map: line buffer too small\n");
+    return SNMP_ERR_GENERR;
 }
 
 static int

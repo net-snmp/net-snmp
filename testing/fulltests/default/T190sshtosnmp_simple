@@ -1,0 +1,88 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER "sshtosnmp startup credentials message"
+
+SSHTOSNMP="${builddir}/apps/sshtosnmp"
+[ -x "$SSHTOSNMP" ] || SKIP "sshtosnmp is not compiled"
+
+command -v python3 >/dev/null 2>&1 || SKIP "python3 is not available"
+
+cat <<'PY' > "$SNMP_TMPDIR/check_ssh.py"
+import os, shlex, socket, subprocess, sys
+
+sock_path = os.path.join(sys.argv[2], "ssh.sock")
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+
+use_passcred = (hasattr(socket, "SO_PASSCRED") and
+                hasattr(socket, "SCM_CREDENTIALS"))
+use_local_creds = hasattr(socket, "SCM_CREDS")
+if not use_passcred and not use_local_creds:
+    sys.stderr.write("UNIX socket credential constants unavailable in Python\n")
+    sys.exit(2)
+
+def enable_creds(sock):
+    if use_passcred:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    elif hasattr(socket, "LOCAL_CREDS"):
+        sol_local = getattr(socket, "SOL_LOCAL", 0)
+        try:
+            sock.setsockopt(sol_local, socket.LOCAL_CREDS, 1)
+        except OSError:
+            sock.setsockopt(socket.SOL_SOCKET, socket.LOCAL_CREDS, 1)
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.settimeout(5)
+enable_creds(srv)
+srv.bind(sock_path)
+srv.listen(1)
+
+analyzer = shlex.split(os.environ.get("DYNAMIC_ANALYZER", ""))
+proc = subprocess.Popen(analyzer + [sys.argv[1], sock_path],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+conn = None
+try:
+    conn, _ = srv.accept()
+    conn.settimeout(5)
+    enable_creds(conn)
+    data, ancdata, _, _ = conn.recvmsg(16, 4096)
+    proc.stdin.close()
+    _, err = proc.communicate(timeout=5)
+finally:
+    if conn is not None:
+        conn.close()
+    srv.close()
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+
+has_creds = False
+if use_passcred:
+    has_creds = any(lvl == socket.SOL_SOCKET and typ == socket.SCM_CREDENTIALS
+                    for lvl, typ, _ in ancdata)
+elif use_local_creds:
+    has_creds = any(lvl == socket.SOL_SOCKET and typ == socket.SCM_CREDS
+                    for lvl, typ, _ in ancdata)
+err_text = err.decode("utf-8", "replace")
+if (data != b"\x01" or not has_creds or proc.returncode != 0 or
+        "Sanitizer" in err_text or "runtime error" in err_text):
+    sys.stderr.write(err_text)
+    sys.stderr.write(f"data={data!r} has_creds={has_creds} rc={proc.returncode}\n")
+    sys.exit(1)
+print("OK")
+PY
+
+NEWOUTPUTFILE
+python3 "$SNMP_TMPDIR/check_ssh.py" "$SSHTOSNMP" "$SNMP_TMPDIR" > "$junkoutputfile" 2>&1
+rc=$?
+if [ "$rc" -eq 2 ]; then
+    SKIP "UNIX socket credential constants unavailable in Python"
+fi
+
+CHECK "^OK$"
+CHECKCOUNT 0 "Sanitizer"
+CHECKCOUNT 0 "runtime error"
+
+FINISHED

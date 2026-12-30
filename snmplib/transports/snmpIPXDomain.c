@@ -200,7 +200,9 @@ netsnmp_transport *
 netsnmp_ipx_transport(const struct sockaddr_ipx *addr, int local)
 {
     netsnmp_transport *t = NULL;
+#ifndef NETSNMP_NO_LISTEN_SUPPORT
     int             rc = 0;
+#endif
 
 #ifdef NETSNMP_NO_LISTEN_SUPPORT
     if (local)

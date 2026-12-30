@@ -92,6 +92,7 @@ struct logmatchstat {
     int             virgin;
     int             thisIndex;
     int             frequency;
+    unsigned int    alarmId;
 };
 
 #define MAXLOGMATCH   250
@@ -345,6 +346,11 @@ updateLogmatch_Scheduled(unsigned int registrationNumber, void *p)
 {
     struct logmatchstat *logmatchtable = p;
 
+    if (!logmatchtable || logmatchtable->thisIndex < 0 ||
+        logmatchtable->thisIndex >= logmatchCount ||
+        logmatchtable->alarmId != registrationNumber)
+        return;
+
     updateLogmatch(logmatchtable->thisIndex);
 }
 
@@ -452,9 +458,10 @@ logmatch_parse_config(const char *token, char *cptr)
                      logmatchTable[logmatchCount].regEx, regexErrorString);
         }
         else if (logmatchTable[logmatchCount].frequency > 0) {
-            snmp_alarm_register(logmatchTable[logmatchCount].frequency,
-                                SA_REPEAT, updateLogmatch_Scheduled,
-                                &logmatchTable[logmatchCount]);
+            logmatchTable[logmatchCount].alarmId =
+                snmp_alarm_register(logmatchTable[logmatchCount].frequency,
+                                    SA_REPEAT, updateLogmatch_Scheduled,
+                                    &logmatchTable[logmatchCount]);
         }
 
         logmatchCount++;
@@ -481,9 +488,14 @@ logmatch_free_config(void)
      */
 
     for (i = 0; i < logmatchCount; i++) {
+        if (logmatchTable[i].alarmId != 0) {
+            snmp_alarm_unregister(logmatchTable[i].alarmId);
+            logmatchTable[i].alarmId = 0;
+        }
         if (logmatchTable[i].myRegexError == 0)
             regfree(&logmatchTable[i].regexBuffer);
     }
+    memset(logmatchTable, 0, sizeof(logmatchTable));
     logmatchCount = 0;
 }
 

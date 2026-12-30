@@ -63,11 +63,26 @@ init_schedCore(void)
 }
 
 
+static void
+_schedTable_freeEntry(struct schedTable_entry *entry)
+{
+    if (entry->schedCallbackID) {
+        snmp_alarm_unregister(entry->schedCallbackID);
+        entry->schedCallbackID = 0;
+    }
+    if (entry->session &&
+        entry->session != netsnmp_query_get_default_session_unchecked()) {
+        snmp_close(entry->session);
+        entry->session = NULL;
+    }
+    SNMP_FREE(entry);
+}
+
 /*
  * Callback to invoke a scheduled action
  */
-static void
-_sched_callback( unsigned int reg, void *magic )
+void
+sched_callback( unsigned int reg, void *magic )
 {
     struct schedTable_entry *entry = (struct schedTable_entry *)magic;
     int ret;
@@ -77,6 +92,10 @@ _sched_callback( unsigned int reg, void *magic )
         DEBUGMSGTL(("disman:schedule:callback", "missing entry\n"));
         return;
     }
+    if (entry->deleted)
+        return;
+
+    entry->in_use++;
     entry->schedLastRun = time(NULL);
     entry->schedTriggers++;
 
@@ -92,15 +111,21 @@ _sched_callback( unsigned int reg, void *magic )
                                          sizeof(entry->schedValue));
 
     ret = netsnmp_query_set( &assign, entry->session );
-    if ( ret != SNMP_ERR_NOERROR ) {
-        DEBUGMSGTL(( "disman:schedule:callback",
-                     "assignment failed (%d)\n", ret));
-        entry->schedFailures++;
-        entry->schedLastFailure = ret;
-        time ( &entry->schedLastFailed );
+    snmp_reset_var_buffers(&assign);
+    if (!entry->deleted) {
+        if ( ret != SNMP_ERR_NOERROR ) {
+            DEBUGMSGTL(( "disman:schedule:callback",
+                         "assignment failed (%d)\n", ret));
+            entry->schedFailures++;
+            entry->schedLastFailure = ret;
+            time ( &entry->schedLastFailed );
+        }
+
+        sched_nextTime( entry );
     }
 
-    sched_nextTime( entry );
+    if (--entry->in_use == 0 && entry->deleted)
+        _schedTable_freeEntry(entry);
 }
 
 
@@ -276,7 +301,7 @@ sched_nextTime( struct schedTable_entry *entry )
 
     time( &now );
 
-    if ( !entry ) {
+    if ( !entry || entry->deleted ) {
         DEBUGMSGTL(("disman:schedule:time", "missing entry\n"));
         return;
     }
@@ -437,7 +462,7 @@ sched_nextTime( struct schedTable_entry *entry )
     }
     entry->schedCallbackID = snmp_alarm_register(
                                 entry->schedNextRun - now,
-                                0, _sched_callback, entry );
+                                0, sched_callback, entry );
     return;
 }
 
@@ -518,13 +543,13 @@ schedTable_removeEntry(netsnmp_tdata_row *row)
     if (entry) {
         DEBUGMSGTL(("disman:schedule:entry", "remove entry (%s, %s)\n",
                                      entry->schedOwner, entry->schedName));
-        if (entry->schedCallbackID)
+        if (entry->schedCallbackID) {
             snmp_alarm_unregister(entry->schedCallbackID);
-        if (entry->session &&
-            entry->session != netsnmp_query_get_default_session_unchecked()) {
-            snmp_close(entry->session);
-            entry->session = NULL;
+            entry->schedCallbackID = 0;
         }
-        SNMP_FREE(entry);
+        if (entry->in_use > 0)
+            entry->deleted = 1;
+        else
+            _schedTable_freeEntry(entry);
     }
 }

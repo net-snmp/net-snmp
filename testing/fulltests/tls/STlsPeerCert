@@ -1,0 +1,57 @@
+#!/bin/sh
+
+. STlsVars
+
+SKIPIF NETSNMP_DISABLE_SET_SUPPORT
+SKIPIF NETSNMP_NO_WRITE_SUPPORT
+
+# A CA, and a server certificate for "foobar" signed by that CA.
+CAPTURE $NSCERT genca --cn ca-net-snmp.org $NSCERTARGS
+CAFP=`$NSCERT showcas --fingerprint --brief ca-net-snmp.org $NSCERTARGS`
+CHECKVALUEISNT "$CAFP" "" "generated fingerprint for ca-net-snmp.org certificate"
+CAPTURE $NSCERT gencert -t snmpd --with-ca ca-net-snmp.org --cn foobar $NSCERTARGS
+SNMPDFP=`$NSCERT showcert --fingerprint --brief snmpd $NSCERTARGS`
+CHECKVALUEISNT "$SNMPDFP" "" "generated fingerprint for snmpd certificate"
+CONFIGAGENT '[snmp]' localCert $SNMPDFP
+
+CAPTURE $NSCERT gencert -t snmpapp --cn 'testuser' $NSCERTARGS
+TESTUSERFP=`$NSCERT showcerts --fingerprint --brief snmpapp $NSCERTARGS`
+CHECKVALUEISNT "$TESTUSERFP" "" "generated fingerprint for testuser certificate"
+CONFIGAGENT certSecName 10 $TESTUSERFP --cn
+CONFIGAGENT rwuser -s tsm testuser authpriv
+
+CONFIGAPP localCert $TESTUSERFP
+CONFIGAPP trustCert $CAFP
+
+STARTAGENT
+
+TARGET="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+FLAGS="$FLAGS -v3 -On $SNMP_FLAGS -T their_hostname=foobar"
+UNKNOWNFP=0123456789abcdef0123456789abcdef01234567
+SNMPDSHA256=`openssl x509 -in "$SNMP_TMPDIR/tls/certs/snmpd.crt" -noout -fingerprint -sha256 | sed 's/.*=//'`
+CHECKVALUEISNT "$SNMPDSHA256" "" "generated SHA-256 fingerprint for snmpd certificate"
+
+# Trusted CA and matching name, no particular certificate expected.
+DOSETTEST noPeerCert "$FLAGS $TARGET"
+# The expected certificate is presented.
+DOSETTEST rightPeerCert "$FLAGS -T peerCert=$SNMPDFP $TARGET"
+# Client store without snmpd.crt: pinning by raw SHA-1 fingerprint still works.
+CLIENT_TMPDIR="$SNMP_TMPDIR/client_only"
+mkdir -p "$CLIENT_TMPDIR/tls/ca-certs" "$CLIENT_TMPDIR/tls/certs" "$CLIENT_TMPDIR/tls/private"
+cp "$SNMP_TMPDIR/tls/ca-certs/ca-net-snmp.org.crt" "$CLIENT_TMPDIR/tls/ca-certs/"
+cp "$SNMP_TMPDIR/tls/certs/snmpapp.crt" "$CLIENT_TMPDIR/tls/certs/"
+cp "$SNMP_TMPDIR/tls/private/snmpapp.key" "$CLIENT_TMPDIR/tls/private/"
+CAPTURE "env SNMP_PERSISTENT_DIR=$CLIENT_TMPDIR SNMPCONFPATH=$CLIENT_TMPDIR snmpset $FLAGS -T localCert=$TESTUSERFP -T trustCert=$CAFP -T peerCert=$SNMPDFP $TARGET .1.3.6.1.2.1.1.6.0 s rightUnstoredPin"
+CAPTURE "env SNMP_PERSISTENT_DIR=$CLIENT_TMPDIR SNMPCONFPATH=$CLIENT_TMPDIR snmpget $FLAGS -T localCert=$TESTUSERFP -T trustCert=$CAFP -T peerCert=$SNMPDFP $TARGET .1.3.6.1.2.1.1.6.0"
+CHECK "STRING: .*rightUnstoredPin"
+# Another certificate is expected; it is not in the local certificate store.
+DOFAILSETTEST wrongFingerprint "$FLAGS -T peerCert=$UNKNOWNFP $TARGET"
+DOFAILSETTEST wrongSha256 "$FLAGS -T peerCert=$SNMPDSHA256 $TARGET"
+DOFAILSETTEST wrongName "$FLAGS -T peerCert=no-such-certificate $TARGET"
+# The same via snmp.conf.
+CONFIGAPP peerCert $UNKNOWNFP
+DOFAILSETTEST wrongDefault "$FLAGS $TARGET"
+
+STOPAGENT
+
+FINISHED

@@ -1,0 +1,381 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER SNMPv2c GETBULK with restricted VACM views
+
+SKIPIF NETSNMP_DISABLE_SNMPV2C
+SKIPIF NETSNMP_DISABLE_APPS
+SKIPIFNOT USING_MIBII_VACM_CONF_MODULE
+SKIPIFNOT USING_MIBII_SYSTEM_MIB_MODULE
+[ -x "${builddir}/apps/snmpget" ] || SKIP "snmpget not compiled"
+[ -x "${builddir}/apps/snmpwalk" ] || SKIP "snmpwalk not compiled"
+[ -x "${builddir}/apps/snmpbulkget" ] || SKIP "snmpbulkget not compiled"
+
+case "$SNMP_TRANSPORT_SPEC" in
+    udp|"")
+        SKIPIFNOT NETSNMP_TRANSPORT_UDP_DOMAIN
+        ;;
+    udp6)
+        SKIPIFNOT NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+        ;;
+    tcp)
+        SKIPIFNOT NETSNMP_TRANSPORT_TCP_DOMAIN
+        SKIPIFNOT NETSNMP_TRANSPORT_UDP_DOMAIN
+        ;;
+    tcp6)
+        SKIPIFNOT NETSNMP_TRANSPORT_TCPIPV6_DOMAIN
+        SKIPIFNOT NETSNMP_TRANSPORT_UDPIPV6_DOMAIN
+        ;;
+    unix)
+        SKIPIFNOT NETSNMP_TRANSPORT_UNIX_DOMAIN
+        ;;
+    *)
+        SKIP "Unsupported transport '$SNMP_TRANSPORT_SPEC'"
+        ;;
+esac
+SKIPIFNOT USING_MIBII_SYSORTABLE_MODULE
+
+#
+# Regression test for GitHub issue #1198:
+# A GETBULK request with multiple repeaters against a restricted VACM view
+# must not increment request->repeat when the last slot of a repeater is
+# denied, must not advance into the next repeater's varbinds, and must not
+# spin in handle_getnext_loop().
+#
+
+[ "x$SNMP_SMUX_SOCKET" = "x" ] && SNMP_SMUX_SOCKET=1.0.0.0
+
+case "$SNMP_TRANSPORT_SPEC" in
+    unix)
+        if [ -z "$SNMP_TEST_DEST" ] ||
+           [ "x$SNMP_TEST_DEST" = "x127.0.0.1:" ]; then
+            SNMP_TEST_DEST="$SNMP_TMPDIR/snmpd.sock"
+        fi
+        SNMP_SNMPD_PORT=""
+        ;;
+    udp6|tcp6)
+        if [ -z "$SNMP_TEST_DEST" ] ||
+           [ "x$SNMP_TEST_DEST" = "x127.0.0.1:" ]; then
+            SNMP_TEST_DEST="[::1]:"
+        fi
+        ;;
+esac
+
+CONFIGAGENT [snmp] persistentdir $SNMP_TMP_PERSISTENTDIR
+CONFIGAGENT smuxsocket $SNMP_SMUX_SOCKET
+
+case "$SNMP_TRANSPORT_SPEC" in
+    udp|tcp|"")
+        CONFIGAGENT com2sec fullsec     default fullcommunity
+        CONFIGAGENT com2sec restrsec    default restrcommunity
+        CONFIGAGENT com2sec sysgapsec   default sysgapcommunity
+        CONFIGAGENT com2sec systailsec  default systailcommunity
+        ;;
+    udp6|tcp6)
+        CONFIGAGENT com2sec6 fullsec     default fullcommunity
+        CONFIGAGENT com2sec6 restrsec    default restrcommunity
+        CONFIGAGENT com2sec6 sysgapsec   default sysgapcommunity
+        CONFIGAGENT com2sec6 systailsec  default systailcommunity
+        ;;
+    unix)
+        CONFIGAGENT com2secunix fullsec     default fullcommunity
+        CONFIGAGENT com2secunix restrsec    default restrcommunity
+        CONFIGAGENT com2secunix sysgapsec   default sysgapcommunity
+        CONFIGAGENT com2secunix systailsec  default systailcommunity
+        ;;
+esac
+
+CONFIGAGENT group fullgroup     v2c fullsec
+CONFIGAGENT group restrgroup    v2c restrsec
+CONFIGAGENT group sysgapgroup   v2c sysgapsec
+CONFIGAGENT group systailgroup  v2c systailsec
+
+CONFIGAGENT view fullview     included .1
+CONFIGAGENT view systemonly   included .1.3.6.1.2.1.1
+CONFIGAGENT view systemonly   included .1.3.6.1.2.1.25.1
+CONFIGAGENT view sysgapview   included .1.3.6.1.2.1.1
+CONFIGAGENT view sysgapview   excluded .1.3.6.1.2.1.1.3
+CONFIGAGENT view systailview  included .1.3.6.1.2.1.1.9
+CONFIGAGENT view systailview  excluded .1.3.6.1.2.1.1.9.1.4
+
+CONFIGAGENT "access fullgroup    '' any noauth exact fullview    none none"
+CONFIGAGENT "access restrgroup   '' any noauth exact systemonly  none none"
+CONFIGAGENT "access sysgapgroup  '' any noauth exact sysgapview  none none"
+CONFIGAGENT "access systailgroup '' any noauth exact systailview none none"
+
+STARTAGENT
+
+AGENT_ADDR="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+COMMON_ARGS="-On -Oe $SNMP_FLAGS -v2c -t 2 -r 0"
+
+OR4=.1.3.6.1.2.1.1.9.1.4
+
+# Discover the last sysORUpTime index.
+CAPTURE "snmpwalk $COMMON_ARGS -c restrcommunity $AGENT_ADDR $OR4"
+rc=$?
+last=`sed -n \
+    's/^[.]1[.]3[.]6[.]1[.]2[.]1[.]1[.]9[.]1[.]4[.]\([0-9][0-9]*\) = .*/\1/p' \
+    "$junkoutputfile" | tail -n 1`
+if [ "$rc" -eq 0 ] && { [ -z "$last" ] || [ "$last" -lt 3 ]; }; then
+    SKIP "Fewer than 3 sysORUpTime entries registered (got '$last')"
+fi
+CHECKVALUEIS "$rc" 0 "Walk of sysORUpTime succeeds"
+if [ "$rc" -ne 0 ]; then
+    FINISHED
+fi
+off2=$((last - 2))
+off1=$((last - 1))
+
+# 1. Full-view control with max-repetitions=3.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -c fullcommunity $AGENT_ADDR" \
+    "$OR4.$off2 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Full-view GETBULK Cr=3 succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.$off1 = Timeticks:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.$last = Timeticks:"
+
+CAPTURE "snmpget $COMMON_ARGS -c fullcommunity $AGENT_ADDR .1.3.6.1.2.1.1.3.0"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.3\.0 = Timeticks:"
+
+# 2. Restricted-view control with max-repetitions=2, offset=2.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr2 -c restrcommunity $AGENT_ADDR" \
+    "$OR4.$off2 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Restricted-view GETBULK Cr=2 offset=2 succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.$off1 = Timeticks:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.$last = Timeticks:"
+CHECKCOUNT 2 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+CAPTURE "snmpget $COMMON_ARGS -c restrcommunity $AGENT_ADDR .1.3.6.1.2.1.1.3.0"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.3\.0 = Timeticks:"
+
+# 3. Issue #1198 trigger: restricted-view GETBULK Cr=3, offset=2.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -c restrcommunity $AGENT_ADDR" \
+    "$OR4.$off2 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "Restricted-view GETBULK Cr=3 offset=2 succeeds without spinning"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.$off1 = Timeticks:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.$last = Timeticks:"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.[4567]\."
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.25\.1\.2\.0"
+
+CAPTURE "snmpget $COMMON_ARGS -c restrcommunity $AGENT_ADDR .1.3.6.1.2.1.1.3.0"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Agent remains responsive after Cr=3 trigger"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.3\.0 = Timeticks:"
+
+# 4. Restricted-view GETBULK Cr=2, offset=1 skips into next subtree cleanly.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr2 -c restrcommunity $AGENT_ADDR" \
+    "$OR4.$off1 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Restricted-view GETBULK Cr=2 offset=1 succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.$last = Timeticks:"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.[4567]\."
+CHECKCOUNT 2 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.25\.1\.2\.0"
+
+# 5. Excluded scalar in the last slot of repeater 1 inside system MIB.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -c sysgapcommunity $AGENT_ADDR" \
+    ".1.3.6.1.2.1.1.0 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "GETBULK Cr=3 with excluded sysUpTime in last slot succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.2\.0 = OID:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.4\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.5\.0"
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 6. Excluded OID in slot 0 followed by endOfMibView clears retry state.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr3 -c systailcommunity $AGENT_ADDR" \
+    "$OR4 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "GETBULK Cr=3 with excluded tail after retry succeeds"
+CHECKANDDIE "genError"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\."
+CHECKORDIE \
+    "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4 = No more variables left in this MIB View"
+CHECKORDIE "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+
+# 7. Cr=1 (orig_repeat == 0) with multi-repeater GETBULK must succeed cleanly.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr1 -c restrcommunity $AGENT_ADDR" \
+    "$OR4.$last .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Restricted-view GETBULK Cr=1 succeeds"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.[4567]\."
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.25\.1\.2\.0"
+
+# 8. Mixed non-repeater (Cn=1) plus repeaters (Cr=3) under restricted view.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn1 -Cr3 -c restrcommunity $AGENT_ADDR" \
+    ".1.3.6.1.2.1.4 $OR4.$off2 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Restricted-view GETBULK Cn=1 Cr=3 succeeds"
+CHECKANDDIE "genError"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.[4567]\."
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.$off1 = Timeticks:"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.$last = Timeticks:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.$off2 = No more variables"
+CHECKCOUNT 3 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.25\.1\.2\.0"
+
+# 9. Multiple non-repeaters (Cn=2) with endOfMibView repeaters keep orig OIDs.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn2 -Cr2 -c restrcommunity $AGENT_ADDR" \
+    ".1.3.6.1.2.1.1.1 .1.3.6.1.2.1.4 .1.3.6.1.6.2 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "Restricted-view GETBULK Cn=2 Cr=2 full-endOfMibView succeeds"
+CHECKANDDIE "genError"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.[4567]\."
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.6\.2 = No more variables left in this MIB View"
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.25\.1\.2\.0"
+
+# 9b. Excluded non-repeater with endOfMibView repeaters keeps exact orig OIDs.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn1 -Cr2 -c sysgapcommunity $AGENT_ADDR" \
+    ".1.3.6.1.2.1.4 .1.3.6.1.6.2 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "Restricted-view GETBULK Cn=1 Cr=2 all-endOfMibView succeeds"
+CHECKANDDIE "genError"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.[4567]\."
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.2\.1\.4 = No more variables left in this MIB View"
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.6\.2 = No more variables left in this MIB View"
+CHECKCOUNT 1 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+CHECKCOUNT 3 " = No more variables left in this MIB View"
+
+# 10. Multiple non-repeaters (Cn=2) with active repeater keep orig_pdu[3] OID.
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn2 -Cr2 -c restrcommunity $AGENT_ADDR" \
+    ".1.3.6.1.2.1.1.1 .1.3.6.1.2.1.4 $OR4.$off1 .1.3.6.1.6.3"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "Restricted-view GETBULK Cn=2 Cr=2 mixed repeaters succeeds"
+CHECKANDDIE "^\.1\.3\.6\.1\.2\.1\.[4567]\."
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.9\.1\.4\.$last = Timeticks:"
+CHECKCOUNT 2 "^\.1\.3\.6\.1\.6\.3 = No more variables left in this MIB View"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.25\.1\.2\.0"
+
+# 11. Uncapped baseline and server-enforced sendMessageMaxSize=600 truncation.
+rep_oids=""
+for _i in 1 2 3 4 5 6 7 8; do
+    rep_oids="$rep_oids .1.3.6.1.2.1.1.0"
+done
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr4 -c fullcommunity $AGENT_ADDR" \
+    "$rep_oids"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Uncapped multi-repeater GETBULK baseline succeeds"
+full_cnt=`grep -c ' = ' "$junkoutputfile"`
+
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr4 -c sysgapcommunity $AGENT_ADDR" \
+    "$rep_oids"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Uncapped sysgap GETBULK baseline succeeds"
+gap_full_cnt=`grep -c ' = ' "$junkoutputfile"`
+
+CAPTURE "snmpget $COMMON_ARGS -c fullcommunity $AGENT_ADDR .1.3.6.1.2.1.1.3.0"
+rc=$?
+CHECKVALUEIS "$rc" 0 "Final follow-up GET succeeds"
+CHECKORDIE "^\.1\.3\.6\.1\.2\.1\.1\.3\.0 = Timeticks:"
+
+STOPAGENT
+
+CHECKANDDIE "AddressSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "LeakSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "runtime error" "$SNMP_SNMPD_LOG_FILE.stdout"
+
+CONFIGAGENT [snmp] sendMessageMaxSize 600
+SNMP_SNMPD_LOG_FILE="${SNMP_SNMPD_LOG_FILE}.trunc"
+if [ "x$SNMP_TRANSPORT_SPEC" = "xunix" ]; then
+    SNMP_TEST_DEST="$SNMP_TMPDIR/snmpd_trunc.sock"
+    SNMP_SNMPD_PORT=""
+else
+    SNMP_SNMPD_PORT=0
+fi
+STARTAGENT
+
+AGENT_ADDR="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr4 -c fullcommunity $AGENT_ADDR" \
+    "$rep_oids"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv2c GETBULK sendMessageMaxSize=600 succeeds"
+CHECKCOUNT atleastone "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+cnt=`grep -c ' = ' "$junkoutputfile"`
+truncated=0
+if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$full_cnt" ]; then
+    truncated=1
+fi
+CHECKVALUEIS "$truncated" 1 \
+    "SNMPv2c GETBULK truncated cleanly ($cnt < $full_cnt)"
+
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr4 -c sysgapcommunity $AGENT_ADDR" \
+    "$rep_oids"
+rc=$?
+CHECKVALUEIS "$rc" 0 "SNMPv2c sysgap GETBULK sendMessageMaxSize=600 succeeds"
+CHECKCOUNT atleastone "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+cnt=`grep -c ' = ' "$junkoutputfile"`
+truncated=0
+if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$gap_full_cnt" ]; then
+    truncated=1
+fi
+CHECKVALUEIS "$truncated" 1 \
+    "SNMPv2c sysgap GETBULK truncated cleanly ($cnt < $gap_full_cnt)"
+
+STOPAGENT
+
+CHECKANDDIE "AddressSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "LeakSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "runtime error" "$SNMP_SNMPD_LOG_FILE.stdout"
+
+CONFIGAGENT [snmp] reverseEncodeBER false
+SNMP_SNMPD_LOG_FILE="${SNMP_SNMPD_LOG_FILE}.fwd"
+if [ "x$SNMP_TRANSPORT_SPEC" = "xunix" ]; then
+    SNMP_TEST_DEST="$SNMP_TMPDIR/snmpd_trunc_fwd.sock"
+    SNMP_SNMPD_PORT=""
+else
+    SNMP_SNMPD_PORT=0
+fi
+STARTAGENT
+
+AGENT_ADDR="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr4 -c fullcommunity $AGENT_ADDR" \
+    "$rep_oids"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "SNMPv2c forward GETBULK sendMessageMaxSize=600 succeeds"
+CHECKCOUNT atleastone "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+cnt=`grep -c ' = ' "$junkoutputfile"`
+truncated=0
+if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$full_cnt" ]; then
+    truncated=1
+fi
+CHECKVALUEIS "$truncated" 1 \
+    "SNMPv2c forward GETBULK truncated cleanly ($cnt < $full_cnt)"
+
+CAPTURE "snmpbulkget $COMMON_ARGS -Cn0 -Cr4 -c sysgapcommunity $AGENT_ADDR" \
+    "$rep_oids"
+rc=$?
+CHECKVALUEIS "$rc" 0 \
+    "SNMPv2c forward sysgap GETBULK sendMessageMaxSize=600 succeeds"
+CHECKCOUNT atleastone "^\.1\.3\.6\.1\.2\.1\.1\.1\.0 = STRING:"
+CHECKCOUNT 0 "^\.1\.3\.6\.1\.2\.1\.1\.3\.0"
+cnt=`grep -c ' = ' "$junkoutputfile"`
+truncated=0
+if [ "$cnt" -gt 0 ] && [ "$cnt" -lt "$gap_full_cnt" ]; then
+    truncated=1
+fi
+CHECKVALUEIS "$truncated" 1 \
+    "SNMPv2c forward sysgap GETBULK truncated cleanly ($cnt < $gap_full_cnt)"
+
+STOPAGENT
+
+CHECKANDDIE "AddressSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "LeakSanitizer" "$SNMP_SNMPD_LOG_FILE.stdout"
+CHECKANDDIE "runtime error" "$SNMP_SNMPD_LOG_FILE.stdout"
+
+FINISHED

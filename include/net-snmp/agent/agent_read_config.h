@@ -5,6 +5,8 @@
 #ifndef _AGENT_READ_CONFIG_H
 #define _AGENT_READ_CONFIG_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern          "C" {
 #endif
@@ -24,6 +26,11 @@ extern          "C" {
                                  const char *);
     void            snmpd_unregister_config_handler(const char *);
     void            snmpd_store_config(const char *);
+    int             snmpd_store_config_formatted(const char *caller,
+                                                 char *(*format)(void *ctx,
+                                                                 char *buf,
+                                                                 size_t len),
+                                                 void *ctx);
 
     void            netsnmp_set_agent_user_id(int uid);
     void            netsnmp_set_agent_group_id(int gid);

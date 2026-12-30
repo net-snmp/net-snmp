@@ -47,7 +47,7 @@ typedef struct netsnmp_route_s {
     */
 #define NETSNMP_POLICY_OID_MAX_LEN  3
    oid      *rt_policy;      /* NULL should be interpreted as { 0, 0 } */
-   u_char    rt_policy_len;  /* 0-128 oids */
+   u_char    rt_policy_len;  /* byte length (0..NETSNMP_POLICY_OID_MAX_LEN * sizeof(oid)) */
 #endif
 
    u_char    rt_dest_len;    /* 4 | 16 since we only do ipv4|ipv6 */

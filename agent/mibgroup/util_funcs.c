@@ -898,7 +898,7 @@ parse_miboid(const char *buf, oid * oidout)
         return 0;
     if (*buf == '.')
         buf++;
-    for (i = 0; isdigit((unsigned char)(*buf)); i++) {
+    for (i = 0; i < MAX_OID_LEN && isdigit((unsigned char)(*buf)); i++) {
         /* Subidentifiers are unsigned values, up to 2^32-1
          * so we need to use 'strtoul' rather than 'atoi'
          */
@@ -907,6 +907,8 @@ parse_miboid(const char *buf, oid * oidout)
         if (*buf == '.')
             buf++;
     }
+    if (isdigit((unsigned char)(*buf)))
+        return 0;
     /*
      * oidout[i] = -1; hmmm 
      */
