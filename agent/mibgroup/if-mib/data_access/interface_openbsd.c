@@ -219,12 +219,15 @@ netsnmp_arch_interface_container_load(netsnmp_container* container,
 
         /* try to guess the speed from media type */
         netsnmp_openbsd_interface_get_if_speed(entry->name, &entry->speed, &entry->speed_high);
-        if (entry->speed_high != 0) {
-            entry->ns_flags |= NETSNMP_INTERFACE_FLAGS_HAS_HIGH_SPEED;
-        } else {
+        if (entry->speed_high == 0) {
             /* or resort to ifi_baudrate */
-            entry->speed = ifp->ifm_data.ifi_baudrate;
+            netsnmp_access_interface_set_speed(entry,
+                                               ifp->ifm_data.ifi_baudrate);
         }
+        /* ifTable uses HAS_HIGH_SPEED to gate native 64-bit counter checks. */
+        if (entry->speed_high != 0 &&
+            sizeof(ifp->ifm_data.ifi_ibytes) >= sizeof(uint64_t))
+            entry->ns_flags |= NETSNMP_INTERFACE_FLAGS_HAS_HIGH_SPEED;
         
         netsnmp_access_interface_entry_overrides(entry);
 
