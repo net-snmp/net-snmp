@@ -134,7 +134,14 @@ static int netsnmp_arch_interface_load_new(netsnmp_container *container)
         }
         entry->type = row->Type;
         entry->mtu = row->Mtu;
-        entry->speed = row->TransmitLinkSpeed;
+        /*
+         * MIB_IF_ROW2 uses (ULONG64)-1 (NET_IF_LINK_SPEED_UNKNOWN) when the
+         * link speed is unknown; leave speed and speed_high at 0 in that case.
+         * Do not set NETSNMP_INTERFACE_FLAGS_HAS_HIGH_SPEED here because only
+         * the low 32 bits of the octet/packet counters are populated below.
+         */
+        if (row->TransmitLinkSpeed != ~(ULONG64)0)
+            netsnmp_access_interface_set_speed(entry, row->TransmitLinkSpeed);
         entry->paddr_len = row->PhysicalAddressLength;
         entry->paddr = netsnmp_memdup(row->PhysicalAddress,
                                       row->PhysicalAddressLength);
