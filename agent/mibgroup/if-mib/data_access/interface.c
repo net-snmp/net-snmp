@@ -901,12 +901,7 @@ netsnmp_access_interface_entry_overrides(netsnmp_interface_entry *entry)
         netsnmp_access_interface_entry_overrides_get(entry->name);
     if (if_ptr) {
         entry->type = if_ptr->type;
-        if (if_ptr->speed > 0xffffffff) {
-            entry->speed = 0xffffffff;
-        } else {
-            entry->speed = if_ptr->speed;
-        }
-        entry->speed_high = if_ptr->speed / 1000000LL;
+        netsnmp_access_interface_set_speed(entry, if_ptr->speed);
     }
 }
 
