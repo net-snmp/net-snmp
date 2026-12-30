@@ -224,8 +224,11 @@ ______________________________________________________________________
 
 ### ABI Stability
 
-- The header files in `include/net-snmp/` define an ABI. Any
-  backwards-incompatible ABI modifications must be documented in `ChangeLog`.
+- The header files in `include/net-snmp/` define an ABI. ABIs should
+  never change once defined and distributed in a
+  release. Backwards-incompatible ABI modifications are prohibited.
+  New ABIs should be created and used instead when calling signatures
+  are modified.
 
 ______________________________________________________________________
 
@@ -250,6 +253,16 @@ ______________________________________________________________________
   - `<MIB-NAME>:` MIB module implementations (e.g. `IF-MIB:`, `MIB-II:`,
     `UCD-SNMP:`, `RMON-MIB:`).
 
+- **Credit**
+  - If credit is to be given to an author should be phrased as
+    "(Found|Fixed|Found and Fixed) by <agent or model> version
+    <version number or string> as run by <human author>".
+
+- **ChangeLog**
+  - Do not modify the ChangeLog, NEWS, or CHANGES files.  The contents
+    of this file are automatically generated at release time from git
+    commit messages.
+
 ______________________________________________________________________
 
 ## 8. Pre-Submission Checklist
@@ -262,4 +275,4 @@ following:
 - [ ] Sanitizer tests pass when an instrumented build was used.
 - [ ] Modified code follows CodingStyle.
 - [ ] No unrelated files or formatting have been changed.
-- [ ] Any backwards-incompatible ABI modifications are documented in `ChangeLog`.
+- [ ] No backwards-incompatible ABI modifications have been made.
