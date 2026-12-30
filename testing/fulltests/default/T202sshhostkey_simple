@@ -1,0 +1,269 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER "SSH client host key verification against known_hosts"
+
+SKIPIFNOT NETSNMP_TRANSPORT_SSH_DOMAIN
+SKIPIFNOT USING_MIBII_VACM_CONF_MODULE
+SKIPIFNOT USING_MIBII_SYSTEM_MIB_MODULE
+SKIPIF NETSNMP_DISABLE_APPS
+
+grep -q snmptsm "${builddir}/include/net-snmp/library/snmpv3-security-includes.h" 2>/dev/null || \
+    SKIP "TSM security module is not enabled"
+
+SSHTOSNMP="${builddir}/apps/sshtosnmp"
+[ -x "$SSHTOSNMP" ] || SKIP "sshtosnmp is not compiled"
+
+SSHD=$(command -v sshd 2>/dev/null || true)
+if [ -z "$SSHD" ] && [ -x /usr/sbin/sshd ]; then
+    SSHD=/usr/sbin/sshd
+fi
+[ -n "$SSHD" ] || SKIP "sshd is not available"
+command -v ssh-keygen >/dev/null 2>&1 || SKIP "ssh-keygen is not available"
+command -v python3 >/dev/null 2>&1 || SKIP "python3 is not available"
+
+SSH_USER=$(id -un)
+SSH_SOCK="$SNMP_TMPDIR/sshdomainsocket"
+SSHD_PID="$SNMP_TMPDIR/sshd.pid"
+SSHD_PID6="$SNMP_TMPDIR/sshd6.pid"
+SSHD_CONF="$SNMP_TMPDIR/sshd_config"
+SSHD_CONF6="$SNMP_TMPDIR/sshd_config6"
+CLIENT_KEY="$SNMP_TMPDIR/client_ed25519"
+HOST_ED25519="$SNMP_TMPDIR/host_ed25519"
+HOST_ECDSA="$SNMP_TMPDIR/host_ecdsa"
+HOST_RSA="$SNMP_TMPDIR/host_rsa"
+WRONG_ED25519="$SNMP_TMPDIR/wrong_ed25519"
+AUTH_KEYS="$SNMP_TMPDIR/authorized_keys"
+KNOWN_HOSTS="$SNMP_TMPDIR/known_hosts"
+HOME_DIR="$SNMP_TMPDIR/home"
+SSHD_LOG="$SNMP_TMPDIR/sshd.log"
+SSHD_LOG6="$SNMP_TMPDIR/sshd6.log"
+
+cleanup() {
+    for pidfile in "$SSHD_PID" "$SSHD_PID6"; do
+        if [ -f "$pidfile" ]; then
+            kill "$(cat "$pidfile")" 2>/dev/null || true
+            rm -f "$pidfile"
+        fi
+    done
+    if [ -n "${SNMP_SNMPD_PID_FILE:-}" ] && [ -f "$SNMP_SNMPD_PID_FILE" ]; then
+        STOPPROG "$SNMP_SNMPD_PID_FILE"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+# Start sshd on an ephemeral loopback port, retrying if another process binds
+# the chosen port before sshd does. Sets STARTED_PORT on success.
+start_sshd() {
+    listen_addr="$1"
+    conf="$2"
+    pidfile="$3"
+    log="$4"
+    include_rsa="$5"
+    family="$6"
+    attempt=0
+    STARTED_PORT=
+
+    while [ "$attempt" -lt 5 ]; do
+        attempt=$((attempt + 1))
+        port=$(python3 -c '
+import socket, sys
+fam = socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET
+host = sys.argv[2]
+try:
+    s = socket.socket(fam)
+    s.bind((host, 0))
+    print(s.getsockname()[1])
+    s.close()
+except OSError:
+    sys.exit(1)
+' "$family" "$listen_addr" 2>/dev/null || true)
+        if [ -z "$port" ]; then
+            return 1
+        fi
+
+        cat <<EOF > "$conf"
+Port $port
+ListenAddress $listen_addr
+HostKey $HOST_ED25519
+HostKey $HOST_ECDSA
+PidFile $pidfile
+AuthorizedKeysFile $AUTH_KEYS
+StrictModes no
+UsePAM no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+LogLevel VERBOSE
+Subsystem snmp $SSHTOSNMP $SSH_SOCK
+EOF
+        if [ "$include_rsa" = "1" ]; then
+            printf 'HostKey %s\n' "$HOST_RSA" >> "$conf"
+        fi
+
+        : > "$log"
+        if "$SSHD" -f "$conf" -E "$log" 2>/dev/null; then
+            WAITFORCOND test -f "$pidfile"
+            if python3 -c '
+import socket, sys, time
+host, port = sys.argv[1], int(sys.argv[2])
+deadline = time.time() + 10
+while time.time() < deadline:
+    try:
+        s = socket.create_connection((host, port), timeout=1)
+        s.close()
+        sys.exit(0)
+    except OSError:
+        time.sleep(0.1)
+sys.exit(1)
+' "$listen_addr" "$port"; then
+                STARTED_PORT="$port"
+                return 0
+            fi
+            kill "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null || true
+            rm -f "$pidfile"
+            return 2
+        fi
+        if ! grep -qi 'address already in use' "$log" 2>/dev/null; then
+            return 1
+        fi
+    done
+    return 1
+}
+
+count_auth_events() {
+    grep -Ec 'Accepted publickey|Failed publickey' "$1" 2>/dev/null || true
+}
+
+ssh-keygen -q -t ed25519 -N '' -f "$CLIENT_KEY" || exit 1
+ssh-keygen -q -t ed25519 -N '' -f "$HOST_ED25519" || exit 1
+ssh-keygen -q -t ecdsa -b 256 -N '' -f "$HOST_ECDSA" || exit 1
+ssh-keygen -q -t rsa -b 2048 -N '' -f "$HOST_RSA" || exit 1
+ssh-keygen -q -t ed25519 -N '' -f "$WRONG_ED25519" || exit 1
+cp "$CLIENT_KEY.pub" "$AUTH_KEYS" || exit 1
+chmod 600 "$AUTH_KEYS" "$CLIENT_KEY" "$HOST_ED25519" "$HOST_ECDSA" "$HOST_RSA" "$WRONG_ED25519" || exit 1
+
+start_sshd 127.0.0.1 "$SSHD_CONF" "$SSHD_PID" "$SSHD_LOG" 1 4 || \
+    SKIP "failed to start sshd"
+SSH_PORT="$STARTED_PORT"
+
+SNMP_TRANSPORT_SPEC=ssh
+SNMP_SNMPD_PORT=
+export SNMP_TRANSPORT_SPEC SNMP_SNMPD_PORT SNMP_TEST_DEST
+
+CONFIGAGENT '[snmp]' sshtosnmpsocket "$SSH_SOCK"
+CONFIGAGENT rouser -s tsm "$SSH_USER" authpriv
+STARTAGENT
+
+HOST_ED25519_TYPE=$(cut -d' ' -f1 "$HOST_ED25519.pub")
+HOST_ED25519_DATA=$(cut -d' ' -f2 "$HOST_ED25519.pub")
+HOST_ECDSA_TYPE=$(cut -d' ' -f1 "$HOST_ECDSA.pub")
+HOST_ECDSA_DATA=$(cut -d' ' -f2 "$HOST_ECDSA.pub")
+HOST_RSA_TYPE=$(cut -d' ' -f1 "$HOST_RSA.pub")
+HOST_RSA_DATA=$(cut -d' ' -f2 "$HOST_RSA.pub")
+WRONG_ED25519_TYPE=$(cut -d' ' -f1 "$WRONG_ED25519.pub")
+WRONG_ED25519_DATA=$(cut -d' ' -f2 "$WRONG_ED25519.pub")
+
+BASE_APP_ARGS="-v 3 --defSecurityModel=tsm -l authPriv -u $SSH_USER --sshusername=$SSH_USER --sshpublickey=$CLIENT_KEY.pub --sshprivatekey=$CLIENT_KEY -r 0 -t 5 -On"
+SYSNAME=".1.3.6.1.2.1.1.5.0"
+
+# 1. Missing known_hosts file must be refused before authentication.
+rm -f "$KNOWN_HOSTS"
+CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:127.0.0.1:$SSH_PORT $SYSNAME"
+CHECKCOUNT 0 "$SYSNAME = STRING:"
+CHECKCOUNT 0 "Authentication by public key"
+CHECK "Failed to read SSH known_hosts file"
+
+# 2. Empty known_hosts file must be refused before authentication.
+: > "$KNOWN_HOSTS"
+CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:127.0.0.1:$SSH_PORT $SYSNAME"
+CHECKCOUNT 0 "$SYSNAME = STRING:"
+CHECKCOUNT 0 "Authentication by public key"
+CHECK "not found in"
+
+# 3. Wrong host key must be refused as a mismatch before authentication.
+printf '[127.0.0.1]:%s %s %s\n' "$SSH_PORT" "$WRONG_ED25519_TYPE" "$WRONG_ED25519_DATA" > "$KNOWN_HOSTS"
+CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:127.0.0.1:$SSH_PORT $SYSNAME"
+CHECKCOUNT 0 "$SYSNAME = STRING:"
+CHECKCOUNT 0 "Authentication by public key"
+CHECK "mismatch"
+CHECKVALUEIS "$(count_auth_events "$SSHD_LOG")" "0" "no sshd authentication attempts for refused IPv4 connections"
+
+# 4. Matching plain known_hosts entry succeeds.
+printf '[127.0.0.1]:%s %s %s\n' "$SSH_PORT" "$HOST_ED25519_TYPE" "$HOST_ED25519_DATA" > "$KNOWN_HOSTS"
+CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:127.0.0.1:$SSH_PORT $SYSNAME"
+CHECKORDIE "$SYSNAME = STRING:"
+
+# 5. Matching hashed known_hosts entry succeeds.
+ssh-keygen -q -H -f "$KNOWN_HOSTS" 2>/dev/null || exit 1
+rm -f "$KNOWN_HOSTS.old"
+CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:127.0.0.1:$SSH_PORT $SYSNAME"
+CHECKORDIE "$SYSNAME = STRING:"
+
+# 6. Server with multiple host keys: client negotiates the second (ECDSA)
+#    or third (RSA/rsa-sha2-*) key type present in known_hosts.
+printf '[127.0.0.1]:%s %s %s\n' "$SSH_PORT" "$HOST_ECDSA_TYPE" "$HOST_ECDSA_DATA" > "$KNOWN_HOSTS"
+CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:127.0.0.1:$SSH_PORT $SYSNAME"
+CHECKORDIE "$SYSNAME = STRING:"
+
+printf '[127.0.0.1]:%s %s %s\n' "$SSH_PORT" "$HOST_RSA_TYPE" "$HOST_RSA_DATA" > "$KNOWN_HOSTS"
+CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:127.0.0.1:$SSH_PORT $SYSNAME"
+CHECKORDIE "$SYSNAME = STRING:"
+
+# 7. Exact host+port entry takes precedence over a generic host-only entry.
+printf '127.0.0.1 %s %s\n[127.0.0.1]:%s %s %s\n' \
+    "$WRONG_ED25519_TYPE" "$WRONG_ED25519_DATA" \
+    "$SSH_PORT" "$HOST_ECDSA_TYPE" "$HOST_ECDSA_DATA" > "$KNOWN_HOSTS"
+CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:127.0.0.1:$SSH_PORT $SYSNAME"
+CHECKORDIE "$SYSNAME = STRING:"
+
+# 8. Hostname target matches hostname entry and does not match IP-only entry.
+AUTH_BEFORE=$(count_auth_events "$SSHD_LOG")
+printf '[127.0.0.1]:%s %s %s\n' "$SSH_PORT" "$HOST_ED25519_TYPE" "$HOST_ED25519_DATA" > "$KNOWN_HOSTS"
+CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:localhost:$SSH_PORT $SYSNAME"
+CHECKCOUNT 0 "$SYSNAME = STRING:"
+CHECKCOUNT 0 "Authentication by public key"
+CHECK "not found in"
+CHECKVALUEIS "$(count_auth_events "$SSHD_LOG")" "$AUTH_BEFORE" "no sshd authentication attempt for refused hostname connection"
+
+printf '[localhost]:%s %s %s\n' "$SSH_PORT" "$HOST_ED25519_TYPE" "$HOST_ED25519_DATA" > "$KNOWN_HOSTS"
+CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:localhost:$SSH_PORT $SYSNAME"
+CHECKORDIE "$SYSNAME = STRING:"
+
+# 9. Default $HOME/.ssh/known_hosts is used when sshknownhosts is unset.
+mkdir -p "$HOME_DIR/.ssh" || exit 1
+printf '[127.0.0.1]:%s %s %s\n' "$SSH_PORT" "$HOST_ED25519_TYPE" "$HOST_ED25519_DATA" > "$HOME_DIR/.ssh/known_hosts"
+HOME="$HOME_DIR" CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS ssh:127.0.0.1:$SSH_PORT $SYSNAME"
+CHECKORDIE "$SYSNAME = STRING:"
+
+# 10. IPv6 target matches plain and hashed [::1]:port entries and rejects mismatch.
+if grep -q 'NETSNMP_TRANSPORT_UDPIPV6_DOMAIN 1' "${builddir}/include/net-snmp/net-snmp-config.h" 2>/dev/null; then
+    start_sshd ::1 "$SSHD_CONF6" "$SSHD_PID6" "$SSHD_LOG6" 0 6
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+        STOPAGENT
+        exit 1
+    elif [ "$rc" -eq 0 ]; then
+        SSH_PORT6="$STARTED_PORT"
+        printf '[::1]:%s %s %s\n' "$SSH_PORT6" "$WRONG_ED25519_TYPE" "$WRONG_ED25519_DATA" > "$KNOWN_HOSTS"
+        CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:[::1]:$SSH_PORT6 $SYSNAME"
+        CHECKCOUNT 0 "$SYSNAME = STRING:"
+        CHECKCOUNT 0 "Authentication by public key"
+        CHECK "mismatch"
+        CHECKVALUEIS "$(count_auth_events "$SSHD_LOG6")" "0" "no sshd authentication attempt for refused IPv6 connection"
+
+        printf '[::1]:%s %s %s\n' "$SSH_PORT6" "$HOST_ED25519_TYPE" "$HOST_ED25519_DATA" > "$KNOWN_HOSTS"
+        CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:[::1]:$SSH_PORT6 $SYSNAME"
+        CHECKORDIE "$SYSNAME = STRING:"
+
+        ssh-keygen -q -H -f "$KNOWN_HOSTS" 2>/dev/null || exit 1
+        rm -f "$KNOWN_HOSTS.old"
+        CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:[::1]:$SSH_PORT6 $SYSNAME"
+        CHECKORDIE "$SYSNAME = STRING:"
+    fi
+fi
+
+STOPAGENT
+cleanup
+FINISHED
