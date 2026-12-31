@@ -132,9 +132,12 @@ static void netsnmp_ssh_get_taddr(struct netsnmp_transport_s *t,
     case sizeof(struct sockaddr_in):
         netsnmp_ipv4_get_taddr(t, addr, addr_len);
         break;
+#if defined(NETSNMP_TRANSPORT_UDPIPV6_DOMAIN) || \
+    defined(NETSNMP_TRANSPORT_TCPIPV6_DOMAIN)
     case sizeof(struct sockaddr_in6):
         netsnmp_ipv6_get_taddr(t, addr, addr_len);
         break;
+#endif
     default:
         *addr = NULL;
         netsnmp_assert(0);
@@ -1178,6 +1181,8 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain,
                 kh_host = inet_ntop(AF_INET, &addr->sin_addr, hostbuf,
                                     sizeof(hostbuf));
         }
+#if defined(NETSNMP_TRANSPORT_UDPIPV6_DOMAIN) || \
+    defined(NETSNMP_TRANSPORT_TCPIPV6_DOMAIN)
         else if (PF_INET6 == domain) {
             const struct sockaddr_in6 *addr = &ep->a.sin6;
 
@@ -1190,6 +1195,7 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain,
                 kh_host = inet_ntop(AF_INET6, &addr->sin6_addr, hostbuf,
                                     sizeof(hostbuf));
         }
+#endif
 
         if (!t->remote || !kh_host || !*kh_host) {
             netsnmp_ssh_close(t);
