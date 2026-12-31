@@ -293,7 +293,8 @@ Set the private key file to use when connecting to a remote system.
 Set the OpenSSH \fIknown_hosts\fR file used to verify remote SSH host
 keys when connecting as a client.  If not specified,
 \fI$HOME/.ssh/known_hosts\fR is used.  Connections to hosts whose key is
-missing or does not match are refused before authentication.  Host keys
+missing or does not match are refused before authentication.  A key that
+is marked with \fB@revoked\fR in this file is refused for all hosts.  Host keys
 can be added with a command such as \fBssh-keyscan [-p PORT] HOST >>
 ~/.ssh/known_hosts\fR.
 .\"
