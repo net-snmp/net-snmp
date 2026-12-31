@@ -97,69 +97,6 @@ netsnmp_udp_fmtaddr(netsnmp_transport *t, const void *data, int len)
     return netsnmp_ipv4_fmtaddr("UDP", t, data, len);
 }
 
-static int
-netsnmp_udp_resolve_source(const char *source, struct in_addr *network,
-        struct in_addr *mask)
-{
-    char *src = strdup(source);
-    char *strmask;
-
-    if (!src)
-        return -1;
-
-    /* Split the source/netmask parts */
-    strmask = strchr(src, '/');
-    if (strmask != NULL)
-        /* Mask given. */
-        *strmask++ = '\0';
-
-    /* Try interpreting as a dotted quad. */
-    if (inet_pton(AF_INET, src, network) == 0) {
-        /* Nope, wasn't a dotted quad.  Must be a hostname. */
-        if (netsnmp_gethostbyname_v4(src, &(network->s_addr)) < 0) {
-            config_perror("cannot resolve source hostname");
-            goto err;
-        }
-    }
-
-    /* Now work out the mask. */
-    if (strmask == NULL || *strmask == '\0') {
-        /* No mask was given. Assume /32 */
-        mask->s_addr = (in_addr_t)(~0UL);
-    } else {
-        /* Try to interpret mask as a "number of 1 bits". */
-        char* cp;
-        long maskLen = strtol(strmask, &cp, 10);
-        if (*cp == '\0') {
-            if (0 < maskLen && maskLen <= 32)
-                mask->s_addr = htonl((in_addr_t)(~0UL << (32 - maskLen)));
-            else if (maskLen == 0)
-                mask->s_addr = 0;
-            else {
-                config_perror("bad mask length");
-                goto err;
-            }
-        }
-        /* Try to interpret mask as a dotted quad. */
-        else if (inet_pton(AF_INET, strmask, mask) == 0) {
-            config_perror("bad mask");
-            goto err;
-        }
-
-        /* Check that the network and mask are consistent. */
-        if (network->s_addr & ~mask->s_addr) {
-            config_perror("source/mask mismatch");
-            goto err;
-        }
-    }
-    free(src);
-    return 0;
-
-err:
-    free(src);
-    return -1;
-}
-
 #if defined(HAVE_IP_PKTINFO) || (defined(HAVE_IP_RECVDSTADDR) && defined(HAVE_IP_SENDSRCADDR))
 
 int
@@ -387,6 +324,109 @@ netsnmp_udp_com2SecEntry_check_return_code(int rc)
     }
 }
 
+/*
+ * Create a com2sec entry for each IPv4 address of a source. A host name can
+ * resolve to more than one address and all of these must be covered, since
+ * otherwise "!host" only denies one of the addresses of that host.
+ */
+static int
+netsnmp_udp_add_source(const char *source, const char *community,
+                       const char *secName, const char *contextName,
+                       int negate)
+{
+    struct in_addr  network, mask;
+    char           *src = strdup(source);
+    char           *strmask;
+    int             rc, ret = -1;
+
+    if (!src)
+        return -1;
+
+    /* Split the source/netmask parts */
+    strmask = strchr(src, '/');
+    if (strmask != NULL)
+        /* Mask given. */
+        *strmask++ = '\0';
+
+    /* Work out the mask. */
+    if (strmask == NULL || *strmask == '\0') {
+        /* No mask was given. Assume /32 */
+        mask.s_addr = (in_addr_t)(~0UL);
+    } else {
+        /* Try to interpret mask as a "number of 1 bits". */
+        char* cp;
+        long maskLen = strtol(strmask, &cp, 10);
+        if (*cp == '\0') {
+            if (0 < maskLen && maskLen <= 32)
+                mask.s_addr = htonl((in_addr_t)(~0UL << (32 - maskLen)));
+            else if (maskLen == 0)
+                mask.s_addr = 0;
+            else {
+                config_perror("bad mask length");
+                goto out;
+            }
+        }
+        /* Try to interpret mask as a dotted quad. */
+        else if (inet_pton(AF_INET, strmask, &mask) == 0) {
+            config_perror("bad mask");
+            goto out;
+        }
+    }
+
+    /* Try interpreting as a dotted quad. */
+    if (inet_pton(AF_INET, src, &network) == 1) {
+        rc = netsnmp_udp_com2SecEntry_create(NULL, community, secName,
+                                             contextName, &network, &mask,
+                                             negate);
+    } else {
+        /* Nope, wasn't a dotted quad.  Must be a hostname. */
+#ifdef HAVE_GETADDRINFO
+        struct addrinfo hints, *res = NULL, *run;
+
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        if (netsnmp_getaddrinfo(src, NULL, &hints, &res) != 0 || !res) {
+            config_perror("cannot resolve source hostname");
+            goto out;
+        }
+        /*
+         * Add either all addresses or none. Hence check all addresses against
+         * the mask first. Other errors do not depend on the address and occur
+         * for the first one.
+         */
+        rc = C2SE_ERR_SUCCESS;
+        for (run = res; run; run = run->ai_next) {
+            network = ((struct sockaddr_in *) run->ai_addr)->sin_addr;
+            if (network.s_addr & ~mask.s_addr)
+                rc = C2SE_ERR_MASK_MISMATCH;
+        }
+        for (run = res; run && rc == C2SE_ERR_SUCCESS; run = run->ai_next) {
+            network = ((struct sockaddr_in *) run->ai_addr)->sin_addr;
+            rc = netsnmp_udp_com2SecEntry_create(NULL, community, secName,
+                                                 contextName, &network, &mask,
+                                                 negate);
+        }
+        freeaddrinfo(res);
+#else
+        if (netsnmp_gethostbyname_v4(src, &network.s_addr) < 0) {
+            config_perror("cannot resolve source hostname");
+            goto out;
+        }
+        rc = netsnmp_udp_com2SecEntry_create(NULL, community, secName,
+                                             contextName, &network, &mask,
+                                             negate);
+#endif
+    }
+    netsnmp_udp_com2SecEntry_check_return_code(rc);
+    if (rc == C2SE_ERR_SUCCESS)
+        ret = 0;
+
+out:
+    free(src);
+    return ret;
+}
+
 #if defined(HAVE_ENDNETGRENT) && defined(HAVE_GETNETGRENT)
 int netsnmp_parse_source_as_netgroup(const char *sourcep, const char *community,
                        const char *secName, const char *contextName, int negate)
@@ -397,8 +437,6 @@ int netsnmp_parse_source_as_netgroup(const char *sourcep, const char *community,
 #else
     char *host, *user, *domain;
 #endif
-    struct in_addr network, mask;
-    int rc;
 
     /* Without '@' it has to be an address or hostname */
     if (*sourcep != '@')
@@ -415,12 +453,8 @@ int netsnmp_parse_source_as_netgroup(const char *sourcep, const char *community,
 #endif
     while (getnetgrent(&host, &user, &domain)) {
         /* Parse source address and network mask for each netgroup host. */
-        if (netsnmp_udp_resolve_source(host, &network, &mask) == 0) {
-            /* Create a new com2Sec entry. */
-            rc = netsnmp_udp_com2SecEntry_create(NULL, community, secName, contextName,
-        					 &network, &mask, negate);
-            netsnmp_udp_com2SecEntry_check_return_code(rc);
-        } else {
+        if (netsnmp_udp_add_source(host, community, secName, contextName,
+                                   negate) != 0) {
             config_perror("netgroup host address parsing issue");
             break;
         }
@@ -523,12 +557,8 @@ netsnmp_udp_parse_security(const char *token, char *param)
         if (!netsnmp_parse_source_as_netgroup(sourcep, community, secName,
                                               contextName, negate)) {
             /* Parse source address and network mask. */
-            if (netsnmp_udp_resolve_source(sourcep, &network, &mask) == 0) {
-                /* Create a new com2Sec entry. */
-                rc = netsnmp_udp_com2SecEntry_create(NULL, community, secName, contextName,
-                                                     &network, &mask, negate);
-                netsnmp_udp_com2SecEntry_check_return_code(rc);
-            }
+            netsnmp_udp_add_source(sourcep, community, secName, contextName,
+                                   negate);
         }
     }
 }
