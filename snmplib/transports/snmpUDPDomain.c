@@ -452,12 +452,21 @@ int netsnmp_parse_source_as_netgroup(const char *sourcep, const char *community,
     setnetgrent(netgroup);
 #endif
     while (getnetgrent(&host, &user, &domain)) {
-        /* Parse source address and network mask for each netgroup host. */
-        if (netsnmp_udp_add_source(host, community, secName, contextName,
-                                   negate) != 0) {
-            config_perror("netgroup host address parsing issue");
-            break;
+        /*
+         * A NULL host matches any host. Do not turn this into 0.0.0.0/0, since
+         * the user and domain fields are ignored here.
+         */
+        if (!host) {
+            config_perror("wildcard netgroup entries are not supported");
+            continue;
         }
+        /*
+         * Add each netgroup host. Do not stop if one of the hosts can't be
+         * resolved, the other hosts must still be permitted or denied.
+         */
+        if (netsnmp_udp_add_source(host, community, secName, contextName,
+                                   negate) != 0)
+            config_perror("netgroup host address parsing issue");
     }
     endnetgrent();
     return 1;
