@@ -374,10 +374,12 @@ static const char *secLevelName[] = {
 struct session_list *Sessions = NULL;   /* MT_LIB_SESSION */
 static unsigned int sessions_walk_depth = 0;    /* MT_LIB_SESSION */
 static unsigned int sessions_deferred_closes = 0; /* MT_LIB_SESSION */
-static long     Reqid = 0;      /* MT_LIB_REQUESTID */
-static long     Msgid = 0;      /* MT_LIB_MESSAGEID */
+static uint32_t Reqid = 0;      /* MT_LIB_REQUESTID */
+static uint32_t Msgid = 0;      /* MT_LIB_MESSAGEID */
 static long     Sessid = 0;     /* MT_LIB_SESSIONID */
 static long     Transid = 0;    /* MT_LIB_TRANSID */
+static uint32_t ReqidKey[2];    /* only written by _init_snmp() */
+static uint32_t MsgidKey[2];    /* only written by _init_snmp() */
 int             snmp_errno = 0;
 /*
  * END MTCRITICAL_RESOURCE
@@ -454,23 +456,94 @@ snmp_pdu_type(int type)
 #define DEBUGPRINTPDUTYPE(token, type) \
     DEBUGDUMPSECTION(token, snmp_pdu_type(type))
 
+#define ROTL32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
+
+static void
+sip_rounds(uint32_t v[4], int n)
+{
+    while (n--) {
+        v[0] += v[1];
+        v[1] = ROTL32(v[1], 5);
+        v[1] ^= v[0];
+        v[0] = ROTL32(v[0], 16);
+        v[2] += v[3];
+        v[3] = ROTL32(v[3], 8);
+        v[3] ^= v[2];
+        v[0] += v[3];
+        v[3] = ROTL32(v[3], 7);
+        v[3] ^= v[0];
+        v[2] += v[1];
+        v[1] = ROTL32(v[1], 13);
+        v[1] ^= v[2];
+        v[2] = ROTL32(v[2], 16);
+    }
+}
+
+/*
+ * HalfSipHash-2-4 of a 32-bit little endian number.
+ */
+static uint32_t
+halfsiphash(const uint32_t key[2], uint32_t m)
+{
+    const uint32_t last = 4U << 24; /* message length */
+    uint32_t       v[4] = { key[0], key[1], key[0] ^ 0x6c796765,
+                            key[1] ^ 0x74656462 };
+
+    v[3] ^= m;
+    sip_rounds(v, 2);
+    v[0] ^= m;
+    v[3] ^= last;
+    sip_rounds(v, 2);
+    v[0] ^= last;
+    v[2] ^= 0xff;
+    sip_rounds(v, 4);
+    return v[1] ^ v[3];
+}
+
+/*
+ * Return the next request ID or message ID. IDs have to be hard to guess, but
+ * must not repeat early. Hence encrypt a counter with a Feistel cipher:
+ * different counter values always result in different IDs, so an ID only comes
+ * back after all other IDs. With 16bitIDs this is after 32767 IDs, even if the
+ * request with that ID is still open. Eight rounds, because four is the known
+ * minimum for a strong pseudorandom permutation and the blocks are small. The
+ * round number is part of the input so that each round uses a different
+ * function. The caller must hold the lock that protects *counter.
+ */
+static long
+next_random_id(uint32_t *counter, const uint32_t key[2])
+{
+    const int half =
+        netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_16BIT_IDS)
+            ? 8
+            : 16;
+    const uint32_t mask = (1U << half) - 1;
+    const uint32_t max_id = half == 8 ? 0x7fff : 0x7fffffff;
+    uint32_t       left, right, tmp, id;
+    int            round;
+
+    do {
+        ++*counter;
+        left = (*counter >> half) & mask;
+        right = *counter & mask;
+        for (round = 0; round < 8; round++) {
+            tmp = left ^
+                  (halfsiphash(key, right | (uint32_t)round << 16) & mask);
+            left = right;
+            right = tmp;
+        }
+        id = left << half | right;
+    } while (id == 0 || id > max_id);
+
+    return id;
+}
+
 long
 snmp_get_next_reqid(void)
 {
     long            retVal;
     snmp_res_lock(MT_LIBRARY_ID, MT_LIB_REQUESTID);
-    retVal = 1 + Reqid;         /*MTCRITICAL_RESOURCE */
-    if (!retVal)
-        retVal = 2;
-    Reqid = retVal;
-    if (netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_16BIT_IDS))
-        retVal &= 0x7fff;	/* mask to 15 bits */
-    else
-        retVal &= 0x7fffffff;	/* mask to 31 bits */
-
-    if (!retVal) {
-        Reqid = retVal = 2;
-    }
+    retVal = next_random_id(&Reqid, ReqidKey); /*MTCRITICAL_RESOURCE */
     snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_REQUESTID);
     return retVal;
 }
@@ -480,18 +553,7 @@ snmp_get_next_msgid(void)
 {
     long            retVal;
     snmp_res_lock(MT_LIBRARY_ID, MT_LIB_MESSAGEID);
-    retVal = 1 + Msgid;         /*MTCRITICAL_RESOURCE */
-    if (!retVal)
-        retVal = 2;
-    Msgid = retVal;
-    if (netsnmp_ds_get_boolean(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_16BIT_IDS))
-        retVal &= 0x7fff;	/* mask to 15 bits */
-    else
-        retVal &= 0x7fffffff;	/* mask to 31 bits */
-
-    if (!retVal) {
-        Msgid = retVal = 2;
-    }
+    retVal = next_random_id(&Msgid, MsgidKey); /*MTCRITICAL_RESOURCE */
     snmp_res_unlock(MT_LIBRARY_ID, MT_LIB_MESSAGEID);
     return retVal;
 }
@@ -746,6 +808,7 @@ _init_snmp(void)
 
     struct timeval  tv;
     long            tmpReqid, tmpMsgid;
+    int             i;
 
     if (_init_snmp_init_done)
         return;
@@ -769,6 +832,13 @@ _init_snmp(void)
     netsnmp_srandom((unsigned)(tv.tv_sec ^ tv.tv_usec));
     tmpReqid = netsnmp_random();
     tmpMsgid = netsnmp_random();
+    /* netsnmp_random() returns at most 31 bits, so combine two values. */
+    for (i = 0; i < 2; i++) {
+        ReqidKey[i] =
+            (uint32_t)netsnmp_random() << 16 ^ (uint32_t)netsnmp_random();
+        MsgidKey[i] =
+            (uint32_t)netsnmp_random() << 16 ^ (uint32_t)netsnmp_random();
+    }
 
     /*
      * don't allow zero value to repeat init 
