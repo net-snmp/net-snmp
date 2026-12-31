@@ -69,6 +69,41 @@ getaddrinfo(const char *node, const char *service,
     return 0;
 }
 
+#if defined(HAVE_GETNETGRENT) && defined(HAVE_ENDNETGRENT) && \
+    defined(__GLIBC__)
+#define T140_NETGROUP 1
+
+/* The hosts of the netgroup "group". NULL is a wildcard. */
+static const char *const t140_group[] = {
+    "unresolvable.invalid", NULL, "192.0.2.2", "multi.invalid"
+};
+static int t140_group_idx, t140_group_calls;
+
+int
+setnetgrent(const char *netgroup)
+{
+    t140_group_calls++;
+    t140_group_idx = 0;
+    return strcmp(netgroup, "group") == 0;
+}
+
+int
+getnetgrent(char **host, char **user, char **domain)
+{
+    if (t140_group_idx >= (int)(sizeof(t140_group) / sizeof(t140_group[0])))
+        return 0;
+    *host = NETSNMP_REMOVE_CONST(char *, t140_group[t140_group_idx++]);
+    *user = NULL;
+    *domain = NULL;
+    return 1;
+}
+
+void
+endnetgrent(void)
+{
+}
+#endif
+
 static void
 t140_config(const char *line)
 {
@@ -136,5 +171,16 @@ run_t140(void)
         OKF(strcmp(name, i == 2 ? "sec" : "(none)") == 0,
             ("192.0.2.2: 192.0.2.%d -> %s", i, name));
     }
+#ifdef T140_NETGROUP
+    t140_config("sec !@group netgroup");
+    t140_config("sec default netgroup");
+    OKF(t140_group_calls == 1, ("netgroup functions have been replaced"));
+    for (i = 1; i <= 4; i++) {
+        const char *name = t140_secname("netgroup", i);
+
+        OKF(strcmp(name, i <= 3 ? "(none)" : "sec") == 0,
+            ("!@group + default: 192.0.2.%d -> %s", i, name));
+    }
+#endif
     return 0;
 #endif
