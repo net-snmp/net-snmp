@@ -237,7 +237,53 @@ printf '[127.0.0.1]:%s %s %s\n' "$SSH_PORT" "$HOST_ED25519_TYPE" "$HOST_ED25519_
 HOME="$HOME_DIR" CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS ssh:127.0.0.1:$SSH_PORT $SYSNAME"
 CHECKORDIE "$SYSNAME = STRING:"
 
-# 10. IPv6 target matches plain and hashed [::1]:port entries and rejects mismatch.
+# 10. Keys that are marked as revoked. The arguments of these functions are the
+#     lines of the known_hosts file.
+run_with_known_hosts() {
+    printf '%b\n' "$@" > "$KNOWN_HOSTS"
+    CAPTURE "snmpget $SNMP_FLAGS $BASE_APP_ARGS --sshknownhosts=$KNOWN_HOSTS ssh:127.0.0.1:$SSH_PORT $SYSNAME"
+}
+
+check_refused() {
+    expected="$1"
+    shift
+    run_with_known_hosts "$@"
+    CHECKCOUNT 0 "$SYSNAME = STRING:"
+    CHECKCOUNT 0 "Authentication by public key"
+    CHECK "$expected"
+}
+
+check_accepted() {
+    run_with_known_hosts "$@"
+    CHECKORDIE "$SYSNAME = STRING:"
+}
+
+ED25519="$HOST_ED25519_TYPE $HOST_ED25519_DATA"
+ECDSA="$HOST_ECDSA_TYPE $HOST_ECDSA_DATA"
+WRONG="$WRONG_ED25519_TYPE $WRONG_ED25519_DATA"
+KNOWN_ED25519="[127.0.0.1]:$SSH_PORT $ED25519"
+KNOWN_ECDSA="[127.0.0.1]:$SSH_PORT $ECDSA"
+
+AUTH_BEFORE=$(count_auth_events "$SSHD_LOG")
+# The normal entry for the same key does not matter, before or after it.
+check_refused "marked as revoked" "@revoked * $ED25519" "$KNOWN_ED25519"
+check_refused "marked as revoked" "$KNOWN_ED25519" "@revoked * $WRONG" "@revoked * $ED25519"
+# The host names do not matter.
+check_refused "marked as revoked" "@revoked other.example.com $ED25519" "$KNOWN_ED25519"
+check_refused "marked as revoked" "@revoked |1|YWJjZA==|YWJjZA== $ED25519" "$KNOWN_ED25519"
+# Tabs, a comment, and the end of the line on Windows
+check_refused "marked as revoked" "\t@revoked\t*\t$HOST_ED25519_TYPE\t$HOST_ED25519_DATA comment" "$KNOWN_ED25519"
+check_refused "marked as revoked" "@revoked * $ED25519\r" "$KNOWN_ED25519"
+# A line that can't be parsed
+check_refused "line 2: invalid line" "$KNOWN_ED25519" "@revoked other.example.com ssh-ed25519"
+CHECKVALUEIS "$(count_auth_events "$SSHD_LOG")" "$AUTH_BEFORE" "no sshd authentication attempts with revoked keys"
+
+# Other keys and comments
+check_accepted "@revoked * $WRONG" "#@revoked * $ED25519" "$KNOWN_ED25519\r"
+# The client asks for the key that is not revoked.
+check_accepted "@revoked * $ED25519" "$KNOWN_ED25519" "$KNOWN_ECDSA"
+
+# 11. IPv6 target matches plain and hashed [::1]:port entries and rejects mismatch.
 if grep -q 'NETSNMP_TRANSPORT_UDPIPV6_DOMAIN 1' "${builddir}/include/net-snmp/net-snmp-config.h" 2>/dev/null; then
     start_sshd ::1 "$SSHD_CONF6" "$SSHD_PID6" "$SSHD_LOG6" 0 6
     rc=$?

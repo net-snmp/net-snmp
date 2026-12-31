@@ -742,14 +742,149 @@ _ssh_parse_host(const char *str, const char *default_target, char **host_out)
     return 0;
 }
 
+/* The host name of all entries in the list of the revoked keys */
+#define SSH_KH_REVOKED_HOST "revoked"
+
+/*
+ * Add a line of a known_hosts file, without its end, to one of the two lists.
+ * libssh2 takes "@revoked" for a host name, so remove it.
+ */
+static int
+_ssh_add_knownhosts_line(LIBSSH2_KNOWNHOSTS *hosts, LIBSSH2_KNOWNHOSTS *revoked,
+                         char *line)
+{
+    static const char marker[] = "@revoked";
+    const size_t marker_len = sizeof(marker) - 1;
+    const size_t host_len = sizeof(SSH_KH_REVOKED_HOST) - 1;
+    char *cp = line + strspn(line, " \t");
+
+    if (strncmp(cp, marker, marker_len) == 0 &&
+        (cp[marker_len] == ' ' || cp[marker_len] == '\t')) {
+        hosts = revoked;
+        cp += marker_len;
+        cp += strspn(cp, " \t");
+        cp += strcspn(cp, " \t");
+        /*
+         * cp points behind the host names. Put the fixed name in front of the
+         * key, over the marker and the host names, which are longer than it.
+         */
+        cp -= host_len;
+        memcpy(cp, SSH_KH_REVOKED_HOST, host_len);
+    }
+    return libssh2_knownhost_readline(hosts, cp, strlen(cp),
+                                      LIBSSH2_KNOWNHOST_FILE_OPENSSH);
+}
+
+/*
+ * Read a known_hosts file. The keys in the lines that begin with "@revoked" go
+ * to "revoked", all other lines to "hosts". The host names in the "@revoked"
+ * lines are not used: libssh2 can't match patterns like "*", and a revoked key
+ * should not be accepted for a different host either.
+ *
+ * Returns 0 on success and -1 on failure. A line that can't be parsed is a
+ * failure, as it is for libssh2_knownhost_readfile().
+ */
+static int
+_ssh_read_knownhosts(LIBSSH2_KNOWNHOSTS *hosts, LIBSSH2_KNOWNHOSTS *revoked,
+                     const char *path)
+{
+    const char *error = NULL;
+    char *line = NULL;
+    size_t line_cap = 0, len = 0;
+    unsigned int line_no = 1;
+    FILE *f;
+    int c;
+
+    f = fopen(path, "r");
+    if (!f) {
+        snmp_log(LOG_ERR, "Failed to read SSH known_hosts file %s: %s\n", path,
+                 strerror(errno));
+        return -1;
+    }
+
+    do {
+        c = fgetc(f);
+        if (c == EOF && ferror(f)) {
+            error = strerror(errno);
+            break;
+        }
+        if (len + 1 >= line_cap) {
+            size_t new_cap = line_cap ? line_cap * 2 : 1024;
+            char *new_line;
+
+            if (new_cap > (1U << 20)) {
+                error = "line too long";
+                break;
+            }
+            new_line = realloc(line, new_cap);
+            if (!new_line) {
+                error = "out of memory";
+                break;
+            }
+            line = new_line;
+            line_cap = new_cap;
+        }
+        if (c == '\0') {
+            error = "unexpected NUL character";
+            break;
+        }
+        if (c != '\n' && c != EOF) {
+            line[len++] = c;
+            continue;
+        }
+        while (len > 0 && line[len - 1] == '\r')
+            len--;
+        line[len] = '\0';
+        if (_ssh_add_knownhosts_line(hosts, revoked, line) != 0) {
+            error = "invalid line";
+            break;
+        }
+        len = 0;
+        line_no++;
+    } while (c != EOF);
+
+    if (error)
+        snmp_log(LOG_ERR,
+                 "Failed to read SSH known_hosts file %s: line %u: %s\n", path,
+                 line_no, error);
+    free(line);
+    fclose(f);
+    return error ? -1 : 0;
+}
+
+/*
+ * Returns 1 if the key is revoked, 0 if it is not, and -1 on failure. "type" is
+ * the LIBSSH2_KNOWNHOST_KEY_* type and the LIBSSH2_KNOWNHOST_KEYENC_* encoding
+ * of the key.
+ */
+static int
+_ssh_key_revoked(LIBSSH2_KNOWNHOSTS *revoked, const char *key, size_t key_len,
+                 int type)
+{
+    switch (libssh2_knownhost_checkp(revoked, SSH_KH_REVOKED_HOST, -1, key,
+                                     key_len,
+                                     LIBSSH2_KNOWNHOST_TYPE_PLAIN | type,
+                                     NULL)) {
+    case LIBSSH2_KNOWNHOST_CHECK_MATCH:
+        return 1;
+    case LIBSSH2_KNOWNHOST_CHECK_MISMATCH:
+    case LIBSSH2_KNOWNHOST_CHECK_NOTFOUND:
+        return 0;
+    default:
+        return -1;
+    }
+}
+
 /*
  * Restrict host-key algorithm negotiation to key types present in known_hosts
  * for this host (preferring exact host+port matches over host-only entries)
- * so servers with multiple host keys present one the client trusts.
+ * so servers with multiple host keys present one the client trusts. If all of
+ * them are revoked, still ask for one of them, so that the connection is refused
+ * for that reason.
  */
 static void
 _ssh_set_hostkey_prefs(LIBSSH2_SESSION *session, LIBSSH2_KNOWNHOSTS *hosts,
-                       const char *host, int port)
+                       LIBSSH2_KNOWNHOSTS *revoked, const char *host, int port)
 {
     static const struct {
         unsigned int bit;
@@ -764,7 +899,8 @@ _ssh_set_hostkey_prefs(LIBSSH2_SESSION *session, LIBSSH2_KNOWNHOSTS *hosts,
     };
     LIBSSH2_KNOWNHOSTS *one;
     struct libssh2_knownhost *store, *prev = NULL;
-    unsigned int matched_port = 0, matched_host = 0, matched;
+    unsigned int matched_port = 0, matched_host = 0, matched_revoked = 0;
+    unsigned int matched;
     char *line;
     size_t line_cap = 8192;
     char prefs[256];
@@ -827,9 +963,12 @@ _ssh_set_hostkey_prefs(LIBSSH2_SESSION *session, LIBSSH2_KNOWNHOSTS *hosts,
             if (libssh2_knownhost_checkp(one, host, port, store->key, key_len,
                                          typemask, NULL) ==
                 LIBSSH2_KNOWNHOST_CHECK_MATCH) {
-                if (libssh2_knownhost_checkp(one, host, -1, store->key, key_len,
-                                             typemask, NULL) ==
-                    LIBSSH2_KNOWNHOST_CHECK_MATCH)
+                if (_ssh_key_revoked(revoked, store->key, key_len,
+                                     key_enc | kh_type) != 0)
+                    matched_revoked |= bit;
+                else if (libssh2_knownhost_checkp(one, host, -1, store->key,
+                                                  key_len, typemask, NULL) ==
+                         LIBSSH2_KNOWNHOST_CHECK_MATCH)
                     matched_host |= bit;
                 else
                     matched_port |= bit;
@@ -842,6 +981,8 @@ _ssh_set_hostkey_prefs(LIBSSH2_SESSION *session, LIBSSH2_KNOWNHOSTS *hosts,
     libssh2_knownhost_free(one);
 
     matched = matched_port ? matched_port : matched_host;
+    if (!matched)
+        matched = matched_revoked;
     if (!matched)
         return;
 
@@ -867,7 +1008,8 @@ _ssh_set_hostkey_prefs(LIBSSH2_SESSION *session, LIBSSH2_KNOWNHOSTS *hosts,
 
 static int
 _ssh_verify_hostkey(LIBSSH2_SESSION *session, LIBSSH2_KNOWNHOSTS *hosts,
-                    const char *knownhosts_path, const char *host, int port)
+                    LIBSSH2_KNOWNHOSTS *revoked, const char *knownhosts_path,
+                    const char *host, int port)
 {
     const char *hostkey;
     size_t hostkey_len = 0;
@@ -887,6 +1029,20 @@ _ssh_verify_hostkey(LIBSSH2_SESSION *session, LIBSSH2_KNOWNHOSTS *hosts,
         snmp_log(LOG_ERR,
                  "Unsupported SSH host key type %d for %s (port %d)\n",
                  hostkey_type, host, port);
+        return -1;
+    }
+
+    rc = _ssh_key_revoked(revoked, hostkey, hostkey_len,
+                          LIBSSH2_KNOWNHOST_KEYENC_RAW | kh_type);
+    if (rc != 0) {
+        if (rc > 0)
+            snmp_log(LOG_ERR,
+                     "SSH host key for %s (port %d) is marked as revoked in %s\n",
+                     host, port, knownhosts_path);
+        else
+            snmp_log(LOG_ERR,
+                     "Failed to check if the SSH host key for %s (port %d) is revoked\n",
+                     host, port);
         return -1;
     }
 
@@ -928,7 +1084,7 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain,
 {
     netsnmp_transport *t = NULL;
     netsnmp_ssh_addr_pair *addr_pair = NULL;
-    LIBSSH2_KNOWNHOSTS *hosts = NULL;
+    LIBSSH2_KNOWNHOSTS *hosts = NULL, *revoked = NULL;
     int rc = 0;
     int i;
     const char *fingerprint;
@@ -1229,18 +1385,15 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain,
             goto shutdown;
         }
         hosts = libssh2_knownhost_init(addr_pair->session);
-        if (!hosts) {
+        revoked = libssh2_knownhost_init(addr_pair->session);
+        if (!hosts || !revoked) {
             snmp_log(LOG_ERR, "Failed to initialize SSH known_hosts\n");
             goto shutdown;
         }
-        rc = libssh2_knownhost_readfile(hosts, knownhosts_path,
-                                        LIBSSH2_KNOWNHOST_FILE_OPENSSH);
-        if (rc < 0) {
-            snmp_log(LOG_ERR, "Failed to read SSH known_hosts file %s (%d)\n",
-                     knownhosts_path, rc);
+        if (_ssh_read_knownhosts(hosts, revoked, knownhosts_path) < 0)
             goto shutdown;
-        }
-        _ssh_set_hostkey_prefs(addr_pair->session, hosts, kh_host, kh_port);
+        _ssh_set_hostkey_prefs(addr_pair->session, hosts, revoked, kh_host,
+                               kh_port);
 #ifdef HAVE_LIBSSH2_SESSION_HANDSHAKE
         if (libssh2_session_handshake(addr_pair->session, t->sock)) {
 #else
@@ -1250,6 +1403,10 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain,
             if (hosts) {
                 libssh2_knownhost_free(hosts);
                 hosts = NULL;
+            }
+            if (revoked) {
+                libssh2_knownhost_free(revoked);
+                revoked = NULL;
             }
             snmp_log(LOG_ERR, "Failed to establish an SSH session\n");
             netsnmp_ssh_close(t);
@@ -1272,10 +1429,12 @@ netsnmp_ssh_transport(const struct netsnmp_ep *ep, int local, int domain,
             DEBUGMSG(("ssh", "\n"));
         }
 
-        rc = _ssh_verify_hostkey(addr_pair->session, hosts, knownhosts_path,
-                                 kh_host, kh_port);
+        rc = _ssh_verify_hostkey(addr_pair->session, hosts, revoked,
+                                 knownhosts_path, kh_host, kh_port);
         libssh2_knownhost_free(hosts);
         hosts = NULL;
+        libssh2_knownhost_free(revoked);
+        revoked = NULL;
         if (rc != 0)
             goto shutdown;
 
