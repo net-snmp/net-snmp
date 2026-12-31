@@ -35,9 +35,11 @@ case "$(uname)" in
 		    libpcre3-dev
 		    libperl-dev
 		    libsensors-dev
-		    libssh-dev
+		    libssh2-1-dev
 		    libssl-dev
 		    make
+		    openssh-client
+		    openssh-server
 		    pkg-config
 		    python3-dev
 		    python3-setuptools
