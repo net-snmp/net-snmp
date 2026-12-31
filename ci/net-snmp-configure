@@ -120,15 +120,9 @@ case "$MODE" in
 	    OpenBSD*)
 		libssh2ver="$(openbsd_pkg_version libssh2 2>/dev/null)";;
 	    Linux*)
-		libssh2ver="$(for p in openssh-devel libssh2-devel libssh-devel
-			do
-			    rpm_version "$p";
-			done |
-			head -n1;
-			for p in libopenssh2 libssh2-1-dev libssh-dev; do
-			    dpkg_version "$p";
-			done;
-			pacman_version mingw-w64-x86_64-libssh2)"
+		libssh2ver="$(rpm_version libssh2-devel;
+			      dpkg_version libssh2-1-dev;
+			      pacman_version libssh2)"
 		;;
 	esac
 	echo "libssh2ver=$libssh2ver"
@@ -522,7 +516,10 @@ case "$MODE" in
         exit 1;;
 esac
 
-[ "${libssh2ver#2}" != "${libssh2ver}" ] &&
+# The SSH transport needs OpenSSL and the ECDSA and Ed25519 key types of libssh2
+# 1.9.0.
+[ -n "$have_ssl" ] && [ -n "$libssh2ver" ] &&
+    [ "$(printf '%s\n' 1.9.0 "$libssh2ver" | sort -V | head -n1)" = 1.9.0 ] &&
     transports+=(SSH)
 
 # Do not fail configure tests if memory leaks are detected.
