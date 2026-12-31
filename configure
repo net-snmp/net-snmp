@@ -19609,6 +19609,12 @@ then :
   printf '%s\n' "#define HAVE_SYS_IOCTL_H 1" >>confdefs.h
 
 fi
+ac_fn_c_check_header_compile "$LINENO" "sys/random.h" "ac_cv_header_sys_random_h" "$ac_includes_default"
+if test "x$ac_cv_header_sys_random_h" = xyes
+then :
+  printf '%s\n' "#define HAVE_SYS_RANDOM_H 1" >>confdefs.h
+
+fi
 ac_fn_c_check_header_compile "$LINENO" "sys/sockio.h" "ac_cv_header_sys_sockio_h" "$ac_includes_default"
 if test "x$ac_cv_header_sys_sockio_h" = xyes
 then :
@@ -33823,6 +33829,12 @@ ac_fn_c_check_func "$LINENO" "funlockfile" "ac_cv_func_funlockfile"
 if test "x$ac_cv_func_funlockfile" = xyes
 then :
   printf '%s\n' "#define HAVE_FUNLOCKFILE 1" >>confdefs.h
+
+fi
+ac_fn_c_check_func "$LINENO" "getentropy" "ac_cv_func_getentropy"
+if test "x$ac_cv_func_getentropy" = xyes
+then :
+  printf '%s\n' "#define HAVE_GETENTROPY 1" >>confdefs.h
 
 fi
 ac_fn_c_check_func "$LINENO" "getipnodebyname" "ac_cv_func_getipnodebyname"

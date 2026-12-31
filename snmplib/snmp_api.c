@@ -47,6 +47,9 @@ SOFTWARE.
 
 #include <stdio.h>
 #include <ctype.h>
+#ifdef HAVE_INTTYPES_H
+#include <inttypes.h>
+#endif
 #ifdef HAVE_STDLIB_H
 #include <stdlib.h>
 #endif
@@ -77,6 +80,9 @@ SOFTWARE.
 #endif
 #ifdef HAVE_ARPA_INET_H
 #include <arpa/inet.h>
+#endif
+#ifdef HAVE_SYS_RANDOM_H
+#include <sys/random.h>
 #endif
 #ifdef HAVE_SYS_SELECT_H
 #include <sys/select.h>
@@ -668,6 +674,17 @@ snmp_sess_perror(const char *prog_string, netsnmp_session * ss)
 
 long int netsnmp_random(void)
 {
+#ifdef HAVE_GETENTROPY
+    uint32_t        value;
+
+    /*
+     * Prefer the random number generator of the operating system. The
+     * functions below are only used if getentropy() is not available or
+     * fails, because the library derives their seed from the time.
+     */
+    if (getentropy(&value, sizeof(value)) == 0)
+        return value & 0x7fffffff;
+#endif
 #if defined(HAVE_RANDOM)
     /*
      * The function random() is a more sophisticated random number generator
