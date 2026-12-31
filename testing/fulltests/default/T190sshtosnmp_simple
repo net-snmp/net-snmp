@@ -49,7 +49,7 @@ try:
     conn.settimeout(5)
     enable_creds(conn)
     data, ancdata, _, _ = conn.recvmsg(16, 4096)
-    proc.stdin.close()
+    # communicate() closes stdin.
     _, err = proc.communicate(timeout=5)
 finally:
     if conn is not None:
