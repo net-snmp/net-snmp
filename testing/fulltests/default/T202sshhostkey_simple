@@ -91,6 +91,7 @@ HostKey $HOST_ECDSA
 PidFile $pidfile
 AuthorizedKeysFile $AUTH_KEYS
 StrictModes no
+PermitRootLogin prohibit-password
 UsePAM no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
