@@ -164,6 +164,74 @@ _t132_pump_once(int extra_fd, int wait_usec)
     netsnmp_large_fd_set_cleanup(&fdset);
 }
 
+/*
+ * Connect a TCP socket without blocking in connect(). On OpenBSD 7.9, a
+ * blocking connect() over loopback can sleep forever in "netcon" due to a
+ * lost wakeup in sosleep_nsec() with a shared net lock. Takes ownership of
+ * fd: returns fd configured according to nonblock on success, or closes fd
+ * and returns -1 with errno preserved on failure.
+ */
+static int
+_t132_connect(int fd, const struct sockaddr *sa, socklen_t salen, int nonblock)
+{
+    netsnmp_large_fd_set wfds;
+    struct timeval deadline, now, tv;
+    int err = 0, rc;
+    socklen_t errlen = sizeof(err);
+
+    if (fd < 0)
+        return -1;
+    if (netsnmp_set_non_blocking_mode(fd, TRUE) < 0) {
+        err = errno;
+        goto fail;
+    }
+    rc = connect(fd, sa, salen);
+    if (rc < 0 && errno != EINPROGRESS && errno != EINTR) {
+        err = errno;
+        goto fail;
+    }
+    if (rc < 0) {
+        netsnmp_get_monotonic_clock(&deadline);
+        deadline.tv_sec += 5;
+        netsnmp_large_fd_set_init(&wfds, FD_SETSIZE);
+        do {
+            netsnmp_get_monotonic_clock(&now);
+            if (timercmp(&now, &deadline, >=)) {
+                rc = 0;
+                break;
+            }
+            NETSNMP_TIMERSUB(&deadline, &now, &tv);
+            NETSNMP_LARGE_FD_ZERO(&wfds);
+            NETSNMP_LARGE_FD_SET(fd, &wfds);
+            rc = netsnmp_large_fd_set_select(fd + 1, NULL, &wfds, NULL, &tv);
+        } while (rc < 0 && errno == EINTR);
+        if (rc == 0)
+            err = ETIMEDOUT;
+        else if (rc < 0)
+            err = errno;
+        netsnmp_large_fd_set_cleanup(&wfds);
+        if (rc <= 0)
+            goto fail;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (void *)&err, &errlen) != 0) {
+            err = errno;
+            goto fail;
+        }
+        if (err != 0)
+            goto fail;
+    }
+    if (!nonblock && netsnmp_set_non_blocking_mode(fd, FALSE) < 0) {
+        err = errno;
+        goto fail;
+    }
+    return fd;
+
+fail:
+    fprintf(stderr, "# connect failed: %s (errno %d)\n", strerror(err), err);
+    close(fd);
+    errno = err;
+    return -1;
+}
+
 static void
 _t132_test_unread_flood(const char *tag, int family, const struct sockaddr *sa,
                         socklen_t salen)
@@ -190,17 +258,13 @@ _t132_test_unread_flood(const char *tag, int family, const struct sockaddr *sa,
     }
 #endif
 
-    fd = socket(family, SOCK_STREAM, 0);
-    OKF(fd >= 0 && connect(fd, sa, salen) == 0, ("%s: flood peer connected", tag));
+    fd = _t132_connect(socket(family, SOCK_STREAM, 0), sa, salen, TRUE);
+    OKF(fd >= 0, ("%s: flood peer connected", tag));
     if (fd < 0)
         goto free_req;
-    netsnmp_set_non_blocking_mode(fd, TRUE);
 
-    fd_ok = socket(family, SOCK_STREAM, 0);
-    OKF(fd_ok >= 0 && connect(fd_ok, sa, salen) == 0,
-        ("%s: healthy peer connected", tag));
-    if (fd_ok >= 0)
-        netsnmp_set_non_blocking_mode(fd_ok, TRUE);
+    fd_ok = _t132_connect(socket(family, SOCK_STREAM, 0), sa, salen, TRUE);
+    OKF(fd_ok >= 0, ("%s: healthy peer connected", tag));
 
     while (sent < MAX_BYTES && !dropped) {
         int i;
@@ -295,10 +359,9 @@ run_t132(void)
      * Verify EAGAIN on an idle accepted TCP socket sets EMPTY_PKT instead of
      * closing the connection, and that the peer can subsequently receive replies.
      */
-    fd_idle = socket(AF_INET, SOCK_STREAM, 0);
-    OK(fd_idle >= 0 &&
-       connect(fd_idle, (struct sockaddr *)&sin, sizeof(sin)) == 0,
-       "connect idle TCP peer");
+    fd_idle = _t132_connect(socket(AF_INET, SOCK_STREAM, 0),
+                            (struct sockaddr *)&sin, sizeof(sin), TRUE);
+    OK(fd_idle >= 0, "connect idle TCP peer");
     if (fd_idle >= 0) {
         netsnmp_large_fd_set all_fds;
         struct timeval timeout;
@@ -306,7 +369,6 @@ run_t132(void)
         u_char rbuf[512];
         ssize_t wrc;
 
-        netsnmp_set_non_blocking_mode(fd_idle, TRUE);
         _t132_pump_once(-1, 50000);
 
         /* Trigger a spurious read on all active sockets (including idle peer). */
@@ -351,15 +413,14 @@ run_t132(void)
                        sizeof(rcvbuf));
         netsnmp_ds_set_int(NETSNMP_DS_LIBRARY_ID, NETSNMP_DS_LIB_SERVERSENDBUF,
                            4096);
-        OK(fd_bulk >= 0 &&
-           connect(fd_bulk, (struct sockaddr *)&sin, sizeof(sin)) == 0,
-           "connect peer for large reply");
+        fd_bulk = _t132_connect(fd_bulk, (struct sockaddr *)&sin, sizeof(sin),
+                                TRUE);
+        OK(fd_bulk >= 0, "connect peer for large reply");
         if (fd_bulk >= 0) {
             u_char *rxbuf = malloc(70000);
             size_t rxlen = 0, asn_len = 0;
             int iter;
 
-            netsnmp_set_non_blocking_mode(fd_bulk, TRUE);
             if (rxbuf && _t132_send_get(fd_bulk)) {
                 for (iter = 0; iter < 200; iter++) {
                     ssize_t rrc;
@@ -390,11 +451,11 @@ run_t132(void)
      * call.
      */
     {
-        int fd_late = socket(AF_INET, SOCK_STREAM, 0);
+        int fd_late = _t132_connect(socket(AF_INET, SOCK_STREAM, 0),
+                                    (struct sockaddr *)&sin, sizeof(sin),
+                                    FALSE);
 
-        OK(fd_late >= 0 &&
-           connect(fd_late, (struct sockaddr *)&sin, sizeof(sin)) == 0,
-           "connect peer for delayed replies");
+        OK(fd_late >= 0, "connect peer for delayed replies");
         if (fd_late >= 0) {
             int iter, failed = 0;
 
