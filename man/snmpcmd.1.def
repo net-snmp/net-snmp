@@ -293,6 +293,18 @@ file. It is insecure to specify pass phrases on the command line,
 see
 .I snmp.conf(5).
 .TP
+.BR \-\-auth\-passphrase\-stdin ", " \-\-priv\-passphrase\-stdin
+Read the authentication or privacy pass phrase from standard input
+instead of passing it as an argument with
+.B \-A
+or
+.BR \-X .
+Use a pipe or a redirected file. Terminal input is refused.
+Each option consumes one line, in command line order.
+The line ending (LF or CRLF) is removed. An empty line, an embedded
+NUL, or a pass phrase longer than 4096 bytes is rejected.
+The last line need not end in a newline.
+.TP
 .BI \-e " engineID"
 Set the authoritative (security) engineID used for SNMPv3 REQUEST
 messages, given as a hexadecimal string (optionally prefixed by "0x").
