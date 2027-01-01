@@ -15,6 +15,9 @@
 #ifdef HAVE_STDLIB_H
 #include <stdlib.h>
 #endif
+#ifdef HAVE_STDINT_H
+#include <stdint.h>
+#endif
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
 #endif
@@ -159,6 +162,7 @@ netsnmp_std_transport(const char *instring, size_t instring_len,
 		      const char *default_target)
 {
     netsnmp_transport *t;
+    char           *prog = NULL;
 
     t = netsnmp_transport_alloc();
     if (t == NULL) {
@@ -195,6 +199,28 @@ netsnmp_std_transport(const char *instring, size_t instring_len,
     if (instring_len != 0) {
         int infd[2] = { -1, -1 }, outfd[2];  /* sockets to and from the client */
         int childpid;
+        const char *nul;
+
+        /*
+         * instring may come from a TAddress OCTET STRING and is not required
+         * to be NUL-terminated. Use at most instring_len bytes. The program
+         * name ends at the first NUL byte, so a caller may count a trailing
+         * NUL in instring_len. An empty program name is refused.
+         */
+        if (instring == NULL || instring_len == SIZE_MAX) {
+            netsnmp_transport_free(t);
+            return NULL;
+        }
+        nul = memchr(instring, '\0', instring_len);
+        if (nul != NULL)
+            instring_len = nul - instring;
+        if (instring_len != 0)
+            prog = netsnmp_memdup_nt(instring, instring_len, NULL);
+        if (prog == NULL) {
+            netsnmp_transport_free(t);
+            return NULL;
+        }
+        instring = prog;
 
         if (pipe(infd) || pipe(outfd)) {
             snmp_log(LOG_ERR,
@@ -203,6 +229,7 @@ netsnmp_std_transport(const char *instring, size_t instring_len,
                 close(infd[0]);
                 close(infd[1]);
             }
+            free(prog);
             netsnmp_transport_free(t);
             return NULL;
         }
@@ -214,6 +241,7 @@ netsnmp_std_transport(const char *instring, size_t instring_len,
             close(infd[1]);
             close(outfd[0]);
             close(outfd[1]);
+            free(prog);
             netsnmp_transport_free(t);
             return NULL;
         }
@@ -234,13 +262,14 @@ netsnmp_std_transport(const char *instring, size_t instring_len,
                 close(infd[1]);
                 close(outfd[0]);
                 kill(childpid, SIGTERM);
+                free(prog);
                 netsnmp_transport_free(t);
                 return NULL;
             }
             t->data = data;
             t->data_length = sizeof(netsnmp_std_data);
             t->sock = outfd[0];
-            data->prog = strdup(instring);
+            data->prog = prog;
             data->outfd = infd[1];
             data->childpid = childpid;
             DEBUGMSGTL(("domain:std","parent.  data=%p\n", t->data));

@@ -577,11 +577,24 @@ netsnmp_transport *
 netsnmp_unix_create_ostring(const void *ostring, size_t o_len, int local)
 {
     struct sockaddr_un addr;
+    const char     *nul;
 
-    if (o_len > 0 && o_len < (sizeof(addr.sun_path) - 1)) {
+    /*
+     * ostring is an SNMP OCTET STRING / TAddress and is not required to be
+     * NUL-terminated. Use at most o_len bytes. The path ends at the first
+     * NUL byte, so a caller may count a trailing NUL in o_len. An empty path
+     * is refused.
+     */
+    if (ostring == NULL)
+        return NULL;
+    nul = memchr(ostring, '\0', o_len);
+    if (nul != NULL)
+        o_len = nul - (const char *) ostring;
+
+    if (o_len > 0 && o_len < sizeof(addr.sun_path)) {
+        memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
-        memset(addr.sun_path, 0, sizeof(addr.sun_path));
-        strlcpy(addr.sun_path, ostring, sizeof(addr.sun_path));
+        memcpy(addr.sun_path, ostring, o_len);
         return netsnmp_unix_transport(&addr, local);
     } else {
         if (o_len > 0) {
