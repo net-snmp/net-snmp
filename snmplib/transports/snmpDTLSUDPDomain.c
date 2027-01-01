@@ -3496,21 +3496,6 @@ _dtlsudp_cleanup_cookie_secrets(void)
 }
 
 static int
-_dtlsudp_ct_memcmp(const unsigned char *a, const unsigned char *b, size_t len)
-{
-#if defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10002000L
-    return CRYPTO_memcmp(a, b, len);
-#else
-    volatile unsigned char diff = 0;
-    size_t          i;
-
-    for (i = 0; i < len; i++)
-        diff |= a[i] ^ b[i];
-    return diff;
-#endif
-}
-
-static int
 _dtlsudp_compute_cookie(const netsnmp_sockaddr_storage *peer,
                         const unsigned char *secret,
                         unsigned char *result, unsigned int *resultlength)
@@ -3721,12 +3706,12 @@ netsnmp_dtls_verify_cookie(SSL *ssl,
     if (have_cur &&
         _dtlsudp_compute_cookie(peer, cur_secret, result, &resultlength)) {
         rc = (cookie_len == resultlength &&
-              _dtlsudp_ct_memcmp(result, cookie, resultlength) == 0);
+              netsnmp_ct_memcmp(result, cookie, resultlength) == 0);
     }
     if (!rc && have_prev &&
         _dtlsudp_compute_cookie(peer, prev_secret, result, &resultlength)) {
         rc = (cookie_len == resultlength &&
-              _dtlsudp_ct_memcmp(result, cookie, resultlength) == 0);
+              netsnmp_ct_memcmp(result, cookie, resultlength) == 0);
     }
     if (have_cur)
         OPENSSL_cleanse(cur_secret, sizeof(cur_secret));

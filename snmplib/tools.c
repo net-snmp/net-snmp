@@ -75,6 +75,11 @@
 #include <net-snmp/library/mib.h>
 #include <net-snmp/library/scapi.h>
 
+#ifdef NETSNMP_USE_OPENSSL
+#include <openssl/opensslv.h>
+#include <openssl/crypto.h>
+#endif
+
 netsnmp_feature_child_of(tools_all, libnetsnmp);
 
 netsnmp_feature_child_of(memory_wrappers, tools_all);
@@ -1423,4 +1428,34 @@ const char *netsnmp_gethomedir(void) {
         homepath = netsnmp_getenv("USERPROFILE");
 #endif
     return homepath;
+}
+
+/**
+ * Compare two memory areas without revealing through the execution time how
+ * many of the leading bytes are identical. Use this function instead of
+ * memcmp() for message authentication codes and other secrets.
+ *
+ * @param[in] a   First memory area.
+ * @param[in] b   Second memory area.
+ * @param[in] len Number of bytes to compare.
+ *
+ * @return 0 if both areas are identical and a non-zero value if not. Unlike
+ *   for memcmp(), the sign of the result has no meaning.
+ */
+int
+netsnmp_ct_memcmp(const void *a, const void *b, size_t len)
+{
+#if defined(NETSNMP_USE_OPENSSL) && defined(OPENSSL_VERSION_NUMBER) && \
+    OPENSSL_VERSION_NUMBER >= 0x10002000L
+    return CRYPTO_memcmp(a, b, len);
+#else
+    const volatile u_char *pa = (const volatile u_char *) a;
+    const volatile u_char *pb = (const volatile u_char *) b;
+    volatile u_char diff = 0;
+    size_t          i;
+
+    for (i = 0; i < len; i++)
+        diff |= pa[i] ^ pb[i];
+    return diff;
+#endif
 }

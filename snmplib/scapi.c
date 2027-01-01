@@ -1180,7 +1180,7 @@ sc_check_keyed_hash(const oid * authtypeOID, size_t authtypeOIDlen,
     if (maclen > msglen) {
         QUITFUN(SNMPERR_GENERR, sc_check_keyed_hash_quit);
 
-    } else if (memcmp(buf, MAC, maclen) != 0) {
+    } else if (netsnmp_ct_memcmp(buf, MAC, maclen) != 0) {
         QUITFUN(SNMPERR_GENERR, sc_check_keyed_hash_quit);
     }
 
