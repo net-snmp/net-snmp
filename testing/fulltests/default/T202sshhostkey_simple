@@ -101,6 +101,13 @@ Subsystem snmp $SSHTOSNMP $SSH_SOCK
 EOF
         if [ "$include_rsa" = "1" ]; then
             printf 'HostKey %s\n' "$HOST_RSA" >> "$conf"
+            # libssh2 < 1.11.0 only supports ssh-rsa for RSA host keys, which
+            # OpenSSH >= 8.8 disables by default.
+            libssh2_supports_rsa_sha2
+            rc_rsa=$?
+            if [ "$rc_rsa" -eq 1 ]; then
+                printf 'HostKeyAlgorithms +ssh-rsa\n' >> "$conf"
+            fi
         fi
 
         : > "$log"
@@ -131,6 +138,24 @@ sys.exit(1)
         fi
     done
     return 1
+}
+
+# Return 0 if libssh2 >= 1.11.0 (rsa-sha2-* host keys supported), 1 if older,
+# and 2 if the runtime library version cannot be determined.
+libssh2_supports_rsa_sha2() {
+    python3 -c '
+import ctypes, ctypes.util, sys
+path = ctypes.util.find_library("ssh2")
+if not path:
+    sys.exit(2)
+try:
+    lib = ctypes.CDLL(path)
+except OSError:
+    sys.exit(2)
+lib.libssh2_version.argtypes = [ctypes.c_int]
+lib.libssh2_version.restype = ctypes.c_char_p
+sys.exit(0 if lib.libssh2_version(0x010b00) is not None else 1)
+' 2>/dev/null
 }
 
 count_auth_events() {
