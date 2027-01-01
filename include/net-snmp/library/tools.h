@@ -293,6 +293,10 @@ extern          "C" {
     NETSNMP_IMPORT
     const char      *netsnmp_gethomedir(void);
 
+    NETSNMP_IMPORT
+    int             netsnmp_ct_memcmp(const void *a, const void *b,
+                                      size_t len);
+
 #ifdef __cplusplus
 }
 #endif
