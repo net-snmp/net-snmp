@@ -754,7 +754,7 @@ _ssh_parse_host(const char *str, const char *default_target, char **host_out)
  */
 static int
 _ssh_add_knownhosts_line(LIBSSH2_KNOWNHOSTS *hosts, LIBSSH2_KNOWNHOSTS *revoked,
-                         char *line)
+                         char *line, size_t len)
 {
     static const char marker[] = "@revoked";
     const size_t marker_len = sizeof(marker) - 1;
@@ -774,7 +774,7 @@ _ssh_add_knownhosts_line(LIBSSH2_KNOWNHOSTS *hosts, LIBSSH2_KNOWNHOSTS *revoked,
         cp -= host_len;
         memcpy(cp, SSH_KH_REVOKED_HOST, host_len);
     }
-    return libssh2_knownhost_readline(hosts, cp, strlen(cp),
+    return libssh2_knownhost_readline(hosts, cp, len - (size_t)(cp - line),
                                       LIBSSH2_KNOWNHOST_FILE_OPENSSH);
 }
 
@@ -838,7 +838,7 @@ _ssh_read_knownhosts(LIBSSH2_KNOWNHOSTS *hosts, LIBSSH2_KNOWNHOSTS *revoked,
         while (len > 0 && line[len - 1] == '\r')
             len--;
         line[len] = '\0';
-        if (_ssh_add_knownhosts_line(hosts, revoked, line) != 0) {
+        if (_ssh_add_knownhosts_line(hosts, revoked, line, len) != 0) {
             error = "invalid line";
             break;
         }
