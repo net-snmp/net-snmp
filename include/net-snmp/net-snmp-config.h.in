@@ -1007,11 +1007,20 @@
 /* Define to 1 if the system has the type 'ssize_t'. */
 #undef HAVE_SSIZE_T
 
+/* Define to 1 if you have the `SSL_CTX_get_max_proto_version' function. */
+#undef HAVE_SSL_CTX_GET_MAX_PROTO_VERSION
+
+/* Define to 1 if you have the `SSL_CTX_get_min_proto_version' function. */
+#undef HAVE_SSL_CTX_GET_MIN_PROTO_VERSION
+
 /* Define to 1 if you have the `SSL_CTX_set_cookie_generate_cb' function. */
 #undef HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB
 
 /* Define to 1 if you have the `SSL_CTX_set_max_proto_version' function. */
 #undef HAVE_SSL_CTX_SET_MAX_PROTO_VERSION
+
+/* Define to 1 if you have the `SSL_CTX_set_min_proto_version' function. */
+#undef HAVE_SSL_CTX_SET_MIN_PROTO_VERSION
 
 /* Define to 1 if you have the `SSL_CTX_set_num_tickets' function. */
 #undef HAVE_SSL_CTX_SET_NUM_TICKETS
