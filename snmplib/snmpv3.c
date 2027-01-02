@@ -303,10 +303,8 @@ snmpv3_parse_arg(int arg, char *optarg, netsnmp_session *session, char **Apsz,
         break;
     }
     case 'A':
-        if (*Apsz && zero_sensitive) {
-            memset(*Apsz, 0x0, strlen(*Apsz));
-        }
-        free(*Apsz);
+        if (*Apsz)
+            free_zero(*Apsz, strlen(*Apsz));
         *Apsz = strdup(optarg);
         if (NULL == *Apsz) {
             fprintf(stderr, "malloc failure processing -%c flag.\n",
@@ -314,14 +312,12 @@ snmpv3_parse_arg(int arg, char *optarg, netsnmp_session *session, char **Apsz,
             return -1;
         }
         if (zero_sensitive)
-            memset(optarg, 0x0, strlen(optarg));
+            netsnmp_memzero(optarg, strlen(optarg));
         break;
 
     case 'X':
-        if (*Xpsz && zero_sensitive) {
-            memset(*Xpsz, 0x0, strlen(*Xpsz));
-        }
-        free(*Xpsz);
+        if (*Xpsz)
+            free_zero(*Xpsz, strlen(*Xpsz));
         *Xpsz = strdup(optarg);
         if (NULL == *Xpsz) {
             fprintf(stderr, "malloc failure processing -%c flag.\n",
@@ -329,7 +325,7 @@ snmpv3_parse_arg(int arg, char *optarg, netsnmp_session *session, char **Apsz,
             return -1;
         }
         if (zero_sensitive)
-            memset(optarg, 0x0, strlen(optarg));
+            netsnmp_memzero(optarg, strlen(optarg));
         break;
 #endif /* NETSNMP_SECMOD_USM */
 
@@ -366,10 +362,11 @@ snmpv3_parse_arg(int arg, char *optarg, netsnmp_session *session, char **Apsz,
         if (!snmp_hex_to_binary
             (&kbuf, &kbuf_len, &kout_len, 1, optarg)) {
             fprintf(stderr, "Bad key value after -3k flag.\n");
-            SNMP_FREE(kbuf);
+            free_zero(kbuf, kout_len);
             return (-1);
         }
-        free(session->securityAuthLocalKey);
+        free_zero(session->securityAuthLocalKey,
+                  session->securityAuthLocalKeyLen);
         session->securityAuthLocalKey = kbuf;
         session->securityAuthLocalKeyLen = kout_len;
         break;
@@ -386,10 +383,11 @@ snmpv3_parse_arg(int arg, char *optarg, netsnmp_session *session, char **Apsz,
         if (!snmp_hex_to_binary
             (&kbuf, &kbuf_len, &kout_len, 1, optarg)) {
             fprintf(stderr, "Bad key value after -3K flag.\n");
-            SNMP_FREE(kbuf);
+            free_zero(kbuf, kout_len);
             return (-1);
         }
-        free(session->securityPrivLocalKey);
+        free_zero(session->securityPrivLocalKey,
+                  session->securityPrivLocalKeyLen);
         session->securityPrivLocalKey = kbuf;
         session->securityPrivLocalKeyLen = kout_len;
         break;
