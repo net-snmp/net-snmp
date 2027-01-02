@@ -482,6 +482,96 @@ run_t040(void)
 #endif
             if (dtls_ctx)
                 SSL_CTX_free(dtls_ctx);
+
+#if defined(NETSNMP_HAVE_SET_PROTO_VERSION) && \
+    defined(NETSNMP_HAVE_GET_PROTO_VERSION) && \
+    defined(TLS1_3_VERSION) && defined(DTLS1_2_VERSION)
+#if defined(HAVE_BIO_S_DGRAM_MEM) && defined(DTLS1_3_VERSION)
+#define T040_DTLS_MAX DTLS1_3_VERSION
+#else
+#define T040_DTLS_MAX DTLS1_2_VERSION
+#endif
+            /*
+             * 6. Test that tlsMinVersion and tlsMaxVersion apply to TLS and
+             * DTLS clients and servers.
+             */
+            {
+                static const struct {
+                    const char *min, *max;
+                    int tls_min, tls_max, dtls_min, dtls_max;
+                } v[] = {
+                    { NULL, NULL, TLS1_2_VERSION, TLS1_3_VERSION,
+                      DTLS1_2_VERSION, T040_DTLS_MAX },
+                    { "tls1", "tls1_1", TLS1_VERSION, TLS1_1_VERSION,
+                      DTLS1_VERSION, DTLS1_VERSION },
+                    { "tls1_1", "tls1_2", TLS1_1_VERSION, TLS1_2_VERSION,
+                      DTLS1_VERSION, DTLS1_2_VERSION },
+                    { "tls1_2", "tls1_2", TLS1_2_VERSION, TLS1_2_VERSION,
+                      DTLS1_2_VERSION, DTLS1_2_VERSION },
+                    { "tls1_2", "tls1_3", TLS1_2_VERSION, TLS1_3_VERSION,
+                      DTLS1_2_VERSION, T040_DTLS_MAX },
+                };
+                int i;
+
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_TLS_LOCAL_CERT, "t040");
+                for (i = 0; i < 4 * (int)(sizeof(v) / sizeof(v[0])); i++) {
+                    const int j = i / 4, dtls = i % 2, server = i / 2 % 2;
+                    const int min_ver = dtls ? v[j].dtls_min : v[j].tls_min;
+                    const int max_ver = dtls ? v[j].dtls_max : v[j].tls_max;
+                    const SSL_METHOD *method = dtls ? DTLS_method() :
+                        TLS_method();
+                    const char *name = dtls ? "DTLS" : "TLS";
+                    const char *role = server ? "server" : "client";
+                    SSL_CTX *ctx;
+
+                    netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                          NETSNMP_DS_LIB_TLS_MIN_VERSION,
+                                          v[j].min);
+                    netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                          NETSNMP_DS_LIB_TLS_MAX_VERSION,
+                                          v[j].max);
+                    ctx = server ? sslctx_server_setup(method) :
+                        sslctx_client_setup(method, &tlsbase);
+                    OKF(ctx && SSL_CTX_get_min_proto_version(ctx) == min_ver,
+                        ("%s %s: tlsMinVersion %s", name, role,
+                         v[j].min ? v[j].min : "(default)"));
+                    OKF(ctx && SSL_CTX_get_max_proto_version(ctx) == max_ver,
+                        ("%s %s: tlsMaxVersion %s", name, role,
+                         v[j].max ? v[j].max : "(default)"));
+                    if (ctx)
+                        SSL_CTX_free(ctx);
+                }
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_TLS_LOCAL_CERT, NULL);
+
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_TLS_MIN_VERSION, NULL);
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_TLS_MAX_VERSION,
+                                      "tls1_1");
+                OK(sslctx_client_setup(TLS_method(), &tlsbase) == NULL,
+                   "TLS: a tlsMaxVersion older than tlsMinVersion is rejected");
+                OK(sslctx_client_setup(DTLS_method(), &tlsbase) == NULL,
+                   "DTLS: a tlsMaxVersion older than tlsMinVersion is rejected");
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_TLS_MAX_VERSION, NULL);
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_TLS_MIN_VERSION,
+                                      "invalid");
+                OK(sslctx_client_setup(DTLS_method(), &tlsbase) == NULL,
+                   "DTLS: an invalid tlsMinVersion is rejected");
+#if !defined(HAVE_BIO_S_DGRAM_MEM) || !defined(DTLS1_3_VERSION)
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_TLS_MIN_VERSION,
+                                      "tls1_3");
+                OK(sslctx_client_setup(DTLS_method(), &tlsbase) == NULL,
+                   "DTLS: tlsMinVersion tls1_3 is rejected without DTLS 1.3");
+#endif
+                netsnmp_ds_set_string(NETSNMP_DS_LIBRARY_ID,
+                                      NETSNMP_DS_LIB_TLS_MIN_VERSION, NULL);
+            }
+#endif
         }
 
         if (saved_confpath) {
@@ -509,7 +599,7 @@ run_t040(void)
         rmdir(priv_dir);
     }
 
-    /* 6. Test multi-label wildcard, BMPString CN, CN fallback, and quoted email */
+    /* 7. Test multi-label wildcard, BMPString CN, CN fallback, and quoted email */
     {
         static const unsigned char bmp_test[] = {
             0x00, 't', 0x00, 'e', 0x00, 's', 0x00, 't'
