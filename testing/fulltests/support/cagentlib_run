@@ -1,15 +1,3 @@
 #!/bin/sh
 
-outputfile="/tmp/snmp-unit-test-$(basename "$1")"
-
-{
-    ${DYNAMIC_ANALYZER} "${builddir}/libtool" --mode=execute "$1" 2>&1
-    echo $? >"${outputfile}.rc"
-} | tee "${outputfile}"
-
-rc=$(cat "${outputfile}.rc")
-if [ "$rc" = 0 ] && [ "$SNMP_SAVE_TMPDIR" != "xyes" ]
-then
-    rm -f "${outputfile}" "${outputfile}.rc"
-fi
-exit "$rc"
+. "$(dirname "$0")/crun_common.sh"
