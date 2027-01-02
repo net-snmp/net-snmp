@@ -371,7 +371,7 @@ MDchecksum(const u_char * data, size_t len, u_char * mac, size_t maclen)
     MDget(MD, mac, maclen);
 
   check_end:
-    memset(&md, 0, sizeof(md));
+    netsnmp_memzero(&md, sizeof(md));
     return rc;
 }
 
@@ -464,11 +464,11 @@ MDsign(const u_char * data, size_t len, u_char * mac, size_t maclen,
     MDget(&MD, mac, maclen);
 
   update_end:
-    memset(buf, 0, HASHKEYLEN);
-    memset(K1, 0, HASHKEYLEN);
-    memset(K2, 0, HASHKEYLEN);
-    memset(extendedAuthKey, 0, HASHKEYLEN);
-    memset(&MD, 0, sizeof(MD));
+    netsnmp_memzero(buf, HASHKEYLEN);
+    netsnmp_memzero(K1, HASHKEYLEN);
+    netsnmp_memzero(K2, HASHKEYLEN);
+    netsnmp_memzero(extendedAuthKey, HASHKEYLEN);
+    netsnmp_memzero(&MD, sizeof(MD));
 
     if (newdata)
         free(newdata);

@@ -66,6 +66,11 @@
 #include <unistd.h>
 #endif
 
+#ifdef NETSNMP_USE_OPENSSL
+#include <openssl/crypto.h>
+#include <openssl/opensslv.h>
+#endif
+
 #include <net-snmp/types.h>
 #include <net-snmp/output_api.h>
 #include <net-snmp/utilities.h>
@@ -223,6 +228,36 @@ snmp_strcat(u_char ** buf, size_t * buf_len, size_t * out_len,
     return 1;
 }
 
+/**
+ * Erase memory that holds a key, a pass phrase or another secret.
+ *
+ * A compiler may remove a memset() call if the memory is not read any more
+ * before it is freed or goes out of scope. This function always clears the
+ * memory.
+ *
+ * @param[out] buf  Memory to erase. May be NULL.
+ * @param[in]  size Number of bytes to erase.
+ */
+void
+netsnmp_memzero(void *buf, size_t size)
+{
+    if (buf && size) {
+        /*
+         * Some OpenSSL versions before 1.1.0 have an OPENSSL_cleanse() that
+         * does not leave zeros behind.
+         */
+#if defined(NETSNMP_USE_OPENSSL) && defined(OPENSSL_VERSION_NUMBER) && \
+    OPENSSL_VERSION_NUMBER >= 0x10100000L
+        OPENSSL_cleanse(buf, size);
+#else
+        volatile u_char *p = buf;
+
+        while (size-- > 0)
+            *p++ = 0;
+#endif
+    }
+}
+
 /** zeros memory before freeing it.
  *
  *	@param *buf	Pointer at bytes to free.
@@ -232,7 +267,7 @@ void
 free_zero(void *buf, size_t size)
 {
     if (buf) {
-        memset(buf, 0, size);
+        netsnmp_memzero(buf, size);
         free(buf);
     }
 

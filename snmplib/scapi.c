@@ -900,7 +900,7 @@ sc_generate_keyed_hash(const oid * authtypeOID, size_t authtypeOIDlen,
 #endif                          /* NETSNMP_ENABLE_TESTING_CODE */
 
   sc_generate_keyed_hash_quit:
-    memset(buf, 0, SNMP_MAXBUF_SMALL);
+    netsnmp_memzero(buf, SNMP_MAXBUF_SMALL);
     return rval;
 }                               /* end sc_generate_keyed_hash() */
 
@@ -1186,7 +1186,7 @@ sc_check_keyed_hash(const oid * authtypeOID, size_t authtypeOIDlen,
 
 
   sc_check_keyed_hash_quit:
-    memset(buf, 0, SNMP_MAXBUF_SMALL);
+    netsnmp_memzero(buf, SNMP_MAXBUF_SMALL);
 
     return rval;
 
@@ -1452,15 +1452,15 @@ sc_encrypt(const oid * privtype, size_t privtypelen,
     /*
      * clear memory just in case 
      */
-    memset(my_iv, 0, sizeof(my_iv));
-    memset(pad_block, 0, sizeof(pad_block));
+    netsnmp_memzero(my_iv, sizeof(my_iv));
+    netsnmp_memzero(pad_block, sizeof(pad_block));
 #ifndef NETSNMP_DISABLE_DES
 #ifndef NETSNMP_USE_OPENSSL
-    memset(key_struct, 0, sizeof(key_struct));
+    netsnmp_memzero(key_struct, sizeof(key_struct));
 #ifdef OLD_DES
-    memset(&key_sch, 0, sizeof(key_sch));
+    netsnmp_memzero(&key_sch, sizeof(key_sch));
 #else
-    memset(&key_sched_store, 0, sizeof(key_sched_store));
+    netsnmp_memzero(&key_sched_store, sizeof(key_sched_store));
 #endif
 #endif /* !NETSNMP_USE_OPENSSL */
 #endif
@@ -1685,14 +1685,14 @@ sc_decrypt(const oid * privtype, size_t privtypelen,
 #ifndef NETSNMP_DISABLE_DES
 #ifndef NETSNMP_USE_OPENSSL
 #ifdef OLD_DES
-    memset(&key_sch, 0, sizeof(key_sch));
+    netsnmp_memzero(&key_sch, sizeof(key_sch));
 #else
-    memset(&key_sched_store, 0, sizeof(key_sched_store));
+    netsnmp_memzero(&key_sched_store, sizeof(key_sched_store));
 #endif
-    memset(key_struct, 0, sizeof(key_struct));
+    netsnmp_memzero(key_struct, sizeof(key_struct));
 #endif /* !NETSNMP_USE_OPENSSL */
 #endif
-    memset(my_iv, 0, sizeof(my_iv));
+    netsnmp_memzero(my_iv, sizeof(my_iv));
     return rval;
 }				/* USE OPEN_SSL */
 #elif defined(NETSNMP_USE_PKCS11)        /* USE PKCS */
@@ -1854,11 +1854,11 @@ MD5_hmac(const u_char * data, size_t len, u_char * mac, size_t maclen,
     memcpy(mac, buf, maclen);
 
   update_end:
-    memset(buf, 0, MD5_HASHKEYLEN);
-    memset(K1, 0, MD5_HASHKEYLEN);
-    memset(K2, 0, MD5_HASHKEYLEN);
-    memset(extendedAuthKey, 0, MD5_HASHKEYLEN);
-    memset(&cmd5, 0, sizeof(cmd5));
+    netsnmp_memzero(buf, MD5_HASHKEYLEN);
+    netsnmp_memzero(K1, MD5_HASHKEYLEN);
+    netsnmp_memzero(K2, MD5_HASHKEYLEN);
+    netsnmp_memzero(extendedAuthKey, MD5_HASHKEYLEN);
+    netsnmp_memzero(&cmd5, sizeof(cmd5));
 
     if (newdata)
         free(newdata);
@@ -1954,11 +1954,11 @@ SHA1_hmac(const u_char * data, size_t len, u_char * mac, size_t maclen,
     memcpy(mac, buf, maclen);
 
   update_end:
-    memset(buf, 0, SHA1_HASHKEYLEN);
-    memset(K1, 0, SHA1_HASHKEYLEN);
-    memset(K2, 0, SHA1_HASHKEYLEN);
-    memset(extendedAuthKey, 0, SHA1_HASHKEYLEN);
-    memset(&csha1, 0, sizeof(csha1));
+    netsnmp_memzero(buf, SHA1_HASHKEYLEN);
+    netsnmp_memzero(K1, SHA1_HASHKEYLEN);
+    netsnmp_memzero(K2, SHA1_HASHKEYLEN);
+    netsnmp_memzero(extendedAuthKey, SHA1_HASHKEYLEN);
+    netsnmp_memzero(&csha1, sizeof(csha1));
 
     if (newdata)
         free(newdata);

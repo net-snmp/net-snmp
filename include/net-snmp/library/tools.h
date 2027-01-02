@@ -193,6 +193,9 @@ extern          "C" {
     NETSNMP_IMPORT
     int             snmp_realloc(u_char ** buf, size_t * buf_len);
 
+    NETSNMP_IMPORT
+    void            netsnmp_memzero(void *buf, size_t size);
+
     void            free_zero(void *buf, size_t size);
 
     u_char         *malloc_random(size_t * size);
