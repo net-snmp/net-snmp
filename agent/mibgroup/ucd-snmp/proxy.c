@@ -166,10 +166,13 @@ proxy_parse_config(const char *token, char *line)
     }
     SNMP_FREE(buff);
 
+#ifdef NETSNMP_ENABLE_TESTING_CODE
     for (arg = 0; arg < argn; arg++) {
+        /* logs passphrases */
         DEBUGMSGTL(("proxy_args", "final args: %d = %s\n", arg,
                     argv[arg]));
     }
+#endif
 
     memset(&session, 0, sizeof(session));
 

@@ -4667,7 +4667,10 @@ usm_set_password(const char *token, char *line)
         return;
     }
 
+#ifdef NETSNMP_ENABLE_TESTING_CODE
+    /* logs passphrases */
     DEBUGMSGTL(("usm", "comparing: %s and %s\n", cp, WILDCARDSTRING));
+#endif
     if (strncmp(cp, WILDCARDSTRING, strlen(WILDCARDSTRING)) == 0) {
         /*
          * match against all engineIDs we know about 

@@ -481,6 +481,67 @@ print_config_handlers(void)
 static unsigned int  linecount;
 static const char   *curfilename;
 
+/*
+ * Whether the arguments of a directive can include an SNMPv3 pass phrase or
+ * key that must not be logged. proxy and trapsess accept -A, -X and -3.
+ */
+static int
+is_secret_directive(const char *name, size_t len)
+{
+#ifndef NETSNMP_ENABLE_TESTING_CODE
+    static const char *const directives[] = {
+        "defPassphrase", "defAuthPassphrase", "defPrivPassphrase",
+        "defAuthMasterKey", "defPrivMasterKey",
+        "defAuthLocalizedKey", "defPrivLocalizedKey",
+        "createUser", "usmUser",
+        "userSetAuthPass", "userSetPrivPass",
+        "userSetAuthKey", "userSetPrivKey",
+        "userSetAuthLocalKey", "userSetPrivLocalKey",
+        "proxy", "trapsess"
+    };
+    size_t          i;
+
+    for (i = 0; i < sizeof(directives) / sizeof(directives[0]); i++) {
+        if (strlen(directives[i]) == len &&
+            strncasecmp(directives[i], name, len) == 0)
+            return 1;
+    }
+#endif
+    return 0;
+}
+
+/*
+ * Returns how many characters of a configuration line can be logged. All
+ * words are checked because the directive can follow a [context] or a '#'.
+ */
+static int
+loggable_len(const char *line)
+{
+    static const char delim[] = " \t\n\v\f\r=\"'[]#";
+    const char     *cp = line;
+    size_t          len;
+
+    if (!line)
+        return 0;
+    while (*cp) {
+        cp += strspn(cp, delim);
+        len = strcspn(cp, delim);
+        if (is_secret_directive(cp, len))
+            return cp + len - line;
+        cp += len;
+    }
+    return cp - line;
+}
+
+static const char *
+hidden_mark(const char *line)
+{
+    return line && line[loggable_len(line)] ? " <hidden>" : "";
+}
+
+/* Arguments for the format string "%.*s%s" */
+#define LOGGABLE_LINE(line) loggable_len(line), line, hidden_mark(line)
+
 struct config_line *
 read_config_get_handlers(const char *type)
 {
@@ -546,7 +607,8 @@ run_config_handler(struct config_line *lptr,
             char tmpbuf[1];
             DEBUGMSGTL(("read_config:parser",
                         "Found a parser.  Calling it: %s / %s\n", token,
-                        cptr));
+                        is_secret_directive(token, strlen(token)) ?
+                        "<hidden>" : cptr));
             /*
              * Make sure cptr is non-null
              */
@@ -661,7 +723,8 @@ int
 netsnmp_config(char *line)
 {
     int             ret = SNMP_ERR_NOERROR;
-    DEBUGMSGTL(("snmp_config", "remembering line \"%s\"\n", line));
+    DEBUGMSGTL(("snmp_config", "remembering line \"%.*s%s\"\n",
+                LOGGABLE_LINE(line)));
     netsnmp_config_remember(line);      /* always remember it so it's read
                                          * processed after a free_config()
                                          * call */
@@ -715,7 +778,8 @@ netsnmp_config_process_memory_list(struct read_config_memory **memp,
     mem = *memp;
 
     while (mem) {
-        DEBUGMSGTL(("read_config:mem", "processing memory: %s\n", mem->line));
+        DEBUGMSGTL(("read_config:mem", "processing memory: %.*s%s\n",
+                    LOGGABLE_LINE(mem->line)));
         snmp_config_when(mem->line, when);
         mem = mem->next;
     }
@@ -882,8 +946,8 @@ read_config(const char *filename,
         }
 
         ++linecount;
-        DEBUGMSGTL(("9:read_config:line", "%s:%d examining: %s\n",
-                    filename, linecount, line));
+        DEBUGMSGTL(("9:read_config:line", "%s:%d examining: %.*s%s\n",
+                    filename, linecount, LOGGABLE_LINE(line)));
         /*
          * check blank line or # comment 
          */
@@ -1015,8 +1079,8 @@ read_config(const char *filename,
             if (cptr == NULL) {
 		netsnmp_config_error("Blank line following %s token.", token);
             } else {
-                DEBUGMSGTL(("read_config:line", "%s:%d examining: %s\n",
-                            filename, linecount, line));
+                DEBUGMSGTL(("read_config:line", "%s:%d examining: %.*s%s\n",
+                            filename, linecount, LOGGABLE_LINE(line)));
                 run_config_handler(lptr, token, cptr, when);
             }
         }
@@ -1587,7 +1651,8 @@ read_config_store(const char *type, const char *line)
         fprintf(fout, "%s", line);
         if (line[strlen(line)] != '\n')
             fprintf(fout, "\n");
-        DEBUGMSGTL(("read_config:store", "storing: %s\n", line));
+        DEBUGMSGTL(("read_config:store", "storing: %.*s%s\n",
+                    LOGGABLE_LINE(line)));
         fflush(fout);
 #if defined(HAVE_FSYNC)
         fsync(fileno(fout));

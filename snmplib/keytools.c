@@ -1091,9 +1091,11 @@ encode_keychange(const oid * hashtype, u_int hashtype_len,
          */
         while ((delta_len < newkey_len) && (digest_len-- > 0)) {
             delta[delta_len] = *tmpp ^ newkey[delta_len];
+#ifdef NETSNMP_ENABLE_TESTING_CODE
             DEBUGMSGTL(("encode_keychange",
                         "d[%" NETSNMP_PRIz "d] 0x%0x = 0x%0x ^ 0x%0x\n",
                         delta_len, delta[delta_len], *tmpp, newkey[delta_len]));
+#endif                          /* NETSNMP_ENABLE_TESTING_CODE */
             ++tmpp;
             ++delta_len;
         }

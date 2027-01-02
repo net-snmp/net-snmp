@@ -274,6 +274,32 @@ netsnmp_ds_get_int(int storeid, int which)
     return netsnmp_ds_integers[storeid][which];
 }
 
+/*
+ * Returns the string to log for a value. SNMPv3 pass phrases and keys are
+ * only logged if the testing code is enabled.
+ */
+static const char *
+loggable_string(int storeid, int which, const char *value)
+{
+    if (!value)
+        return "(null)";
+#ifndef NETSNMP_ENABLE_TESTING_CODE
+    if (storeid == NETSNMP_DS_LIBRARY_ID) {
+        switch (which) {
+        case NETSNMP_DS_LIB_PASSPHRASE:
+        case NETSNMP_DS_LIB_AUTHPASSPHRASE:
+        case NETSNMP_DS_LIB_PRIVPASSPHRASE:
+        case NETSNMP_DS_LIB_AUTHMASTERKEY:
+        case NETSNMP_DS_LIB_PRIVMASTERKEY:
+        case NETSNMP_DS_LIB_AUTHLOCALIZEDKEY:
+        case NETSNMP_DS_LIB_PRIVLOCALIZEDKEY:
+            return "<hidden>";
+        }
+    }
+#endif
+    return value;
+}
+
 int
 netsnmp_ds_set_string(int storeid, int which, const char *value)
 {
@@ -286,7 +312,7 @@ netsnmp_ds_set_string(int storeid, int which, const char *value)
     }
 
     DEBUGMSGTL(("netsnmp_ds_set_string", "Setting %s:%d = \"%s\"\n",
-                stores[storeid], which, (value ? value : "(null)")));
+                stores[storeid], which, loggable_string(storeid, which, value)));
 
     snmp_res_lock(MT_LIBRARY_ID, MT_LIB_SESSION);
     /*
@@ -461,7 +487,8 @@ netsnmp_ds_handle_config(const char *token, char *line)
             } else {
                 netsnmp_ds_set_string(storeid, which, line);
             }
-            DEBUGMSGTL(("netsnmp_ds_handle_config", "string: %s\n", line));
+            DEBUGMSGTL(("netsnmp_ds_handle_config", "string: %s\n",
+                        loggable_string(storeid, which, line)));
             break;
 
         default:
