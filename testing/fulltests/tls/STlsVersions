@@ -1,0 +1,74 @@
+#!/bin/sh
+
+. STlsVars
+
+SKIPIF NETSNMP_DISABLE_SET_SUPPORT
+SKIPIF NETSNMP_NO_WRITE_SUPPORT
+# Without this function tlsMinVersion and tlsMaxVersion have no effect.
+SKIPIFNOT HAVE_SSL_CTX_SET_MIN_PROTO_VERSION
+
+# create the certificates of the agent and of the user
+CAPTURE $NSCERT gencert -t snmpd --cn snmpd $NSCERTARGS
+SNMPDFP=`$NSCERT showcert --fingerprint --brief snmpd $NSCERTARGS`
+CHECKVALUEISNT "$SNMPDFP" "" "generated fingerprint for snmpd certificate"
+CAPTURE $NSCERT gencert -t snmpapp --cn 'testuser' $NSCERTARGS
+TESTUSERFP=`$NSCERT showcerts --fingerprint --brief snmpapp $NSCERTARGS`
+CHECKVALUEISNT "$TESTUSERFP" "" "generated fingerprint for testuser certificate"
+
+CONFIGAGENT '[snmp]' localCert $SNMPDFP
+CONFIGAGENT certSecName 10 $TESTUSERFP --cn
+CONFIGAGENT rwuser -s tsm testuser authpriv
+CONFIGAPP localCert $TESTUSERFP
+CONFIGAPP peerCert $SNMPDFP
+
+# Start the agent and set the options of clients that support all versions and
+# of clients that only support a single version. tls1_1 selects DTLS 1.0 for
+# DTLS. OpenSSL only supports the old versions if the security level is zero.
+STARTSERVER() {
+    # STARTAGENT must not see the files of the previous agent.
+    rm -f "$SNMP_SNMPD_PID_FILE" "$SNMP_SNMPD_LOG_FILE"
+    STARTAGENT
+    ANY="$FLAGS -v3 -On $SNMP_FLAGS $SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT"
+    ONLY12="--tlsMinVersion=tls1_2 --tlsMaxVersion=tls1_2 $ANY"
+    LEGACY="--tlsAlgorithms=ALL:@SECLEVEL=0 --tlsMinVersion=tls1_1 --tlsMaxVersion=tls1_1 $ANY"
+}
+
+# By default, a server only accepts (D)TLS 1.2 and newer.
+STARTSERVER
+DOSETTEST defaultVersions "$ANY"
+DOSETTEST default12 "$ONLY12"
+DOFAILSETTEST defaultLegacy "$LEGACY"
+STOPAGENT
+
+# That must not depend on the security level of OpenSSL.
+CONFIGAGENT '[snmp]' tlsAlgorithms ALL:@SECLEVEL=0
+STARTSERVER
+DOSETTEST level12 "$ONLY12"
+DOFAILSETTEST levelLegacy "$LEGACY"
+STOPAGENT
+
+# tlsMinVersion enables the old versions.
+CONFIGAGENT '[snmp]' tlsMinVersion tls1
+STARTSERVER
+DOSETTEST min12 "$ONLY12"
+DOSETTEST minLegacy "$LEGACY"
+STOPAGENT
+
+# tlsMaxVersion disables the new versions.
+CONFIGAGENT '[snmp]' tlsMaxVersion tls1_1
+STARTSERVER
+DOSETTEST maxLegacy "$LEGACY"
+DOFAILSETTEST max12 "$ONLY12"
+STOPAGENT
+
+# DTLS servers do not support DTLS 1.3. They must report that.
+if [ "$SNMP_TRANSPORT_SPEC" = dtlsudp ]; then
+    CONFIGAGENT '[snmp]' tlsMaxVersion tls1_3
+    CONFIGAGENT '[snmp]' tlsMinVersion tls1_3
+    STARTSERVER
+    DOFAILSETTEST min13 "$ANY"
+    CHECKAGENT "tlsMinVersion is"
+    STOPAGENT
+fi
+
+FINISHED
