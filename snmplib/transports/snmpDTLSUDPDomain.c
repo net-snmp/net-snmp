@@ -848,6 +848,51 @@ _dtlsudp_record_ctx_failure(_netsnmpTLSBaseData *tlsbase)
     tlsbase->ctx_retry_after.tv_sec += NETSNMP_DTLS_CTX_RETRY_SEC;
 }
 
+#if defined(NETSNMP_DTLS_USE_LISTEN) || \
+    (((defined(HAVE_SSL_CTX_SET_MAX_PROTO_VERSION) && \
+       (!defined(OPENSSL_VERSION_NUMBER) || \
+        OPENSSL_VERSION_NUMBER >= 0x10100000L)) || \
+      defined(SSL_CTX_set_max_proto_version)) && \
+     defined(DTLS1_2_VERSION))
+#define NETSNMP_DTLS_CAP_SERVER_VERSION 1
+
+/*
+ * Cap a server context at DTLS 1.2: DTLSv1_listen() and SSL_OP_COOKIE_EXCHANGE
+ * only implement DTLS 1.0/1.2 HelloVerifyRequest cookies, and DTLS 1.3 requires
+ * separate stateless cookie handling to avoid unauthenticated state allocation
+ * and amplification. Keep an older maximum that has been configured with
+ * tlsMaxVersion.
+ *
+ * Returns 1 upon success and 0 upon failure.
+ */
+static int
+_dtlsudp_cap_server_version(SSL_CTX *ctx)
+{
+#ifdef NETSNMP_HAVE_GET_PROTO_VERSION
+    /*
+     * DTLS version numbers decrease: DTLS1_3_VERSION < DTLS1_2_VERSION <
+     * DTLS1_VERSION. Zero means that no limit has been set.
+     */
+    const long      min_version = SSL_CTX_get_min_proto_version(ctx);
+    const long      max_version = SSL_CTX_get_max_proto_version(ctx);
+
+    if (min_version != 0 && min_version < DTLS1_2_VERSION) {
+        snmp_log(LOG_ERR,
+                 "dtlsudp: tlsMinVersion is newer than DTLS 1.2, the newest version that is supported for servers\n");
+        return 0;
+    }
+    if (max_version != 0 && max_version >= DTLS1_2_VERSION)
+        return 1;
+#endif
+    if (SSL_CTX_set_max_proto_version(ctx, DTLS1_2_VERSION) != 1) {
+        snmp_log(LOG_ERR,
+                 "dtlsudp: SSL_CTX_set_max_proto_version(DTLS1_2_VERSION) failed\n");
+        return 0;
+    }
+    return 1;
+}
+#endif
+
 static SSL_CTX *
 _dtlsudp_get_server_ctx(netsnmp_transport *t, int *ctx_shared)
 {
@@ -885,21 +930,8 @@ _dtlsudp_get_server_ctx(netsnmp_transport *t, int *ctx_shared)
 #ifdef SSL_OP_NO_RENEGOTIATION
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
 #endif
-#if defined(NETSNMP_DTLS_USE_LISTEN) || \
-    (((defined(HAVE_SSL_CTX_SET_MAX_PROTO_VERSION) && \
-       (!defined(OPENSSL_VERSION_NUMBER) || \
-        OPENSSL_VERSION_NUMBER >= 0x10100000L)) || \
-      defined(SSL_CTX_set_max_proto_version)) && \
-     defined(DTLS1_2_VERSION))
-    /*
-     * Cap the server context at DTLS 1.2: DTLSv1_listen() and
-     * SSL_OP_COOKIE_EXCHANGE only implement DTLS 1.0/1.2 HelloVerifyRequest
-     * cookies, and DTLS 1.3 requires separate stateless cookie handling to
-     * avoid unauthenticated state allocation and amplification.
-     */
-    if (SSL_CTX_set_max_proto_version(ctx, DTLS1_2_VERSION) != 1) {
-        snmp_log(LOG_ERR,
-                 "dtlsudp: SSL_CTX_set_max_proto_version(DTLS1_2_VERSION) failed\n");
+#ifdef NETSNMP_DTLS_CAP_SERVER_VERSION
+    if (!_dtlsudp_cap_server_version(ctx)) {
         SSL_CTX_free(ctx);
         _dtlsudp_record_ctx_failure(tlsbase);
         return NULL;
