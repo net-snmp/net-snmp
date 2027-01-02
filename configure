@@ -31022,8 +31022,11 @@ printf '%s\n' "#define HAVE_LIBCRYPTO 1" >>confdefs.h
 	    OPENSSL_sk_num			\
 	    OPENSSL_sk_value			\
 	    OpenSSL_add_all_algorithms		\
+	    SSL_CTX_get_max_proto_version	\
+	    SSL_CTX_get_min_proto_version	\
 	    SSL_CTX_set_cookie_generate_cb	\
 	    SSL_CTX_set_max_proto_version	\
+	    SSL_CTX_set_min_proto_version	\
 	    SSL_CTX_set_num_tickets		\
 	    SSL_get0_verified_chain		\
 	    SSL_get1_peer_certificate		\

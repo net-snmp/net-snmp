@@ -1412,11 +1412,20 @@
 /* Define to 1 if you have the `DTLS_method' function. */
 #define HAVE_DTLS_METHOD 1
 
+/* Define to 1 if you have the `SSL_CTX_get_max_proto_version' function. */
+#define HAVE_SSL_CTX_GET_MAX_PROTO_VERSION 1
+
+/* Define to 1 if you have the `SSL_CTX_get_min_proto_version' function. */
+#define HAVE_SSL_CTX_GET_MIN_PROTO_VERSION 1
+
 /* Define to 1 if you have the `SSL_CTX_set_cookie_generate_cb' function. */
 #define HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB 1
 
 /* Define to 1 if you have the `SSL_CTX_set_max_proto_version' function. */
 #define HAVE_SSL_CTX_SET_MAX_PROTO_VERSION 1
+
+/* Define to 1 if you have the `SSL_CTX_set_min_proto_version' function. */
+#define HAVE_SSL_CTX_SET_MIN_PROTO_VERSION 1
 
 /* Define to 1 if you have the `SSL_CTX_set_num_tickets' function. */
 #define HAVE_SSL_CTX_SET_NUM_TICKETS 1

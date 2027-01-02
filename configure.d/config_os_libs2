@@ -347,10 +347,16 @@ if test "x$tryopenssl" != "xno" -a "x$tryopenssl" != "xinternal"; then
 	    [Define to 1 if you have the `OPENSSL_sk_value' function.])
 	AH_TEMPLATE([HAVE_OPENSSL_ADD_ALL_ALGORITHMS],
 	    [Define to 1 if you have the `OpenSSL_add_all_algorithms' function.])
+	AH_TEMPLATE([HAVE_SSL_CTX_GET_MAX_PROTO_VERSION],
+	    [Define to 1 if you have the `SSL_CTX_get_max_proto_version' function.])
+	AH_TEMPLATE([HAVE_SSL_CTX_GET_MIN_PROTO_VERSION],
+	    [Define to 1 if you have the `SSL_CTX_get_min_proto_version' function.])
 	AH_TEMPLATE([HAVE_SSL_CTX_SET_COOKIE_GENERATE_CB],
 	    [Define to 1 if you have the `SSL_CTX_set_cookie_generate_cb' function.])
 	AH_TEMPLATE([HAVE_SSL_CTX_SET_MAX_PROTO_VERSION],
 	    [Define to 1 if you have the `SSL_CTX_set_max_proto_version' function.])
+	AH_TEMPLATE([HAVE_SSL_CTX_SET_MIN_PROTO_VERSION],
+	    [Define to 1 if you have the `SSL_CTX_set_min_proto_version' function.])
 	AH_TEMPLATE([HAVE_SSL_CTX_SET_NUM_TICKETS],
 	    [Define to 1 if you have the `SSL_CTX_set_num_tickets' function.])
 	AH_TEMPLATE([HAVE_SSL_GET0_VERIFIED_CHAIN],
@@ -397,8 +403,11 @@ if test "x$tryopenssl" != "xno" -a "x$tryopenssl" != "xinternal"; then
 	    OPENSSL_sk_num			\
 	    OPENSSL_sk_value			\
 	    OpenSSL_add_all_algorithms		\
+	    SSL_CTX_get_max_proto_version	\
+	    SSL_CTX_get_min_proto_version	\
 	    SSL_CTX_set_cookie_generate_cb	\
 	    SSL_CTX_set_max_proto_version	\
+	    SSL_CTX_set_min_proto_version	\
 	    SSL_CTX_set_num_tickets		\
 	    SSL_get0_verified_chain		\
 	    SSL_get1_peer_certificate		\
