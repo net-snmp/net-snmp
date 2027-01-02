@@ -34,6 +34,7 @@
 #include <net-snmp/types.h>
 #include <net-snmp/output_api.h>
 
+#include <net-snmp/library/large_fd_set.h>
 #include <net-snmp/library/snmp_transport.h>
 #include <net-snmp/library/snmpSocketBaseDomain.h>
 
@@ -175,6 +176,135 @@ _tcpbase_send_accepted(netsnmp_transport *t, const void *buf,
         remaining -= rc;
     }
     return size;
+}
+
+static int
+_tcpbase_last_err(void)
+{
+#if defined(WIN32) && !defined(cygwin)
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+static void
+_tcpbase_set_err(int err)
+{
+#if defined(WIN32) && !defined(cygwin)
+    WSASetLastError(err);
+#else
+    errno = err;
+#endif
+}
+
+/*
+ * Connect a blocking TCP socket via non-blocking connect() + select() +
+ * SO_ERROR, then restore blocking mode. On OpenBSD 7.9, a blocking connect()
+ * over loopback can sleep forever in WCHAN=netcon due to a lost wakeup in
+ * sosleep_nsec() with the shared net lock (fixed in OpenBSD
+ * sys/kern/uipc_socket2.c rev 1.189). Passing a NULL timeout to select()
+ * preserves the OS connect timeout. Preserves the socket error on failure.
+ */
+int
+netsnmp_tcpbase_connect(NETSNMP_SOCKET sock, const struct sockaddr *addr,
+                        socklen_t addrlen)
+{
+    int rc, err = 0;
+
+    if (!NETSNMP_IS_VALID_SOCKET(sock)) {
+#if defined(WIN32) && !defined(cygwin)
+        _tcpbase_set_err(WSAENOTSOCK);
+#else
+        _tcpbase_set_err(EBADF);
+#endif
+        return -1;
+    }
+
+    if (netsnmp_set_non_blocking_mode(sock, 1) < 0)
+        return -1;
+
+    rc = connect(sock, addr, addrlen);
+    if (rc < 0) {
+        err = _tcpbase_last_err();
+#if defined(WIN32) && !defined(cygwin)
+        if (err == WSAEWOULDBLOCK || err == WSAEINTR) {
+            netsnmp_large_fd_set wfds, efds;
+#else
+        if (err == EINPROGRESS || err == EINTR) {
+            netsnmp_large_fd_set wfds;
+#endif
+            socklen_t errlen = sizeof(err);
+
+            err = 0;
+            netsnmp_large_fd_set_init(&wfds, FD_SETSIZE);
+#if defined(WIN32) && !defined(cygwin)
+            netsnmp_large_fd_set_init(&efds, FD_SETSIZE);
+#endif
+            do {
+                NETSNMP_LARGE_FD_ZERO(&wfds);
+                NETSNMP_LARGE_FD_SET(sock, &wfds);
+#if defined(WIN32) && !defined(cygwin)
+                NETSNMP_LARGE_FD_ZERO(&efds);
+                NETSNMP_LARGE_FD_SET(sock, &efds);
+                if (!NETSNMP_LARGE_FD_ISSET(sock, &wfds) ||
+                    !NETSNMP_LARGE_FD_ISSET(sock, &efds)) {
+                    rc = -1;
+                    err = WSA_NOT_ENOUGH_MEMORY;
+                    break;
+                }
+                rc = netsnmp_large_fd_set_select(0, NULL, &wfds, &efds, NULL);
+#else
+                if (!NETSNMP_LARGE_FD_ISSET(sock, &wfds)) {
+                    rc = -1;
+                    err = ENOMEM;
+                    break;
+                }
+                rc = netsnmp_large_fd_set_select(sock + 1, NULL, &wfds, NULL,
+                                                 NULL);
+#endif
+                if (rc < 0)
+                    err = _tcpbase_last_err();
+            } while (rc < 0 &&
+#if defined(WIN32) && !defined(cygwin)
+                     err == WSAEINTR
+#else
+                     err == EINTR
+#endif
+            );
+
+            if (rc > 0) {
+                err = 0;
+                if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (void *)&err,
+                               &errlen) != 0)
+                    err = _tcpbase_last_err();
+#if defined(WIN32) && !defined(cygwin)
+                else if (err == 0 && !NETSNMP_LARGE_FD_ISSET(sock, &wfds))
+                    err = WSAECONNREFUSED;
+#endif
+            } else if (rc == 0) {
+#if defined(WIN32) && !defined(cygwin)
+                err = WSAETIMEDOUT;
+#else
+                err = ETIMEDOUT;
+#endif
+            }
+            netsnmp_large_fd_set_cleanup(&wfds);
+#if defined(WIN32) && !defined(cygwin)
+            netsnmp_large_fd_set_cleanup(&efds);
+#endif
+        }
+        if (err != 0) {
+            (void)netsnmp_set_non_blocking_mode(sock, 0);
+            _tcpbase_set_err(err);
+            return -1;
+        }
+    }
+
+    if (netsnmp_set_non_blocking_mode(sock, 0) < 0)
+        return -1;
+
+    return 0;
 }
 
 /*

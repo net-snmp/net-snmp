@@ -282,13 +282,14 @@ netsnmp_tcp_transport(const struct netsnmp_ep *ep, int local)
             goto err;
 
         /*
-         * This is a client-type session, so attempt to connect to the far
-         * end.  We don't go non-blocking here because it's not obvious what
-         * you'd then do if you tried to do snmp_sends before the connection
-         * had completed.  So this can block.
+         * This is a client-type session, so wait for the connection to the far
+         * end to complete and leave the socket in blocking mode. Use
+         * netsnmp_tcpbase_connect() rather than a blocking connect() call so
+         * OpenBSD 7.9 does not hit the sosleep_nsec() lost wakeup on loopback.
          */
 
-        rc = connect(t->sock, (const struct sockaddr *)addr, sizeof(*addr));
+        rc = netsnmp_tcpbase_connect(t->sock, (const struct sockaddr *)addr,
+                                     sizeof(*addr));
         if (rc < 0)
             goto err;
 

@@ -14,6 +14,9 @@ extern          "C" {
                              void **opaque, int *olength);
     int netsnmp_tcpbase_send(netsnmp_transport *t, const void *buf, int size,
                              void **opaque, int *olength);
+    int netsnmp_tcpbase_connect(NETSNMP_SOCKET sock,
+                                const struct sockaddr *addr,
+                                socklen_t addrlen);
     int netsnmp_tcpbase_set_accepted_nonblocking(NETSNMP_SOCKET newsock,
                                                  void *data,
                                                  const char *dbg_token);

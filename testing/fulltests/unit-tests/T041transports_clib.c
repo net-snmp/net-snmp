@@ -20,6 +20,9 @@
 #ifdef NETSNMP_TRANSPORT_UNIX_DOMAIN
 #include <net-snmp/library/snmpSocketBaseDomain.h>
 #endif
+#ifdef HAVE_FCNTL_H
+#include <fcntl.h>
+#endif
 #ifdef HAVE_SIGNAL_H
 #include <signal.h>
 #endif
@@ -532,8 +535,62 @@ run_t041(void)
                    "non-blocking TCP listener f_accept preserves EAGAIN");
                 if (NETSNMP_IS_VALID_SOCKET(nb_fd))
                     close(nb_fd);
-                tcp_lis->f_close(tcp_lis);
-                netsnmp_transport_free(tcp_lis);
+                {
+                    struct sockaddr_in sin;
+                    socklen_t sinlen = sizeof(sin);
+                    char spec[64];
+                    netsnmp_transport *tcp_cli;
+                    int fl = -1;
+
+                    if (getsockname(tcp_lis->sock, (struct sockaddr *)&sin,
+                                    &sinlen) == 0) {
+                        snprintf(spec, sizeof(spec), "tcp:127.0.0.1:%u",
+                                 (unsigned)ntohs(sin.sin_port));
+                        tcp_cli = netsnmp_tdomain_transport(spec, 0, "tcp");
+                        if (tcp_cli)
+#ifdef HAVE_FCNTL_H
+                            fl = fcntl(tcp_cli->sock, F_GETFL, 0);
+                        OK(tcp_cli != NULL && fl >= 0 && !(fl & O_NONBLOCK),
+                           "TCP client connect succeeds and restores blocking mode");
+#else
+                            fl = 0;
+                        OK(tcp_cli != NULL && fl == 0,
+                           "TCP client connect succeeds");
+#endif
+                        if (tcp_cli) {
+                            netsnmp_large_fd_set rfds;
+                            struct timeval tv = { 1, 0 };
+
+                            netsnmp_large_fd_set_init(&rfds, FD_SETSIZE);
+                            NETSNMP_LARGE_FD_SET(tcp_lis->sock, &rfds);
+                            if (netsnmp_large_fd_set_select(tcp_lis->sock + 1,
+                                                            &rfds, NULL, NULL,
+                                                            &tv) > 0) {
+                                nb_fd = tcp_lis->f_accept(tcp_lis);
+                                if (NETSNMP_IS_VALID_SOCKET(nb_fd))
+                                    close(nb_fd);
+                            }
+                            netsnmp_large_fd_set_cleanup(&rfds);
+                            tcp_cli->f_close(tcp_cli);
+                            netsnmp_transport_free(tcp_cli);
+                        }
+                        tcp_lis->f_close(tcp_lis);
+                        netsnmp_transport_free(tcp_lis);
+                        tcp_lis = NULL;
+                        errno = 0;
+                        tcp_cli = netsnmp_tdomain_transport(spec, 0, "tcp");
+                        OK(tcp_cli == NULL && errno == ECONNREFUSED,
+                           "TCP client connect to closed port fails with ECONNREFUSED");
+                        if (tcp_cli) {
+                            tcp_cli->f_close(tcp_cli);
+                            netsnmp_transport_free(tcp_cli);
+                        }
+                    }
+                }
+                if (tcp_lis) {
+                    tcp_lis->f_close(tcp_lis);
+                    netsnmp_transport_free(tcp_lis);
+                }
             }
         }
 #endif
@@ -555,8 +612,62 @@ run_t041(void)
                    "non-blocking TCPv6 listener f_accept preserves EAGAIN");
                 if (NETSNMP_IS_VALID_SOCKET(nb_fd))
                     close(nb_fd);
-                tcp6_lis->f_close(tcp6_lis);
-                netsnmp_transport_free(tcp6_lis);
+                {
+                    struct sockaddr_in6 sin6;
+                    socklen_t sin6len = sizeof(sin6);
+                    char spec[64];
+                    netsnmp_transport *tcp6_cli;
+                    int fl = -1;
+
+                    if (getsockname(tcp6_lis->sock, (struct sockaddr *)&sin6,
+                                    &sin6len) == 0) {
+                        snprintf(spec, sizeof(spec), "tcp6:[::1]:%u",
+                                 (unsigned)ntohs(sin6.sin6_port));
+                        tcp6_cli = netsnmp_tdomain_transport(spec, 0, "tcp6");
+                        if (tcp6_cli)
+#ifdef HAVE_FCNTL_H
+                            fl = fcntl(tcp6_cli->sock, F_GETFL, 0);
+                        OK(tcp6_cli != NULL && fl >= 0 && !(fl & O_NONBLOCK),
+                           "TCPv6 client connect succeeds and restores blocking mode");
+#else
+                            fl = 0;
+                        OK(tcp6_cli != NULL && fl == 0,
+                           "TCPv6 client connect succeeds");
+#endif
+                        if (tcp6_cli) {
+                            netsnmp_large_fd_set rfds;
+                            struct timeval tv = { 1, 0 };
+
+                            netsnmp_large_fd_set_init(&rfds, FD_SETSIZE);
+                            NETSNMP_LARGE_FD_SET(tcp6_lis->sock, &rfds);
+                            if (netsnmp_large_fd_set_select(tcp6_lis->sock + 1,
+                                                            &rfds, NULL, NULL,
+                                                            &tv) > 0) {
+                                nb_fd = tcp6_lis->f_accept(tcp6_lis);
+                                if (NETSNMP_IS_VALID_SOCKET(nb_fd))
+                                    close(nb_fd);
+                            }
+                            netsnmp_large_fd_set_cleanup(&rfds);
+                            tcp6_cli->f_close(tcp6_cli);
+                            netsnmp_transport_free(tcp6_cli);
+                        }
+                        tcp6_lis->f_close(tcp6_lis);
+                        netsnmp_transport_free(tcp6_lis);
+                        tcp6_lis = NULL;
+                        errno = 0;
+                        tcp6_cli = netsnmp_tdomain_transport(spec, 0, "tcp6");
+                        OK(tcp6_cli == NULL && errno == ECONNREFUSED,
+                           "TCPv6 client connect to closed port fails with ECONNREFUSED");
+                        if (tcp6_cli) {
+                            tcp6_cli->f_close(tcp6_cli);
+                            netsnmp_transport_free(tcp6_cli);
+                        }
+                    }
+                }
+                if (tcp6_lis) {
+                    tcp6_lis->f_close(tcp6_lis);
+                    netsnmp_transport_free(tcp6_lis);
+                }
             } else {
                 OK(1,
                    "non-blocking TCPv6 listener f_accept # SKIP IPv6 loopback unavailable");
