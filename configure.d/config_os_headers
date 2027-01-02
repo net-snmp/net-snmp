@@ -49,6 +49,7 @@ AC_CHECK_HEADERS([crt_externs.h                        ] dnl
                  [limits.h         locale.h            ] dnl
                  [mach-o/dyld.h                        ] dnl
                  [sys/file.h       sys/ioctl.h         ] dnl
+                 [sys/random.h                         ] dnl
                  [sys/sockio.h     sys/stat.h          ] dnl
                  [sys/systemcfg.h  sys/systeminfo.h    ] dnl
                  [sys/times.h      sys/uio.h           ] dnl
