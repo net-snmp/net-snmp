@@ -203,12 +203,17 @@ HIGH:!AES128\-SHA
 .RE
 .IP
 The default value is whatever openssl itself was configured with.
-.IP "tlsMinVersion STRING"
-The function sets the minimum supported TLS protocol version. 
-OPTION can be one of < tls1 | tls1_1| tls1_2 | tls1_3 >.
-.IP "tlsMaxVersion STRING"
-The function sets the maximum supported TLS protocol version. 
-OPTION can be one of < tls1 | tls1_1| tls1_2 | tls1_3 >.
+.IP "[snmp] tlsMinVersion STRING"
+This token sets the oldest TLS and DTLS protocol version that is accepted.
+STRING can be one of < tls1 | tls1_1 | tls1_2 | tls1_3 >. The default is
+tls1_2. For DTLS, tls1 and tls1_1 both select DTLS 1.0. With tls1_3, DTLS can
+only be used if Net-SNMP has been built with a version of OpenSSL that
+supports DTLS 1.3, and only by clients: DTLS servers are currently limited to
+DTLS 1.2.
+.IP "[snmp] tlsMaxVersion STRING"
+This token sets the newest TLS and DTLS protocol version that is accepted.
+STRING can be one of < tls1 | tls1_1 | tls1_2 | tls1_3 >. The default is
+tls1_3, or the newest version that is supported.
 .IP "[snmp] x509CRLFile"
 If you are using a Certificate Authority (CA) that publishes a
 Certificate Revocation List (CRL) then this token can be used to

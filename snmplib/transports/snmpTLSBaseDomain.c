@@ -766,69 +766,110 @@ _load_trusted_certs(SSL_CTX *the_ctx) {
 #define TLS1_3_VERSION 0x304
 #endif
 
-int _sslctx_set_tls_version(SSL_CTX *the_ctx)
+/*
+ * Without datagram memory BIO, the DTLS/UDP transport passes DTLS records to
+ * and from OpenSSL through stream-oriented memory BIOs and sends all pending
+ * records in a single UDP datagram. That works for DTLS 1.2 but not for DTLS
+ * 1.3. Hence restrict DTLS to version 1.2 or older if no datagram memory BIO is
+ * available. Datagram memory BIOs are available in all OpenSSL versions that
+ * support DTLS 1.3.
+ */
+#if defined(HAVE_BIO_S_DGRAM_MEM) && defined(DTLS1_3_VERSION)
+#define NETSNMP_DTLS_MAX_VERSION DTLS1_3_VERSION
+#elif defined(DTLS1_2_VERSION)
+#define NETSNMP_DTLS_MAX_VERSION DTLS1_2_VERSION
+#endif
+
+#ifdef NETSNMP_HAVE_SET_PROTO_VERSION
+/**
+ * Convert a tlsMinVersion or tlsMaxVersion value into an OpenSSL version.
+ *
+ * DTLS 1.0 is based on TLS 1.1 and there is no DTLS version 1.1. Hence "tls1"
+ * and "tls1_1" both select DTLS 1.0 for the DTLS transport.
+ *
+ * @param[in] name    Value from the configuration file.
+ * @param[in] is_dtls Whether to return a DTLS or a TLS version.
+ *
+ * @return the version, 0 if the name has not been recognized or -1 if
+ *   this version is not supported.
+ */
+static int
+_tls_version_from_name(const char *name, int is_dtls)
 {
-#ifdef SSL_CTX_set_min_proto_version
-    const char   *tlsMinVersion;
-    const char   *tlsMaxVersion;
-    int          tlsVersion;
+    if (is_dtls) {
+#ifdef NETSNMP_DTLS_MAX_VERSION
+        if (strcmp("tls1", name) == 0 || strcmp("tls1_1", name) == 0)
+            return DTLS1_VERSION;
+        if (strcmp("tls1_2", name) == 0)
+            return DTLS1_2_VERSION;
+        if (strcmp("tls1_3", name) == 0)
+            return NETSNMP_DTLS_MAX_VERSION == DTLS1_2_VERSION ? -1 :
+                NETSNMP_DTLS_MAX_VERSION;
+#endif
+        return 0;
+    }
+    if (strcmp("tls1", name) == 0)
+        return TLS1_VERSION;
+    if (strcmp("tls1_1", name) == 0)
+        return TLS1_1_VERSION;
+    if (strcmp("tls1_2", name) == 0)
+        return TLS1_2_VERSION;
+    if (strcmp("tls1_3", name) == 0)
+        return TLS1_3_VERSION;
+    return 0;
+}
+#endif
 
-    tlsVersion = TLS1_2_VERSION;
-    tlsMinVersion = "tls1_2";
-    tlsMinVersion = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
-                                          NETSNMP_DS_LIB_TLS_MIN_VERSION);
-    if (NULL != tlsMinVersion) {
-        if (strcmp("tls1",tlsMinVersion) == 0) {
-           tlsVersion = TLS1_VERSION;
-        }
-        else if (strcmp("tls1_1",tlsMinVersion) == 0) {
-           tlsVersion = TLS1_1_VERSION;
-        }
-        else if (strcmp("tls1_2",tlsMinVersion) == 0) {
-           tlsVersion = TLS1_2_VERSION;
-        }
-        else if (strcmp("tls1_3",tlsMinVersion) == 0) {
-           tlsVersion = TLS1_3_VERSION;
-        }
-        else {
+/*
+ * Apply tlsMinVersion and tlsMaxVersion to an SSL context. If these have not
+ * been configured, do not accept any version older than (D)TLS 1.2.
+ */
+static int
+_sslctx_set_tls_version(SSL_CTX *the_ctx, int is_dtls)
+{
+#ifdef NETSNMP_HAVE_SET_PROTO_VERSION
+    const char   *name;
+    int           min_version = TLS1_2_VERSION;
+    int           max_version = TLS1_3_VERSION;
+
+    if (is_dtls) {
+#ifdef NETSNMP_DTLS_MAX_VERSION
+        min_version = DTLS1_2_VERSION;
+        max_version = NETSNMP_DTLS_MAX_VERSION;
+#else
+        return 1;
+#endif
+    }
+
+    name = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                 NETSNMP_DS_LIB_TLS_MIN_VERSION);
+    if (name) {
+        min_version = _tls_version_from_name(name, is_dtls);
+        if (min_version == 0)
             LOGANDDIE("Invalid tlsMinVersion value");
-        }
+        if (min_version < 0)
+            LOGANDDIE("tlsMinVersion is not supported for DTLS");
     }
-    if (1 == SSL_CTX_set_min_proto_version(the_ctx, tlsVersion)) {
-        DEBUGMSGTL(("sslctx", "Set tlsMinVersion to '%s'\n", tlsMinVersion));
-    }
-    else {
+    if (SSL_CTX_set_min_proto_version(the_ctx, min_version) != 1)
         LOGANDDIE("Set tlsMinVersion failed");
-    }
+    DEBUGMSGTL(("sslctx", "Set tlsMinVersion to 0x%x\n",
+                (unsigned)min_version));
 
-    tlsVersion = TLS1_3_VERSION;
-    tlsMaxVersion = "tls1_3";
-    tlsMaxVersion = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
-                                          NETSNMP_DS_LIB_TLS_MAX_VERSION);
-    if (NULL != tlsMaxVersion) {
-        if (strcmp("tls1",tlsMaxVersion) == 0) {
-            tlsVersion = TLS1_VERSION;
-        }
-        else if (strcmp("tls1_1",tlsMaxVersion) == 0) {
-            tlsVersion = TLS1_1_VERSION;
-        }
-        else if (strcmp("tls1_2",tlsMaxVersion) == 0) {
-            tlsVersion = TLS1_2_VERSION;
-        }
-        else if (strcmp("tls1_3",tlsMaxVersion) == 0) {
-            tlsVersion = TLS1_3_VERSION;
-        }
-        else {
+    name = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
+                                 NETSNMP_DS_LIB_TLS_MAX_VERSION);
+    if (name) {
+        int version = _tls_version_from_name(name, is_dtls);
+
+        if (version == 0)
             LOGANDDIE("Invalid tlsMaxVersion value");
-        }
+        /* If version < 0, keep the newest version that is supported. */
+        if (version > 0)
+            max_version = version;
     }
-
-    if (1 == SSL_CTX_set_max_proto_version(the_ctx, tlsVersion)) {
-        DEBUGMSGTL(("sslctx", "Set tlsMaxVersion to '%s'\n", tlsMaxVersion));
-    }
-    else {
+    if (SSL_CTX_set_max_proto_version(the_ctx, max_version) != 1)
         LOGANDDIE("Set tlsMaxVersion failed");
-    }
+    DEBUGMSGTL(("sslctx", "Set tlsMaxVersion to 0x%x\n",
+                (unsigned)max_version));
 #endif
 
     return 1;
@@ -871,31 +912,16 @@ _sslctx_common_setup(SSL_CTX *the_ctx, _netsnmpTLSBaseData *tlsbase) {
     method = SSL_CTX_get_ssl_method(the_ctx);
     if ((method == TLS_method() || method == TLS_client_method() ||
          method == TLS_server_method()) &&
-        _sslctx_set_tls_version(the_ctx) == 0) {
+        _sslctx_set_tls_version(the_ctx, 0) == 0) {
         SSL_CTX_free(the_ctx);
         return NULL;
     }
-#if !defined(HAVE_BIO_S_DGRAM_MEM) && \
-    ((defined(HAVE_SSL_CTX_SET_MAX_PROTO_VERSION) && \
-      (!defined(OPENSSL_VERSION_NUMBER) || \
-       OPENSSL_VERSION_NUMBER >= 0x10100000L)) || \
-     defined(SSL_CTX_set_max_proto_version)) && \
-    defined(DTLS1_2_VERSION)
-    /*
-     * Without datagram memory BIO, the DTLS/UDP transport passes DTLS records
-     * to and from OpenSSL through stream-oriented memory BIOs and sends all
-     * pending records in a single UDP datagram. That works for DTLS 1.2 but
-     * not for DTLS 1.3. Hence restrict DTLS to version 1.2 or older if no
-     * datagram memory BIO is available. Datagram memory BIOs are available
-     * in all OpenSSL versions that support DTLS 1.3.
-     */
     if ((method == DTLS_method() || method == DTLS_client_method() ||
          method == DTLS_server_method()) &&
-        SSL_CTX_set_max_proto_version(the_ctx, DTLS1_2_VERSION) != 1) {
+        _sslctx_set_tls_version(the_ctx, 1) == 0) {
         SSL_CTX_free(the_ctx);
-        LOGANDDIE("failed to set the maximum DTLS version");
+        return NULL;
     }
-#endif
 
     cipherList = netsnmp_ds_get_string(NETSNMP_DS_LIBRARY_ID,
                                        NETSNMP_DS_LIB_TLS_ALGORITMS);

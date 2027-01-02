@@ -19,6 +19,25 @@ extern "C" {
 #include "openssl/err.h"
 
 /*
+ * Whether the minimum and maximum protocol version of an SSL_CTX can be set and
+ * queried. Depending on the TLS library, these are functions or macros.
+ */
+#if defined(SSL_CTX_set_min_proto_version) || \
+    (defined(HAVE_SSL_CTX_SET_MIN_PROTO_VERSION) && \
+     defined(HAVE_SSL_CTX_SET_MAX_PROTO_VERSION) && \
+     (!defined(OPENSSL_VERSION_NUMBER) || \
+      OPENSSL_VERSION_NUMBER >= 0x10100000L))
+#define NETSNMP_HAVE_SET_PROTO_VERSION 1
+#endif
+#if defined(SSL_CTX_get_min_proto_version) || \
+    (defined(HAVE_SSL_CTX_GET_MIN_PROTO_VERSION) && \
+     defined(HAVE_SSL_CTX_GET_MAX_PROTO_VERSION) && \
+     (!defined(OPENSSL_VERSION_NUMBER) || \
+      OPENSSL_VERSION_NUMBER >= 0x10100000L))
+#define NETSNMP_HAVE_GET_PROTO_VERSION 1
+#endif
+
+/*
  * Prototypes
  */
 
