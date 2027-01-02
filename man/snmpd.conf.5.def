@@ -213,7 +213,8 @@ DTLS 1.2.
 .IP "[snmp] tlsMaxVersion STRING"
 This token sets the newest TLS and DTLS protocol version that is accepted.
 STRING can be one of < tls1 | tls1_1 | tls1_2 | tls1_3 >. The default is
-tls1_3, or the newest version that is supported.
+tls1_3, or the newest version that is supported. It must not be older than
+tlsMinVersion.
 .IP "[snmp] x509CRLFile"
 If you are using a Certificate Authority (CA) that publishes a
 Certificate Revocation List (CRL) then this token can be used to

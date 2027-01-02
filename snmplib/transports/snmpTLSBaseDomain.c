@@ -866,6 +866,9 @@ _sslctx_set_tls_version(SSL_CTX *the_ctx, int is_dtls)
         if (version > 0)
             max_version = version;
     }
+    /* DTLS version numbers decrease and TLS version numbers increase. */
+    if (is_dtls ? min_version < max_version : min_version > max_version)
+        LOGANDDIE("tlsMinVersion is newer than tlsMaxVersion");
     if (SSL_CTX_set_max_proto_version(the_ctx, max_version) != 1)
         LOGANDDIE("Set tlsMaxVersion failed");
     DEBUGMSGTL(("sslctx", "Set tlsMaxVersion to 0x%x\n",
