@@ -667,6 +667,7 @@ int main(int argc, char **argv)
 
     snmp_close(ss);
     netsnmp_cleanup_session(&session);
+    snmp_shutdown(NETSNMP_APPLICATION_CONFIG_TYPE);
     SOCK_CLEANUP;
     return 0;
 }

@@ -407,6 +407,7 @@ main(int argc, char *argv[])
     exit_code = 0;
 
 out:
+    snmp_shutdown(NETSNMP_APPLICATION_CONFIG_TYPE);
     SOCK_CLEANUP;
     return exit_code;
 }
