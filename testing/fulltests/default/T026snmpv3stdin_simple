@@ -1,0 +1,31 @@
+#!/bin/sh
+
+. ../support/simple_eval_tools.sh
+
+HEADER SNMPv3 pass phrases from redirected standard input
+
+SKIPIFNOT NETSNMP_CAN_DO_CRYPTO
+SKIPIFNOT NETSNMP_ENABLE_SCAPI_AUTHPRIV
+SKIPIFNOT HAVE_AES_CFB128_ENCRYPT
+
+CONFIGAGENT createUser stdinuser SHA stdin_test_auth AES stdin_test_priv
+CONFIGAGENT rouser stdinuser priv
+
+STARTAGENT
+
+ARGS="-v 3 -u stdinuser -l authPriv -a SHA -x AES"
+TARGET="$SNMP_TRANSPORT_SPEC:$SNMP_TEST_DEST$SNMP_SNMPD_PORT .1.3.6.1.2.1.1.3.0"
+CAPTURE "snmpget -On $SNMP_FLAGS $ARGS --priv-passphrase-stdin --auth-passphrase-stdin $TARGET" <<EOF
+stdin_test_priv
+stdin_test_auth
+EOF
+CHECK ".1.3.6.1.2.1.1.3.0 = Timeticks:"
+
+STOPAGENT
+
+CAPTURE "snmpget --auth-passphrase-stdin --priv-passphrase-stdin -V" <<EOF
+stdin_test_auth
+EOF
+CHECK "Cannot read pass phrase from standard input"
+
+FINISHED

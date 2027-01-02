@@ -19,6 +19,9 @@
 
 #include <net-snmp/net-snmp-config.h>
 #include <errno.h>
+#ifdef _WIN32
+#include <io.h>
+#endif
 
 #ifdef HAVE_LIMITS_H
 #include <limits.h>
@@ -134,6 +137,10 @@ snmp_parse_args_descriptions(FILE * outf)
     fprintf(outf, "  -x PROTOCOL\t\tset privacy protocol (DES)\n");
 #endif
     fprintf(outf, "  -X PASSPHRASE\t\tset privacy protocol pass phrase\n");
+#ifdef NETSNMP_SECMOD_USM
+    fprintf(outf, "  --auth-passphrase-stdin  read authentication pass phrase from stdin\n");
+    fprintf(outf, "  --priv-passphrase-stdin  read privacy pass phrase from stdin\n");
+#endif
     fprintf(outf,
             "  -Z BOOTS,TIME\t\tset destination engine boots/time\n");
     fprintf(outf, "General communication options\n");
@@ -204,6 +211,49 @@ handle_long_opt(const char *myoptarg)
     free(cp);
 }
 
+#ifdef NETSNMP_SECMOD_USM
+/* Read one line from a pipe or file. Never prompt with terminal echo on. */
+static int
+read_passphrase_stdin(char **passphrase)
+{
+    char           *buf;
+    size_t          len = 0;
+    int             ch;
+
+#ifdef _WIN32
+    if (_fileno(stdin) < 0 || _isatty(_fileno(stdin)))
+#else
+    if (fileno(stdin) < 0 || isatty(fileno(stdin)))
+#endif
+        return -1;
+
+    /* Allow an extra CR before the newline, plus the terminating NUL. */
+    buf = malloc(SNMP_MAXBUF + 2);
+    if (!buf)
+        return -1;
+
+    while ((ch = getc(stdin)) != EOF && ch != '\n') {
+        if (ch == '\0' || len == SNMP_MAXBUF + 1)
+            goto error;
+        buf[len++] = ch;
+    }
+    if (ch == '\n' && len && buf[len - 1] == '\r')
+        --len;
+    if (ferror(stdin) || !len || len > SNMP_MAXBUF)
+        goto error;
+    buf[len] = '\0';
+
+    if (*passphrase)
+        free_zero(*passphrase, strlen(*passphrase));
+    *passphrase = buf;
+    return 0;
+
+error:
+    free_zero(buf, len);
+    return -1;
+}
+#endif
+
 int
 netsnmp_parse_args(int argc,
                    char **argv,
@@ -266,6 +316,21 @@ netsnmp_parse_args(int argc,
                 goto out;
             }
 
+#ifdef NETSNMP_SECMOD_USM
+            if (strcasecmp(optarg, "auth-passphrase-stdin") == 0 ||
+                strcasecmp(optarg, "priv-passphrase-stdin") == 0) {
+                char **phrase = strcasecmp(optarg, "auth-passphrase-stdin")
+                                ? &Xpsz : &Apsz;
+
+                if (read_passphrase_stdin(phrase) < 0) {
+                    fprintf(stderr,
+                            "Cannot read pass phrase from standard input.\n");
+                    ret = NETSNMP_PARSE_ARGS_ERROR;
+                    goto out;
+                }
+                break;
+            }
+#endif
             handle_long_opt(optarg);
             break;
 
