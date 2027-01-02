@@ -2098,9 +2098,9 @@ void netsnmp_cleanup_session(netsnmp_session *s)
     free(s->securityEngineID);
     free(s->securityName);
     free(s->securityAuthProto);
-    free(s->securityAuthLocalKey);
+    free_zero(s->securityAuthLocalKey, s->securityAuthLocalKeyLen);
     free(s->securityPrivProto);
-    free(s->securityPrivLocalKey);
+    free_zero(s->securityPrivLocalKey, s->securityPrivLocalKeyLen);
     free(s->paramName);
 #ifndef NETSNMP_NO_TRAP_STATS
     free(s->trap_stats);
@@ -2109,7 +2109,7 @@ void netsnmp_cleanup_session(netsnmp_session *s)
     usm_free_user(s->sessUser);
 #endif /* NETSNMP_SECMOD_USM */
     netsnmp_free_transport_config(s->transport_configuration);
-    memset(s, 0, sizeof(*s));
+    netsnmp_memzero(s, sizeof(*s));
 }
 
 /*

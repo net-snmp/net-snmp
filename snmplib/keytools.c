@@ -233,7 +233,8 @@ generate_Ku(const oid * hashtype, u_int hashtype_len,
             rval = !MD5_Update(&cmd5, buf, USM_LENGTH_KU_HASHBLOCK);
         }
         if (rval != 0) {
-            return SNMPERR_USM_ENCRYPTIONERROR;
+            rval = SNMPERR_USM_ENCRYPTIONERROR;
+            goto generate_Ku_quit;
         }
 #elif defined(NETSNMP_USE_INTERNAL_MD5)
         if (MDupdate(&MD, buf, USM_LENGTH_KU_HASHBLOCK * 8)) {
@@ -265,8 +266,10 @@ generate_Ku(const oid * hashtype, u_int hashtype_len,
         MD5_Final(Ku, &cmd5);
     }
     ret = sc_get_properlength(hashtype, hashtype_len);
-    if (ret == SNMPERR_GENERR)
-        return SNMPERR_GENERR;
+    if (ret == SNMPERR_GENERR) {
+        rval = SNMPERR_GENERR;
+        goto generate_Ku_quit;
+    }
     *kulen = ret;
 #elif defined(NETSNMP_USE_INTERNAL_MD5)
     if (MDupdate(&MD, buf, 0)) {
@@ -274,8 +277,10 @@ generate_Ku(const oid * hashtype, u_int hashtype_len,
         goto md5_fin;
     }
     ret = sc_get_properlength(hashtype, hashtype_len);
-    if (ret == SNMPERR_GENERR)
-        return SNMPERR_GENERR;
+    if (ret == SNMPERR_GENERR) {
+        rval = SNMPERR_GENERR;
+        goto md5_fin;
+    }
     *kulen = ret;
     MDget(&MD, Ku, *kulen);
   md5_fin:
@@ -305,6 +310,9 @@ generate_Ku(const oid * hashtype, u_int hashtype_len,
         free(ctx);
 #endif
     }
+#elif defined(NETSNMP_USE_INTERNAL_CRYPTO)
+    netsnmp_memzero(&csha1, sizeof(csha1));
+    netsnmp_memzero(&cmd5, sizeof(cmd5));
 #endif
     return rval;
 
@@ -463,6 +471,7 @@ generate_kul(const oid * hashtype, u_int hashtype_len,
 
 
   generate_kul_quit:
+    netsnmp_memzero(buf, nbytes);
     return rval;
 
 }                               /* end generate_kul() */
@@ -494,6 +503,7 @@ _kul_extend_blumenthal(int needKeyLen, oid *hashoid, u_int hashoid_len,
     u_char newKul[USM_LENGTH_KU_HASHBLOCK];
     size_t newKulLen;
     int count, hashBits, hashBytes, authtype, i, saveLen;
+    int rval = SNMPERR_SUCCESS;
 
     DEBUGMSGTL(("usm:extend_kul", " blumenthal called\n"));
 
@@ -540,7 +550,7 @@ _kul_extend_blumenthal(int needKeyLen, oid *hashoid, u_int hashoid_len,
         rc = sc_hash_type( authtype, origKul, *origKulLen, newKul, &newKulLen);
         if (SNMPERR_SUCCESS != rc) {
             DEBUGMSGTL(("usm:extend_kul", "error from sc_hash_type\n"));
-            return SNMPERR_GENERR;
+            QUITFUN(SNMPERR_GENERR, kul_extend_blumenthal_quit);
         }
 
         copyLen = SNMP_MIN(needKeyLen, newKulLen);
@@ -557,7 +567,9 @@ _kul_extend_blumenthal(int needKeyLen, oid *hashoid, u_int hashoid_len,
                 "orig len %d, new len %" NETSNMP_PRIz "d\n",
                 saveLen, *origKulLen));
 
-    return SNMPERR_SUCCESS;
+  kul_extend_blumenthal_quit:
+    netsnmp_memzero(newKul, sizeof(newKul));
+    return rval;
 }
 #endif /* NETSNMP_DRAFT_BLUMENTHAL_AES_04 */
 
@@ -585,7 +597,7 @@ _kul_extend_reeder(int needKeyLen, oid *hashoid, u_int hashoid_len,
 {
     u_char newKu[USM_LENGTH_KU_HASHBLOCK], newKul[USM_LENGTH_KU_HASHBLOCK];
     size_t newKuLen, newKulLen, saveLen;
-    int authType, copylen;
+    int authType, copylen, rval = SNMPERR_SUCCESS;
 
     DEBUGMSGTL(("usm:extend_kul", " reeder called\n"));
 
@@ -608,7 +620,7 @@ _kul_extend_reeder(int needKeyLen, oid *hashoid, u_int hashoid_len,
          */
         if (generate_Ku(hashoid, hashoid_len, origKul, *origKulLen,
                         newKu, &newKuLen) != SNMPERR_SUCCESS)
-            return SNMPERR_GENERR;
+            QUITFUN(SNMPERR_GENERR, kul_extend_reeder_quit);
 
         /*
          * localize the new key generated from current localized key
@@ -619,7 +631,7 @@ _kul_extend_reeder(int needKeyLen, oid *hashoid, u_int hashoid_len,
         if(generate_kul(hashoid, hashoid_len, engineID, engineIDLen,
                         newKu, newKuLen, newKul,
                         &newKulLen) != SNMPERR_SUCCESS)
-            return SNMPERR_GENERR;
+            QUITFUN(SNMPERR_GENERR, kul_extend_reeder_quit);
 
         copylen = SNMP_MIN(needKeyLen, newKulLen);
         memcpy(origKul + *origKulLen, newKul, copylen);
@@ -630,7 +642,11 @@ _kul_extend_reeder(int needKeyLen, oid *hashoid, u_int hashoid_len,
     DEBUGMSGTL(("usm:extend_kul:reeder",
                 "orig len %" NETSNMP_PRIz "d, new len %" NETSNMP_PRIz "d\n",
                 saveLen, *origKulLen));
-    return SNMPERR_SUCCESS;
+
+  kul_extend_reeder_quit:
+    netsnmp_memzero(newKu, sizeof(newKu));
+    netsnmp_memzero(newKul, sizeof(newKul));
+    return rval;
 }
 #endif /* NETSNMP_DRAFT_REEDER_3DES || NETSNMP_DRAFT_BLUMENTHAL_AES_04 */
 
@@ -750,15 +766,15 @@ netsnmp_extend_kul(u_int needKeyLen, oid *hashoid, u_int hashoid_len,
     }
 
     if (SNMPERR_SUCCESS == ret) {
-        *kulBufLen = newKulLen;
         if (newKul != *kulBuf) {
-            free(*kulBuf);
+            free_zero(*kulBuf, *kulBufLen);
             *kulBuf = newKul;
         }
+        *kulBufLen = newKulLen;
     }
     else {
         if (newKul != *kulBuf)
-            free(newKul);
+            free_zero(newKul, needKeyLen);
     }
 #ifdef NETSNMP_ENABLE_TESTING_CODE
     DEBUGIF("9:usm:extend_kul") {
@@ -1408,7 +1424,7 @@ decode_keychange(const oid *hashtype, u_int hashtype_len,
         netsnmp_memzero(newkey, key_len);
     }
     netsnmp_memzero(hash, SNMP_MAXBUF);
-    SNMP_FREE(tmpbuf);
+    free_zero(tmpbuf, key_len * 2);
 
     return rval;
 

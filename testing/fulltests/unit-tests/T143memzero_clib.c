@@ -39,6 +39,10 @@
         0x66, 0x95, 0xfe, 0xbc, 0x92, 0x88, 0xe3, 0x62, 0x82, 0x23,
         0x5f, 0xc7, 0x15, 0x1f, 0x12, 0x84, 0x97, 0xb3, 0x8f, 0x3f
     };
+    static const u_char new_ku[] = {
+        0x3a, 0x51, 0xa6, 0xd7, 0x36, 0xaa, 0x34, 0x7b, 0x83, 0xdc,
+        0x4a, 0x87, 0xe3, 0xe5, 0x5e, 0xe4, 0xd6, 0x98, 0xac, 0x71
+    };
     static const u_char new_kul[] = {
         0x78, 0xe2, 0xdc, 0xce, 0x79, 0xd5, 0x94, 0x03, 0xb5, 0x8c,
         0x1b, 0xba, 0xa5, 0xbf, 0xf4, 0x63, 0x91, 0xf1, 0xcd, 0x25
@@ -50,6 +54,9 @@
         0xfa, 0xdb, 0xf8, 0x43, 0x92, 0xcb, 0x06, 0x45, 0x70, 0x51
     };
     static const char passphrase[] = "maplesyrup";
+    static const char token[] = "userSetAuthPass";
+    char old_pass[] = "maplesyrup", new_pass[] = "newsyrup", short_pass[] = "x";
+    struct usmUser *user;
     u_char from[sizeof(old_kul)], to[sizeof(new_kul)];
     u_char key[USM_LENGTH_KU_HASHBLOCK], kc[2 * sizeof(new_kul)];
     size_t key_len, kc_len;
@@ -89,5 +96,36 @@
                         &key_len) == SNMPERR_SUCCESS &&
        key_len == sizeof(new_kul) && memcmp(key, new_kul, key_len) == 0,
        "encode_keychange() and decode_keychange()");
+
+    /* Set, replace and refuse a pass phrase. */
+    user = usm_create_user();
+    OK(user != NULL, "usm_create_user()");
+    if (user) {
+        free(user->engineID);
+        user->engineID = netsnmp_memdup(engine_id, sizeof(engine_id));
+        user->engineIDLen = sizeof(engine_id);
+        free(user->authProtocol);
+        user->authProtocol = snmp_duplicate_objid(usmHMACSHA1AuthProtocol,
+                                                  USM_AUTH_PROTO_SHA_LEN);
+        user->authProtocolLen = USM_AUTH_PROTO_SHA_LEN;
+        user->flags |= USMUSER_FLAG_KEEP_MASTER_KEY;
+
+        usm_set_user_password(user, token, old_pass);
+        OK(user->authKey && user->authKeyLen == sizeof(old_kul) &&
+           memcmp(user->authKey, old_kul, sizeof(old_kul)) == 0 &&
+           user->authKeyKu && user->authKeyKuLen == sizeof(old_ku) &&
+           memcmp(user->authKeyKu, old_ku, sizeof(old_ku)) == 0,
+           "set the pass phrase");
+        usm_set_user_password(user, token, new_pass);
+        OK(user->authKey && user->authKeyLen == sizeof(new_kul) &&
+           memcmp(user->authKey, new_kul, sizeof(new_kul)) == 0 &&
+           user->authKeyKu && user->authKeyKuLen == sizeof(new_ku) &&
+           memcmp(user->authKeyKu, new_ku, sizeof(new_ku)) == 0,
+           "change the pass phrase");
+        usm_set_user_password(user, token, short_pass);
+        OK(user->authKey == NULL && user->authKeyLen == 0,
+           "a pass phrase that is too short is refused");
+        usm_free_user(user);
+    }
 }
 #endif

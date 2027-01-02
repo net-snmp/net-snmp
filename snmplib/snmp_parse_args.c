@@ -582,7 +582,8 @@ netsnmp_parse_args(int argc,
 
             default:
                 snmp_log(LOG_ERR, "Can't determine a valid SNMP version for the session\n");
-                return(NETSNMP_PARSE_ARGS_ERROR);
+                ret = NETSNMP_PARSE_ARGS_ERROR;
+                goto out;
             }
         } else {
 #ifndef NETSNMP_DISABLE_SNMPV1
@@ -626,7 +627,7 @@ netsnmp_parse_args(int argc,
             ret = NETSNMP_PARSE_ARGS_ERROR;
             goto out;
         }
-        free(Apsz);
+        free_zero(Apsz, strlen(Apsz));
         Apsz = NULL;
     }
     if (Xpsz) {
@@ -657,7 +658,7 @@ netsnmp_parse_args(int argc,
             ret = NETSNMP_PARSE_ARGS_ERROR;
             goto out;
         }
-        free(Xpsz);
+        free_zero(Xpsz, strlen(Xpsz));
         Xpsz = NULL;
     }
 #endif /* NETSNMP_SECMOD_USM */
@@ -725,8 +726,10 @@ netsnmp_parse_args(int argc,
     ret = optind;
 
 out:
-    free(Apsz);
-    free(Xpsz);
+    if (Apsz)
+        free_zero(Apsz, strlen(Apsz));
+    if (Xpsz)
+        free_zero(Xpsz, strlen(Xpsz));
     free(Cpsz);
     return ret;
 }
