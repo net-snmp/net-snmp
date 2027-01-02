@@ -172,6 +172,22 @@ snmp_parse_args_descriptions(FILE * outf)
 
 #define BUF_SIZE 512
 
+/*
+ * Returns the string to log for an option argument. -A, -X and -3 can set an
+ * SNMPv3 pass phrase or key. So can -Y and long options, but read_config.c
+ * logs the directives that these set. For an invalid option ('?'), some
+ * getopt() versions leave the argument of the previous option in optarg.
+ */
+static const char *
+loggable_optarg(int opt, const char *value)
+{
+#ifndef NETSNMP_ENABLE_TESTING_CODE
+    if (value && strchr("AX3Y-?", opt))
+        return "<hidden>";
+#endif
+    return value;
+}
+
 void
 handle_long_opt(const char *myoptarg)
 {
@@ -239,9 +255,12 @@ netsnmp_parse_args(int argc,
      * get the options 
      */
     DEBUGMSGTL(("snmp_parse_args", "starting: %d/%d\n", optind, argc));
+#ifdef NETSNMP_ENABLE_TESTING_CODE
     for (arg = 0; arg < argc; arg++) {
+        /* logs passphrases */
         DEBUGMSGTL(("snmp_parse_args", " arg %d = %s\n", arg, argv[arg]));
     }
+#endif
 
 #ifdef __linux__
     /*
@@ -253,7 +272,7 @@ netsnmp_parse_args(int argc,
 #endif
     while (optind < argc && (arg = getopt(argc, argv, Opts)) != EOF) {
         DEBUGMSGTL(("snmp_parse_args", "handling (#%d): %c (optarg %s) (sp %d)\n",
-                    optind, arg, optarg, sp));
+                    optind, arg, loggable_optarg(arg, optarg), sp));
         switch (arg) {
         case '-':
             if (strcasecmp(optarg, "help") == 0) {
