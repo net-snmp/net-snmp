@@ -83,6 +83,12 @@ if [ $rc -ne 0 ]; then
 	    done
 	fi
     done
+    for f in /tmp/snmp-unit-test-*; do
+	if [ -f "$f" ]; then
+	    echo "--- File: $f ---"
+	    sed 's/^/    /' "$f"
+	fi
+    done
 fi
 
 exit $rc
