@@ -249,6 +249,7 @@ main(int argc, char *argv[])
     snmp_close(ss);
 
 out:
+    free(name);
     netsnmp_cleanup_session(&session);
     SOCK_CLEANUP;
     return exitval;
