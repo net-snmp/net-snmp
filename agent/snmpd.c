@@ -492,7 +492,7 @@ snmpd_parse_options(struct netsnmp_options *opts, int argc, char *argv[])
                     ecp = optarg;
                     gid = -1;
                 }
-#if defined(HAVE_GETGRNAM) && defined(HAVE_PWD_H)
+#if defined(HAVE_GETGRNAM) && defined(HAVE_GRP_H)
                 if (*ecp) {
                     struct group  *info;
 
