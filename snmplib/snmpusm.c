@@ -250,7 +250,7 @@ do {                                                            \
 	if (ref == NULL)                                        \
 		return -1;                                      \
 	if (ref->field != NULL)	{                               \
-		SNMP_ZERO(ref->field, ref->field_len);          \
+		netsnmp_memzero(ref->field, ref->field_len);    \
 		SNMP_FREE(ref->field);                          \
 	}                                                       \
 	ref->field_len = 0;                                     \
@@ -333,11 +333,11 @@ usm_free_usmStateReference(void *old)
     SNMP_FREE(ref->usr_priv_protocol);
 
     if (ref->usr_auth_key_length && ref->usr_auth_key) {
-        SNMP_ZERO(ref->usr_auth_key, ref->usr_auth_key_length);
+        netsnmp_memzero(ref->usr_auth_key, ref->usr_auth_key_length);
         SNMP_FREE(ref->usr_auth_key);
     }
     if (ref->usr_priv_key_length && ref->usr_priv_key) {
-        SNMP_ZERO(ref->usr_priv_key, ref->usr_priv_key_length);
+        netsnmp_memzero(ref->usr_priv_key, ref->usr_priv_key_length);
         SNMP_FREE(ref->usr_priv_key);
     }
 
@@ -760,22 +760,22 @@ usm_free_user(struct usmUser *user)
     SNMP_FREE(user->privProtocol);
 
     if (user->authKey != NULL) {
-        SNMP_ZERO(user->authKey, user->authKeyLen);
+        netsnmp_memzero(user->authKey, user->authKeyLen);
         SNMP_FREE(user->authKey);
     }
 
     if (user->privKey != NULL) {
-        SNMP_ZERO(user->privKey, user->privKeyLen);
+        netsnmp_memzero(user->privKey, user->privKeyLen);
         SNMP_FREE(user->privKey);
     }
 
     if (user->authKeyKu != NULL) {
-        SNMP_ZERO(user->authKeyKu, user->authKeyKuLen);
+        netsnmp_memzero(user->authKeyKu, user->authKeyKuLen);
         SNMP_FREE(user->authKeyKu);
     }
 
     if (user->privKeyKu != NULL) {
-        SNMP_ZERO(user->privKeyKu, user->privKeyKuLen);
+        netsnmp_memzero(user->privKeyKu, user->privKeyKuLen);
         SNMP_FREE(user->privKeyKu);
     }
 
@@ -3802,7 +3802,7 @@ usm_create_user_from_session(netsnmp_session * session)
         session->securityAuthLocalKeyLen != 0) {
         /* already localized key passed in.  use it */
         if (user->authKey) {
-            SNMP_ZERO(user->authKey, user->authKeyLen);
+            netsnmp_memzero(user->authKey, user->authKeyLen);
             SNMP_FREE(user->authKey);
         }
         user->authKey = netsnmp_memdup(session->securityAuthLocalKey,
@@ -3816,7 +3816,7 @@ usm_create_user_from_session(netsnmp_session * session)
         user->authKeyLen = session->securityAuthLocalKeyLen;
     } else if (session->securityAuthKeyLen != 0) {
         if (user->authKey) {
-            SNMP_ZERO(user->authKey, user->authKeyLen);
+            netsnmp_memzero(user->authKey, user->authKeyLen);
             SNMP_FREE(user->authKey);
         }
         user->authKey = calloc(1, USM_LENGTH_KU_HASHBLOCK);
@@ -3828,7 +3828,7 @@ usm_create_user_from_session(netsnmp_session * session)
                          user->authKey,
                          &user->authKeyLen) != SNMPERR_SUCCESS) {
             if (user->authKey) {
-                SNMP_ZERO(user->authKey, user->authKeyLen);
+                netsnmp_memzero(user->authKey, user->authKeyLen);
                 SNMP_FREE(user->authKey);
             }
             user->authKeyLen = 0;
@@ -3847,7 +3847,7 @@ usm_create_user_from_session(netsnmp_session * session)
             !snmp_hex_to_binary(&user->authKey, &buflen, &user->authKeyLen, 0,
                                 cp)) {
             if (user->authKey) {
-                SNMP_ZERO(user->authKey, user->authKeyLen);
+                netsnmp_memzero(user->authKey, user->authKeyLen);
                 SNMP_FREE(user->authKey);
             }
             user->authKeyLen = 0;
@@ -3866,7 +3866,7 @@ usm_create_user_from_session(netsnmp_session * session)
 
         DEBUGMSGTL(("usm", "copying privLocalKey\n"));
         if (user->privKey) {
-            SNMP_ZERO(user->privKey, user->privKeyLen);
+            netsnmp_memzero(user->privKey, user->privKeyLen);
             SNMP_FREE(user->privKey);
         }
         user->privKey = netsnmp_memdup(session->securityPrivLocalKey,
@@ -3880,7 +3880,7 @@ usm_create_user_from_session(netsnmp_session * session)
         user->privKeyLen = session->securityPrivLocalKeyLen;
         if (usm_extend_user_kul(user, keyBufSize) != SNMPERR_SUCCESS) {
             if (user->privKey) {
-                SNMP_ZERO(user->privKey, user->privKeyLen);
+                netsnmp_memzero(user->privKey, user->privKeyLen);
                 SNMP_FREE(user->privKey);
             }
             user->privKeyLen = 0;
@@ -3893,7 +3893,7 @@ usm_create_user_from_session(netsnmp_session * session)
 
         DEBUGMSGTL(("usm", "copying privKey\n"));
         if (user->privKey) {
-            SNMP_ZERO(user->privKey, user->privKeyLen);
+            netsnmp_memzero(user->privKey, user->privKeyLen);
             SNMP_FREE(user->privKey);
         }
         user->privKey = calloc(1, keyBufSize);
@@ -3906,7 +3906,7 @@ usm_create_user_from_session(netsnmp_session * session)
                          &user->privKeyLen) != SNMPERR_SUCCESS ||
             usm_extend_user_kul(user, keyBufSize) != SNMPERR_SUCCESS) {
             if (user->privKey) {
-                SNMP_ZERO(user->privKey, user->privKeyLen);
+                netsnmp_memzero(user->privKey, user->privKeyLen);
                 SNMP_FREE(user->privKey);
             }
             user->privKeyLen = 0;
@@ -3927,7 +3927,7 @@ usm_create_user_from_session(netsnmp_session * session)
                                 cp) ||
             usm_extend_user_kul(user, keyBufSize) != SNMPERR_SUCCESS) {
             if (user->privKey) {
-                SNMP_ZERO(user->privKey, user->privKeyLen);
+                netsnmp_memzero(user->privKey, user->privKeyLen);
                 SNMP_FREE(user->privKey);
             }
             user->privKeyLen = 0;
@@ -4741,7 +4741,7 @@ usm_set_user_password(struct usmUser *user, const char *token, char *line)
         /*
          * (destroy and) free the old key 
          */
-        memset(*key, 0, *keyLen);
+        netsnmp_memzero(*key, *keyLen);
         SNMP_FREE(*key);
         *keyLen = 0;
     }
@@ -4786,7 +4786,7 @@ usm_set_user_password(struct usmUser *user, const char *token, char *line)
         *key = (u_char *) malloc(SNMP_MAXBUF_SMALL);
         if (*key == NULL) {
             *keyLen = 0;
-            memset(userKey, 0, sizeof(userKey));
+            netsnmp_memzero(userKey, sizeof(userKey));
             return;
         }
         *keyLen = SNMP_MAXBUF_SMALL;
@@ -4797,14 +4797,14 @@ usm_set_user_password(struct usmUser *user, const char *token, char *line)
             config_perror("setting key failed (in generate_kul())");
             SNMP_FREE(*key);
             *keyLen = 0;
-            memset(userKey, 0, sizeof(userKey));
+            netsnmp_memzero(userKey, sizeof(userKey));
             return;
         }
 
         /*
          * (destroy and) free the old key 
          */
-        memset(userKey, 0, sizeof(userKey));
+        netsnmp_memzero(userKey, sizeof(userKey));
 
     } else {
         /*

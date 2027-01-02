@@ -279,7 +279,7 @@ generate_Ku(const oid * hashtype, u_int hashtype_len,
     *kulen = ret;
     MDget(&MD, Ku, *kulen);
   md5_fin:
-    memset(&MD, 0, sizeof(MD));
+    netsnmp_memzero(&MD, sizeof(MD));
 #endif                          /* NETSNMP_USE_INTERNAL_MD5 */
 
 
@@ -293,7 +293,7 @@ generate_Ku(const oid * hashtype, u_int hashtype_len,
 
 
   generate_Ku_quit:
-    memset(buf, 0, sizeof(buf));
+    netsnmp_memzero(buf, sizeof(buf));
 #ifdef NETSNMP_USE_OPENSSL
     if (ctx) {
 #if defined(HAVE_EVP_MD_CTX_FREE)
@@ -1113,9 +1113,9 @@ encode_keychange(const oid * hashtype, u_int hashtype_len,
   encode_keychange_quit:
     if (kcstring && rval != SNMPERR_SUCCESS)
         memset(kcstring, 0, *kcstring_len);
-    memset(tmpbuf, 0, sizeof(tmpbuf));
-    memset(digest, 0, sizeof(digest));
-    memset(delta, 0, sizeof(delta));
+    netsnmp_memzero(tmpbuf, sizeof(tmpbuf));
+    netsnmp_memzero(digest, sizeof(digest));
+    netsnmp_memzero(delta, sizeof(delta));
 
     return rval;
 
@@ -1405,10 +1405,9 @@ decode_keychange(const oid *hashtype, u_int hashtype_len,
   decode_keychange_quit:
     if (rval != SNMPERR_SUCCESS) {
         DEBUGMSGTL(("decode_keychange", "error %d\n", rval));
-        if (newkey)
-            memset(newkey, 0, key_len);
+        netsnmp_memzero(newkey, key_len);
     }
-    memset(hash, 0, SNMP_MAXBUF);
+    netsnmp_memzero(hash, SNMP_MAXBUF);
     SNMP_FREE(tmpbuf);
 
     return rval;
